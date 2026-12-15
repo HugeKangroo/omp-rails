@@ -1,3 +1,4 @@
+import { approvePreview } from "../../src/runner/run-delivery.ts";
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
@@ -9,17 +10,16 @@ import { DagScheduler, loadActiveRun, runStateFilePath, type ApprovedApplyTarget
 import { StaleRunStateError, withRunLock } from "../../src/runner/run-lock.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild, resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
-import { capturePreApplyBackups, listUnrestorableUndoFiles, restoreLastApplyUndo, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
+import { capturePreApplyBackups, captureWorkspaceFingerprint, listUnrestorableUndoFiles, restoreLastApplyUndo, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import { findUnresolvedConflictFiles } from "../../src/runner/worktree.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
 
 function approveCurrent(scheduler: DagScheduler, isTrusted?: boolean): ApprovedApplyTarget {
   const cur = scheduler.getRun()!;
-  let changedFiles: string[] = [];
-  try { changedFiles = scheduler.previewApply(isTrusted).preview?.changedFiles ?? []; } catch { changedFiles = []; }
+  try { return approvePreview(scheduler.previewApply(isTrusted)); } catch { /* malformed snapshots exercise runner rejection */ }
   return {
     runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit,
-    candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles,
+    candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: [],
   };
 }
 
@@ -458,7 +458,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(s1.getRun()!.budgetPaused).toBe(false);
       expect(s1.getRun()!.maxCostUsd).toBe(0.05);
       expect(s1.getRun()!.steps[1]!.status).toBe("skipped");
-      expect(s1.getRun()!.status).toBe("ready_to_apply");
+      expect(s1.getRun()!.status).toBe("failed");
+      expect(s1.getRun()!.steps[0]!.commitSha).toBeTruthy();
+      expect(s1.getRun()!.error).toContain("未完成");
+      expect(s1.previewApply(true).preview).toBeFalsy();
       await s1.discardRun();
 
       // 2. Unhandled throw in executeTurn fails step cleanly (never hangs "running"):
@@ -1326,7 +1329,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(s01.previewApply(true).preview?.changedFiles).toEqual(["req.txt"]);
       await s01.discardRun();
 
-      // S03: Single-step cancel of a waiting branch preserves independent passed write branch as ready_to_apply:
+      // S03: Single-step cancel of a waiting branch preserves the isolated sibling without allowing partial delivery:
       let bWaiting!: () => void;
       const bWaitP = new Promise<void>((r) => { bWaiting = r; });
       const s03 = new DagScheduler();
@@ -1351,8 +1354,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await bWaitP;
       await s03.waitForIdle();
       await s03.cancelRun("wait-b");
-      expect(s03.getRun()!.status).toBe("ready_to_apply");
-      expect(s03.previewApply(true).preview?.changedFiles).toEqual(["keep.txt"]);
+      expect(s03.getRun()!.status).toBe("failed");
+      expect(s03.getRun()!.steps[0]!.commitSha).toBeTruthy();
+      expect(s03.getRun()!.error).toContain("未完成");
+      expect(s03.previewApply(true).preview).toBeFalsy();
+      expect(existsSync(path.join(repo, "keep.txt"))).toBe(false);
       await s03.discardRun();
 
       // S04 + S06: Pausing upcoming linear step s2 does NOT abort running s1, AND second scheduler hydrate does NOT overwrite live disk state:
@@ -1759,7 +1765,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       execFileSync("git", ["commit", "-m", "advance head"], { cwd: repo, env: gitEnv });
       const headApply = sHead.applyChanges(undefined, approveCurrent(sHead));
       expect(headApply.ok).toBe(false);
-      expect(headApply.error).toContain("基线已变更");
+      expect(headApply.error).toContain("基线已相对任务启动时前进或切换");
       await sHead.discardRun();
 
       // N06: Multi-window viewer refresh, hasOwnedActiveRun false on viewer, stale revision rejected:
@@ -2083,7 +2089,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sF1.waitForIdle();
-      expect(sF1.applyChanges(undefined, approveCurrent(sF1)).ok).toBe(true);
+      const swapResult = sF1.applyChanges(undefined, approveCurrent(sF1));
+      expect(swapResult.error).toBeUndefined();
+      expect(swapResult.ok).toBe(true);
       expect(readFileSync(path.join(repo, "a:b.txt"), "utf8")).toBe("colon-new\n");
       expect(lstatSync(path.join(repo, "ext_link")).isSymbolicLink()).toBe(true);
 
@@ -2351,7 +2359,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(g01StopReviews).toBe(reviewsBeforeStop);
       expect(sG01Stop.getRun()!.spentUsd).toBe(spentBeforeStop);
       expect(sG01Stop.getRun()!.status).toBe("failed");
-      expect(sG01Stop.getRun()!.error).toContain("未发起付费集成盲审");
+      expect(sG01Stop.getRun()!.error).toContain("未完成");
+      expect(sG01Stop.getRun()!.steps[2]!.status).toBe("skipped");
+      expect(sG01Stop.getRun()!.candidateCommit).toBeUndefined();
       await sG01Stop.discardRun();
 
       // G01b: Naturally crossing maxCostUsd before integrated blind review pauses for approval instead of spending; continuing completes:
@@ -3395,6 +3405,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           writeFileSync(path.join(r3Repo, litName), "orig-bs\n");
           const pre = capturePreApplyBackups(r3Repo, [litName]);
           writeFileSync(path.join(r3Repo, litName), "modified-bs\n");
+          pre[0]!.after = captureWorkspaceFingerprint(r3Repo, litName);
           saveApplyUndoRecord(r3Repo, { runId: "r-bs" }, pre, true);
           const undone = restoreLastApplyUndo(r3Repo, "r-bs");
           expect(undone.ok).toBe(true);
@@ -4075,10 +4086,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("supports retryable action steps without readOnlyRepair lock and explicit allowActionRetry unlock after need_decision", async () => {
+  test("repairs reports read-only after a successful action and permits explicit reauthorization after need_decision", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-retry-"));
     try {
-      // 1. retryable=true on mode='action' allows full-tool repair after blind-review rejection AND preserves raw tool receipt (GPT R4):
+      // 1. A successful action keeps its original receipt and allows report-only repair.:
       const sRetry = new DagScheduler();
       const retryFlags: Array<boolean | undefined> = [];
       const retryReceipts: string[] = [];
@@ -4087,7 +4098,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
         executeTurn: async (inp: any) => {
           retryFlags.push(inp.readOnlyRepair);
-          inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "python3 harness.py" });
+          if (!inp.readOnlyRepair) {
+            inp.onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+            inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "python3 harness.py" });
+          }
           return { outcome: "done" as const, assistantText: `attempt-${inp.step.attempt}`, hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
         reviewStep: async ({ step }: any) => {
@@ -4103,7 +4117,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sRetry.waitForIdle();
       expect(sRetry.getRun()!.status).toBe("completed");
-      expect(retryFlags).toEqual([undefined, undefined]);
+      expect(retryFlags).toEqual([undefined, true]);
       expect(retryReceipts[0]).toContain("[bash] python3 harness.py");
 
       // 2. Non-retryable action step stays locked on repair, but explicit allowActionRetry=true in answerDecision unlocks next attempt:
@@ -4115,6 +4129,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         executeTurn: async (inp: any) => {
           unlockFlags.push(inp.readOnlyRepair);
           if (inp.step.attempt === 1) {
+            inp.onExternalSideEffect?.({ toolName: "bash", phase: "start" });
             inp.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "fetched" });
             return { outcome: "done" as const, assistantText: "bad draft", hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           }
@@ -4351,7 +4366,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sP13Part.getRun()!.status).toBe("waiting_decision");
       await sP13Part.answerDecision("act", "仅取消此步骤", rtP13Part);
       await sP13Part.waitForIdle();
-      expect(sP13Part.getRun()!.status).toBe("ready_to_apply");
+      expect(sP13Part.getRun()!.status).toBe("failed");
+      expect(sP13Part.getRun()!.steps[0]!.commitSha).toBeTruthy();
+      expect(sP13Part.getRun()!.error).toContain("未完成");
+      expect(sP13Part.previewApply(true).preview).toBeFalsy();
       await sP13Part.discardRun();
 
       // P1-4: retryable:true action step captures tool receipts WITHOUT setting hadExternalSideEffect / externalOutcomeUnconfirmed:
@@ -4367,7 +4385,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async (inp) => {
             if (inp.step.attempt === 1) {
-              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "start" });
+              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "start", readOnly: true });
               inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "result", receipt: "HTTP 200 $99" });
               return { outcome: "done", assistantText: "draft 1", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
             }
@@ -4390,8 +4408,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sP14.getRun()!.status).toBe("completed");
       expect(sP14.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
       expect(sP14.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
-      expect(secondAttemptReadOnly).toBeUndefined();
-      expect(secondAttemptPrompt).not.toContain("do NOT repeat external");
+      expect(secondAttemptReadOnly).toBe(true);
+      expect(secondAttemptPrompt).toContain("READ-ONLY REPAIR MODE");
       expect(capturedReviewReceipt).toContain("[web_fetch] HTTP 200 $99");
 
       // P2-4: Concurrent external tools (start A, start B, result A, abort before result B) keep externalOutcomeUnconfirmed=true:
@@ -4863,7 +4881,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const diagStep = sN04.getRun()!.steps[0]!;
       expect(sN04.getRun()!.status).toBe("waiting_decision");
       expect(diagStep.externalOutcomeUnconfirmed).toBe(true);
-      expect(diagStep.actionLedger?.inFlight).toEqual(["id:stuck-1"]);
+      expect(diagStep.actionLedger?.inFlight).toEqual(["id:bash:stuck-1"]);
       expect(diagStep.receiptPath).toBeTruthy();
       const fullLog = readFileSync(diagStep.receiptPath!, "utf8");
       expect(fullLog).toContain("FULL_EVIDENCE_0");
@@ -5163,7 +5181,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(readFileSync(lockFile, "utf8")).toBe(livePayload);
       rmSync(lockFile, { force: true });
 
-      // 1b-2. Dead PID lock is cleanly reaped via .reap, and aged empty initializing lock is also reaped:
+      // 1b-2. Only a valid record whose owner has exited can be reclaimed.
       const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
       const deadPid = Number(deadChild.stdout.trim());
       expect(Number.isFinite(deadPid) && deadPid > 0).toBe(true);
@@ -5172,10 +5190,23 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(existsSync(lockFile)).toBe(false);
       expect(existsSync(`${lockFile}.reap`)).toBe(false);
 
-      writeFileSync(lockFile, "", "utf8");
-      utimesSync(lockFile, oldDate, oldDate);
-      expect(withRunLock(dir, () => "reaped-empty")).toBe("reaped-empty");
+      for (const raw of ["", "invalid", "0:invalid:1", "123.4:invalid:1", `${deadPid}:truncated`]) {
+        writeFileSync(lockFile, raw, "utf8");
+        utimesSync(lockFile, oldDate, oldDate);
+        expect(() => withRunLock(dir, () => "unexpected")).toThrow(/无法确认.*active-run\.lock/);
+        expect(readFileSync(lockFile, "utf8")).toBe(raw);
+      }
+      rmSync(lockFile);
+      const { realpathSync, symlinkSync } = await import("node:fs");
+      const alias = path.join(dir, "alias");
+      symlinkSync(dir, alias, "dir");
+      withRunLock(alias, () => {
+        const current = readFileSync(lockFile, "utf8");
+        expect(withRunLock(realpathSync(dir), () => "nested")).toBe("nested");
+        expect(readFileSync(lockFile, "utf8")).toBe(current);
+      });
       expect(existsSync(lockFile)).toBe(false);
+      rmSync(alias);
 
       // 1b-3. undoLastApply acquires withRunLock (blocked when live external PID holds active-run.lock):
       const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 15000)"], { stdio: "ignore" });
@@ -5210,14 +5241,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(popRun.status).toBe("waiting_decision");
       expect(popRun.steps[0]!.decision?.kind).toBe("unconfirmed_action");
       expect(popRun.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
-      expect(popRun.steps[0]!.actionLedger?.inFlight).toEqual(["id:real-1"]);
+      expect(popRun.steps[0]!.actionLedger?.inFlight).toEqual(["id:bash:real-1"]);
       await sPop.cancelRun();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("enforces mutual exclusion across init pause, reap pause, dead-reap recovery & compare-and-delete mismatch (E02)", async () => {
+  test("enforces mutual exclusion across init pause, reap pause, interrupted recovery & compare-and-delete mismatch (E02)", async () => {
     const base = mkdtempSync(path.join(tmpdir(), "rails-v2-e02-"));
     const runLockPath = path.resolve(import.meta.dir, "../../src/runner/run-lock.ts");
     const helperPath = path.join(base, "lock-worker.ts");
@@ -5241,6 +5272,14 @@ const waitFor = (name: string, timeoutMs = 8000) => {
 if (mode === "crash") {
   const { withRunLock } = await import(${JSON.stringify(runLockPath)});
   withRunLock(root, () => { process.exit(0); });
+} else if (mode === "retry") {
+  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
+  try {
+    withRunLock(root, () => touch("entered"));
+  } catch (err) {
+    if (!(err instanceof StaleRunStateError)) throw err;
+    touch("blocked-" + process.pid, err.message);
+  }
 } else if (mode === "second") {
   const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
   try {
@@ -5296,6 +5335,10 @@ if (mode === "crash") {
       return (origRm as any)(...args);
     },
     renameSync: (...args: any[]) => {
+      if (mode.startsWith("crash-reap") && args[0] === lockFile) {
+        if (mode === "crash-reap-after") (origRename as any)(...args);
+        process.exit(0);
+      }
       if (mode === "reap" && !pausedOnce && args[0] === lockFile) {
         pausedOnce = true;
         touch("p1-paused");
@@ -5399,18 +5442,37 @@ if (mode === "crash") {
       expect(existsSync(reapLock)).toBe(false);
       expect(existsSync(reapFile)).toBe(false);
 
-      // 3. Crash-then-reacquire with BOTH dead main lock and dead .reap lock:
-      const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-      const deadPid = Number(deadChild.stdout.trim());
-      const deadRoot = path.join(base, "dead-reap-root");
-      const deadLock = path.join(deadRoot, ".omp-rails", "active-run.lock");
-      mkdirSync(path.dirname(deadLock), { recursive: true });
-      writeFileSync(deadLock, `${deadPid}:dead-main:1`, "utf8");
-      writeFileSync(`${deadLock}.reap`, `${deadPid}:dead-reap:1`, "utf8");
-      expect(withRunLock(deadRoot, () => "recovered-both")).toBe("recovered-both");
-      expect(readdirSync(path.dirname(deadLock))).toEqual([]);
+      // 3. Crash the writer and then the reaper before or after the main lock moves.
+      for (const when of ["before", "after"]) {
+        const dir = path.join(base, "dead-reap-" + when), sig = dir + "-signals";
+        const lockDir = path.join(dir, ".omp-rails"), main = path.join(lockDir, "active-run.lock");
+        mkdirSync(sig, { recursive: true });
+        expect((await waitExit(runChild(dir, sig, "crash"))).code).toBe(0);
+        const startedEarlier = waitExit(runChild(dir, sig, "init"));
+        waitAny(sig, ["p1-paused"]);
+        expect((await waitExit(runChild(dir, sig, "crash-reap-" + when))).code).toBe(0);
+        expect(existsSync(main)).toBe(when === "before");
+        const original = () => readdirSync(lockDir).filter(name => !name.includes(".tmp-")).sort()
+          .map(name => [name, readFileSync(path.join(lockDir, name), "utf8")]);
+        const files = original();
+        expect(existsSync(main + ".reap")).toBe(true);
+        writeFileSync(path.join(sig, "p1-resume"), "go");
+        expect(await startedEarlier).toEqual({ code: 0, stderr: "" });
+        expect(existsSync(path.join(sig, "p1-entered"))).toBe(false);
+        expect(readFileSync(path.join(sig, "p1-stale-err"), "utf8")).toContain("active-run.lock.reap");
+        const results = await Promise.all(Array.from({ length: 4 }, () => waitExit(runChild(dir, sig, "retry"))));
+        for (const result of results) expect(result).toEqual({ code: 0, stderr: "" });
+        expect(existsSync(path.join(sig, "entered"))).toBe(false);
+        const notices = readdirSync(sig).filter(name => name.startsWith("blocked-"));
+        expect(notices).toHaveLength(4);
+        for (const name of notices) expect(readFileSync(path.join(sig, name), "utf8")).toMatch(/active-run\.lock\.reap.*人工/);
+        expect(original()).toEqual(files);
+        expect(withRunLock(path.join(base, "other-project"), () => true)).toBe(true);
+      }
 
       // 4. Compare-and-delete mismatch links live replacement lock back and refuses to steal:
+      const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
+      const deadPid = Number(deadChild.stdout.trim());
       const misRoot = path.join(base, "mis-root"), misSig = path.join(base, "mis-sig");
       mkdirSync(path.join(misRoot, ".omp-rails"), { recursive: true }); mkdirSync(misSig, { recursive: true });
       const misLock = path.join(misRoot, ".omp-rails", "active-run.lock");
@@ -5668,7 +5730,7 @@ if (mode === "crash") {
             executeTurn: async ({ step, onExternalSideEffect }) => {
               if (step.id === "y") { yRuns += 1; return { outcome: "done", assistantText: "y", usage }; }
               qAttempts += 1;
-              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "start", readOnly: true });
               onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "result", isError: qAttempts === 1, receipt: qAttempts === 1 ? "transient err" : "order=OK" });
               return { outcome: "done", assistantText: qAttempts === 1 ? "failed once" : "order=OK", usage };
             },
@@ -5804,7 +5866,7 @@ if (mode === "crash") {
       expect(sWrite.previewApply(true).preview?.diffPatch).toContain("attempt-2 END_RECEIPT_111");
       await sWrite.discardRun();
 
-      // 3. Positive control: write step with retryable:true still logs external receipt but allows replay on repair:
+      // 3. Positive control: Explicitly retryable writes can revise local work without repeating the external submission:
       let retryExtCalls = 0, retryRev = 0;
       const retryPi = {
         pi: {
@@ -5849,7 +5911,7 @@ if (mode === "crash") {
       });
       await sRetryW.waitForIdle();
       expect(sRetryW.getRun()!.status).toBe("ready_to_apply");
-      expect(retryExtCalls).toBe(2);
+      expect(retryExtCalls).toBe(1);
       await sRetryW.discardRun();
 
       // 4. Receipt log 256 KiB cap writes an explicit truncation marker once and stops growing:
@@ -5884,7 +5946,7 @@ if (mode === "crash") {
     }
   });
 
-  test("default mode='action' retries unattended on tool error/review fail without mid-run freeze, and formatStepLaneDelivery stays silent while siblings run", async () => {
+  test("explicitly retryable mode='action' retries unattended on tool error/review fail without mid-run freeze, and formatStepLaneDelivery stays silent while siblings run", async () => {
     const { formatStepLaneDelivery } = await import("../../src/runner/run-store.ts");
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-default-retry-"));
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-action-default-cache-"));
@@ -5897,14 +5959,14 @@ if (mode === "crash") {
         let revCalls = 0;
         const sDef = new DagScheduler();
         sDef.startRun({
-          cwd: dir, goal: `Default retryable action (${rigor})`,
-          steps: [{ id: "diag", title: "Diag", goal: "Probe service", mode: "action", review: rigor === "balanced" }],
+          cwd: dir, goal: `Explicitly retryable action (${rigor})`,
+          steps: [{ id: "diag", title: "Diag", goal: "Probe service", mode: "action", retryable: true, review: true }],
           runtime: {
             isProjectTrusted: true,
             settings: { ...DEFAULT_SETTINGS, rigor },
             executeTurn: async ({ step, onExternalSideEffect }) => {
               attempts += 1;
-              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "start", readOnly: true });
               if (step.attempt === 1) {
                 onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "result", isError: true, receipt: "transient exit 1" });
                 return { outcome: "done", assistantText: "first probe errored", usage };
@@ -5923,7 +5985,7 @@ if (mode === "crash") {
         expect(attempts).toBe(2);
         expect(sDef.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
         expect(sDef.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
-        if (rigor === "balanced") expect(revCalls).toBe(1);
+        expect(revCalls).toBe(1);
       }
 
       const midRun: any = {

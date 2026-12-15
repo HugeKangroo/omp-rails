@@ -1,12 +1,11 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readdirSync } from "node:fs";
 import path from "node:path";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, safeLstat } from "../core/paths.ts";
 import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
-import { hashFileStreaming, isIgnoredCowPath, loadCowIgnoreGlobs, SMALL_EAGER_HASH_BYTES } from "./cow-manifest.ts";
+import { hashFileStreaming, loadCowIgnoreGlobs, MAX_SCOPED_ANCESTOR_FILES, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES } from "./cow-manifest.ts";
 
 export interface FastVerifyRule { id: string; command: string; when?: readonly string[]; inputs?: readonly string[]; label?: string; timeoutSec: number; }
 export interface FastVerifyFailure {
@@ -16,50 +15,35 @@ export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVe
 export interface ScopedVerifyInputSummary { files: string[]; hash: string; incompleteReason?: string; }
 const MAX_PROJECT_RULES = 5, MAX_EXTRA_RULES = 5, MAX_COMMAND_CHARS = 500, MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024, DEFAULT_TIMEOUT_SEC = 90, MIN_TIMEOUT_SEC = 5, MAX_TIMEOUT_SEC = 600;
-const MAX_SCOPED_ANCESTOR_FILES = 128, MAX_DECLARED_INPUT_FILES = 64, MAX_DECLARED_INPUT_BYTES = 64 * 1024 * 1024;
-function parseInputPaths(raw: unknown): string[] | null {
-  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 32) return null;
-  const out = new Set<string>();
-  for (const item of raw) {
-    if (typeof item !== "string") return null;
-    const norm = normalizeRelPath(item.trim());
-    if (!norm || norm === "." || path.isAbsolute(norm) || norm.startsWith("../") || norm === ".." || isProtectedRepoRelPath(norm)) return null;
-    out.add(norm);
-  }
-  return [...out];
+const MAX_DECLARED_INPUT_FILES = 64, MAX_DECLARED_INPUT_BYTES = 64 * 1024 * 1024;
+function normalizeInputPath(item: unknown): string | null {
+  const rel = typeof item === "string" ? normalizeRelPath(item.trim()) : "";
+  return isProtectedRepoRelPath(rel) ? null : rel;
 }
-function parseWhenGlobs(raw: unknown, cwd: string): string[] | null {
-  if (!Array.isArray(raw) || raw.length === 0) return null;
+function parseRuleList(raw: unknown, normalize: (item: unknown) => string | null, limit = Infinity): string[] | null | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > limit) return null;
   const out = new Set<string>();
   for (const item of raw) {
-    const norm = normalizeSafeGlobPattern(item, cwd);
+    const norm = normalize(item);
     if (!norm) return null;
     out.add(norm);
   }
   return [...out];
 }
-function parseOptionalRuleFields(rec: Record<string, unknown>, cwd: string): { ok: true; when?: string[]; inputs?: string[]; timeoutSec: number } | { ok: false } {
-  const when = rec.when !== undefined ? parseWhenGlobs(rec.when, cwd) : undefined;
-  if (rec.when !== undefined && !when) return { ok: false };
-  const inputs = rec.inputs !== undefined ? parseInputPaths(rec.inputs) : undefined;
-  if (rec.inputs !== undefined && !inputs) return { ok: false };
-  const rawT = rec.timeoutSec;
-  const timeoutSec = typeof rawT === "number" && Number.isFinite(rawT) && rawT > 0 ? Math.max(MIN_TIMEOUT_SEC, Math.min(MAX_TIMEOUT_SEC, Math.round(rawT))) : DEFAULT_TIMEOUT_SEC;
-  return { ok: true, ...(when ? { when } : {}), ...(inputs ? { inputs } : {}), timeoutSec };
-}
 function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | null {
-  if (typeof raw === "string") {
-    const command = raw.trim();
-    return command && command.length <= MAX_COMMAND_CHARS && !/[\x00\r\n]/.test(command) ? { id: `verify-${index + 1}`, command, timeoutSec: DEFAULT_TIMEOUT_SEC } : null;
-  }
+  if (typeof raw === "string") raw = { command: raw };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>, command = typeof rec.command === "string" ? rec.command.trim() : "";
   if (!command || command.length > MAX_COMMAND_CHARS || /[\x00\r\n]/.test(command)) return null;
-  const opt = parseOptionalRuleFields(rec, cwd);
-  if (!opt.ok) return null;
+  const when = parseRuleList(rec.when, (item) => normalizeSafeGlobPattern(item, cwd));
+  const inputs = parseRuleList(rec.inputs, normalizeInputPath, 32);
+  if (when === null || inputs === null) return null;
+  const rawT = rec.timeoutSec;
+  const timeoutSec = typeof rawT === "number" && Number.isFinite(rawT) && rawT > 0 ? Math.max(MIN_TIMEOUT_SEC, Math.min(MAX_TIMEOUT_SEC, Math.round(rawT))) : DEFAULT_TIMEOUT_SEC;
   const id = (typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : `verify-${index + 1}`).slice(0, 48);
   const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined;
-  return { id, command, timeoutSec: opt.timeoutSec, ...(opt.when ? { when: opt.when } : {}), ...(opt.inputs ? { inputs: opt.inputs } : {}), ...(label ? { label } : {}) };
+  return { id, command, timeoutSec, ...(when ? { when } : {}), ...(inputs ? { inputs } : {}), ...(label ? { label } : {}) };
 }
 export function loadProjectFastVerifyRulesStrict(
   cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void,
@@ -122,6 +106,7 @@ function runCommandAsync(
   });
 }
 export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
+  if (failed.configError) return `校验未执行（${failed.id}）：${failed.outputTail}`;
   const title = failed.label ? `${failed.id} (${failed.label})` : failed.id;
   if (failed.timedOut) {
     const sec = failed.timeoutSec ? ` (${failed.timeoutSec}s)` : "";
@@ -135,7 +120,7 @@ export interface RunFastVerifyInput {
   scopedIncompleteReason?: string; signal?: AbortSignal;
 }
 export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; scopedInputs?: ScopedVerifyInputSummary; }
-const VERIFY_ENGINE_VERSION = 4;
+const VERIFY_ENGINE_VERSION = 6;
 export function collectScopedVerifyInputs(repoRoot: string, scopeDir: string, rules: readonly FastVerifyRule[]): ScopedVerifyInputSummary {
   const scopeNorm = normalizeRelPath(scopeDir), declared = [...new Set(rules.flatMap((r) => r.inputs ?? []))].sort();
   const allDeclared = rules.length > 0 && rules.every((r) => Boolean(r.inputs?.length));
@@ -155,20 +140,9 @@ export function collectScopedVerifyInputs(repoRoot: string, scopeDir: string, ru
   for (const rel of declared.slice(0, MAX_DECLARED_INPUT_FILES)) checkFile(rel, MAX_DECLARED_INPUT_BYTES);
   for (const rel of declared.slice(MAX_DECLARED_INPUT_FILES)) omitted.push(rel);
   if (!allDeclared) {
-    const ignoreGlobs = loadCowIgnoreGlobs(repoRoot), parts = scopeNorm.split("/").filter(Boolean);
-    const dirs = [...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/")).reverse(), ""];
     const seen = new Set(declared), cap = { n: 0, max: MAX_SCOPED_ANCESTOR_FILES };
-    for (const relDir of dirs) {
-      let ents;
-      try { ents = readdirSync(relDir ? path.join(repoRoot, relDir) : repoRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
-      catch (err) { void err; continue; }
-      for (const ent of ents) {
-        if (!ent.isFile() || ent.isSymbolicLink()) continue;
-        const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
-        if (seen.has(rel) || isIgnoredCowPath(rel, ent.name, false, ignoreGlobs)) continue;
-        seen.add(rel);
-        checkFile(rel, SMALL_EAGER_HASH_BYTES, cap);
-      }
+    for (const rel of scopedAncestorFiles(repoRoot, scopeNorm, loadCowIgnoreGlobs(repoRoot))) {
+      if (!seen.has(rel)) checkFile(rel, SMALL_EAGER_HASH_BYTES, cap);
     }
   }
   const incompleteReason = omitted.length > 0
@@ -177,6 +151,7 @@ export function collectScopedVerifyInputs(repoRoot: string, scopeDir: string, ru
   const hash = createHash("sha256").update(JSON.stringify({ s: scopeNorm, d: digestParts.sort(), inc: incompleteReason ?? null })).digest("hex").slice(0, 16);
   return { files: files.sort(), hash, ...(incompleteReason ? { incompleteReason } : {}) };
 }
+const orderedCommands = (xs?: readonly string[]) => (xs ?? []).map((x) => typeof x === "string" ? x.trim() : "").filter(Boolean);
 export function snapshotVerifyConfig(
   configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
   scopeOptions?: { repoRoot?: string; scopeDir?: string },
@@ -188,7 +163,7 @@ export function snapshotVerifyConfig(
   const payload = JSON.stringify({
     v: VERIFY_ENGINE_VERSION, trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, i: r.inputs ?? null, t: r.timeoutSec })),
-    extra: [...new Set((extraCommands ?? []).map((c) => c.trim()).filter(Boolean))].sort(),
+    extra: orderedCommands(extraCommands),
     ...(scopedInputs ? { scopedHash: scopedInputs.hash } : {}),
   });
   const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
@@ -200,50 +175,44 @@ export function computeVerifyConfigHash(
 ): string {
   return snapshotVerifyConfig(configCwd, isProjectTrusted, rigor, extraCommands, scopeOptions).hash;
 }
-function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: Array<{ rule: FastVerifyRule; cwd: string }>; failed?: FastVerifyFailure } {
+export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: Array<{ rule: FastVerifyRule; cwd: string }>; failed?: FastVerifyFailure } {
   const baselineCwd = input.configCwd ?? input.cwd, maxExtra = input.maxExtraRules ?? MAX_EXTRA_RULES;
-  const rawExtra = (input.extraCommands ?? []).map((cmd) => (typeof cmd === "string" ? cmd.trim() : "")).filter(Boolean);
+  const rawExtra = orderedCommands(input.extraCommands);
+  const reject = (id: string, outputTail: string, command = "fastVerifyCommands") =>
+    ({ failed: { id, command, exitCode: 1, timedOut: false, configError: true, outputTail } });
+  if (!input.isProjectTrusted) return rawExtra.length ? reject("verify-trust", "项目未受信任，无法运行必需的校验命令。", "verify") : { entries: [] };
   if (rawExtra.length > maxExtra) {
     const tail = `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。`;
-    return { failed: { id: "verify-limit", command: rawExtra[maxExtra]!, exitCode: 1, timedOut: false, configError: true, outputTail: tail } };
+    return reject("verify-limit", tail, rawExtra[maxExtra]);
   }
   const extraRules: FastVerifyRule[] = [];
   for (let idx = 0; idx < rawExtra.length; idx += 1) {
     const parsed = parseRule(rawExtra[idx], idx, baselineCwd);
-    if (!parsed) return { failed: { id: `verify-${idx + 1}`, command: rawExtra[idx]!.slice(0, 120), exitCode: 1, timedOut: false, configError: true, outputTail: "附加校验命令格式无效（包含换行或超出长度上限）。" } };
+    if (!parsed) return reject(`verify-${idx + 1}`, "附加校验命令格式无效（包含换行或超出长度上限）。", rawExtra[idx]!.slice(0, 120));
     extraRules.push(parsed);
   }
-  if (input.configError) return { failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, configError: true, outputTail: input.configError } };
-  let projectRules: readonly FastVerifyRule[] = input.rules ?? [];
-  if (!input.rules) {
-    const loaded = loadProjectFastVerifyRulesStrict(baselineCwd, true);
-    if (loaded.error) return { failed: { id: "verify-config", command: "fastVerifyCommands", exitCode: 1, timedOut: false, configError: true, outputTail: loaded.error } };
-    projectRules = loaded.rules;
-  }
+  const loaded = input.rules || input.configError ? { rules: input.rules ?? [], error: input.configError } : loadProjectFastVerifyRulesStrict(baselineCwd, true);
+  if (loaded.error) return reject("verify-config", loaded.error);
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean), projCwd = input.projectCwd ?? input.cwd;
-  const dueProjectRules = projectRules.filter((r) => !r.when || (changed.length > 0 && changed.some((f) => matchesGlobList(f, r.when!))));
+  const dueProjectRules = loaded.rules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)));
   if (dueProjectRules.length > 0 && input.scopedIncompleteReason) {
     const tail = `缺少项目校验所需完整上下文（${input.scopedIncompleteReason}）；请扩大 scopeDir 范围或在 fastVerifyCommands 规则中通过 inputs 显式声明所需依赖文件。`;
-    return { failed: { id: "verify-scope", command: "fastVerifyCommands", exitCode: 1, timedOut: false, configError: true, outputTail: tail } };
+    return reject("verify-scope", tail);
   }
   return { entries: [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))] };
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
-  if (!input.isProjectTrusted) return { ok: true, ran: [] };
   const resolved = resolveDueVerifyEntries(input);
   if (resolved.failed) return { ok: false, ran: [], failed: resolved.failed };
-  const dueEntries = resolved.entries ?? [];
-  if (dueEntries.length === 0) return { ok: true, ran: [] };
   const ran: StepVerifyEntry[] = [];
-  for (const { rule, cwd: runCwd } of dueEntries) {
-    if (input.signal?.aborted) return { ok: false, aborted: true, ran, failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: "Aborted" } };
+  for (const { rule, cwd: runCwd } of resolved.entries ?? []) {
+    const aborted = { ok: false, aborted: true, ran, failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: "Aborted" } };
+    if (input.signal?.aborted) return aborted;
     const res = await runCommandAsync(runCwd, rule, input.signal);
     const entry: StepVerifyEntry = { id: rule.id, command: rule.command, exitCode: res.exitCode, outputTail: res.outputTail };
     ran.push(entry);
-    if (res.aborted || input.signal?.aborted) {
-      return { ok: false, aborted: true, ran, failed: { id: rule.id, command: rule.command, exitCode: 130, timedOut: false, aborted: true, outputTail: res.outputTail || "Aborted" } };
-    }
+    if (res.aborted || input.signal?.aborted) return { ...aborted, failed: { ...aborted.failed, outputTail: res.outputTail || "Aborted" } };
     if (res.timedOut || res.exitCode !== 0 || res.errorMessage) {
       const code = res.timedOut && res.exitCode === 0 ? 124 : res.exitCode;
       entry.exitCode = code;

@@ -1,23 +1,22 @@
-import { randomUUID } from "node:crypto";
-import { buildDagSteps, extendDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
+import { buildDagSteps, findReadySteps, isLinearPlan } from "../core/dag-graph.ts";
 import type { ApplyMode, RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
 import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
-import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
 export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
-export interface BudgetAnswerOptions { budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
+export interface BudgetAnswerOptions { humanPrompts?: readonly string[]; budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
 
 export interface StartRunInput {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
   acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
-  applyMode?: ApplyMode; authorizedSensitive?: readonly string[]; steps: StepInput[]; runtime: SchedulerRuntime;
+  applyMode?: ApplyMode; autoApplySession?: string; steps: StepInput[]; runtime: SchedulerRuntime;
 }
 export class DagScheduler {
   private run: RunState | null = null;
@@ -54,6 +53,7 @@ export class DagScheduler {
   }
   private persist(options?: { replaceExisting?: boolean; background?: boolean }): boolean {
     if (!this.run) return false;
+    if (this.run.applyMode === "auto" && !this.runtime?.canAutoApply?.(this.run)) this.run.applyMode = "confirm";
     this.run.updatedAt = Date.now();
     try { store.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
     catch (err) { if (options?.background && err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
@@ -67,20 +67,18 @@ export class DagScheduler {
 
   startRun(input: StartRunInput): RunState {
     const needsWrite = input.steps.some((s) => s.mode === "write");
-    buildDagSteps(input.steps);
+    const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
     const probe = probeWorkspace(input.cwd, input.scopeDir);
     if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? "当前目录暂不可启用本地隔离写，请切入具体任务子目录或传入 scopeDir。");
     if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
     let prior: RunState | null = null;
     const nextRun = store.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
-      const runId = `run-${randomUUID().slice(0, 8)}`, ws = initializeRunWorkspace(probe, runId, needsWrite);
       const created = store.createInitialRunState({
-        runId, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
-        scopeDir: probe.scopeRel, ...ws, applyMode: input.applyMode, authorizedSensitive: input.authorizedSensitive, humanPrompts: input.humanPrompts,
-        goal: input.goal, context: input.context, acceptance: input.acceptance, verify: input.verify,
-        template: input.template, steps: input.steps, settings: input.runtime.settings,
+        ...input, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
+        scopeDir: probe.scopeRel, settings: input.runtime.settings,
       });
+      Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWrite));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
@@ -88,16 +86,14 @@ export class DagScheduler {
     store.cleanupPriorRunArtifacts(prior); this.kickSchedule(); return nextRun;
   }
 
-  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, extraAuthorizedSensitive?: readonly string[], extraHumanPrompts?: readonly string[]): RunState {
+  extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
     if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
-    extendDagSteps(run.steps, additions);
-    if (additions.some((s) => s.mode === "write")) ensureRunWorkspaceBaseline(run);
+    store.appendExtendedSteps(run, additions, extraHumanPrompts, (runtime ?? this.runtime)?.settings.actionRetry);
     if (runtime) this.runtime = runtime;
-    if (extraAuthorizedSensitive?.length) run.authorizedSensitive = [...new Set([...(run.authorizedSensitive ?? []), ...extraAuthorizedSensitive])];
-    store.appendExtendedSteps(run, additions, extraHumanPrompts);
+    if (restrictMode === "confirm") run.applyMode = "confirm";
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
   }
@@ -137,6 +133,7 @@ export class DagScheduler {
     const target = explicitTarget ?? store.resolveWaitingDecisionStep(runRef, stepId);
     await this.waitForStepIdle(target.id);
     if (store.isRunTerminalOrStale(this.run, runRef) || target.status !== "waiting_decision") throw new Error("等待期间计划状态已变更，无法应用该拍板。");
+    store.applyUserBrief(runRef, options?.humanPrompts);
     const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry);
     if (outcome === "cancel_run") { this.persist(); return this.cancelRun(); }
     if (outcome === "cancelled") { await this.settleAfterStepCancel(runRef, [target]); return runRef; }
@@ -187,6 +184,7 @@ export class DagScheduler {
     const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
     const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run, expectedHash);
     if (reactivated === 0 && !hasReadyPending && !needsCandidateRebuild) throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
+    run.applyMode = "confirm";
     run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
     if (reactivated === 0 && !hasReadyPending && needsCandidateRebuild) { run.status = "paused"; await this.finalizeIfSettled(); return run; }
     run.status = "running"; this.persist(); this.kickSchedule();
@@ -278,7 +276,7 @@ export class DagScheduler {
       if (ready.length === 0) { if (!this.run.steps.some((s) => s.status === "running")) void this.finalizeIfSettled(); return; }
       if (this.checkBudgetExceeded()) return;
       if (isLinearPlan(this.run.steps) && ready.length === 1 && this.activeTasks.size === 0) { this.launchLinearLane(); return; }
-      for (const step of store.selectLaunchableSteps(this.run, ready)) {
+      for (const step of ready) {
         for (const sibId of store.markFirstPassSuperseded(this.run, step)) this.controllers.get(sibId)?.ctrl.abort();
         this.launchSingleStepLane(step);
       }
@@ -412,7 +410,7 @@ export class DagScheduler {
       } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
     }
     if (run.status === "ready_to_apply" && run.applyMode === "auto") {
-      delivery.tryAutoApplyCandidate(run, isTrusted, () => { this.persist({ background: true }); }, () => this.run === run);
+      delivery.tryAutoApplyCandidate(run, isTrusted, () => { this.persist({ background: true }); }, () => this.run === run && !!this.runtime?.canAutoApply?.(run));
     }
   }
 }

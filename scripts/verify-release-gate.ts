@@ -5,16 +5,16 @@
  * Scenarios verified against real OMP (version detected dynamically):
  *   1. mode="off" zero intrusion (no <omp-rails-playbook> injection, harness tools hidden).
  *   2. Template `implement`: real ctx.startAgent -> isolated git worktree -> real fastVerify ->
- *      zero-history blind-review -> Option A unsolicited AGENTS.md hold + preview + same-turn barrier +
- *      declined/approved confirm (A01) + drift-safe undo (D02) -> Option A user-authorized AGENTS.md auto-apply + 1-click undo.
- *   3. Parallel DAG write branches -> real git merge -> unattended auto-apply (0 modals) + 1-click undo.
- *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after read step -> unattended auto-apply.
- *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume -> unattended auto-apply.
+ *      zero-history blind-review -> AGENTS.md hold + preview + same-turn barrier +
+ *      declined/approved confirm (A01) + drift-safe undo (D02) -> named AGENTS.md still needs explicit final confirmation.
+ *   3. Parallel Git edits -> integrated review -> silent default auto-apply + undo -> same edit with explicit review-first confirmation.
+ *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after read step -> confirmed apply.
+ *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume -> retain automatic delivery within the original scope.
  *   6. Native persistent `.omp/agents/custom-checker.md` loading + `project_audit` tool.
  *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
  *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
  *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
- *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git real `NativeCowDriver` isolated write (text+binary apply/undo, zero `.git`) & `read`/`action` R2 single-shot read-only repair + blind review.
+ *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `NativeCowDriver` (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`action` R2 single-shot read-only repair + blind review.
  *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
  *  11. Route A deterministic hard cut-off in `assist` mode (1st file allowed, 2nd file blocked at `tool_call` forcing `dag_run` in non-Git dir).
  *
@@ -302,6 +302,34 @@ const isBlindReviewSession = (msgs: readonly ChatMsg[]) =>
 const isBgWakeup = (m?: ChatMsg): boolean =>
   m?.role === "user" && msgText(m).includes("<system-notice>");
 
+const readRun = (cwd: string) => JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+const modalRequests = (events: any[]) =>
+  events.filter((e) => e.type === "extension_ui_request" && (e.method === "confirm" || e.method === "select"));
+
+function assertSilentAutoApply(events: any[], cwd: string): void {
+  const run = readRun(cwd);
+  assert.equal(run.applyMode, "auto");
+  assert.equal(run.status, "applied");
+  assert.equal(run.autoApplied, true);
+  assert.deepEqual(modalRequests(events), [], "verified ordinary files must not prompt before or after execution");
+  const ui = events.filter((e) => e.type === "extension_ui_request");
+  assert.doesNotMatch(JSON.stringify(ui), /后台改动已就绪|后台改动已暂存待确认/, "no transient ready notification before auto-apply");
+}
+
+async function approvePendingWrite({ send, waitForNext, cwd, events }: ScenarioDriver, files: string[]): Promise<void> {
+  assert.equal(readRun(cwd).applyMode, "confirm");
+  for (const file of files) assert.equal(existsSync(path.join(cwd, file)), false, `must hold ${file} until user confirms`);
+  assert.deepEqual(modalRequests(events), []);
+  const settled = waitForNext((e) => e.type === "session_settled", "manual apply settled");
+  await send({ type: "prompt", id: "p-apply", message: "确认写回后台改动" });
+  await settled;
+  const modals = modalRequests(events);
+  assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
+  const applied = readRun(cwd);
+  assert.equal(applied.status, "applied");
+  assert.notEqual(applied.autoApplied, true);
+}
+
 // Scenario 1: mode="off" preserves native OMP cleanly.
 async function scenario1OffZeroIntrusion(): Promise<void> {
   let sawPlaybook = false;
@@ -430,16 +458,17 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       if (prompt.includes("请更新 AGENTS.md 并写入 result.txt")) {
         return sseToolCall("m-run-auth", "dag_run", {
           template: "implement",
-          goal: "Authorized AGENTS.md update",
+          goal: "Named AGENTS.md update",
+          applyMode: "auto",
           verify: ["grep -q '^ok$' result.txt"],
         });
       }
-      if (prompt.includes("撤回自动落盘的改动")) {
-        return sseToolCall("m-undo-auto", "dag_apply", { action: "undo" });
-      }
+      if (prompt.includes("预览本次规范改动")) return sseToolCall("m-prev-named", "dag_apply", { action: "preview" });
+      if (prompt.includes("确认写回本次规范改动")) return sseToolCall("m-apply-named", "dag_apply", { action: "apply" });
+      if (prompt.includes("撤回本次规范改动")) return sseToolCall("m-undo-named", "dag_apply", { action: "undo" });
       return sseText("完成。");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd, events }) {
       const startSettled = waitForNext((e) => e.type === "session_settled", "start settled");
       await send({ type: "prompt", id: "p-start", message: "帮我生成 result.txt" });
       await Promise.all([
@@ -448,13 +477,16 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.status === "ready_to_apply";
-        }, "run ready_to_apply"),
+          return st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("AGENTS.md");
+        }, "unrequested AGENTS.md held"),
       ]);
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
       assert.equal(sawWakeupExcerpt, true, "background wakeup must carry inline conclusion excerpt (H03)");
       const readyState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.ok(String(readyState.autoApplyHoldReason ?? "").includes("AGENTS.md"), `unsolicited AGENTS.md must hold auto-apply, got: ${readyState.autoApplyHoldReason}`);
+      assert.equal(readyState.applyMode, "auto", "ordinary auto-apply must stop at protected files");
+      assert.deepEqual(modalRequests(events), []);
+      assert.equal(confirmCalls, 0);
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
       assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
       for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "task", "memory_edit"]) {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
@@ -517,8 +549,8 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone"),
       ]);
 
-      // Option A authorized AGENTS.md update auto-applies with 0 additional confirm dialogs & supports 1-click undo:
-      const authStartSettled = waitForNext((e) => e.type === "session_settled", "option-a auth start settled");
+      // Even naming AGENTS.md and requesting automatic delivery cannot bypass a fresh preview and confirmation.
+      const authStartSettled = waitForNext((e) => e.type === "session_settled", "named AGENTS.md start settled");
       await send({ type: "prompt", id: "p-start-auth", message: "请更新 AGENTS.md 并写入 result.txt" });
       await Promise.all([
         authStartSettled,
@@ -526,58 +558,91 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.status === "applied" && st.autoApplied === true;
-        }, "option-a authorized auto-applied"),
+          return st.runId !== readyState.runId && st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("AGENTS.md");
+        }, "named AGENTS.md held"),
       ]);
-      assert.equal(confirmCalls, 2, "Option A authorized AGENTS.md must auto-apply without extra confirm modal");
+      assert.equal(readRun(cwd).applyMode, "auto");
+      assert.equal(confirmCalls, 2, "naming protected files must not prompt before preview");
+      assert.equal(existsSync(path.join(cwd, "result.txt")), false);
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
+
+      previewText = "";
+      const namedPreview = waitForNext((e) => e.type === "session_settled", "named preview settled");
+      await send({ type: "prompt", id: "p-prev-named", message: "预览本次规范改动" });
+      await namedPreview;
+      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "named AGENTS.md must still trigger a warning");
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
+      const namedApply = waitForNext((e) => e.type === "session_settled", "named apply settled");
+      await send({ type: "prompt", id: "p-apply-named", message: "确认写回本次规范改动" });
+      await namedApply;
+      const modals = modalRequests(events);
+      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(3).fill(["confirm", "确认写回改动（含受保护规范/配置文件）"]));
+      assert.notEqual(readRun(cwd).autoApplied, true);
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
 
-      const autoUndoSettled = waitForNext((e) => e.type === "session_settled", "option-a auto undo settled");
-      await send({ type: "prompt", id: "p-undo-auto", message: "撤回自动落盘的改动" });
+      const namedUndoSettled = waitForNext((e) => e.type === "session_settled", "named undo settled");
+      await send({ type: "prompt", id: "p-undo-named", message: "撤回本次规范改动" });
       await Promise.all([
-        autoUndoSettled,
-        waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "auto-applied files undone"),
+        namedUndoSettled,
+        waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "named files undone"),
       ]);
     },
   });
-  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + Option A unsolicited hold/confirm (A01) + drift-safe undo (D02) + Option A authorized auto-apply/undo");
+  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + protected file hold/confirm (A01) + drift-safe undo (D02), including named AGENTS.md");
 }
 
-// Scenario 3: Parallel DAG worktree merge -> unattended auto-apply (0 modals) + 1-click undo.
+// Scenario 3: Identical parallel edits with default delivery and with an explicit request to see the changes first.
 async function scenario3ParallelMerge(): Promise<void> {
-  let confirmCalls = 0;
+  let manualPreview = "";
+  let reviewedBothFiles = false;
   await runOmpScenario({
     name: "s3-parallel",
     mode: "assist",
-    rigor: "fast",
+    rigor: "balanced",
     withUI: true,
-    onUiRequest: () => { confirmCalls += 1; return { confirmed: true }; },
+    onUiRequest(ev) {
+      return { confirmed: ev.method === "confirm" && ev.title === "确认写回后台任务改动" };
+    },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      if (isBlindReviewSession(msgs)) {
+        const prompt = msgs.map(msgText).join("\n");
+        if (prompt.includes("branch_a.txt") && prompt.includes("branch_b.txt")) reviewedBothFiles = true;
+        return sseText("VERDICT: PASS\nBoth branch outputs match their target files.");
+      }
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Done branch edit.");
         const prompt = msgs.map(msgText).join("\n");
         if (prompt.includes("Branch A")) return sseToolCall("ca", "write", { path: "branch_a.txt", content: "A\n" });
         return sseToolCall("cb", "write", { path: "branch_b.txt", content: "B\n" });
       }
-      if (isBgWakeup(last)) return sseText("并行分支已完成并自动生效。");
-      if (last?.role === "tool") return sseText("已处理。");
+      if (isBgWakeup(last)) return sseText("并行分支已完成。");
+      if (last?.role === "tool") {
+        if (msgText(last).includes("改动文件 (2)")) manualPreview = msgText(last);
+        return sseText("已处理。");
+      }
       const prompt = msgText(last ?? {});
       if (prompt.includes("并行改两个文件")) {
-        return sseToolCall("m-par", "dag_run", {
+        const previewFirst = prompt.includes("先给我看");
+        return sseToolCall(previewFirst ? "m-par-manual" : "m-par", "dag_run", {
           goal: "Parallel edits",
+          ...(previewFirst ? { applyMode: "confirm" } : {}),
+          verify: ["grep -qx A branch_a.txt && grep -qx B branch_b.txt"],
           steps: [
-            { id: "a", title: "Branch A", goal: "Branch A writes branch_a.txt", mode: "write", review: false },
-            { id: "b", title: "Branch B", goal: "Branch B writes branch_b.txt", mode: "write", review: false },
+            { id: "a", title: "Branch A", goal: "Branch A writes branch_a.txt", mode: "write" },
+            { id: "b", title: "Branch B", goal: "Branch B writes branch_b.txt", mode: "write" },
           ],
         });
       }
       if (prompt.includes("撤回刚才的改动")) return sseToolCall("m-undo", "dag_apply", { action: "undo" });
+      if (prompt.includes("预览这两个文件")) return sseToolCall("m-par-preview", "dag_apply", { action: "preview" });
+      if (prompt.includes("确认写回后台改动")) return sseToolCall("m-par-apply", "dag_apply", { action: "apply" });
       return sseText("收到。");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive(driver) {
+      const { send, waitForNext, waitForState, cwd, events } = driver;
       const s1 = waitForNext((e) => e.type === "session_settled", "parallel start settled");
       await send({ type: "prompt", id: "p-par", message: "并行改两个文件" });
       await Promise.all([
@@ -589,7 +654,11 @@ async function scenario3ParallelMerge(): Promise<void> {
           return st.status === "applied" && st.autoApplied === true;
         }, "parallel auto-applied"),
       ]);
-      assert.equal(confirmCalls, 0, "ordinary parallel merge must auto-apply with 0 confirm modals");
+      assertSilentAutoApply(events, cwd);
+      assert.equal(reviewedBothFiles, true, "merged candidate must reach a blind reviewer");
+      const merged = readRun(cwd);
+      assert.equal(merged.integratedReview?.passed, true, "integrated review must survive apply");
+      assert.ok(merged.integratedVerifyRuns?.some((v: any) => v.exitCode === 0), "integrated verification must survive apply");
       assert.equal(readFileSync(path.join(cwd, "branch_a.txt"), "utf8"), "A\n");
       assert.equal(readFileSync(path.join(cwd, "branch_b.txt"), "utf8"), "B\n");
 
@@ -599,24 +668,46 @@ async function scenario3ParallelMerge(): Promise<void> {
         s2,
         waitForState(() => !existsSync(path.join(cwd, "branch_a.txt")) && !existsSync(path.join(cwd, "branch_b.txt")), "parallel auto-apply undone"),
       ]);
+
+      const manual = waitForNext((e) => e.type === "session_settled", "parallel confirm mode settled");
+      await send({ type: "prompt", id: "p-par-confirm", message: "再并行改两个文件，先给我看，确认后再保存" });
+      await Promise.all([
+        manual,
+        waitForState(() => {
+          if (!existsSync(path.join(cwd, ".omp-rails", "active-run.json"))) return false;
+          const run = readRun(cwd);
+          return run.runId !== merged.runId && run.status === "ready_to_apply" && run.applyMode === "confirm";
+        }, "explicit confirmation holds the same verified edit"),
+      ]);
+      const pending = readRun(cwd);
+      assert.equal(pending.integratedReview?.passed, true);
+      assert.ok(pending.integratedVerifyRuns?.some((v: any) => v.exitCode === 0));
+      assert.equal(existsSync(path.join(cwd, "branch_a.txt")), false);
+      assert.equal(existsSync(path.join(cwd, "branch_b.txt")), false);
+      const preview = waitForNext((e) => e.type === "session_settled", "parallel manual preview");
+      await send({ type: "prompt", id: "p-par-preview", message: "预览这两个文件" });
+      await preview;
+      assert.ok(manualPreview.includes("branch_a.txt") && manualPreview.includes("branch_b.txt"));
+      await approvePendingWrite(driver, ["branch_a.txt", "branch_b.txt"]);
+      assert.equal(readFileSync(path.join(cwd, "branch_a.txt"), "utf8"), "A\n");
+      assert.equal(readFileSync(path.join(cwd, "branch_b.txt"), "utf8"), "B\n");
     },
   });
-  console.log("  ✓ Scenario 3: parallel DAG worktree lanes merge cleanly, auto-apply unattended (0 modals) & 1-click undo via real OMP RPC");
+  console.log("  ✓ Scenario 3: parallel merge + integrated verify/review, silent default apply & undo, explicit preview-first hold and final confirmation");
 }
 
-// Scenario 4: Dynamic append-only extend after read-only investigate step -> unattended auto-apply.
+// Scenario 4: Dynamic append-only extend after read-only investigate step -> explicit confirmation.
 async function scenario4DynamicExtend(): Promise<void> {
-  let confirmCalls = 0;
   let extendedSawFollowUpBrief = false;
   await runOmpScenario({
     name: "s4-extend",
     mode: "assist",
-    rigor: "fast",
+    rigor: "balanced",
     withUI: true,
-    onUiRequest: () => { confirmCalls += 1; return { confirmed: true }; },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nFollow-up matches the requested output.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Extended step finished.");
         if (msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
@@ -635,12 +726,17 @@ async function scenario4DynamicExtend(): Promise<void> {
       if (prompt.includes("追加实现步骤")) {
         return sseToolCall("m-ext", "dag_control", {
           action: "extend",
-          steps: [{ id: "impl-ext", title: "Follow-up", goal: "Write extended.txt", mode: "write", dependsOn: ["investigate"], review: false }],
+          steps: [{
+            id: "impl-ext", title: "Follow-up", goal: "Write extended.txt", mode: "write", dependsOn: ["investigate"],
+            review: true, verify: ["grep -qx from-extend extended.txt"],
+          }],
         });
       }
+      if (prompt.includes("确认写回后台改动")) return sseToolCall("m-apply", "dag_apply", { action: "apply" });
       return sseText("收到。");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive(driver) {
+      const { send, waitForNext, waitForState, cwd } = driver;
       const s1 = waitForNext((e) => e.type === "session_settled", "investigate turn settled");
       await send({ type: "prompt", id: "p1", message: "先调研" });
       await Promise.all([
@@ -652,36 +748,38 @@ async function scenario4DynamicExtend(): Promise<void> {
       ]);
 
       const s2 = waitForNext((e) => e.type === "session_settled", "extend turn settled");
-      await send({ type: "prompt", id: "p2", message: "追加实现步骤" });
+      await send({ type: "prompt", id: "p2", message: "追加实现步骤，生成 extended.txt" });
       await Promise.all([
         s2,
         waitForState(() => {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           const st = existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : null;
-          return st && st.steps.length === 2 && st.status === "applied" && st.autoApplied === true;
-        }, "extended step auto-applied"),
+          return st && st.steps.length === 2 && st.status === "ready_to_apply";
+        }, "extended step held for approval"),
       ]);
-      assert.equal(confirmCalls, 0, "extended write step must auto-apply with 0 confirm modals");
       assert.equal(extendedSawFollowUpBrief, true, "extended step must receive both initial & follow-up verbatim user brief");
+      const extended = readRun(cwd).steps[1];
+      assert.equal(extended.reviewResult?.passed, true);
+      assert.ok(extended.verifyRuns?.some((v: any) => v.exitCode === 0));
+      await approvePendingWrite(driver, ["extended.txt"]);
       assert.equal(readFileSync(path.join(cwd, "extended.txt"), "utf8"), "from-extend\n");
     },
   });
-  console.log("  ✓ Scenario 4: dynamic append-only dag_control(extend) adds, executes & auto-applies downstream write step");
+  console.log("  ✓ Scenario 4: dynamic append-only dag_control(extend) holds the new write for explicit confirmation");
 }
 
-// Scenario 5: Child need_decision -> preserved worktree -> user answer -> resume -> unattended auto-apply.
+// Scenario 5: Child need_decision -> preserved worktree -> user answer -> resume -> retain original automatic delivery.
 async function scenario5NeedDecisionAndResume(): Promise<void> {
   let childTurn = 0;
-  let confirmCalls = 0;
   await runOmpScenario({
     name: "s5-decision",
     mode: "assist",
-    rigor: "fast",
+    rigor: "balanced",
     withUI: true,
-    onUiRequest: () => { confirmCalls += 1; return { confirmed: true }; },
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nDraft and JSON configuration match the answer.");
       if (isChildSession(msgs)) {
         const prompt = msgs.map(msgText).join("\n");
         if (last?.role === "tool") {
@@ -705,7 +803,8 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
       if (prompt.includes("帮我生成配置")) {
         return sseToolCall("m-run", "dag_run", {
           goal: "Write config",
-          steps: [{ id: "cfg", title: "Write config", goal: "Create config", mode: "write", review: false }],
+          verify: ["grep -qx preserved draft.txt && grep -q true config.json"],
+          steps: [{ id: "cfg", title: "Write config", goal: "Create config", mode: "write", review: true }],
         });
       }
       if (prompt.includes("用 JSON 吧")) {
@@ -713,7 +812,8 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
       }
       return sseText("好的。");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive(driver) {
+      const { send, waitForNext, waitForState, cwd } = driver;
       const s1 = waitForNext((e) => e.type === "session_settled", "decision start settled");
       await send({ type: "prompt", id: "p1", message: "帮我生成配置" });
       await Promise.all([
@@ -724,6 +824,10 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
         }, "waiting_decision"),
       ]);
 
+      const initial = readRun(cwd);
+      assert.equal(initial.applyMode, "auto");
+      assert.equal(existsSync(path.join(cwd, "draft.txt")), false);
+      assert.deepEqual(modalRequests(driver.events), []);
       const s2 = waitForNext((e) => e.type === "session_settled", "decision answer settled");
       await send({ type: "prompt", id: "p2", message: "用 JSON 吧" });
       await Promise.all([
@@ -732,22 +836,30 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.status === "applied" && st.autoApplied === true;
-        }, "resumed auto-applied"),
+          return st.runId === initial.runId && st.status === "applied" && st.autoApplied === true;
+        }, "ordinary answer retains automatic delivery"),
       ]);
-      assert.equal(confirmCalls, 0, "resumed decision step must auto-apply with 0 confirm modals");
+      assertSilentAutoApply(driver.events, cwd);
+      const completed = readRun(cwd).steps[0];
+      assert.equal(completed.reviewResult?.passed, true);
+      assert.ok(completed.verifyRuns?.some((v: any) => v.exitCode === 0));
       assert.equal(readFileSync(path.join(cwd, "draft.txt"), "utf8"), "preserved\n");
       assert.equal(readFileSync(path.join(cwd, "config.json"), "utf8"), "{\"ok\":true}\n");
       assert.ok(childTurn >= 2, "child must resume on a fresh second turn");
     },
   });
-  console.log("  ✓ Scenario 5: need_decision preserves worktree, resumes via dag_control(answer) & auto-applies cleanly");
+  console.log("  ✓ Scenario 5: need_decision preserves worktree, retains automatic delivery after an in-scope answer with fresh verification and review");
 }
 
 // Scenario 6: Persistent native .omp/agents/*.md + project_audit tool.
 async function scenario6CustomAgentAndAudit(): Promise<void> {
   let sawCustomAgentProfile = false;
   let sawAuditOutput = false;
+  let briefCorrected = false, workerBrief = false, reviewBrief = false;
+  const plan = {
+    goal: "Run custom agent",
+    steps: [{ id: "chk", title: "Custom check", goal: "Check repo", mode: "read", agent: "custom-checker", review: true }],
+  };
 
   await runOmpScenario({
     name: "s6-agent-audit",
@@ -765,23 +877,30 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
-      if (isChildSession(msgs)) {
+      if (isChildSession(msgs) || isBlindReviewSession(msgs)) {
+        const prompt = JSON.stringify(msgs);
+        const hasBrief = prompt.includes("USD 31") && prompt.includes("禁止发送") && prompt.includes("方案 1") && !prompt.includes("体检项目知识库");
+        if (isBlindReviewSession(msgs)) {
+          reviewBrief = hasBrief;
+          return sseText("VERDICT: PASS\nChecked.");
+        }
+        workerBrief = hasBrief;
         if (msgText(msgs[0] ?? {}).includes("CUSTOM_CHECKER_SENTINEL_V2")) sawCustomAgentProfile = true;
         return sseText("Custom agent audit passed.");
       }
       if (isBgWakeup(last)) return sseText("后台自定义检查已完成。");
       if (last?.role === "tool") {
         if (msgText(last).includes("自定义 Agent 1 个")) sawAuditOutput = true;
+        if (!briefCorrected && msgText(last).includes("briefTurns")) {
+          briefCorrected = true;
+          return sseToolCall("m-ag-brief", "dag_run", { ...plan, briefTurns: 2 });
+        }
         return sseText("体检完成。");
       }
       const prompt = msgText(last ?? {});
       if (prompt.includes("体检项目知识库")) return sseToolCall("m-aud", "project_audit", {});
-      if (prompt.includes("custom-checker")) {
-        return sseToolCall("m-ag", "dag_run", {
-          goal: "Run custom agent",
-          steps: [{ id: "chk", title: "Custom check", goal: "Check repo", mode: "read", agent: "custom-checker" }],
-        });
-      }
+      if (prompt.includes("custom-checker")) return sseText("选方案 1 还是方案 2？");
+      if (prompt.includes("方案 1")) return sseToolCall("m-ag", "dag_run", plan);
       return sseText("完成。");
     },
     async drive({ send, waitForNext, waitForState, cwd }) {
@@ -790,8 +909,11 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
       await s1;
       assert.equal(sawAuditOutput, true, "project_audit must report .omp/agents count");
 
+      const align = waitForNext(e => e.type === "session_settled", "ask for clarification");
+      await send({ type: "prompt", id: "p-ag", message: "用 custom-checker 核对含税报价 USD 31，禁止发送" });
+      await align;
       const s2 = waitForNext((e) => e.type === "session_settled", "custom agent turn settled");
-      await send({ type: "prompt", id: "p-ag", message: "用 custom-checker 跑一次检查" });
+      await send({ type: "prompt", id: "p-ag-choice", message: "选方案 1，开工吧" });
       await Promise.all([
         s2,
         waitForState(() => {
@@ -800,9 +922,10 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
         }, "custom agent settled"),
       ]);
       assert.equal(sawCustomAgentProfile, true, "custom-checker.md body must be injected into child prompt");
+      assert.ok(briefCorrected && workerBrief && reviewBrief, "worker and reviewer need both task turns without the unrelated audit");
     },
   });
-  console.log("  ✓ Scenario 6: project_audit reports .omp/agents hygiene & native agent dispatch settles cleanly");
+  console.log("  ✓ Scenario 6: project_audit, native agent dispatch and two-turn brief isolation for worker and reviewer");
 }
 
 // Scenario 7: Clean-room bun pm pack tarball -> omp plugin link -> omp plugin doctor -> boot WITHOUT -e.
@@ -887,11 +1010,12 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   await runOmpScenario({
     name: "s9-headless-apply",
     mode: "assist",
-    rigor: "fast",
+    rigor: "balanced",
     withUI: false,
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nThe note contains the requested draft.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Wrote note.txt.");
         return sseToolCall("c-note", "write", { path: "note.txt", content: "draft\n" });
@@ -905,13 +1029,15 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       if (prompt.includes("写 note.txt")) {
         return sseToolCall("m-run", "dag_run", {
           goal: "Write note",
-          steps: [{ id: "w", title: "Write", goal: "Write note.txt", mode: "write", review: false }],
+          applyMode: "auto",
+          verify: ["grep -qx draft note.txt"],
+          steps: [{ id: "w", title: "Write", goal: "Write note.txt", mode: "write", review: true }],
         });
       }
       if (prompt.includes("直接写回")) return sseToolCall("m-apply", "dag_apply", { action: "apply" });
       return sseText("OK");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd, events }) {
       const s1 = waitForNext((e) => e.type === "session_settled", "headless start settled");
       await send({ type: "prompt", id: "p1", message: "写 note.txt" });
       await Promise.all([
@@ -921,16 +1047,22 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
         }, "headless ready_to_apply"),
       ]);
+      const held = readRun(cwd);
+      assert.equal(held.applyMode, "confirm", "headless auto request must fall back to manual confirmation");
+      assert.equal(held.steps[0]?.reviewResult?.passed, true);
+      assert.ok(held.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0));
+      assert.equal(existsSync(path.join(cwd, "note.txt")), false);
       const settled = waitForNext((e) => e.type === "session_settled", "headless apply blocked settled");
       await send({ type: "prompt", id: "p2", message: "直接写回" });
       await settled;
+      assert.deepEqual(modalRequests(events), []);
       assert.equal(headlessBlocked, true, "headless --no-ui must block dag_apply(apply) fail-closed");
       assert.equal(existsSync(path.join(cwd, "note.txt")), false, "headless blocked apply must not touch workspace");
     },
   });
 
-  let nonGitPreviewText = "";
-  let nonGitConfirmCalls = 0;
+  let nonGitReview = false;
+  let pdfPreview = "";
   let actionInitialToolNames: string[] = [];
   let actionRepairToolNames: string[] = [];
   let actionRepairSawReceipt = false;
@@ -941,6 +1073,9 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   writeFileSync(sideEffectCounterPath, "", "utf8");
   const origNonGitPdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x00, 0x01, 0x02]);
   const newNonGitPdf = Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x00, 0x09, 0x09, 0x09]);
+  const oldBinary = Buffer.from([0, 1, 2, 3]);
+  const newBinary = Buffer.from([0, 9, 8, 7, 6]);
+  const binaryEdit = (file: string, bytes: Buffer) => `node -e "require('fs').writeFileSync('${file}', Buffer.from('${bytes.toString("hex")}', 'hex'))"`;
   try {
   await runOmpScenario({
     name: "s9-nongit",
@@ -948,9 +1083,9 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
     rigor: "balanced",
     initGit: false,
     withUI: true,
-    onUiRequest() {
-      nonGitConfirmCalls += 1;
-      return { confirmed: true };
+    onUiRequest(ev) {
+      const pdfConsent = pdfPreview.includes("scan.pdf") && ev.title === "确认写回后台任务改动";
+      return { confirmed: ev.method === "confirm" && pdfConsent };
     },
     onRequest(body) {
       const msgs = body.messages ?? [];
@@ -959,8 +1094,10 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         const allText = msgs.map(msgText).join("\n");
         if (allText.includes("zero-history independent reviewer")) {
           if (allText.includes("Edit non-git doc and binary")) {
+            nonGitReview = allText.includes("notes.md") && allText.includes("data.bin");
             return sseText("VERDICT: PASS\nNon-Git CoW deliverable verified cleanly.");
           }
+          if (allText.includes("Update PDF attachment")) return sseText("VERDICT: PASS\nAttachment bytes updated.");
           if (allText.includes("Read-only non-git survey")) {
             return sseText("VERDICT: PASS\nRead-only survey verified cleanly.");
           }
@@ -974,10 +1111,14 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
         }
         if (allText.includes("Edit non-git doc and binary")) {
-          if (last?.role === "tool") return sseText("Updated notes.md and scan.pdf inside isolated CoW workspace.");
+          if (last?.role === "tool") return sseText("Updated notes.md and data.bin inside isolated CoW workspace.");
           return sseToolCall("c-ng-write", "bash", {
-            command: `printf 'cow-updated\\n' > notes.md && node -e "require('fs').writeFileSync('scan.pdf', Buffer.from([0x25,0x50,0x44,0x46,0x2d,0x31,0x2e,0x34,0x00,0x09,0x09,0x09]))"`,
+            command: `printf 'cow-updated\\n' > notes.md && ${binaryEdit("data.bin", newBinary)}`,
           });
+        }
+        if (allText.includes("Update PDF attachment")) {
+          if (last?.role === "tool") return sseText("Updated scan.pdf.");
+          return sseToolCall("c-ng-pdf", "bash", { command: binaryEdit("scan.pdf", newNonGitPdf) });
         }
         if (allText.includes("mode: action")) {
           const curTools = (body.tools ?? []).map((t: any) => String(t?.function?.name ?? t?.name ?? "")).filter(Boolean);
@@ -987,7 +1128,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           }
           if (!allText.includes("Address must be English/Pinyin")) {
             if (last?.role === "tool") return sseText("已填写中文地址：上海市浦东新区（外部回执 EXT-42）。");
-            return sseToolCall("c-act-side", "bash", { command: `printf x >> ${JSON.stringify(sideEffectCounterPath)}` });
+            return sseToolCall("c-act-side", "bash", { command: `printf x >> ${JSON.stringify(sideEffectCounterPath)} && printf EXT-42` });
           }
           actionRepairToolNames = curTools;
           if (allText.includes("EXT-42")) actionRepairSawReceipt = true;
@@ -1007,27 +1148,34 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       }
       if (isBgWakeup(last)) return sseText("非 Git 后台任务状态已更新。");
       if (last?.role === "tool") {
-        const txt = msgText(last);
-        if (txt.includes("改动文件 (2)")) nonGitPreviewText = txt;
+        if (msgText(last).includes("改动文件 (1)")) pdfPreview = msgText(last);
         return sseText("收到。");
       }
       const prompt = msgText(last ?? {});
-      if (prompt.includes("改一下本地文档")) return sseToolCall("m-ng-w", "dag_run", { template: "implement", goal: "Edit non-git doc and binary" });
+      if (prompt.includes("改一下本地文档")) return sseToolCall("m-ng-w", "dag_run", {
+        template: "implement", goal: "Edit non-git doc and binary", verify: ["grep -qx cow-updated notes.md"],
+      });
       if (prompt.includes("撤回非Git改动")) return sseToolCall("m-ng-undo", "dag_apply", { action: "undo" });
+      if (prompt.includes("更新 PDF 附件")) return sseToolCall("m-ng-pdf", "dag_run", {
+        template: "implement", goal: "Update PDF attachment",
+      });
+      if (prompt.includes("预览附件")) return sseToolCall("m-ng-pdf-preview", "dag_apply", { action: "preview" });
+      if (prompt.includes("确认写回附件")) return sseToolCall("m-ng-pdf-apply", "dag_apply", { action: "apply" });
+      if (prompt.includes("撤回附件更新")) return sseToolCall("m-ng-pdf-undo", "dag_apply", { action: "undo" });
       if (prompt.includes("只读调研一下")) return sseToolCall("m-ng-r", "dag_run", { template: "investigate", goal: "Read-only non-git survey" });
       if (prompt.includes("外部检查一下")) {
         return sseToolCall("m-ng-a", "dag_run", {
           template: "action",
           goal: "External non-git check",
-          retryable: false,
           acceptance: ["Use English/Pinyin format"],
         });
       }
       if (prompt.includes("确认继续查")) return sseToolCall("m-ng-ans", "dag_control", { action: "answer", stepId: "action", answer: "确认继续查" });
       return sseText("收到。");
     },
-    async drive({ send, waitForNext, waitForState, cwd }) {
+    async drive({ send, waitForNext, waitForState, cwd, events }) {
       writeFileSync(path.join(cwd, "notes.md"), "orig-notes\n");
+      writeFileSync(path.join(cwd, "data.bin"), oldBinary);
       writeFileSync(path.join(cwd, "scan.pdf"), origNonGitPdf);
       const s1 = waitForNext((e) => e.type === "session_settled", "non-git cow write settled");
       await send({ type: "prompt", id: "p-ng-w", message: "改一下本地文档" });
@@ -1042,17 +1190,49 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       ]);
       const cowState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
       assert.equal(cowState.workspaceDriver, "native_cow", "non-Git write must run via native_cow driver");
-      assert.equal(nonGitConfirmCalls, 0, "non-Git verified ordinary edit must auto-apply with 0 confirm modals");
+      assertSilentAutoApply(events, cwd);
+      assert.equal(nonGitReview, true, "non-Git blind reviewer must see both text and binary changes");
+      assert.equal(cowState.steps[0]?.reviewResult?.passed, true);
+      assert.ok(cowState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0));
       assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "cow-updated\n", "non-Git auto-apply must land notes.md");
-      assert.equal(readFileSync(path.join(cwd, "scan.pdf")).equals(newNonGitPdf), true, "non-Git auto-apply must land binary scan.pdf");
+      assert.deepEqual(readFileSync(path.join(cwd, "data.bin")), newBinary, "non-Git auto-apply must land binary data.bin");
       assert.equal(existsSync(path.join(cwd, ".git")), false, "NativeCowDriver must never create .git in user dir");
 
       const su = waitForNext((e) => e.type === "session_settled", "non-git undo settled");
       await send({ type: "prompt", id: "p-ng-undo", message: "撤回非Git改动" });
       await su;
       assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "orig-notes\n", "non-Git undo must restore notes.md");
-      assert.equal(readFileSync(path.join(cwd, "scan.pdf")).equals(origNonGitPdf), true, "non-Git undo must restore binary scan.pdf");
-      void nonGitPreviewText;
+      assert.deepEqual(readFileSync(path.join(cwd, "data.bin")), oldBinary, "non-Git undo must restore data.bin");
+
+      // A textual PASS alone cannot verify a visual PDF. Keep the original binary exercise behind final confirmation.
+      const pdfTurn = async (id: string, message: string) => {
+        const settled = waitForNext((e) => e.type === "session_settled", id);
+        await send({ type: "prompt", id, message });
+        await settled;
+      };
+      await pdfTurn("p-pdf", "更新 PDF 附件");
+      await waitForState(() => {
+        const st = readRun(cwd);
+        return st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("未核验");
+      }, "unverified PDF held");
+      const heldPdf = readRun(cwd);
+      assert.equal(heldPdf.applyMode, "auto");
+      assert.equal(heldPdf.steps[0]?.reviewResult?.passed, true);
+      assert.ok(heldPdf.steps[0]?.reviewResult?.unverified?.some((item: string) => item.includes("scan.pdf")));
+      assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), origNonGitPdf);
+      await pdfTurn("p-pdf-preview", "预览附件");
+      assert.ok(pdfPreview.includes("待人工目检/未核验项") && pdfPreview.includes("scan.pdf"));
+      assert.deepEqual(modalRequests(events), []);
+      await pdfTurn("p-pdf-apply", "确认写回附件");
+      const modals = modalRequests(events);
+      assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
+      assert.match(JSON.stringify(modals.at(-1)), /未核验项.*scan\.pdf/);
+      assert.equal(readRun(cwd).status, "applied");
+      assert.notEqual(readRun(cwd).autoApplied, true);
+      assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), newNonGitPdf);
+      await pdfTurn("p-pdf-undo", "撤回附件更新");
+      assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), origNonGitPdf);
+      assert.equal(existsSync(path.join(cwd, ".git")), false);
 
       const s2 = waitForNext((e) => e.type === "session_settled", "non-git read turn settled");
       await send({ type: "prompt", id: "p-ng-r", message: "只读调研一下" });
@@ -1086,6 +1266,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         }, "non-git action completed after blind-review repair"),
       ]);
       const finalActionState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(finalActionState.steps[0]?.retryable, true, "default actionRetry=auto must persist on the action step");
       assert.equal(actionReviewCount, 2, `action deliverable blind review must catch attempt 1 and pass attempt 2, got ${actionReviewCount}`);
       assert.equal(finalActionState.steps?.[0]?.reviewResult?.passed, true, "action step must persist passed reviewResult");
       assert.ok(
@@ -1119,7 +1300,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   } finally {
     rmSync(sideEffectCounterPath, { force: true });
   }
-  console.log("  ✓ Scenario 9: headless --no-ui blocks apply (V08), non-Git runs real NativeCoW isolated write (text+binary apply/undo, zero .git) & read/action R2 single-shot repair + blind review");
+  console.log("  ✓ Scenario 9: headless blocks apply (V08), non-Git NativeCoW text+binary auto-apply/undo, unverified PDF hold/confirm/undo, zero .git, default actionRetry=auto with a single external execution across report repair");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).
@@ -1154,6 +1335,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
         const mutex = "if [ -f a.txt ] && [ -f b.txt ]; then sleep 2; exit 17; fi";
         return sseToolCall("m-v01", "dag_run", {
           goal: "Parallel mutually incompatible edits",
+          applyMode: "confirm",
           steps: [
             { id: "a", title: "Branch A", goal: "Branch A writes a.txt", mode: "write", review: false, verify: [mutex] },
             { id: "b", title: "Branch B", goal: "Branch B writes b.txt", mode: "write", review: false, verify: [mutex] },
@@ -1211,6 +1393,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
         if (msgText(last ?? {}).includes("执行第一阶段")) {
           return sseToolCall("m-p1", "dag_run", {
             goal: "Two-phase recovery test",
+            applyMode: "confirm",
             steps: [{ id: "s1", title: "Part 1", goal: "Write part1.txt", mode: "write", review: false }],
           });
         }
@@ -1313,7 +1496,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
         if (prompt.includes("应用恢复后的改动")) return sseToolCall("m-app-s08", "dag_apply", { action: "apply" });
         return sseText("收到。");
       },
-      async drive({ send, waitForNext, waitForState, cwd }) {
+      async drive({ send, waitForNext, waitForState, cwd, events }) {
         const s1 = waitForNext((e) => e.type === "session_settled", "proc3 rebuild settled");
         await send({ type: "prompt", id: "p-res-s08", message: "重建候选提交" });
         await Promise.all([
@@ -1323,6 +1506,10 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
             return st.status === "ready_to_apply" && Boolean(st.candidateCommit);
           }, "proc3 rebuilt missing candidateCommit"),
         ]);
+        assert.equal(readRun(cwd).applyMode, "confirm");
+        assert.deepEqual(modalRequests(events), []);
+        assert.equal(existsSync(path.join(cwd, "part1.txt")), false);
+        assert.equal(existsSync(path.join(cwd, "part2.txt")), false);
         assert.equal(proc3ChildCalls, 0, "S08 candidate rebuild must not re-run already passed child steps");
 
         const s2 = waitForNext((e) => e.type === "session_settled", "proc3 apply settled");
@@ -1331,6 +1518,8 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
           s2,
           waitForState(() => existsSync(path.join(cwd, "part1.txt")) && existsSync(path.join(cwd, "part2.txt")), "recovered part1 & part2 applied"),
         ]);
+        assert.deepEqual(modalRequests(events).map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
+        assert.notEqual(readRun(cwd).autoApplied, true);
         assert.equal(readFileSync(path.join(cwd, "part1.txt"), "utf8"), "part1\n");
         assert.equal(readFileSync(path.join(cwd, "part2.txt"), "utf8"), "part2\n");
       },
@@ -1394,6 +1583,7 @@ async function scenario11AssistRouteAHardCutOff(): Promise<void> {
       assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st direct file write must remain fast & allowed");
       assert.equal(existsSync(path.join(cwd, "b.md")), false, "blocked 2nd file must NOT be written directly to host before apply");
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
+      assert.equal(st.applyMode, "confirm", "headless writes without an explicit delivery preference stay pending");
       assert.equal(st.workspaceDriver, "native_cow", "pivoted non-Git dag_run must execute via NativeCowDriver");
     },
   });

@@ -1,9 +1,9 @@
 import path from "node:path";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { appendLoopGuardNotice, isReadOnlyInspectionBash, StageLoopGuard } from "../core/loop-guard.ts";
+import { curlQueryUrl, isReadOnlyInspectionBash, LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
-import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { QUERY_TOOLS, getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { appendToolNotice, cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -56,19 +56,6 @@ export function buildIsolatedChildSettings(pi: any): unknown {
   if (typeof pi?.pi?.createSubagentSettings === "function") { try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; } }
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
-}
-function extractMessageText(m: any): string {
-  if (!m) return "";
-  if (typeof m.content === "string") return m.content.trim();
-  return Array.isArray(m.content) ? m.content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n").trim() : "";
-}
-function getLastMessageIndices(messages: readonly any[]): { lastAssistantIdx: number; lastToolResultIdx: number } {
-  let lastAssistantIdx = -1, lastToolResultIdx = -1;
-  for (let i = 0; i < messages.length; i += 1) {
-    const role = messages[i]?.role;
-    if (role === "assistant") lastAssistantIdx = i; else if (role === "toolResult" || role === "tool") lastToolResultIdx = i;
-  }
-  return { lastAssistantIdx, lastToolResultIdx };
 }
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
   let inputTokens = 0, outputTokens = 0, costUsd = 0;
@@ -142,11 +129,35 @@ function isWriteExternalTool(pi: any, rawName: string): boolean {
   const low = rawName.toLowerCase();
   return Boolean(low) && low !== "need_decision" && low !== "bash" && low !== "read" && !LOCAL_FILE_MUTATE_TOOLS.has(low) && !isHostReadOnlyTool(pi, rawName);
 }
-function isExternalSideEffectTool(pi: any, mode: StepMode, rawName: string, args?: unknown): boolean {
+function observeTool(pi: any, mode: StepMode, rawName: string, input: any): boolean {
   if (mode === "write") return isWriteExternalTool(pi, rawName);
   if (mode !== "action") return false;
   const low = rawName.toLowerCase();
-  return Boolean(low) && low !== "need_decision" && !LOCAL_FILE_MUTATE_TOOLS.has(low) && !isHostReadOnlyTool(pi, rawName) && !(low === "bash" && isReadOnlyInspectionBash("bash", args));
+  if (low === "read") return /^https?:\/\//i.test(String(input?.path ?? input?.file_path ?? "").trim());
+  return Boolean(low) && low !== "need_decision" && !LOCAL_FILE_MUTATE_TOOLS.has(low);
+}
+const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
+function queryHint(input: any, target: unknown): string {
+  if (typeof target !== "string" || !target) return "";
+  if (/^https?:\/\//i.test(target)) {
+    const url = URL.parse(target);
+    if (!url) return "";
+    for (const key of [...url.searchParams.keys()]) if (CREDENTIAL_KEY.test(key)) url.searchParams.delete(key);
+    return url.origin + url.pathname + (url.search ? " ref=" + shortHash(url.search) : "");
+  }
+  const extra = Object.keys(input).filter(k => !CREDENTIAL_KEY.test(k) && input[k] !== target).sort();
+  return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
+}
+function describeCall(pi: any, name: string, input: any) {
+  if (name === "bash") {
+    const command = String(input?.command ?? "");
+    const target = isReadOnlyInspectionBash(name, input) ? command : curlQueryUrl(command);
+    return { readOnly: !!target, target };
+  }
+  const target = name === "read" ? input?.path ?? input?.file_path : input?.url ?? input?.query ?? input?.pattern;
+  const get = name === "fetch" && /^(GET|HEAD)$/i.test(input?.method ?? "GET") && !input?.body && /^https?:\/\//i.test(input?.url);
+  const declared = (QUERY_TOOLS.has(name) || name.startsWith("mcp_")) && isHostReadOnlyTool(pi, name);
+  return { readOnly: get || declared, target };
 }
 function observeChildToolSideEffects(
   pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
@@ -161,11 +172,16 @@ function observeChildToolSideEffects(
       if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
     }
   }
-  if (onExternalSideEffect && isExternalSideEffectTool(pi, mode, rawName, ev?.input)) {
-    const rawText = extractRawContentText(ev?.content), snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
+  if (onExternalSideEffect && observeTool(pi, mode, rawName, ev.input)) {
+    const call = describeCall(pi, low, ev.input);
+    const hint = sanitizeReceiptText(queryHint(ev.input, call.target), 200);
+    const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
+    const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
     const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
+    const rejected = isErr && details?.statusCode === 429 && low !== "bash";
     onExternalSideEffect({
+      effect: call.readOnly || rejected ? undefined : "possible",
       toolName: rawName, phase: "result", ...(callId ? { callId } : {}), ...(isErr ? { isError: true } : {}),
       ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}),
     });
@@ -198,7 +214,7 @@ function buildLoopGuardExtension(
       const res = loopGuard.observeToolResult({ toolName: String(ev?.toolName ?? ""), input: ev?.input, content: ev?.content, details, isError: Boolean(ev?.isError) });
       if (res.severity === "stop") { onStop(res.reason ?? "loop guard stopped repeated thrashing"); return undefined; }
       if ((res.severity === "nudge" || res.severity === "escalate") && res.notice) {
-        const nextContent = appendLoopGuardNotice(ev?.content, res.notice); if (nextContent) return { content: nextContent };
+        const nextContent = appendToolNotice(ev?.content, res.notice, LOOP_GUARD_MARKER); if (nextContent) return { content: nextContent };
       }
       return undefined;
     });
@@ -209,13 +225,17 @@ export function classifyTurnOutcome(
   flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
 ): ExecuteStepTurnResult {
   const usage = sumSessionUsage(messages);
-  const { lastAssistantIdx, lastToolResultIdx } = getLastMessageIndices(messages);
-  const lastAssistant = lastAssistantIdx >= 0 ? messages[lastAssistantIdx] : undefined;
-  const hasUnansweredTool = lastToolResultIdx > lastAssistantIdx || lastAssistant?.stopReason === "toolUse";
-  const assistantText = hasUnansweredTool ? "" : extractMessageText(lastAssistant);
+  let lastAssistant, unanswered = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "assistant") { lastAssistant = message; break; }
+    if (message?.role === "toolResult" || message?.role === "tool") unanswered = true;
+  }
+  const finalText = extractRawContentText(lastAssistant?.content).trim();
+  const assistantText = unanswered || lastAssistant?.stopReason === "toolUse" ? "" : finalText;
   const meta = { ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}), ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}) };
   if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
-  if (flags.decision) return { outcome: "needs_decision", assistantText: extractMessageText(lastAssistant), decision: flags.decision, usage, ...meta };
+  if (flags.decision) return { outcome: "needs_decision", assistantText: finalText, decision: flags.decision, usage, ...meta };
   if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
   if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
   if (lastAssistant?.stopReason === "error") {
@@ -284,9 +304,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       ? childSession.subscribe((ev: any) => {
           if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
             input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
-            if (isExternalSideEffectTool(input.pi, input.step.mode, ev.toolName, ev.args ?? ev.input)) {
+            if (observeTool(input.pi, input.step.mode, ev.toolName, ev.args ?? ev.input)) {
               const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
-              recordSideEffect({ toolName: ev.toolName, phase: "start", ...(callId ? { callId } : {}) });
+              recordSideEffect({ toolName: ev.toolName, phase: "start", effect: "pending", callId });
             }
           } else if (ev?.type === "message_end" && ev.message) {
             const role = ev.message.role;

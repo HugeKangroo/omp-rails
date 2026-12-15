@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
-  readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -14,7 +14,7 @@ import {
   captureCowManifest, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
   cowListIgnoredFiles, cowSnapshotExists, cowSnapshotManifestPath, cowSnapshotTreePath,
   diffCowManifests, ensureManifestEntryHash, hashFileStreaming, isIgnoredCowPath, loadCowIgnoreGlobs,
-  MAX_VERIFIED_HASH_BYTES, normalizeInRootSymlink, readCowSnapshotManifest, resolveCowTargetRoot, SMALL_EAGER_HASH_BYTES,
+  MAX_SCOPED_ANCESTOR_FILES, MAX_VERIFIED_HASH_BYTES, normalizeInRootSymlink, readCowSnapshotManifest, resolveCowTargetRoot, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES,
   type CowLimits, type CowManifest, type CowManifestDiff, type CowManifestEntry,
 } from "./cow-manifest.ts";
 import { cowListPendingConflictMarkers, runCowMergeSnapshots, unmergedPath } from "./cow-merge.ts";
@@ -180,18 +180,10 @@ function stageAncestorRegularFiles(
     try { copyFileSync(src, dst, constants.COPYFILE_FICLONE); return true; } catch (err) { void err; return false; }
   };
   if (explicitFiles) { for (const rel of explicitFiles) copyFileSafe(rel); return; }
-  const parts = normalizeRelPath(scopeRel).split("/").filter(Boolean);
-  const dirs = [...parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/")).reverse(), ""];
   let count = 0;
-  for (const relDir of dirs) {
-    let ents;
-    try { ents = readdirSync(relDir ? path.join(repoRoot, relDir) : repoRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
-    catch (err) { void err; continue; }
-    for (const ent of ents) {
-      if (count >= 128 || !ent.isFile() || ent.isSymbolicLink()) continue;
-      const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
-      if (!isIgnoredCowPath(rel, ent.name, false, ignoreGlobs) && copyFileSafe(rel, SMALL_EAGER_HASH_BYTES)) count += 1;
-    }
+  for (const rel of scopedAncestorFiles(repoRoot, scopeRel, ignoreGlobs)) {
+    if (copyFileSafe(rel, SMALL_EAGER_HASH_BYTES)) count += 1;
+    if (count >= MAX_SCOPED_ANCESTOR_FILES) break;
   }
 }
 export function cowCreateWorkspace(input: {
@@ -248,28 +240,34 @@ function assertSafeTargetPath(dstRoot: string, rel: string): void {
   const parent = path.posix.dirname(normalizeRelPath(rel));
   if (parent !== "." && resolveSafeTargetRealpath(dstRoot, parent).escapesWorkspace) throw new Error(`目标路径越界工作区：${rel}`);
 }
-function removeTargetEntry(dst: string, isDir: boolean, onTouch?: () => void): void {
-  try {
-    rmSync(dst, { force: true, recursive: isDir });
-    onTouch?.();
-  } catch (err) {
-    if (isDir) onTouch?.();
-    throw err;
-  }
-}
-function copyEntryInto(srcRoot: string, dstRoot: string, rel: string, entry: CowManifestEntry | undefined, onTouch?: () => void): void {
+function copyEntryInto(
+  srcRoot: string, dstRoot: string, rel: string, entry: CowManifestEntry | undefined,
+  apply?: { beforeWrite: (rel: string) => void; touched: Set<string> },
+): void {
   assertSafeTargetPath(dstRoot, rel);
-  const dst = path.join(dstRoot, rel), cur = lstatSync(dst, { throwIfNoEntry: false });
-  if (!entry) { if (cur) removeTargetEntry(dst, cur.isDirectory(), onTouch); return; }
-  if (cur && (cur.isDirectory() || cur.isSymbolicLink() || entry.kind === "symlink")) removeTargetEntry(dst, cur.isDirectory(), onTouch);
+  const dst = path.join(dstRoot, rel);
+  if (!entry) {
+    apply?.beforeWrite(rel);
+    rmSync(dst, { recursive: !apply, force: !apply });
+    apply?.touched.add(rel);
+    return;
+  }
   mkdirSync(path.dirname(dst), { recursive: true });
-  if (entry.kind === "symlink" && typeof entry.symlinkTarget === "string") { symlinkSync(entry.symlinkTarget, dst); onTouch?.(); return; }
   const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
   try {
-    copyFileSync(path.join(srcRoot, rel), tmp, constants.COPYFILE_FICLONE);
-    if (typeof entry.mode === "number") { try { chmodSync(tmp, entry.mode); } catch (err) { void err; } }
+    if (entry.kind === "symlink" && typeof entry.symlinkTarget === "string") symlinkSync(entry.symlinkTarget, tmp);
+    else {
+      copyFileSync(path.join(srcRoot, rel), tmp, constants.COPYFILE_FICLONE);
+      if (typeof entry.mode === "number") chmodSync(tmp, entry.mode);
+    }
+    apply?.beforeWrite(rel);
+    if (lstatSync(dst, { throwIfNoEntry: false })?.isDirectory()) {
+      if (apply) rmdirSync(dst);
+      else rmSync(dst, { recursive: true });
+      apply?.touched.add(rel);
+    }
     renameSync(tmp, dst);
-    onTouch?.();
+    apply?.touched.add(rel);
   } catch (err) { rmSync(tmp, { force: true }); throw err; }
 }
 export function cowMergeSnapshots(
@@ -316,24 +314,21 @@ export function cowPrepareApply(
   }
   return { ok: true, appliedFiles: diff.changedFiles, cowApply: { cacheDir, candidateRef, diff } };
 }
-export function cowApplyPrepared(targetRoot: string, prepared: CowPreparedApply): { ok: boolean; touchedAny: boolean; error?: string } {
-  let touchedAny = false;
+export function cowApplyPrepared(targetRoot: string, prepared: CowPreparedApply, beforeWrite: (rel: string) => void) {
+  const touched = new Set<string>();
   try {
     const candTree = cowSnapshotTreePath(prepared.cacheDir, prepared.candidateRef), candManifest = readCowSnapshotManifest(prepared.cacheDir, prepared.candidateRef);
     const tampered = findTamperedCandidateFiles(candTree, candManifest, [...prepared.diff.added, ...prepared.diff.modified]);
-    if (tampered.length > 0) return { ok: false, touchedAny: false, error: `候选快照内容在校验后发生变化（${tampered.join(", ")}），已阻止写回，请重新复验。` };
+    if (tampered.length > 0) return { ok: false, touched, error: `候选快照内容在校验后发生变化（${tampered.join(", ")}），已阻止写回，请重新复验。` };
     for (const rel of [...prepared.diff.deleted].sort((a, b) => b.length - a.length)) {
-      assertSafeTargetPath(targetRoot, rel);
-      const dst = path.join(targetRoot, rel), cur = lstatSync(dst, { throwIfNoEntry: false });
-      if (cur) removeTargetEntry(dst, cur.isDirectory(), () => { touchedAny = true; });
+      copyEntryInto(candTree, targetRoot, rel, undefined, { beforeWrite, touched });
       pruneEmptyParents(targetRoot, rel);
     }
     for (const rel of [...prepared.diff.added, ...prepared.diff.modified].sort()) {
-      assertSafeTargetPath(targetRoot, rel);
-      copyEntryInto(candTree, targetRoot, rel, candManifest.entries[rel], () => { touchedAny = true; });
+      copyEntryInto(candTree, targetRoot, rel, candManifest.entries[rel], { beforeWrite, touched });
     }
-    return { ok: true, touchedAny };
-  } catch (err) { return { ok: false, touchedAny, error: err instanceof Error ? err.message : String(err) }; }
+    return { ok: true, touched };
+  } catch (err) { return { ok: false, touched, error: err instanceof Error ? err.message : String(err) }; }
 }
 export function cowRemoveWorkspace(cacheDir: string, workDir?: string): void {
   if (!cacheDir || !workDir || !isAllowedCowCacheDir(cacheDir) || !safeLstat(workDir)) return;

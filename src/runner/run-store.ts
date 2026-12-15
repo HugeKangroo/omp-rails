@@ -1,15 +1,16 @@
+import { planExtendedSteps } from "../core/templates.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { extractMarkdownToc } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, safeLstat } from "../core/paths.ts";
 import {
-  buildDagSteps, collectTerminalWriteSteps, extendDagSteps, findSupersededSiblings,
-  findTerminalModeIds, isStepActive, isStepRetryable, isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
+  collectTerminalWriteSteps, findSupersededSiblings,
+  isStepActive, isStepRetryable, isStepUnsatisfiable, projectRunStatus, selectFirstPassWinner,
 } from "../core/dag-graph.ts";
-import type { ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
+import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import { cleanupRunWorkspaces, removeWorkspaceHandle, resolveSealedArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedFiles, removeWorkspaceHandle, resolveSealedArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
@@ -18,25 +19,20 @@ export {
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200;
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const STOP_ANSWER_RE = /(?:停止|停下|不继续|不用继续|不要加钱|不加钱|别加钱|不提高|不同意|拒绝|取消|算了|保留已完成|stop|cancel|abort|decline|reject|don'?t\s+continue|\bno\b)/i;
-const NEGATED_STOP_RE = /(?:不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
+const NEGATED_STOP_RE = /(?:不|不能|不要|别|不用|不必|无须|切勿|do\s*not|don'?t)\s*(?:停止|停下|取消|放弃|中止|stop|cancel|abort)|\bno\s+problem\b/i;
+const CANCEL_COMMAND_RE = /^(?:请)?(?:停止|停下|取消|终止|stop|cancel|abort)[。.!！]?$/i;
 const WHOLE_RUN_CANCEL_RE = /(?:取消(?:本次|整个|全部|当前)?任务|取消整个计划|停止(?:本次|整个|当前)?任务|全部取消|cancel\s+(?:the\s+)?(?:whole\s+)?(?:run|plan|task)|abort\s+(?:run|plan|task))/i;
 const ONLY_STEP_CANCEL_RE = /(?:仅取消(?:此|该|本)步骤|只取消(?:这|此|该|本)一步|cancel\s+(?:this\s+)?step\s+only)/i;
 const CONFIRMED_FAILED_RE = /^(?:已确认未成功|确认失败|未成功)$/i;
-const QUESTION_ANSWER_RE = /[?？]\s*$|(?:^|[\s，,。])(?:请问|是否|是不是|能否|能不能|did\s+it|is\s+it|has\s+it)\b|了吗[?？]?$/i;
-const IN_PROGRESS_RE = /(?:仍在|还在|正在|处理中|进行中|等待中|挂起|先等|稍等|等我|pending|in\s+progress|processing|still\s+(?:running|processing|pending)|hold|wait)/i;
-const EXPLICIT_CONFIRMED_RE = /^(?:已人工核实完成|已核实完成|已确认完成|确认完成|已完成|confirmed(?:\s+complete)?|verified(?:\s+complete)?)$/i;
-const POSITIVE_CONFIRM_RE = /(?:已人工核实|已核实|已确认|核实完成|确认完成|confirmed|verified)/i;
-const COMPLETION_WORD_RE = /(?:完成|成功|已生效|已落库|已登记|已提交|已执行|done|complete|completed|succeeded|success)/i;
-const NEGATIVE_OUTCOME_RE = new RegExp(
-  "(?:未核实|未确认|没核实|没确认|未成功|没成功|没有完成|没完成|未完成|失败|不成功|无法|不确定|不知道|不明|未知|不清楚|不明确|待核实|待确认|尚未|还没|暂停|不要|别|取消|停止|"
-  + "unconfirmed|unverified|not\\s+(?:verified|confirmed|succeeded|done|completed)|failed|cannot|can'?t|unable|unsure|unknown|unclear|undetermined|cancel|stop|abort)",
-  "i",
-);
-const WRITE_MODE_SET = new Set(["write"]);
-export const isStopAnswer = (text: string): boolean => !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
+const QUESTION_ANSWER_RE = /[?？](?:\s|$)|^(?:请问|是否|是不是|能否|能不能|可否|可以吗|(?:can|could|should|would|did|is|has)\b)|[吗么呢][。.!！]?$/i;
+const PAUSE_ANSWER_RE = /^(?:请)?(?:先)?(?:暂停|保持暂停|稍后|稍等|先等|等等|等我|挂起|(?:pause|hold|wait)\b)|（保持暂停）$/i;
+const EXPLICIT_CONFIRMED_RE = /^(?:已人工核实完成|已核实完成|已确认完成|确认完成|已完成|confirmed(?:\s+complete)?|verified(?:\s+complete)?)[。.!！]?$/i;
+export const isStopAnswer = (text: string): boolean => !QUESTION_ANSWER_RE.test(text) && !NEGATED_STOP_RE.test(text) && STOP_ANSWER_RE.test(text);
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
+export const hasUnfinishedWork = (run: RunState): boolean =>
+  run.steps.some((s) => !s.supersededByFirstPass && (s.status === "skipped" || s.status === "cancelled" || s.status === "failed"));
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
-  run.schemaVersion === RUN_SCHEMA_VERSION && Boolean(run.candidateCommit)
+  run.schemaVersion === RUN_SCHEMA_VERSION && !hasUnfinishedWork(run) && Boolean(run.candidateCommit)
   && run.verifiedCandidateCommit === run.candidateCommit && Boolean(run.verifiedConfigHash)
   && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 export function projectSafeRunStatus(run: RunState): RunStatus {
@@ -59,12 +55,10 @@ export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]):
   const fresh = (humanPrompts ?? []).map((p) => p.trim()).filter(Boolean);
   if (fresh.length === 0) return;
   const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
-  let prev = "";
-  if (run.userBriefPath && existsSync(run.userBriefPath)) {
-    try { prev = readFileSync(run.userBriefPath, "utf8").trim(); } catch { prev = run.userBrief?.trim() ?? ""; }
-  } else prev = run.userBrief?.trim() ?? "";
+  const prev = run.userBriefPath ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
   const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
-  const off = offloadMarkdownReport(run.cwd, run.runId, "user-brief", combined, MAX_USER_BRIEF_CHARS);
+  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_CHARS);
+  if (off.offloadError) throw new Error(off.offloadError);
   if (off.reportPath) {
     run.userBriefPath = off.reportPath;
     run.userBrief = `${combined.slice(0, 600)}\n…(omitted ${combined.length - MAX_USER_BRIEF_CHARS} chars; read full verbatim file above)…\n${combined.slice(-600)}`;
@@ -95,6 +89,15 @@ export function computeSuggestedBudgetCap(run: RunState): number {
   return Math.min(MAX_BUDGET_CAP_USD, Math.ceil(raw * 100) / 100);
 }
 export function normalizeHydratedRun(loaded: RunState): RunState {
+  for (const step of loaded.steps) if (step.mode !== "read" && step.retryable === undefined) {
+    step.retryable = false;
+    if (step.actionLedger || step.receiptPath || externalIssue(step) || step.decision?.kind === "unconfirmed_action") step.hadExternalSideEffect = true;
+  }
+  for (const step of loaded.steps) {
+    if (!step.supersededByFirstPass || step.status !== "failed" || !step.conflictFiles?.length || step.conflictSources) continue;
+    step.supersededByFirstPass = false;
+    step.supersededByFirstPass = loaded.steps.some((race) => race.winnerStepId && findSupersededSiblings(race, loaded.steps).includes(step));
+  }
   const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
   if (loaded.status === "ready_to_apply" && hasTerminalWrites && !isCandidateVerified(loaded)) { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded; }
   if (isRunOwnerAlive(loaded)) return loaded;
@@ -111,23 +114,21 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
 }
 export function createInitialRunState(params: {
   runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
-  workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
+  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
-  template?: TemplateName; applyMode?: ApplyMode; authorizedSensitive?: readonly string[]; humanPrompts?: readonly string[];
-  steps: readonly StepInput[]; settings: RailsSettings;
+  template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
+  steps: StepState[]; settings: RailsSettings;
 }): RunState {
   const now = Date.now(), planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   const run: RunState = {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
     runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
-    ...(planVer?.length ? { verify: [...new Set(planVer)] } : {}), ...(params.template ? { template: params.template } : {}),
-    ...(params.applyMode ? { applyMode: params.applyMode } : {}),
-    ...(params.authorizedSensitive?.length ? { authorizedSensitive: [...new Set(params.authorizedSensitive)] } : {}),
-    isGitRepo: params.isGitRepo, ...(params.workspaceDriver ? { workspaceDriver: params.workspaceDriver } : {}),
-    ...(params.workspaceCacheDir ? { workspaceCacheDir: params.workspaceCacheDir } : {}), ...(params.scopeDir ? { scopeDir: params.scopeDir } : {}),
-    ...(typeof params.isCowVolume === "boolean" ? { isCowVolume: params.isCowVolume } : {}), ...(params.baseCommit ? { baseCommit: params.baseCommit } : {}),
-    status: "running", steps: buildDagSteps(params.steps), spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
+    ...(planVer?.length ? { verify: planVer } : {}), ...(params.template ? { template: params.template } : {}),
+    applyMode: params.applyMode, autoApplySession: params.autoApplySession,
+    isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
+    workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir, isCowVolume: params.isCowVolume,
+    status: "running", steps: params.steps, spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
   applyUserBrief(run, params.humanPrompts);
@@ -152,7 +153,6 @@ export function markUnsatisfiableRunSteps(run: RunState): void {
     for (const step of run.steps) if (isStepUnsatisfiable(step, byId)) { step.status = "skipped"; step.finishedAt = Date.now(); changed = true; }
   }
 }
-export const selectLaunchableSteps = (_run: RunState, ready: readonly StepState[]): StepState[] => [...ready];
 export function applyBudgetExceededPause(run: RunState): boolean {
   if (run.maxCostUsd <= 0 || run.spentUsd < run.maxCostUsd || !run.steps.some((s) => s.status === "pending")) return false;
   run.budgetPaused = true;
@@ -180,22 +180,24 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   for (const s of run.steps) if (s.status === "running" && (!scope || scope.has(s.id))) { s.status = "failed"; s.error = message; s.finishedAt = Date.now(); }
   if (!scope) run.error = message;
 }
-export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[]): void {
-  const prevCount = run.steps.length;
-  const hadConflictError = Boolean(run.error?.includes("冲突") || run.steps.some((s) => s.conflictFiles?.length));
-  run.steps = extendDagSteps(run.steps, additions);
-  applyUserBrief(run, extraHumanPrompts);
-  if (run.acceptance?.length) {
-    const appended = run.steps.slice(prevCount), depended = new Set(appended.flatMap((s) => s.dependsOn));
-    const terminalWrites = findTerminalModeIds(appended, WRITE_MODE_SET);
-    const parallelWrites = terminalWrites.size >= 2;
-    for (const s of appended) {
-      if (depended.has(s.id) && !terminalWrites.has(s.id)) continue;
-      if (parallelWrites && terminalWrites.has(s.id)) continue;
-      s.acceptance = [...new Set([...run.acceptance, ...(s.acceptance ?? [])])];
-    }
+function restrictExtendedWrites(run: RunState, writes: readonly StepInput[]): void {
+  ensureRunWorkspaceBaseline(run);
+  if (run.applyMode !== "auto") return;
+  const prior = collectTerminalWriteSteps(run.steps);
+  const sameGoal = writes.every(w => prior.some(p => w.dependsOn?.includes(p.id) && w.goal.trim() === p.goal));
+  if (!sameGoal || run.status !== "ready_to_apply" || !run.baseCommit || !run.candidateCommit) {
+    run.applyMode = "confirm";
+    return;
   }
-  if (hadConflictError) markConflictResolveSteps(run, prevCount);
+  const files = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
+  run.autoApplyFiles ??= toProjectRelPaths(run, files);
+}
+export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry): void {
+  const steps = planExtendedSteps(run, additions, retry);
+  const writes = additions.filter(s => s.mode === "write");
+  if (writes.length) restrictExtendedWrites(run, writes);
+  applyUserBrief(run, extraHumanPrompts);
+  run.steps = steps;
   if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
   clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
 }
@@ -220,15 +222,11 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   if (stepId && changed.length === 0) throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
   return changed;
 }
-export function markConflictResolveSteps(run: RunState, fromIndex: number): void {
-  let enabled = false;
-  for (const s of run.steps.slice(fromIndex)) if (s.mode === "write" && s.dependsOn.length >= 2) { s.allowConflictWorktree = true; enabled = true; }
-  if (enabled) for (const p of run.steps.slice(0, fromIndex)) if (p.status === "failed" && p.conflictFiles?.length) p.supersededByFirstPass = true;
-}
 export function clearRunCandidate(run: RunState): void {
+  run.conflictSources = undefined;
   run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined;
-  run.candidateBranch = undefined; run.candidateWorktree = undefined; run.integratedReview = undefined;
-  run.pendingIntegratedReview = undefined; run.integratedVerifyRuns = undefined; run.autoApplyHoldReason = undefined;
+  run.candidateBranch = undefined; run.candidateWorktree = undefined; run.pendingIntegratedReview = undefined; run.autoApplyHoldReason = undefined;
+  if (run.status !== "applying") { run.integratedReview = undefined; run.integratedVerifyRuns = undefined; }
 }
 export function assertCanStartNewRun(existing: RunState | null): void {
   if (isRunActive(existing)) throw new Error(`当前项目已有进行中的任务计划 (${existing!.runId})，请先查看、回答、恢复或取消后再启动新计划。`);
@@ -246,17 +244,18 @@ function resolveOptionAnswer(answer: string, opts?: readonly string[]): string {
   const t = answer.trim(), idx = opts?.length && /^\d+$/.test(t) ? Number(t) - 1 : -1;
   return idx >= 0 && idx < opts!.length ? opts![idx]!.trim() : t;
 }
-function isStepActionHold(target: StepState): boolean {
-  return target.mode === "action" && !isStepRetryable(target) && (
-    target.decision?.kind === "unconfirmed_action" || target.externalOutcomeUnconfirmed === true
-    || target.lastExternalFailed === true || Boolean(target.actionLedger?.inFlight.length) || Boolean(target.actionLedger?.failedCalls.length)
-  );
+export function externalIssue(step: StepState): "unknown" | "hold" | "retry" | "review" | undefined {
+  const ledger = step.actionLedger;
+  if (step.externalOutcomeUnconfirmed || ledger?.unmatched || ledger?.inFlight.length) return "unknown";
+  if (!step.lastExternalFailed && !ledger?.failedCalls.length) return;
+  if (step.mode !== "action" || !isStepRetryable(step) || !ledger) return "hold";
+  if (step.hadExternalSideEffect && !ledger.failuresSafe) return "hold";
+  if (ledger.succeededCalls) return step.lastExternalFailed === false ? "review" : "hold";
+  return "retry";
 }
-function classifyActionHoldAnswer(answer: string, outstanding: number): "cancel_run" | "still_waiting" | "confirmed" {
-  if (isStopAnswer(answer) || CONFIRMED_FAILED_RE.test(answer)) return "cancel_run";
-  if (QUESTION_ANSWER_RE.test(answer) || IN_PROGRESS_RE.test(answer) || NEGATIVE_OUTCOME_RE.test(answer)) return "still_waiting";
-  if (EXPLICIT_CONFIRMED_RE.test(answer)) return "confirmed";
-  return outstanding < 2 && POSITIVE_CONFIRM_RE.test(answer) && COMPLETION_WORD_RE.test(answer) ? "confirmed" : "still_waiting";
+export function requiresReconciliation(step: StepState): boolean {
+  const issue = externalIssue(step);
+  return issue ? issue !== "retry" : Boolean(step.hadExternalSideEffect || step.actionLedger?.succeededCalls);
 }
 export function applyStepDecisionAnswer(
   run: RunState, target: StepState, answer: string, allowActionRetry?: boolean,
@@ -266,23 +265,31 @@ export function applyStepDecisionAnswer(
     const rec = { question: target.decision!.question, ...(opts?.length ? { options: opts } : {}), answer: resolved, answeredAt: Date.now() };
     target.decisionHistory = [...(target.decisionHistory ?? []), rec];
   };
-  if (notNegated && ONLY_STEP_CANCEL_RE.test(resolved) && !WHOLE_RUN_CANCEL_RE.test(resolved)) {
+  const held = target.decision!.kind === "unconfirmed_action" || Boolean(externalIssue(target));
+  const wait = () => {
+    target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
+    return "still_waiting" as const;
+  };
+  if (QUESTION_ANSWER_RE.test(resolved) || PAUSE_ANSWER_RE.test(resolved)) return wait();
+  if (notNegated && (WHOLE_RUN_CANCEL_RE.test(resolved) || CANCEL_COMMAND_RE.test(resolved) || (held && CONFIRMED_FAILED_RE.test(resolved)))) {
+    record(); target.decision = undefined; return "cancel_run";
+  }
+  if (notNegated && ONLY_STEP_CANCEL_RE.test(resolved)) {
     record(); target.decision = undefined; target.status = "cancelled"; target.finishedAt = Date.now();
     markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
     return "cancelled";
   }
-  if (notNegated && WHOLE_RUN_CANCEL_RE.test(resolved)) { record(); target.decision = undefined; return "cancel_run"; }
-  if (isStepActionHold(target) && !allowActionRetry) {
-    const outstanding = (target.actionLedger?.failedCalls.length ?? 0) + (target.actionLedger?.inFlight.length ?? 0);
-    const kind = classifyActionHoldAnswer(resolved, outstanding);
-    if (kind === "cancel_run") { record(); target.decision = undefined; return "cancel_run"; }
-    if (kind === "still_waiting") { target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1); return "still_waiting"; }
-  }
+  const confirmed = EXPLICIT_CONFIRMED_RE.test(resolved);
+  if (held && !allowActionRetry && !confirmed) return wait();
   record();
-  target.answer = resolved; target.decision = undefined; target.externalOutcomeUnconfirmed = false; target.lastExternalFailed = undefined;
-  if (target.actionLedger) { target.actionLedger.inFlight = []; target.actionLedger.failedCalls = []; }
+  target.answer = resolved; target.decision = undefined;
   target.status = "pending";
-  if (allowActionRetry) target.hadExternalSideEffect = false;
+  if (held || allowActionRetry) {
+    target.externalOutcomeUnconfirmed = false;
+    target.lastExternalFailed = undefined;
+    target.actionLedger = undefined;
+    target.hadExternalSideEffect = !allowActionRetry || confirmed;
+  }
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
 }
@@ -317,7 +324,7 @@ export function resolveDisplayArtifactPaths(run: RunState, step: StepState, path
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
   const s = run.status;
-  if (s === "applied" || s === "applying" || s === "apply_failed" || s === "cancelled" || (blockCompleted && s === "completed")) throw new Error(`任务计划已处于终态 (${s})，无法${verb}。`);
+  if (s === "applied" || s === "applying" || s === "apply_failed" || s === "cancelled" || ((blockCompleted || run.undone) && s === "completed")) throw new Error(`任务计划已处于终态 (${s})，无法${verb}。`);
   return run;
 }
 export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void {
@@ -336,10 +343,11 @@ export function formatBudgetPauseQuestion(run: RunState): string {
 }
 function formatDeliveryOutcome(run: RunState): string | null {
   if (run.status === "verifying") return "候选改动正在执行集成校验，请等待校验通过后再预览或写回工作区。";
-  if (run.status === "applied" && run.autoApplied) {
+  if (run.undone) return "本次写回已撤回，文件已恢复。";
+  if (run.status === "applied") {
     const f = run.appliedFiles ?? [];
     const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
-    return `已通过校验并安全自动写回工作区${files}；请用人话汇报成果、验证证据与默认假设，并告知用户随时可说“撤回刚才的改动”一键还原。`;
+    return run.autoApplied ? `已自动写回工作区${files}，可说“撤回刚才的改动”尝试还原。` : `已按确认写回工作区${files}。`;
   }
   if (run.status === "ready_to_apply" && run.candidateCommit) {
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
@@ -347,6 +355,12 @@ function formatDeliveryOutcome(run: RunState): string | null {
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   return null;
+}
+const formatExitCodes = (runs: StepState["verifyRuns"]) => runs.map((v) => `${v.id}=${v.exitCode}`).join(", ");
+function formatWriteEvidence(run: RunState, s: StepState): string {
+  const checks = s.verifyRuns?.length ? formatExitCodes(s.verifyRuns) : s.verify?.length ? "无执行记录" : "未声明命令";
+  const missing = s.review === false || run.rigor === "fast" ? "已跳过" : "无复核记录";
+  return `  命令校验：${checks}，独立复核：${s.reviewResult?.verdict ?? missing}`;
 }
 export function formatDeliveryReport(run: RunState): string {
   const done = run.steps.filter((s) => s.status === "passed").length;
@@ -356,15 +370,18 @@ export function formatDeliveryReport(run: RunState): string {
     const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
     const note = s.decision ? ` — 待拍板：${s.decision.question}` : (s.error ? ` — 失败：${s.error}` : "");
     lines.push(`- ${s.title} [${s.status}${files}${rep}]${note}`);
-    if (s.status !== "passed" || s.supersededByFirstPass || !s.summary) continue;
-    const clean = s.summary.trim();
-    const excerpt = s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
+    if (s.status !== "passed" || s.supersededByFirstPass) continue;
+    if (s.mode === "write") lines.push(formatWriteEvidence(run, s));
+    const clean = s.summary?.trim() ?? "";
+    const excerpt = clean && s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
     if (excerpt) lines.push(`  结论摘要：${excerpt}`);
     if (s.reportToc?.length) lines.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
     if (s.artifacts?.visual?.length) lines.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
     if (s.artifacts?.media3d?.length) lines.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
     if (s.reviewResult?.unverified?.length) lines.push(`  待人工目检/未核验项：${s.reviewResult.unverified.join("；")}`);
   }
+  if (run.integratedVerifyRuns?.length) lines.push(`集成命令退出码：${formatExitCodes(run.integratedVerifyRuns)}`);
+  if (run.integratedReview) lines.push(`集成复核：${run.integratedReview.verdict}`);
   if (run.integratedReview?.unverified?.length) lines.push(`集成复核待人工目检/未核验项：${run.integratedReview.unverified.join("；")}`);
   if (run.budgetPaused) lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);
   if (run.error) lines.push(`注意：${run.error}`);

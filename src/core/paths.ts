@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import path from "node:path";
 
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
@@ -55,29 +55,30 @@ export function isProtectedRepoRelPath(relPath: string): boolean {
   const parts = norm.split("/"), head = parts[0]?.toLowerCase();
   return parts.some((s) => s === "" || s === "." || s === "..") || head === ".git" || head === ".omp-rails";
 }
-export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
-  const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
-  let cur = rootDir;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    cur = path.join(cur, parts[i]!);
-    let st: Stats | undefined;
-    try { st = lstatSync(cur, { throwIfNoEntry: false }); } catch (err: any) { return err?.code !== "ENOTDIR"; }
-    if (!st) return false;
-    if (st.isSymbolicLink()) return true;
-    if (!st.isDirectory()) return false;
-  }
-  return false;
-}
-export function findBlockingNonDirAncestor(rootDir: string, relPath: string): string | null {
+function firstNonDirAncestor(rootDir: string, relPath: string): { rel: string; symlink: boolean } | null {
   const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
   let cur = rootDir;
   for (let i = 0; i < parts.length - 1; i += 1) {
     cur = path.join(cur, parts[i]!);
     const st = safeLstat(cur);
     if (!st) return null;
-    if (!st.isDirectory()) return parts.slice(0, i + 1).join("/");
+    if (!st.isDirectory()) return { rel: parts.slice(0, i + 1).join("/"), symlink: st.isSymbolicLink() };
   }
   return null;
+}
+export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
+  try { return firstNonDirAncestor(rootDir, relPath)?.symlink ?? false; }
+  catch { return true; }
+}
+export const findBlockingNonDirAncestor = (rootDir: string, relPath: string): string | null =>
+  firstNonDirAncestor(rootDir, relPath)?.rel ?? null;
+export function everyDescendant(root: string, dir: string, accept: (rel: string, entry: Dirent) => boolean): boolean {
+  try {
+    return readdirSync(path.join(root, dir), { withFileTypes: true }).every((entry) => {
+      const rel = `${dir}/${entry.name}`;
+      return accept(rel, entry) && (!entry.isDirectory() || everyDescendant(root, rel, accept));
+    });
+  } catch { return false; }
 }
 export function pruneEmptyParents(rootDir: string, relPath: string, stopAtRel?: string): void {
   const stop = stopAtRel ? normalizeRelPath(stopAtRel).replace(/\/+$/, "") : "";
@@ -95,11 +96,9 @@ export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRe
   const missing: string[] = [];
   let probe = path.resolve(realCwd, targetPath), hops = 0;
   for (;;) {
-    let st: Stats | null = null;
-    try { st = lstatSync(probe); } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException | undefined)?.code;
-      if (code !== "ENOENT" && code !== "ENOTDIR") return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
-    }
+    let st: Stats | undefined;
+    try { st = safeLstat(probe); }
+    catch { return { resolvedPath: probe, relPath: "", escapesWorkspace: true }; }
     if (st?.isSymbolicLink()) {
       if (++hops > MAX_SYMLINK_HOPS) return { resolvedPath: probe, relPath: "", escapesWorkspace: true };
       try {

@@ -477,7 +477,8 @@ describe("F6-F11 delivery & review regressions", () => {
     const block = buildPlaybookBlock("assist", null)!;
     expect(block).toContain("review:false");
     expect(block).toContain("已证实/不符/未核实");
-    expect(block).toContain("默认可重试");
+    expect(block).toContain("重试失败的查询，补证交独立盲审");
+    expect(block).toContain("缺回执、可能已提交或成功后又失败时先核实");
     expect(block).toContain("retryable=false");
     expect(block).toContain("一次性不可逆提交");
     const reviewPrompt = buildBlindReviewGoal({
@@ -579,24 +580,26 @@ describe("F6-F11 delivery & review regressions", () => {
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
         executeTurn: async (inp: any) => {
           if (inp.step.id === "ext") seenExtendedPrompt = buildStepUserPrompt(inp);
-          return { outcome: "done" as const, assistantText: "ok", usage };
+          return { outcome: "done" as const, assistantText: "report ".repeat(150), usage };
         },
       };
       sLong.startRun({
         cwd: longDir,
         goal: "Review contract",
         humanPrompts: [longPrompt],
-        steps: [{ id: "r1", title: "R1", goal: "Initial read", mode: "read", review: false }],
+        steps: [{ id: "user-brief", title: "R1", goal: "Initial read", mode: "read", review: false }],
         runtime: longRt,
       });
       await sLong.waitForIdle();
       const afterInit = sLong.getRun()!;
       expect(afterInit.userBriefPath).toBeTruthy();
       expect(existsSync(afterInit.userBriefPath!)).toBe(true);
-      expect(readFileSync(afterInit.userBriefPath!, "utf8")).toContain("MID_MARKER_999");
+      expect(afterInit.userBriefPath).not.toBe(afterInit.steps[0]!.reportPath);
+      expect(readFileSync(afterInit.steps[0]!.reportPath!, "utf8")).toContain("report report");
+      expect(readFileSync(afterInit.userBriefPath!, "utf8")).toBe(longPrompt.trim());
 
       sLong.extendRun(
-        [{ id: "ext", title: "Ext", goal: "Apply follow-up", mode: "read", dependsOn: ["r1"], review: false }],
+        [{ id: "ext", title: "Ext", goal: "Apply follow-up", mode: "read", dependsOn: ["user-brief"], review: false }],
         longRt,
         undefined,
         ["TAIL_CORRECTION_USD32 改为含税 32 美元"],

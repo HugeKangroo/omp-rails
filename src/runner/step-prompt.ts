@@ -8,11 +8,15 @@ export interface DiscoveredAgentSpec {
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 export interface ExternalSideEffectEvent {
-  toolName: string; phase: "start" | "result"; callId?: string; receipt?: string; fullReceipt?: string; isError?: boolean;
+  toolName: string; phase: "start" | "result"; callId?: string; readOnly?: boolean;
+  effect?: "pending" | "possible"; receipt?: string; fullReceipt?: string; isError?: boolean;
 }
-export interface ExecuteStepTurnInput {
-  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+export interface ExecuteStepTurnInput extends StepTurnRequest {
+  pi: any; hostCtx: any; settings: RailsSettings;
   isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
+}
+export interface StepTurnRequest {
+  step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
   runAcceptance?: readonly string[]; runVerify?: readonly string[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;

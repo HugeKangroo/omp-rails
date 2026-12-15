@@ -1,11 +1,11 @@
-import { findTerminalModeIds, isStepRetryable } from "../core/dag-graph.ts";
+import { findTerminalModeIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, type UpstreamDeliverable } from "../core/deliverable.ts";
-import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepReviewResult, StepState, StepVerifyEntry } from "../core/types.ts";
+import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepState, StepVerifyEntry } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { offloadStepSummary } from "./run-store.ts";
-import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-executor.ts";
+import { externalIssue, offloadStepSummary } from "./run-store.ts";
+import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
 import {
   buildWorkspacePreview, createInternalWorkspace, findWorkspaceConflicts, isCowRun, isWorkspaceClean,
   listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths, removeWorkspaceHandle, sealWorkspaceStep, toProjectRelPaths,
@@ -26,15 +26,9 @@ export interface AgentLaneLauncher {
 }
 export interface SchedulerRuntime {
   pi?: any; hostCtx?: any; isProjectTrusted: boolean; settings: RailsSettings;
+  canAutoApply?: (run: RunState) => boolean;
   launcher?: AgentLaneLauncher; onStateChange?: (run: RunState) => void;
-  executeTurn?: (input: {
-    step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
-    upstreamSummaries: readonly UpstreamDeliverable[];
-    runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; runAcceptance?: readonly string[]; runVerify?: readonly string[];
-    repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean;
-    signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
-    onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
-  }) => Promise<ExecuteStepTurnResult>;
+  executeTurn?: (input: StepTurnRequest) => Promise<ExecuteStepTurnResult>;
   verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
   reviewStep?: ReviewStepCallback;
 }
@@ -85,6 +79,7 @@ async function runStepBlindReviewGate(input: {
   step.reviewResult = rev.result;
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
   if (rev.budgetPaused) return { passed: false, feedback: "", budgetPaused: true, reviewAttemptsUsed: rev.attemptsUsed ?? 1 };
+  if (step.actionLedger?.failedCalls.length && rev.result.unverified?.length) return unconfirmedGate("补证仍有未核验项，请核实原始目标。");
   if (!rev.result.passed) {
     return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, fatal: rev.infraError === true };
   }
@@ -108,6 +103,7 @@ async function runStepVerifyPhase(
       });
   step.verifyRuns = verifyRes.ran;
   if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
+  if (!verifyRes.ok && !verifyRes.failed) return { passed: false, fatal: true, feedback: "校验失败，校验器未提供失败详情。" };
   if (!verifyRes.ok && verifyRes.failed) {
     return { passed: false, feedback: formatFastVerifyFailure(verifyRes.failed), ...(verifyRes.failed.configError ? { fatal: true } : {}) };
   }
@@ -117,20 +113,12 @@ const UNCONFIRMED_OPTIONS = ["已人工核实完成", "仍然无法核实（保�
 const unconfirmedGate = (question: string): StepGateOutcome => ({
   passed: false, feedback: "", needsDecision: { kind: "unconfirmed_action", question, options: UNCONFIRMED_OPTIONS, askedAt: Date.now() },
 });
-function checkActionOutcomeGate(step: StepState, verifiedOutcome: boolean, _reviewRes?: StepReviewResult): StepGateOutcome | null {
-  if (step.mode !== "action") return null;
-  if (isStepRetryable(step)) {
-    return step.lastExternalFailed === true && !verifiedOutcome
-      ? { passed: false, feedback: "最近一次外部工具调用返回失败；请先排查并重新成功执行，或调用 need_decision 说明无法完成原因。" }
-      : null;
-  }
-  if (step.lastExternalFailed === true || Boolean(step.actionLedger?.failedCalls.length)) {
-    return unconfirmedGate("外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。");
-  }
-  if (step.externalOutcomeUnconfirmed === true || Boolean(step.actionLedger?.inFlight.length)) {
-    return unconfirmedGate("上一次外部操作在中途中断且结果尚未确认，请先人工核对外部系统实际状态后再决定如何收尾。");
-  }
-  return null;
+function checkActionOutcomeGate(step: StepState): StepGateOutcome | null {
+  const issue = externalIssue(step);
+  if (!issue || issue === "review") return null;
+  if (issue === "unknown") return unconfirmedGate("上一次外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。");
+  if (issue === "retry") return { passed: false, feedback: "只重试失败的查询或改用其他来源补证。不能重复提交。" };
+  return unconfirmedGate("外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。");
 }
 
 export async function verifyAndReviewDeliverableStep(
@@ -144,20 +132,22 @@ export async function verifyAndReviewDeliverableStep(
     return { passed: false, feedback: '只读步骤 (mode="read") 禁止执行 Shell verify 命令；请改用 mode="action" 或 "write"。', fatal: true };
   }
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
+  const issue = checkActionOutcomeGate(step);
   const verifySnap = step.verify?.length ? snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, step.verify) : undefined;
   const reuseVerify = Boolean(pending?.verified && verifySnap && pending.verifiedConfigHash === verifySnap.hash);
   if (reuseVerify && pending?.verifyRuns) step.verifyRuns = pending.verifyRuns;
-  let verifiedOutcome = Boolean(reuseVerify && step.verifyRuns.length > 0);
   if (step.verify?.length && !reuseVerify) {
     const failed = await runStepVerifyPhase(run, runtime, step, workDir, [], false, signal, lane);
-    if (failed) return readOnlyRepair ? { ...failed, fatal: true } : failed;
-    verifiedOutcome = step.verifyRuns.length > 0;
+    if (failed?.aborted) return failed;
+    if (failed && !issue) return readOnlyRepair ? { ...failed, fatal: true } : failed;
   }
-  if (isStepRetryable(step)) { const retryGate = checkActionOutcomeGate(step, verifiedOutcome); if (retryGate) return retryGate; }
+  if (issue) return issue;
+  const recovering = externalIssue(step) === "review";
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   const { isTerminalStep } = getStepReviewTopology(run, step);
   const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
-  if (hasReviewer && shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd, isTerminalStep })) {
+  if (recovering && (!hasReviewer || step.review === false)) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
+  if (hasReviewer && (recovering || shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd, isTerminalStep }))) {
     const maxReviewAttempts = pending ? Math.max(1, 2 - pending.retriesUsed) : 2;
     const revGate = await runStepBlindReviewGate({ run, runtime, effectiveSettings, step, workDir, diffStat: "", diffPatch: "", workerOutput, maxReviewAttempts, upstreamDeliverables, signal, lane });
     if (!revGate.passed) {
@@ -166,7 +156,7 @@ export async function verifyAndReviewDeliverableStep(
         : revGate;
     }
   }
-  return checkActionOutcomeGate(step, verifiedOutcome, step.reviewResult) ?? { passed: true, feedback: "" };
+  return { passed: true, feedback: "" };
 }
 function buildStepVerifySnap(run: RunState, runtime: SchedulerRuntime, step: StepState): VerifyConfigSnapshot {
   const scopeOpts = run.scopeDir ? { repoRoot: run.cwd, scopeDir: run.scopeDir } : undefined;
@@ -258,6 +248,8 @@ export async function verifyAndReviewWriteStep(
   workerOutput: string, upstreamDeliverables: readonly UpstreamDeliverable[], signal: AbortSignal, lane?: AgentLaneCallbacks,
   pending?: PendingReviewState,
 ): Promise<StepGateOutcome> {
+  const issue = checkActionOutcomeGate(step);
+  if (issue) return issue;
   if (pending?.verified) {
     const expectedRef = pending.commitSha ?? pending.baseCommit ?? step.baseCommit;
     if (!expectedRef) return { passed: false, fatal: true, feedback: "预算暂停前缺少已核验快照或基线引用，无法续审；请重新执行步骤。" };

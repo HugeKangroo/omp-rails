@@ -27,14 +27,18 @@ function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { o
   };
 }
 
-export interface GitRepoInfo { isGit: boolean; root: string; headSha?: string; }
+export interface GitRepoInfo { isGit: boolean; root: string; headSha?: string; gitBaseline?: string; }
 
-export function inspectGitRepo(cwd: string): GitRepoInfo {
+export function inspectGitRepo(cwd: string, captureRef = false): GitRepoInfo {
   const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!top.ok) return { isGit: false, root: path.resolve(cwd) };
   const root = top.stdout.trim() || path.resolve(cwd);
   const head = runGit(root, ["rev-parse", "--verify", "HEAD"]);
-  return { isGit: true, root, ...(head.ok ? { headSha: head.stdout.trim() } : {}) };
+  const headSha = head.ok ? head.stdout.trim() : undefined;
+  if (!captureRef) return { isGit: true, root, headSha };
+  const ref = runGit(root, ["symbolic-ref", "-q", "HEAD"]);
+  if (!ref.ok && (ref.code !== 1 || !headSha)) throw new Error("无法核实当前 Git 分支，已阻止写回。");
+  return { isGit: true, root, headSha, gitBaseline: `${ref.ok ? ref.stdout.trim() : "detached"}:${headSha ?? "unborn"}` };
 }
 
 export function ensureWorktreeExcluded(repoRoot: string): void {
@@ -99,24 +103,28 @@ export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly
 }
 
 export interface CommitStepResult { commitSha?: string; changedFiles: string[]; isMergeCommit?: boolean; }
-const parseNullPaths = (buf: Buffer): string[] => buf.toString("utf8").split("\0").filter(Boolean).sort();
+function listGitPaths(cwd: string, command: "diff" | "ls-files", ...args: string[]): string[] {
+  const result = runGitBuffer(cwd, [command, "-z", ...args]);
+  return result.ok ? result.stdout.toString("utf8").split("\0").filter(Boolean).sort() : [];
+}
 
 export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
   if (!commitSha || !relPath) return null;
-  const res = runGitBuffer(repoRoot, ["show", `${commitSha}:${relPath}`]);
+  const res = runGitBuffer(repoRoot, ["cat-file", "blob", `${commitSha}:${relPath}`]);
   return res.ok ? res.stdout : null;
 }
-
-export function listUnmergedConflictPaths(worktreePath: string): string[] {
-  const unmerged = runGitBuffer(worktreePath, ["diff", "-z", "--name-only", "--diff-filter=U"]);
-  return unmerged.ok ? parseNullPaths(unmerged.stdout) : [];
+export function gitPathAbsentAtCommit(root: string, ref: string, rel: string): boolean {
+  const tree = runGitBuffer(root, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", rel]);
+  return tree.ok && tree.stdout.length === 0;
 }
+
+export const listUnmergedConflictPaths = (worktreePath: string): string[] =>
+  listGitPaths(worktreePath, "diff", "--name-only", "--diff-filter=U");
 
 export function commitStepChanges(worktreePath: string, stepId: string, title: string, baseCommit?: string): CommitStepResult {
   const add = runGit(worktreePath, ["add", "-A"]);
   if (!add.ok) throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
-  const staged = runGitBuffer(worktreePath, ["diff", "--cached", "-z", "--name-only", "--no-renames"]);
-  const stagedFiles = staged.ok ? parseNullPaths(staged.stdout) : [];
+  const stagedFiles = listGitPaths(worktreePath, "diff", "--cached", "--name-only", "--no-renames");
   const hasMergeHead = runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok;
   if (stagedFiles.length > 0 || hasMergeHead) {
     const commit = runGit(worktreePath, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "-m", `omp-rails(${stepId}): ${title}`]);
@@ -166,9 +174,7 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
 }
 
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
-  const res = runGitBuffer(worktreePath, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard"]);
-  if (!res.ok) return [];
-  return parseNullPaths(res.stdout)
+  return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard")
     .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p.slice(0, -1) || f.startsWith(p)));
 }
 
@@ -176,11 +182,8 @@ export function commitExists(repoRoot: string, sha: string): boolean {
   return Boolean(sha) && runGit(repoRoot, ["rev-parse", "-q", "--verify", `${sha}^{commit}`]).ok;
 }
 
-export function listChangedFilesBetween(cwd: string, baseCommit: string, headCommit: string): string[] {
-  const names = runGitBuffer(cwd, ["diff", "-z", "--name-only", "--no-renames", baseCommit, headCommit]);
-  if (!names.ok) return [];
-  return parseNullPaths(names.stdout);
-}
+export const listChangedFilesBetween = (cwd: string, baseCommit: string, headCommit: string): string[] =>
+  listGitPaths(cwd, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
 
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; }
 

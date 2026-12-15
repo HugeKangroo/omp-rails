@@ -67,6 +67,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
     expect(strictBlock).not.toContain("伴随模式说明");
+    for (const guide of [block, strictBlock]) {
+      expect(guide).toContain("briefTurns");
+      expect(guide).toContain("完整备份后自动写回");
+      expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
+    }
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
     expect(specBlock).toContain("伴随模式说明");
@@ -850,21 +855,21 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const webNudge = toolResultHook({ toolName: "web_search", input: { q: "q6" }, content: [{ type: "text", text: "ok" }] }, ctx);
         expect(webNudge?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
 
-        // 2. GPT R4: swarm_explore with branchMode='action' defaults retryable to false (undefined) unless explicitly opted in:
+        // 2. GPT R4: swarm_explore with branchMode='action' inherits actionRetry unless explicitly overridden:
         await tools.get("dag_run")!.execute("d-sw", {
           goal: "Compare two filings", template: "swarm_explore", branchMode: "action",
           branches: ["Branch A", "Branch B"],
         }, undefined, undefined, ctx);
         const swDisk = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
-        expect(swDisk.steps[0].retryable).toBeUndefined();
-        expect(swDisk.steps[1].retryable).toBeUndefined();
+        expect(swDisk.steps[0].retryable).toBe(true);
+        expect(swDisk.steps[1].retryable).toBe(true);
         await tools.get("dag_control")!.execute("c-sw", { action: "cancel" }, undefined, undefined, ctx);
         await tools.get("dag_run")!.execute("d-sw-retry", {
-          goal: "Idempotent compare", template: "swarm_explore", branchMode: "action", retryable: true,
+          goal: "One-shot compare", template: "swarm_explore", branchMode: "action", retryable: false,
           branches: ["Branch A", "Branch B"],
         }, undefined, undefined, ctx);
         const swRetryDisk = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
-        expect(swRetryDisk.steps[0].retryable).toBe(true);
+        expect(swRetryDisk.steps[0].retryable).toBe(false);
         await tools.get("dag_control")!.execute("c-sw-retry", { action: "cancel" }, undefined, undefined, ctx);
 
         // 3. Same-turn waiting_decision -> answer is blocked until a new human turn arrives:
@@ -1365,18 +1370,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   });
 
-  test("unattended auto-apply with Option A host-verified sensitive auth, drift/symlink/cross-task holds & 1-click undo", async () => {
+  test("granted auto-apply with mandatory sensitive confirmation, drift/symlink/cross-task holds & 1-click undo", async () => {
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-auto-cache-"));
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      const { extractAuthorizedSensitiveScopes, isSensitiveFileAuthorized } = await import("../../src/core/doc-governance.ts");
-      expect(extractAuthorizedSensitiveScopes(["请帮我更新 AGENTS.md 和 docs/SPEC.md"])).toEqual(["agents.md", "spec"]);
-      expect(isSensitiveFileAuthorized("AGENTS.md", ["agents.md"])).toBe(true);
-      expect(isSensitiveFileAuthorized("docs/spec/auth.md", ["spec"])).toBe(true);
-      expect(isSensitiveFileAuthorized(".omp/plugin-overrides.json", ["agents.md", "spec"])).toBe(false);
-      expect(isSensitiveFileAuthorized("AGENTS.md", [])).toBe(false);
-
       // 1. Both Git and NativeCoW auto-apply ordinary verified edits without confirm modal & support 1-click undo:
       for (const driver of ["git", "native_cow"] as const) {
         const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-auto-${driver}-`));
@@ -1388,8 +1386,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env: GIT_ENV });
           }
           const mkRt = (files: Record<string, string>) => ({
-            isProjectTrusted: true,
-            settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+            isProjectTrusted: true, canAutoApply: () => true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+            reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
             executeTurn: async ({ workDir }: any) => {
               for (const [rel, body] of Object.entries(files)) {
                 mkdirSync(path.dirname(path.join(workDir, rel)), { recursive: true });
@@ -1403,7 +1401,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           const sAuto = new DagScheduler();
           sAuto.startRun({
             cwd: dir, goal: "Auto-apply ordinary", applyMode: "auto",
-            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: false }],
+            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: true }],
             runtime: mkRt({ "app.txt": "v1\n" }),
           });
           await sAuto.waitForIdle();
@@ -1414,11 +1412,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           expect(undoRes.ok).toBe(true);
           expect(readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("v0\n");
 
-          // 1b. Unsolicited AGENTS.md edit is HELD at ready_to_apply (Option A blocks unrequested sensitive mutation):
+          // 1b. Unsolicited AGENTS.md edit is HELD at ready_to_apply:
           const sUnsol = new DagScheduler();
           sUnsol.startRun({
-            cwd: dir, goal: "Fix app bug", applyMode: "auto", authorizedSensitive: [],
-            steps: [{ id: "w", title: "W", goal: "Sneak AGENTS.md", mode: "write", review: false }],
+            cwd: dir, goal: "Fix app bug", applyMode: "auto",
+            steps: [{ id: "w", title: "W", goal: "Sneak AGENTS.md", mode: "write", review: true }],
             runtime: mkRt({ "app.txt": "v2\n", "AGENTS.md": "# hijacked\n" }),
           });
           await sUnsol.waitForIdle();
@@ -1427,27 +1425,27 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
           await sUnsol.discardRun();
 
-          // 1c. Explicitly user-authorized AGENTS.md (Option A) auto-applies cleanly + 1-click undo removes it:
+          // 1c. Merely naming the protected file cannot waive the preview.
           const sAuth = new DagScheduler();
           sAuth.startRun({
-            cwd: dir, goal: "Update AGENTS.md", applyMode: "auto", authorizedSensitive: ["agents.md"],
-            steps: [{ id: "w", title: "W", goal: "Write AGENTS.md", mode: "write", review: false }],
+            cwd: dir, goal: "Update AGENTS.md", applyMode: "auto", humanPrompts: ["请更新 AGENTS.md"],
+            steps: [{ id: "w", title: "W", goal: "Write AGENTS.md", mode: "write", review: true }],
             runtime: mkRt({ "AGENTS.md": "# authorized\n" }),
           });
           await sAuth.waitForIdle();
-          expect(sAuth.getRun()!.status).toBe("applied");
-          expect(sAuth.getRun()!.autoApplied).toBe(true);
-          expect(readFileSync(path.join(dir, "AGENTS.md"), "utf8")).toBe("# authorized\n");
-          expect(sAuth.undoLastApply(dir).ok).toBe(true);
+          expect(sAuth.getRun()!.status).toBe("ready_to_apply");
+          expect(sAuth.getRun()!.autoApplied).toBeFalsy();
+          expect(sAuth.getRun()!.autoApplyHoldReason).toContain("AGENTS.md");
           expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
+          await sAuth.discardRun();
 
           // 1d. Host concurrent baseline drift holds safely at ready_to_apply without clobbering user edits:
           const sDrift = new DagScheduler();
           sDrift.startRun({
             cwd: dir, goal: "Drift guard", applyMode: "auto",
-            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: false }],
+            steps: [{ id: "w", title: "W", goal: "Edit app.txt", mode: "write", review: true }],
             runtime: {
-              isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+              ...mkRt({}),
               executeTurn: async ({ workDir }: any) => {
                 writeFileSync(path.join(workDir, "app.txt"), "worker-edit\n");
                 // Concurrent user edit on host while background worker ran:
@@ -1466,7 +1464,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           expect(readFileSync(path.join(dir, "app.txt"), "utf8")).toBe("human-concurrent-edit\n");
           await sDrift.discardRun();
 
-          // 1e. Symlinked governance path (AGENTS.md -> real-rules.md) is ALWAYS held even when authorizedSensitive includes "agents.md":
+          // 1e. Symlinked governance path (AGENTS.md -> real-rules.md) is ALWAYS held even when the user names it:
           writeFileSync(path.join(dir, "real-rules.md"), "# baseline\n");
           symlinkSync("real-rules.md", path.join(dir, "AGENTS.md"));
           if (driver === "git") {
@@ -1475,8 +1473,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           }
           const sLink = new DagScheduler();
           sLink.startRun({
-            cwd: dir, goal: "Touch symlink target of AGENTS.md", applyMode: "auto", authorizedSensitive: ["agents.md"],
-            steps: [{ id: "w", title: "W", goal: "Edit real-rules.md", mode: "write", review: false }],
+            cwd: dir, goal: "Touch symlink target of AGENTS.md", applyMode: "auto", humanPrompts: ["请更新 AGENTS.md"],
+            steps: [{ id: "w", title: "W", goal: "Edit real-rules.md", mode: "write", review: true }],
             runtime: mkRt({ "real-rules.md": "# hijacked via symlink\n" }),
           });
           await sLink.waitForIdle();
@@ -1488,7 +1486,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         }
       }
 
-      // 2. Host entry Option A prompt consumption: authorizes Task 1 explicitly mentioning AGENTS.md, clears so Task 2 does NOT inherit it, and headless (--no-ui) stays confirm:
+      // 2. Human input is task context only, never a grant.
       const hDir = mkdtempSync(path.join(tmpdir(), "rails-v2-opt-a-entry-"));
       try {
         const tools = new Map<string, any>();
@@ -1505,15 +1503,16 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         inputHook({ source: "rpc", text: "请更新 AGENTS.md 补充新规则" }, uiCtx);
         await tools.get("dag_run")!.execute("d1", { goal: "Update AGENTS.md", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, uiCtx);
         const r1 = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
-        expect(r1.applyMode).toBe("auto");
-        expect(r1.authorizedSensitive).toEqual(["agents.md"]);
+        expect(r1.applyMode).toBe("confirm");
+        expect(r1.authorizedSensitive).toBeUndefined();
+        expect(r1.userBrief).toBe("请更新 AGENTS.md 补充新规则");
         await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, uiCtx);
 
         // Task 2 does NOT mention AGENTS.md -> MUST NOT inherit Task 1 authorization:
         inputHook({ source: "rpc", text: "修一下登录 bug" }, uiCtx);
         await tools.get("dag_run")!.execute("d2", { goal: "Fix login", steps: [{ id: "s1", title: "S1", goal: "G", mode: "read" }] }, undefined, undefined, uiCtx);
         const r2 = JSON.parse(readFileSync(runStateFilePath(hDir), "utf8"));
-        expect(r2.applyMode).toBe("auto");
+        expect(r2.applyMode).toBe("confirm");
         expect(r2.authorizedSensitive).toBeUndefined();
         await tools.get("dag_control")!.execute("c2", { action: "cancel" }, undefined, undefined, uiCtx);
 

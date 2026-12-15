@@ -1,16 +1,18 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
-import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
+import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
 export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
-export interface ApplyToolDeps {
+export interface HostBindings {
   getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
-  getTurnState?: () => { epoch: number; turn: number }; formatCompactStatus: (run: RunState) => string;
+  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
+  currentPrompts?: (cwd: string, params?: Record<string, unknown>) => { humanPrompts: string[]; consume: () => void };
 }
+export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
 
 function collectPreviewVisualPaths(run: RunState): string[] {
@@ -26,7 +28,7 @@ function handleApplyPreview(
   previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance.sensitiveFiles, preview?.changedFiles ?? []);
+  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
   const lines = [deps.formatCompactStatus(run)];
   if (run.status === "verifying") lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
   if (governance.sensitiveFiles.length > 0) {
@@ -45,12 +47,13 @@ function handleApplyPreview(
     if (preview.diffStat) lines.push(`变更统计:\n${preview.diffStat}`);
     if (preview.diffPatch) lines.push(`改动详情:\n${preview.diffPatch}`);
   } else if (run.status === "apply_failed") lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
+  else if (run.undone) lines.push("本次改动已撤回。");
   else lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
   return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
 }
 async function handleApplyCommit(
   deps: ApplyToolDeps, ctx: any, repoKey: string, scheduler: DagScheduler,
-  isTrusted: boolean, settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
+  isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, finish: () => void,
 ) {
   const cur = scheduler.getRun();
   if (!cur) return textResult("写回失败：当前项目没有可应用的任务计划。", { blocked: true });
@@ -62,48 +65,33 @@ async function handleApplyCommit(
     return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
   }
   const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
-  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance.sensitiveFiles, changedFiles, previewTurns);
+  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance, changedFiles, previewTurns);
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-  let approved: ApprovedApplyTarget;
-  if (changedFiles.length > 0) {
-    const gate = await confirmCandidateApply({
-      ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
-      sensitiveFiles: governance.sensitiveFiles, sensitiveLinks: governance.sensitiveLinks,
-      docDriftSummary: governance.docDriftSummary, unverified: collectRunUnverifiedNotes(cur),
-    });
-    if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
-    approved = gate.approved;
-  } else {
-    approved = { runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit, candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: [] };
-  }
-  const res = scheduler.applyChanges(isTrusted, approved);
+  if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
+  const gate = await confirmCandidateApply({
+    ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
+    ...governance, unverified: collectRunUnverifiedNotes(cur),
+  });
+  if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
+  const res = scheduler.applyChanges(isTrusted, gate.approved);
   if (!res.ok) return textResult(`写回失败：${res.error}`);
-  previewTurns.delete(repoKey);
-  syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+  finish();
   const undoHint = res.unrestorableFiles?.length
     ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
     : "；告知用户随时可说“撤回刚才的改动”一键还原";
   return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
 }
-function handleApplyUndo(
-  ctx: any, cwd: string, repoKey: string, scheduler: DagScheduler,
-  settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
-) {
+function handleApplyUndo(cwd: string, scheduler: DagScheduler, finish: () => void) {
   const res = scheduler.undoLastApply(cwd);
   if (!res.ok) return textResult(`撤回失败：${res.error}`, { driftedFiles: res.driftedFiles, skippedFiles: res.skippedFiles });
-  previewTurns.delete(repoKey);
-  syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+  finish();
   const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";
   return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
 }
-async function handleApplyDiscard(
-  ctx: any, repoKey: string, scheduler: DagScheduler,
-  settings: RailsSettings, previewTurns: Map<string, SensitivePreviewRecord>,
-) {
+async function handleApplyDiscard(scheduler: DagScheduler, finish: () => void) {
   const wasApplyFailed = scheduler.getRun()?.status === "apply_failed";
   const run = await scheduler.discardRun();
-  previewTurns.delete(repoKey);
-  syncHostStatusUi(ctx, settings.mode, run);
+  finish();
   const extraNote = wasApplyFailed
     ? " 注意：上次写回曾发生中断，主目录部分文件可能已变更，请核对工作区或 .omp-rails/last-apply-undo.json。"
     : (!run.isGitRepo && !run.workspaceCacheDir && run.steps.some((s) => s.mode === "write")
@@ -126,9 +114,15 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
       const action = typeof params?.action === "string" ? params.action : "";
       try {
         if (action === "preview") return handleApplyPreview(deps, repoKey, scheduler, isTrusted, previewTurns);
-        if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, scheduler, isTrusted, settings, previewTurns);
-        if (action === "undo") return handleApplyUndo(ctx, cwd, repoKey, scheduler, settings, previewTurns);
-        if (action === "discard") return await handleApplyDiscard(ctx, repoKey, scheduler, settings, previewTurns);
+        const pending = deps.currentPrompts?.(cwd);
+        const finish = () => {
+          pending?.consume();
+          previewTurns.delete(repoKey);
+          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+        };
+        if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, scheduler, isTrusted, previewTurns, finish);
+        if (action === "undo") return handleApplyUndo(cwd, scheduler, finish);
+        if (action === "discard") return await handleApplyDiscard(scheduler, finish);
         return textResult(`未知 action "${action}"。`);
       } catch (err) { return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`); }
     },

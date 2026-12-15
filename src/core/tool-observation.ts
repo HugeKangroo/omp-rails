@@ -16,3 +16,11 @@ export const cleanToolResultText = (text: string): string =>
 export function isUnexecutedToolResult(details?: Record<string, unknown>): boolean {
   return details?.__synthetic === true || details?.executed === false;
 }
+
+export function appendToolNotice(content: unknown, notice: string, marker: string): unknown[] | undefined {
+  const parts = typeof content === "string" ? [{ type: "text", text: content }] : content;
+  if (!Array.isArray(parts)) return;
+  const last = parts.at(-1)?.text;
+  if (typeof last === "string" && last.includes(marker)) return;
+  return [...parts, { type: "text", text: notice }];
+}

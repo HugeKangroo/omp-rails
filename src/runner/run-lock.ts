@@ -8,11 +8,11 @@ import { isAllowedCowCacheDir } from "./native-cow.ts";
 import { inspectGitRepo } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock";
-const LOCK_INIT_GRACE_MS = 500, LOCK_WAIT_MS = 1_500;
+const LOCK_WAIT_MS = 1_500;
 export { SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
-const HELD_LOCKS = new Map<string, number>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+const HELD_LOCKS = new Set<string>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 export class StaleRunStateError extends Error {
   constructor(message: string) { super(message); this.name = "StaleRunStateError"; }
@@ -20,7 +20,7 @@ export class StaleRunStateError extends Error {
 function isPidAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
   if (pid === process.pid) return true;
-  try { process.kill(pid, 0); return true; } catch (err: any) { return err?.code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (err: any) { return err?.code !== "ESRCH"; }
 }
 export const isRunOwnerAlive = (run: RunState): boolean =>
   LIVE_RUN_OWNERS.has(run.runId) || Boolean(run.ownerPid && run.ownerPid > 0 && run.ownerPid !== process.pid && isPidAlive(run.ownerPid));
@@ -31,13 +31,17 @@ export const isActivelyOwnedElsewhere = (run: RunState): boolean =>
 export const runStateFilePath = (repoRoot: string): string => path.join(repoRoot, RUN_FILE_REL);
 
 const safeUnlink = (filePath: string): void => { try { unlinkSync(filePath); } catch (err) { void err; } };
+const interruptedLock = (file: string) => new StaleRunStateError(
+  `无法确认项目锁的完整性（.omp-rails/${path.basename(file)}）。已暂停写入。请先只读检查，关闭所有访问本项目的会话并确认无写入进程后再人工移走该锁文件。`,
+);
 function readStaleLockPayload(lockFile: string): string | null {
   const st = safeLstat(lockFile);
   if (!st) return null;
+  if (!st.isFile()) throw interruptedLock(lockFile);
   let raw: string;
-  try { raw = readFileSync(lockFile, "utf8"); } catch (err) { void err; return null; }
-  const trimmed = raw.trim(), holderPid = Number(trimmed.split(":")[0]);
-  if (!trimmed || !Number.isFinite(holderPid)) return Date.now() - st.mtimeMs >= LOCK_INIT_GRACE_MS ? raw : null;
+  try { raw = readFileSync(lockFile, "utf8"); } catch (err: any) { if (err?.code === "ENOENT") return null; throw interruptedLock(lockFile); }
+  const holderPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(raw.trim())?.[1]);
+  if (!Number.isSafeInteger(holderPid) || holderPid > 0x7fffffff) throw interruptedLock(lockFile);
   return !isPidAlive(holderPid) ? raw : null;
 }
 function tryCreateLockFile(lockFile: string, payload: string): boolean {
@@ -52,42 +56,39 @@ function releaseOwnedLock(lockFile: string, payload: string): void {
 function compareAndDeleteLock(lockFile: string, expectedRaw: string): boolean {
   const tomb = `${lockFile}.tomb-${process.pid}-${randomUUID().slice(0, 8)}`;
   try { renameSync(lockFile, tomb); } catch (err: any) { if (err?.code === "ENOENT") return false; throw err; }
-  let actual: string;
-  try { actual = readFileSync(tomb, "utf8"); } catch (err: any) {
-    if (err?.code === "ENOENT") return false;
-    throw new StaleRunStateError(`状态锁回收核验失败，已保留墓碑文件 ${path.basename(tomb)}：${err?.message ?? String(err)}`);
+  try {
+    const matches = readFileSync(tomb, "utf8") === expectedRaw;
+    if (!matches) linkSync(tomb, lockFile);
+    safeUnlink(tomb);
+    return matches;
+  } catch (err: any) {
+    throw new StaleRunStateError(`状态锁回收核验或还原失败，请检查 ${path.basename(tomb)}。${err?.message ?? String(err)}`);
   }
-  if (actual === expectedRaw) { safeUnlink(tomb); return true; }
-  try { linkSync(tomb, lockFile); } catch (err: any) {
-    throw new StaleRunStateError(`状态锁回收冲突：目标锁已被替换且回链失败，已保留墓碑文件 ${path.basename(tomb)}：${err?.message ?? String(err)}`);
-  }
-  safeUnlink(tomb);
-  return false;
 }
-function tryReapAndAcquire(lockFile: string, payload: string): boolean {
+function tryAcquire(lockFile: string, payload: string): boolean {
   const reapFile = `${lockFile}.reap`;
-  if (!tryCreateLockFile(reapFile, payload)) {
-    const staleReap = readStaleLockPayload(reapFile);
-    if (staleReap !== null) compareAndDeleteLock(reapFile, staleReap);
-    return false;
+  if (!safeLstat(reapFile) && tryCreateLockFile(lockFile, payload)) {
+    if (!safeLstat(reapFile)) return true;
+    releaseOwnedLock(lockFile, payload);
   }
+  if (readStaleLockPayload(reapFile)) throw interruptedLock(reapFile);
+  if (!readStaleLockPayload(lockFile) || !tryCreateLockFile(reapFile, payload)) return false;
   try {
     const staleLock = readStaleLockPayload(lockFile);
     return staleLock !== null && compareAndDeleteLock(lockFile, staleLock) && tryCreateLockFile(lockFile, payload);
   } finally { releaseOwnedLock(reapFile, payload); }
 }
 export function withRunLock<T>(repoRoot: string, fn: () => T): T {
-  const key = path.resolve(repoRoot), depth = HELD_LOCKS.get(key) ?? 0;
-  if (depth > 0) { HELD_LOCKS.set(key, depth + 1); try { return fn(); } finally { HELD_LOCKS.set(key, depth); } }
-  const lockFile = path.join(key, LOCK_FILE_REL), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
+  const lockFile = path.resolve(repoRoot, LOCK_FILE_REL), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
   mkdirSync(path.dirname(lockFile), { recursive: true });
+  const key = safeRealpath(repoRoot);
+  if (HELD_LOCKS.has(key)) return fn();
   const deadline = Date.now() + LOCK_WAIT_MS;
-  while (!tryCreateLockFile(lockFile, payload)) {
-    if (readStaleLockPayload(lockFile) !== null && tryReapAndAcquire(lockFile, payload)) break;
+  while (!tryAcquire(lockFile, payload)) {
     if (Date.now() >= deadline) throw new StaleRunStateError("当前项目状态锁被另一会话占用，请稍后重试。");
     Atomics.wait(SLEEP_BUF, 0, 0, 15);
   }
-  HELD_LOCKS.set(key, 1);
+  HELD_LOCKS.add(key);
   try { return fn(); } finally { HELD_LOCKS.delete(key); releaseOwnedLock(lockFile, payload); }
 }
 

@@ -4,7 +4,7 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from "node:os";
 import path from "node:path";
 import {
-  findBlockingNonDirAncestor, hasConflictMarkers, hasSymlinkAncestor, matchesGlobList,
+  everyDescendant, findBlockingNonDirAncestor, hasConflictMarkers, hasSymlinkAncestor, matchesGlobList,
   normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath,
 } from "../core/paths.ts";
 import type { CandidatePreview } from "./worktree.ts";
@@ -15,6 +15,7 @@ export const COPY_MAX_BYTES = 512 * 1024 * 1024;
 export const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 export const MAX_VERIFIED_HASH_BYTES = 2 * 1024 * 1024 * 1024;
 export const SMALL_EAGER_HASH_BYTES = 2 * 1024 * 1024;
+export const MAX_SCOPED_ANCESTOR_FILES = 128;
 const VALID_COW_SNAP_RE = /^cow-[a-f0-9]{8}$/;
 export const isValidCowSnapRef = (ref?: string): boolean => Boolean(ref && (ref === "cow-base" || VALID_COW_SNAP_RE.test(ref)));
 const MAX_DIFF_PREVIEW_CHARS = 12_000;
@@ -77,6 +78,21 @@ export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, 
   if (low === ".git" || low === ".omp-rails" || (isDir && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
   if (!ignoreGlobs.length) return false;
   return matchesGlobList(relPath, ignoreGlobs) || (isDir && matchesGlobList(`${relPath}/`, ignoreGlobs));
+}
+export function* scopedAncestorFiles(repoRoot: string, scopeRel: string, ignoreGlobs: readonly string[]): Generator<string> {
+  const parts = normalizeRelPath(scopeRel).split("/").filter(Boolean);
+  do {
+    parts.pop();
+    const dir = parts.join("/");
+    let entries;
+    try { entries = readdirSync(path.join(repoRoot, dir), { withFileTypes: true }); }
+    catch { continue; }
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      const rel = dir ? `${dir}/${entry.name}` : entry.name;
+      if (!isIgnoredCowPath(rel, entry.name, false, ignoreGlobs)) yield rel;
+    }
+  } while (parts.length);
 }
 export function hashFileStreaming(absPath: string, maxBytes = MAX_STREAM_HASH_BYTES): string | undefined {
   const st = safeLstat(absPath);
@@ -256,17 +272,8 @@ export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef:
 }
 function isBaselineDirSafeToReplace(targetRoot: string, dirRel: string, baseEntries: Record<string, CowManifestEntry>, plannedFiles: ReadonlySet<string>): boolean {
   if (!Object.keys(baseEntries).some((k) => k.startsWith(`${dirRel}/`))) return false;
-  const walk = (absDir: string, relDir: string): boolean => {
-    for (const ent of readdirSync(absDir, { withFileTypes: true })) {
-      const childRel = `${relDir}/${ent.name}`;
-      if (isIgnoredCowPath(childRel, ent.name, ent.isDirectory(), [])) return false;
-      if (ent.isDirectory()) { if (!walk(path.join(absDir, ent.name), childRel)) return false; }
-      else if (!baseEntries[childRel] || !plannedFiles.has(childRel)) return false;
-    }
-    return true;
-  };
-  try { return walk(path.join(targetRoot, dirRel), dirRel); }
-  catch (err) { void err; return false; }
+  return everyDescendant(targetRoot, dirRel, (rel, entry) =>
+    !isIgnoredCowPath(rel, entry.name, entry.isDirectory(), []) && (entry.isDirectory() || Boolean(baseEntries[rel] && plannedFiles.has(rel))));
 }
 export function cowListIgnoredFiles(workDir: string, ignoreGlobs: readonly string[], maxFiles = 64): string[] {
   const out: string[] = [];

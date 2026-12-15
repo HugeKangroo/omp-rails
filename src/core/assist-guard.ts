@@ -1,7 +1,7 @@
 import path from "node:path";
 import { isReadOnlyInspectionBash } from "./loop-guard.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
-import { isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
+import { appendToolNotice, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 
 const COORD_NUDGE_TAG = "[omp-rails coordinator]";
 const HARNESS_TOOL_SET = new Set(["dag_run", "dag_control", "dag_apply", "project_audit"]);
@@ -53,12 +53,7 @@ export function extractDirectWritePaths(ev: any): string[] {
   return [...out];
 }
 
-function appendCoordinatorNotice(content: unknown, notice: string): unknown[] | undefined {
-  if (typeof content === "string") return content.includes(COORD_NUDGE_TAG) ? undefined : [{ type: "text", text: content }, { type: "text", text: notice }];
-  if (!Array.isArray(content)) return undefined;
-  const last = content.at(-1) as { text?: unknown } | undefined;
-  return typeof last?.text === "string" && last.text.includes(COORD_NUDGE_TAG) ? undefined : [...content, { type: "text", text: notice }];
-}
+const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
 
 function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number, usedHarness: boolean): string {
   const detail = kind === "multi_file" ? `已超过伴随模式单文件直改上限（涉及 ${count} 个本地文件）` : `已在主会话连续执行 ${count} 次非只读实质操作`;

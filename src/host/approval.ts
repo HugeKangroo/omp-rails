@@ -1,39 +1,40 @@
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
+import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
 import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
-export interface HostApplyApprovalInput {
-  repoKey: string; run: RunState; changedFiles: readonly string[]; sensitiveFiles: readonly string[];
-  sensitiveLinks?: readonly string[]; docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
+export interface HostApplyApprovalInput extends SensitiveScope {
+  repoKey: string; run: RunState; changedFiles: readonly string[];
+  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 export interface HostApplyApprovalResult { approved: boolean; reason?: string; }
 export interface HostBudgetApprovalResult { decision: "continue" | "stop" | "keep_paused"; newMaxCostUsd?: number; reason?: string; }
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 export interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
-export const candidateApprovalSig = (run: RunState, sensitive: readonly string[], changed: readonly string[]): string =>
-  [run.cwd, run.runId, run.baseCommit ?? "", run.candidateCommit ?? "", sensitive.join(","), changed.join(",")].join("|");
+export const candidateApprovalSig = (run: RunState, scope: SensitiveScope, changed: readonly string[]): string =>
+  JSON.stringify([run.cwd, run.runId, run.baseCommit, run.candidateCommit, sensitiveKey(scope), changed]);
 export function recordSensitivePreview(
   previewTurns: Map<string, SensitivePreviewRecord>, turnState: { epoch: number; turn: number } | undefined,
-  repoKey: string, run: RunState, sensitive: readonly string[], changed: readonly string[],
+  repoKey: string, run: RunState, scope: SensitiveScope, changed: readonly string[],
 ): void {
   if (run.status !== "ready_to_apply" || changed.length === 0) return;
   const epoch = turnState?.epoch ?? 0, turn = turnState?.turn ?? 0;
-  const sig = candidateApprovalSig(run, sensitive, changed), prev = previewTurns.get(repoKey);
+  const sig = candidateApprovalSig(run, scope, changed), prev = previewTurns.get(repoKey);
   if (!prev || prev.epoch !== epoch || prev.runId !== run.runId || prev.sig !== sig) {
     previewTurns.set(repoKey, { epoch, runId: run.runId, sig, turn });
   }
 }
 export function checkSensitiveApplyBarrier(
   turnState: { epoch: number; turn: number } | undefined, repoKey: string, run: RunState,
-  sensitive: readonly string[], changed: readonly string[], previewTurns: Map<string, SensitivePreviewRecord>,
+  scope: SensitiveScope, changed: readonly string[], previewTurns: Map<string, SensitivePreviewRecord>,
 ): string | null {
-  const epoch = turnState?.epoch ?? 0, sig = candidateApprovalSig(run, sensitive, changed), rec = previewTurns.get(repoKey);
+  const epoch = turnState?.epoch ?? 0, sig = candidateApprovalSig(run, scope, changed), rec = previewTurns.get(repoKey);
   const sameRun = Boolean(rec && rec.epoch === epoch && rec.runId === run.runId);
-  if (sensitive.length > 0 && turnState) {
-    const files = sensitive.join(", ");
+  if (scope.sensitiveFiles.length > 0) {
+    if (!turnState) return "写回已拦截：无法核实受保护文件的跨轮确认，请在交互会话中重新 preview。";
+    const files = scope.sensitiveFiles.join(", ");
     if (!sameRun || rec!.sig !== sig) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
     if (turnState.turn <= rec!.turn) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`;
   } else if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
@@ -116,16 +117,15 @@ export async function resolveVerifiedBudgetAnswer(input: {
     : "已按用户决定停止预算续批并更新当前计划状态。";
   return { run: updated, heading };
 }
-export async function confirmCandidateApply(input: {
-  ctx: any; repoKey: string; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;
-  changedFiles: readonly string[]; sensitiveFiles: readonly string[]; sensitiveLinks?: readonly string[];
-  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
+export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {
+  ctx: any; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;
 }): Promise<{ ok: true; approved: ApprovedApplyTarget } | { ok: false; message: string }> {
-  const { ctx, repoKey, scheduler, cur, isTrusted, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles, unverified } = input;
+  const { ctx, scheduler, cur, isTrusted, changedFiles } = input;
   const driftBefore = checkWorkspaceBaselineDrift(cur, changedFiles);
   if (driftBefore) return { ok: false, message: `写回已中止：${driftBefore}` };
-  const expectedSig = candidateApprovalSig(cur, sensitiveFiles, changedFiles), expectedRev = cur.revision ?? 0;
-  const approval = await verifyHostApplyApproval(ctx, { repoKey, run: cur, changedFiles, sensitiveFiles, sensitiveLinks, docDriftSummary, unrestorableFiles, unverified });
+  const expectedSig = candidateApprovalSig(cur, input, changedFiles), expectedRev = cur.revision ?? 0;
+  const unrestorableFiles = [...(input.unrestorableFiles ?? [])];
+  const approval = await verifyHostApplyApproval(ctx, { ...input, run: cur });
   if (!approval.approved) return { ok: false, message: approval.reason ?? "写回已取消。" };
   const latest = scheduler.hydrate(cur.cwd);
   if (!latest || latest.runId !== cur.runId || latest.status !== "ready_to_apply" || (latest.revision ?? 0) !== expectedRev) {
@@ -137,12 +137,8 @@ export async function confirmCandidateApply(input: {
     return { ok: false, message: "写回已中止：确认期间项目校验规则已变更，请先执行 resume 按最新规则复验后再确认。" };
   }
   const recheck = scheduler.previewApply(isTrusted), recheckFiles = recheck.preview?.changedFiles ?? [];
-  if (candidateApprovalSig(latest, recheck.governance.sensitiveFiles, recheckFiles) !== expectedSig) {
+  if (candidateApprovalSig(latest, recheck.governance, recheckFiles) !== expectedSig) {
     return { ok: false, message: "写回已中止：确认期间候选改动内容已变化，请重新 preview 后再确认。" };
   }
-  const approved: ApprovedApplyTarget = {
-    runId: latest.runId, revision: latest.revision ?? 0, baseCommit: latest.baseCommit,
-    candidateCommit: latest.candidateCommit, verifiedConfigHash: latest.verifiedConfigHash, changedFiles: [...recheckFiles],
-  };
-  return { ok: true, approved };
+  return { ok: true, approved: approvePreview({ ...recheck, unrestorableFiles }) };
 }

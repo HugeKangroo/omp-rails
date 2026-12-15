@@ -1,5 +1,5 @@
-import { cleanStringList, findTerminalModeIds } from "./dag-graph.ts";
-import type { RigorMode, StepInput, TemplateName } from "./types.ts";
+import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
+import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
 const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | undefined => {
   const out = [...new Set([...(a ?? []), ...(b ?? [])])];
@@ -8,10 +8,6 @@ const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | un
 
 const EXEC_MODES = new Set(["action", "write"]);
 const WRITE_MODES = new Set(["write"]);
-
-export function hasParallelTerminalWrites(steps: readonly StepInput[]): boolean {
-  return findTerminalModeIds(steps, WRITE_MODES).size >= 2;
-}
 
 export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
   if (verify?.length && !steps.some((s) => s.mode !== "read")) {
@@ -23,11 +19,52 @@ export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance
   const parallelWrites = terminalWrites.size >= 2;
   return steps.map((s) => {
     const attachVerify = terminalExec.has(s.id) && !(parallelWrites && terminalWrites.has(s.id));
-    const attachAcc = !referenced.has(s.id) && !(parallelWrites && terminalWrites.has(s.id));
-    const mergedVerify = attachVerify ? mergeLists(verify, cleanStringList(s.verify)) : cleanStringList(s.verify);
+    const attachAcc = (!referenced.has(s.id) || terminalWrites.has(s.id)) && !(parallelWrites && terminalWrites.has(s.id));
+    const local = cleanStringList(s.verify);
+    const mergedVerify = attachVerify && verify?.length ? [...verify, ...(local ?? []).filter((v) => !verify.includes(v))] : local;
     const mergedAcc = attachAcc ? mergeLists(acceptance, cleanStringList(s.acceptance)) : cleanStringList(s.acceptance);
     return { ...s, ...(mergedVerify ? { verify: mergedVerify } : {}), ...(mergedAcc ? { acceptance: mergedAcc } : {}) };
   });
+}
+
+export function planExtendedSteps(run: RunState, additions: readonly StepInput[], retry?: ActionRetry): StepState[] {
+  const steps = extendDagSteps(run.steps, additions, retry);
+  const added = steps.slice(run.steps.length);
+  const normalized = normalizeCustomPlanSteps(added, run.acceptance, added.some((s) => s.mode === "write") ? run.verify : undefined);
+  const restored = new Set<string>(), intermediate = new Set<string>();
+  const repairs = added.filter((s) => s.mode === "write" && s.dependsOn.length === 2);
+  function matchRepair(sources?: ConflictSources): StepState | undefined {
+    if (!sources || run.budgetStopped) return;
+    const repair = repairs.find((s) => s.dependsOn.includes(sources.incoming) && s.dependsOn.some((id) => sources.merged.includes(id)));
+    if (repair) repair.allowConflictWorktree = true;
+    return repair;
+  }
+  matchRepair(run.conflictSources);
+  for (const [i, step] of run.steps.entries()) {
+    if (step.status !== "failed" || step.attempt || step.supersededByFirstPass || !step.conflictFiles?.length) continue;
+    const repair = matchRepair(step.conflictSources);
+    if (!repair) continue;
+    intermediate.add(repair.id);
+    restored.add(step.id);
+    steps[i] = {
+      ...step, originalDependsOn: step.originalDependsOn ?? step.dependsOn, dependsOn: [...step.dependsOn, repair.id],
+      status: "pending", error: undefined, finishedAt: undefined, conflictSources: undefined, conflictFiles: undefined,
+    };
+  }
+  for (const parent of restored) {
+    for (const [i, step] of steps.entries()) {
+      if (step.status !== "skipped" || step.supersededByFirstPass || !step.dependsOn.includes(parent)) continue;
+      steps[i] = { ...step, status: "pending", finishedAt: undefined };
+      restored.add(step.id);
+    }
+  }
+  for (const [i, step] of added.entries()) {
+    if (intermediate.has(step.id)) continue;
+    step.acceptance = normalized[i]!.acceptance;
+    step.verify = normalized[i]!.verify;
+  }
+  assertAcyclicAndBounded(steps, true);
+  return steps;
 }
 
 export interface ExpandTemplateInput {

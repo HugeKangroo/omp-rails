@@ -1,4 +1,4 @@
-import type { JoinPolicy, RunStatus, StepInput, StepState } from "./types.ts";
+import type { ActionRetry, JoinPolicy, RunStatus, StepInput, StepState } from "./types.ts";
 
 const MAX_STEPS_PER_RUN = 16;
 const MAX_FANOUT_PER_WAVE = 4;
@@ -10,12 +10,13 @@ export const cleanStringList = (raw: unknown): string[] | undefined => {
   return out.length > 0 ? out : undefined;
 };
 
-export function toInitialStepState(input: StepInput): StepState {
+export function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): StepState {
   if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
   const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
+  const retryable = typeof input.retryable === "boolean" ? input.retryable : input.mode === "action" && retry === "auto";
   return {
     id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join: input.join ?? "all",
     ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
@@ -23,7 +24,7 @@ export function toInitialStepState(input: StepInput): StepState {
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     ...(acceptance ? { acceptance } : {}), ...(verify ? { verify } : {}),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(typeof input.retryable === "boolean" && input.mode !== "read" ? { retryable: input.retryable } : {}),
+    ...(input.mode !== "read" ? { retryable } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
@@ -61,9 +62,9 @@ function runKahnWaves(nodes: readonly StepState[], depsOf: (step: StepState) => 
 const ACTIVE_STEP_STATUSES = new Set<string>(["pending", "running", "paused", "waiting_decision"]);
 export const isStepActive = (step: Pick<StepState, "status">): boolean => ACTIVE_STEP_STATUSES.has(step.status);
 export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): boolean =>
-  step.mode === "action" ? step.retryable !== false : step.retryable === true;
+  step.mode !== "read" && step.retryable === true;
 
-function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
+export function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
   const byId = new Map<string, StepState>(), byLower = new Set<string>();
@@ -82,17 +83,17 @@ function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutO
   }
 }
 
-export function buildDagSteps(inputs: readonly StepInput[]): StepState[] {
-  const steps = inputs.map(toInitialStepState);
+export function buildDagSteps(inputs: readonly StepInput[], retry?: ActionRetry): StepState[] {
+  const steps = inputs.map(s => toInitialStepState(s, retry));
   assertAcyclicAndBounded(steps, false);
   return steps;
 }
 
-export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[]): StepState[] {
+export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[], retry?: ActionRetry): StepState[] {
   if (additions.length === 0) throw new Error("extend requires at least 1 new step.");
   const existingById = new Map(existing.map((s) => [s.id, s]));
   const existingLowerIds = new Set(existing.map((s) => s.id.toLowerCase()));
-  const added = additions.map(toInitialStepState);
+  const added = additions.map(s => toInitialStepState(s, retry));
   const isDeadDep = (s: StepState): boolean =>
     s.status === "failed" || s.status === "cancelled" || s.status === "skipped" || s.supersededByFirstPass === true;
   for (const step of added) {
@@ -156,7 +157,9 @@ export function selectFirstPassWinner(readyStep: StepState, steps: readonly Step
   return passed[0] ?? null;
 }
 
-export function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Set<string> {
+export function collectAncestorIds(
+  startIds: readonly string[], byId: ReadonlyMap<string, { dependsOn?: readonly string[] }>,
+): Set<string> {
   const seen = new Set<string>();
   const stack = [...startIds];
   while (stack.length > 0) {
@@ -164,47 +167,26 @@ export function collectAncestorIds(startIds: readonly string[], byId: ReadonlyMa
     if (seen.has(id)) continue;
     seen.add(id);
     const node = byId.get(id);
-    if (node) stack.push(...node.dependsOn);
+    if (node?.dependsOn) stack.push(...node.dependsOn);
   }
   return seen;
 }
 
-export function collectEffectiveAncestorIds(startIds: readonly string[], byId: ReadonlyMap<string, StepState>): Map<string, number> {
+export function collectEffectiveAncestorIds(
+  startIds: readonly string[], byId: ReadonlyMap<string, StepState>, stopBefore?: string,
+): Map<string, number> {
   const dist = new Map<string, number>();
   const queue: { id: string; depth: number }[] = startIds.map((id) => ({ id, depth: 0 }));
   while (queue.length > 0) {
     const cur = queue.shift()!;
-    if (dist.has(cur.id)) continue;
+    if (dist.has(cur.id) || cur.id === stopBefore) continue;
     dist.set(cur.id, cur.depth);
     const node = byId.get(cur.id);
     if (!node) continue;
-    const deps = node.join === "first_pass" && node.winnerStepId ? [node.winnerStepId] : node.dependsOn;
+    const deps = effectiveDepsOf(node);
     for (const d of deps) if (!dist.has(d)) queue.push({ id: d, depth: cur.depth + 1 });
   }
   return dist;
-}
-
-function collectNeededByOthers(
-  readyStepId: string,
-  loserBranch: ReadonlySet<string>,
-  steps: readonly StepState[],
-  byId: ReadonlyMap<string, StepState>,
-): Set<string> {
-  const roots = steps
-    .filter((s) => s.id !== readyStepId && !loserBranch.has(s.id) && !s.supersededByFirstPass && s.status !== "cancelled")
-    .map((s) => s.id);
-  const seen = new Set<string>();
-  const stack = [...roots];
-  while (stack.length > 0) {
-    const id = stack.pop()!;
-    if (seen.has(id) || id === readyStepId) continue;
-    seen.add(id);
-    const node = byId.get(id);
-    if (!node) continue;
-    const deps = node.join === "first_pass" && node.winnerStepId ? [node.winnerStepId] : node.dependsOn;
-    for (const d of deps) if (d !== readyStepId) stack.push(d);
-  }
-  return seen;
 }
 
 export function findSupersededSiblings(readyStep: StepState, steps: readonly StepState[]): StepState[] {
@@ -213,11 +195,14 @@ export function findSupersededSiblings(readyStep: StepState, steps: readonly Ste
   const byId = new Map(steps.map((s) => [s.id, s]));
   const winnerAncestors = collectAncestorIds([winner.id], byId);
   const loserBranch = collectAncestorIds(readyStep.dependsOn.filter((id) => id !== winner.id), byId);
-  const neededByOthers = collectNeededByOthers(readyStep.id, loserBranch, steps, byId);
+  const otherRoots = steps
+    .filter((s) => s.id !== readyStep.id && !loserBranch.has(s.id) && !s.supersededByFirstPass && s.status !== "cancelled")
+    .map((s) => s.id);
+  const neededByOthers = collectEffectiveAncestorIds(otherRoots, byId, readyStep.id);
   return [...loserBranch]
     .filter((id) => !winnerAncestors.has(id) && !neededByOthers.has(id))
     .map((id) => byId.get(id))
-    .filter((d): d is StepState => Boolean(d && !d.supersededByFirstPass && d.status !== "skipped"));
+    .filter((d): d is StepState => Boolean(d && !d.supersededByFirstPass));
 }
 
 const effectiveDepsOf = (s: StepState): readonly string[] =>
@@ -225,29 +210,15 @@ const effectiveDepsOf = (s: StepState): readonly string[] =>
 
 function pruneDominatedSteps(candidates: readonly StepState[], byId: ReadonlyMap<string, StepState>): StepState[] {
   if (candidates.length <= 1) return [...candidates];
-  const covered = new Set<string>();
-  for (const s of candidates) {
-    const anc = collectEffectiveAncestorIds(effectiveDepsOf(s), byId);
-    for (const other of candidates) if (other.id !== s.id && anc.has(other.id)) covered.add(other.id);
-  }
+  const covered = collectEffectiveAncestorIds(candidates.flatMap(effectiveDepsOf), byId);
   return candidates.filter((s) => !covered.has(s.id));
 }
 
 export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
   const byId = new Map(steps.map((s) => [s.id, s]));
-  const hasDesc = new Set<string>();
-  for (const s of steps) {
-    if (!modes.has(s.mode)) continue;
-    const seen = new Set<string>(), stack = [...(s.dependsOn ?? [])];
-    while (stack.length > 0) {
-      const id = stack.pop()!;
-      if (seen.has(id)) continue;
-      seen.add(id); hasDesc.add(id);
-      const node = byId.get(id);
-      if (node?.dependsOn?.length) stack.push(...node.dependsOn);
-    }
-  }
-  return new Set(steps.filter((s) => modes.has(s.mode) && !hasDesc.has(s.id)).map((s) => s.id));
+  const relevant = steps.filter((s) => modes.has(s.mode));
+  const ancestors = collectAncestorIds(relevant.flatMap((s) => s.dependsOn ?? []), byId);
+  return new Set(relevant.filter((s) => !ancestors.has(s.id)).map((s) => s.id));
 }
 
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
@@ -279,19 +250,11 @@ export function resolveCommonWriteAncestor(
 ): { ref?: string; ambiguous?: boolean } {
   const byId = new Map(steps.map((s) => [s.id, s]));
   const leftList = Array.isArray(leftSteps) ? leftSteps : [leftSteps];
-  const ancL = new Map<string, number>();
-  for (const s of leftList) {
-    ancL.set(s.id, 0);
-    for (const [id, d] of collectEffectiveAncestorIds(effectiveDepsOf(s), byId)) {
-      if (!ancL.has(id) || d < ancL.get(id)!) ancL.set(id, d);
-    }
-  }
-  const ancR = collectEffectiveAncestorIds(effectiveDepsOf(rightStep), byId);
-  ancR.set(rightStep.id, 0);
+  const ancL = collectEffectiveAncestorIds(leftList.map((s) => s.id), byId);
+  const ancR = collectEffectiveAncestorIds([rightStep.id], byId);
   const common = steps.filter((s) => ancL.has(s.id) && ancR.has(s.id) && s.status === "passed" && Boolean(s.commitSha) && !s.supersededByFirstPass);
   if (common.length === 0) return {};
-  const top = pruneDominatedSteps(common, byId)
-    .sort((a, b) => ((ancL.get(a.id)! + ancR.get(a.id)!) - (ancL.get(b.id)! + ancR.get(b.id)!)) || a.id.localeCompare(b.id));
+  const top = pruneDominatedSteps(common, byId);
   if (top.length > 1) return { ambiguous: true };
   return { ref: top[0]?.commitSha };
 }
@@ -331,20 +294,15 @@ export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, S
 
 export function isLinearPlan(steps: readonly StepState[]): boolean {
   if (steps.length <= 1) return true;
-  const byId = new Map(steps.map((s) => [s.id, s]));
-  const childCount = new Map<string, number>();
-  let roots = 0;
-  for (const s of steps) {
-    if (s.dependsOn.length === 0) roots += 1;
-    else if (s.dependsOn.length > 1) return false;
-    else {
-      const parent = s.dependsOn[0]!;
-      if (!byId.has(parent)) return false;
-      childCount.set(parent, (childCount.get(parent) ?? 0) + 1);
-    }
+  const ids = new Set(steps.map((s) => s.id));
+  const parents = new Set<string>();
+  for (const { dependsOn } of steps) {
+    if (!dependsOn.length) continue;
+    const parent = dependsOn[0]!;
+    if (dependsOn.length !== 1 || !ids.has(parent) || parents.has(parent)) return false;
+    parents.add(parent);
   }
-  if (roots !== 1) return false;
-  return [...childCount.values()].every((c) => c <= 1);
+  return parents.size === steps.length - 1;
 }
 
 export function projectRunStatus(steps: readonly StepState[], budgetPaused = false): RunStatus {

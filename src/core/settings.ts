@@ -9,7 +9,7 @@ import {
 
 export const PLUGIN_NAME = "omp-rails";
 
-export const DEFAULT_SETTINGS: RailsSettings = { mode: "assist", rigor: "balanced", brainModel: "", workerModel: "", maxCostUsd: 0 };
+export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "", maxCostUsd: 0 };
 
 export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2, loopGuardRepeatThreshold: 3 },
@@ -100,6 +100,7 @@ function parseModelSetting(raw: unknown): string | undefined {
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const rec = raw as Record<string, unknown>;
+  if (rec.actionRetry === "auto" || rec.actionRetry === "hold") target.actionRetry = rec.actionRetry;
   const modeVal = parseModeValue(rec.mode !== undefined ? rec.mode : rec.defaultRole);
   if (modeVal !== undefined) target.mode = modeVal;
   if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
@@ -243,10 +244,10 @@ export function modelSupportsImage(model: unknown): boolean | undefined {
   return Array.isArray(input) ? input.some((m) => typeof m === "string" && m.toLowerCase() === "image") : undefined;
 }
 
-const FALLBACK_READ_ONLY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
+export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
 
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
-  return FALLBACK_READ_ONLY_TOOLS.has(toolName);
+  return QUERY_TOOLS.has(toolName);
 }

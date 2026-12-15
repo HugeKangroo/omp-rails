@@ -20,37 +20,33 @@ export interface IntegratedVerifyOptions {
 }
 export const runScopeOptions = (run: RunState): { repoRoot: string; scopeDir: string } | undefined =>
   run.scopeDir ? { repoRoot: run.cwd, scopeDir: run.scopeDir } : undefined;
+export const passedWriteSteps = (run: RunState) => run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+export function integratedCommands(run: RunState, writes: readonly StepState[] = passedWriteSteps(run)): string[] {
+  const plan = run.verify ?? [];
+  return [...plan, ...writes.flatMap((s) => (s.verify ?? []).filter((cmd) => !plan.includes(cmd)))];
+}
 export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: boolean): string {
-  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
-  return computeVerifyConfigHash(
-    run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor,
-    [...(run.verify ?? []), ...passedWrites.flatMap((s) => s.verify ?? [])],
-    runScopeOptions(run),
-  );
+  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedCommands(run), runScopeOptions(run));
+}
+function coversPlan(run: RunState, step: StepState, hash: string): boolean {
+  if (run.verify?.length && (step.verifiedConfigHash !== hash || !run.verify.every((v, i) => step.verify?.[i] === v))) return false;
+  return !run.acceptance?.length || Boolean(step.reviewResult?.passed && run.acceptance.every((a) => step.acceptance?.includes(a)));
 }
 export function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[], currentHash: string): boolean {
   if (!run.baseCommit) return false;
-  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+  const passedWrites = passedWriteSteps(run);
   if (passedWrites.length !== 1) return false;
   const only = passedWrites[0]!;
   if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
   if (!only.verifiedConfigHash || only.verifiedConfigHash !== currentHash) return false;
-  if (run.verify?.length && !run.verify.every((v) => only.verify?.includes(v))) return false;
-  if (run.acceptance?.length && (!only.reviewResult?.passed || !run.acceptance.every((a) => only.acceptance?.includes(a)))) return false;
+  if (!coversPlan(run, only, currentHash)) return false;
   return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
 }
 export function hasPendingPlanLevelChecks(run: RunState, passedWrites: readonly StepState[], isProjectTrusted: boolean): boolean {
   if (passedWrites.length === 0) return false;
-  const hasPlanVerify = Boolean(run.verify?.length), hasPlanAcc = Boolean(run.acceptance?.length);
-  if (!hasPlanVerify && !hasPlanAcc && run.rigor !== "strict") return false;
-  if (passedWrites.length === 1) {
-    const only = passedWrites[0]!;
-    const hash = computeRunVerifyConfigHash(run, isProjectTrusted);
-    const verifyOk = !hasPlanVerify || (only.verifiedConfigHash === hash && run.verify!.every((v) => only.verify?.includes(v)));
-    const accOk = !hasPlanAcc || (only.reviewResult?.passed === true && run.acceptance!.every((a) => only.acceptance?.includes(a)));
-    if (verifyOk && accOk && (run.rigor !== "strict" || only.reviewResult?.passed === true)) return false;
-  }
-  return true;
+  if (!run.verify?.length && !run.acceptance?.length && run.rigor !== "strict") return false;
+  const only = passedWrites[0]!;
+  return passedWrites.length !== 1 || (run.rigor === "strict" && !only.reviewResult?.passed) || !coversPlan(run, only, computeRunVerifyConfigHash(run, isProjectTrusted));
 }
 function shouldTriggerIntegratedReview(
   run: RunState, passedWrites: readonly StepState[], verifyDir: string, changedFiles: readonly string[],
@@ -121,9 +117,9 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   if (run.status !== "verifying" || (!run.isGitRepo && !run.workspaceCacheDir) || !run.baseCommit || !run.candidateCommit) {
     return { ok: false, reason: "候选快照缺少集成校验所需的基线或快照信息。" };
   }
-  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+  const passedWrites = passedWriteSteps(run);
   const changedFiles = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = toProjectRelPaths(run, changedFiles);
-  const extraCommands = [...new Set([...(run.verify ?? []), ...passedWrites.flatMap((s) => s.verify ?? [])])];
+  const extraCommands = integratedCommands(run, passedWrites);
   const maxExtraRules = Math.max(25, passedWrites.length * 5), configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands, runScopeOptions(run));
   const pending = run.pendingIntegratedReview;

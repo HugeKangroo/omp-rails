@@ -38,11 +38,6 @@ function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: st
   } catch { return null; }
 }
 
-const safeReadUtf8 = (filePath: string, maxBytes = MAX_DOC_BYTES): { text: string; byteSize: number } | null => {
-  const res = readFileCapped(filePath, maxBytes);
-  return res?.text !== undefined ? { text: res.text, byteSize: res.byteSize } : null;
-};
-
 const isArchivedSnapshotDoc = (lower: string): boolean =>
   !lower.startsWith("docs/spec/")
   && (/(?:^|\/)(?:archive|adr|adrs|changelog|history)(?:\/|\.md$)/.test(lower) || /(?:^|[-_/])\d{4}-\d{2}-\d{2}(?:[-_.]|\.md$)/.test(lower));
@@ -62,55 +57,55 @@ function extractRelativeTargets(md: string): string[] {
   return out;
 }
 
-function collectMarkdownFiles(cwd: string): { living: string[]; linked: string[] } {
-  const living: string[] = [], linked: string[] = [], seenPhys = new Set<string>(), rootSeeds: string[] = [];
-  const addIfNew = (abs: string, skipArchived: boolean, target: string[]): boolean => {
-    if (living.length + linked.length >= MAX_DOCS_SCAN) return false;
+function collectMarkdownFiles(cwd: string) {
+  const all = new Set<string>(), rootSeeds: string[] = [];
+  const addIfNew = (abs: string, skipArchived: boolean, queue?: string[]): void => {
+    if (all.size >= MAX_DOCS_SCAN) return;
     const safe = resolveSafeTargetRealpath(cwd, abs);
-    if (safe.escapesWorkspace || !safe.relPath || seenPhys.has(safe.relPath)) return false;
-    if (skipArchived && isArchivedSnapshotDoc(safe.relPath.toLowerCase())) return false;
-    seenPhys.add(safe.relPath);
-    target.push(safe.relPath);
-    return true;
+    if (safe.escapesWorkspace || !safe.relPath || all.has(safe.relPath)) return;
+    if (skipArchived && isArchivedSnapshotDoc(safe.relPath.toLowerCase())) return;
+    all.add(safe.relPath);
+    queue?.push(safe.relPath);
   };
   for (const rootName of ["AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "README.md"]) {
     const abs = path.join(cwd, rootName);
-    if (existsSync(abs) && addIfNew(abs, false, living)) rootSeeds.push(living.at(-1)!);
+    if (existsSync(abs)) addIfNew(abs, false, rootSeeds);
   }
   const docsDir = path.join(cwd, "docs");
   if (existsSync(docsDir) && !resolveSafeTargetRealpath(cwd, docsDir).escapesWorkspace) {
     const walk = (dir: string, depth: number): void => {
-      if (depth > 2 || living.length >= MAX_DOCS_SCAN) return;
+      if (depth > 2 || all.size >= MAX_DOCS_SCAN) return;
       let entries: Dirent[];
       try { entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
       const subdirs: string[] = [];
       for (const e of entries) {
         if (e.isSymbolicLink()) continue;
         const full = path.join(dir, e.name);
-        if (e.isFile() && e.name.toLowerCase().endsWith(".md")) addIfNew(full, true, living);
+        if (e.isFile() && e.name.toLowerCase().endsWith(".md")) addIfNew(full, true);
         else if (e.isDirectory() && !SKIP_DOC_DIRS.has(e.name.toLowerCase())) subdirs.push(full);
       }
       for (const sub of subdirs) walk(sub, depth + 1);
     };
     walk(docsDir, 0);
   }
+  const living = new Set(all);
   const enqueueLinked = (sources: readonly string[]): string[] => {
     const added: string[] = [];
     for (const relSrc of sources) {
-      const data = safeReadUtf8(path.join(cwd, relSrc));
-      if (!data) continue;
+      const text = readFileCapped(path.join(cwd, relSrc))?.text;
+      if (text === undefined) continue;
       const srcDir = path.dirname(path.join(cwd, relSrc));
-      for (const raw of extractRelativeTargets(data.text)) {
+      for (const raw of extractRelativeTargets(text)) {
         const clean = tryDecodeUriComponent(raw.split("#")[0]!.split("?")[0]!);
         if (!clean.toLowerCase().endsWith(".md")) continue;
         const abs = path.resolve(srcDir, clean);
-        if (existsSync(abs) && addIfNew(abs, true, linked)) added.push(linked.at(-1)!);
+        if (existsSync(abs)) addIfNew(abs, true, added);
       }
     }
     return added;
   };
   enqueueLinked(enqueueLinked(rootSeeds));
-  return { living, linked };
+  return { living, all };
 }
 
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
@@ -177,14 +172,14 @@ function auditProjectDefinitions(opts: {
     const file = opts.resolveFile(rootDir, e);
     if (!file || !existsSync(file)) continue;
     try { if (lstatSync(file).isSymbolicLink()) continue; } catch { continue; }
-    const rel = normalizeRelPath(path.relative(cwd, file)), data = safeReadUtf8(file);
-    if (!data) continue;
+    const rel = normalizeRelPath(path.relative(cwd, file)), text = readFileCapped(file)?.text;
+    if (text === undefined) continue;
     scanned += 1;
-    opts.onFile?.(rel, file, data.text);
-    const fm = parseSkillFrontmatter(data.text);
+    opts.onFile?.(rel, file, text);
+    const fm = parseSkillFrontmatter(text);
     if (!fm) push("warn", opts.missingCode, rel, `${label} ${rel} is missing valid YAML frontmatter (name + description).`, opts.missingHint);
     else parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
-    const lines = data.text.split(/\r?\n/).length;
+    const lines = text.split(/\r?\n/).length;
     if (lines > maxLines) push("warn", opts.oversizedCode, rel, `${label} ${rel} has ${lines} lines (limit ${maxLines}).`, opts.oversizedHint);
   }
   for (let i = 0; i < parsed.length; i += 1) {
@@ -265,16 +260,12 @@ function auditMarkdownLinksInText(cwd: string, relDoc: string, text: string, pus
   }
 }
 
-function auditMarkdownDocs(cwd: string, docFiles: { living: readonly string[]; linked: readonly string[] }, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn, linkCounter: { count: number }): void {
-  for (const relDoc of docFiles.living) {
+function auditMarkdownDocs(cwd: string, docFiles: ReturnType<typeof collectMarkdownFiles>, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn, linkCounter: { count: number }): void {
+  for (const relDoc of docFiles.all) {
     const doc = readFileCapped(path.join(cwd, relDoc));
     if (!doc) continue;
-    checkLivingDocSize(relDoc, doc, limits, push);
+    if (docFiles.living.has(relDoc)) checkLivingDocSize(relDoc, doc, limits, push);
     if (doc.text !== undefined) auditMarkdownLinksInText(cwd, relDoc, doc.text, push, linkCounter);
-  }
-  for (const relDoc of docFiles.linked) {
-    const doc = readFileCapped(path.join(cwd, relDoc));
-    if (doc?.text !== undefined) auditMarkdownLinksInText(cwd, relDoc, doc.text, push, linkCounter);
   }
 }
 
@@ -285,18 +276,18 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const findings: KnowledgeAuditFinding[] = [];
   const push: PushFindingFn = (severity, code, relPath, message, suggestion) => { findings.push({ severity, code, path: relPath, message, ...(suggestion ? { suggestion } : {}) }); };
 
-  const rootInstructions = (["AGENTS.md", "CLAUDE.md"] as const)
-    .map((label) => ({ label, data: existsSync(path.join(cwd, label)) ? safeReadUtf8(path.join(cwd, label), 1024 * 1024) : null }))
-    .filter((entry): entry is { label: "AGENTS.md" | "CLAUDE.md"; data: { text: string; byteSize: number } } => Boolean(entry.data));
-  if (rootInstructions.length === 0) {
-    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
-  } else {
-    for (const { label, data } of rootInstructions) {
-      const lineCount = data.text.split(/\r?\n/).length, charCount = data.text.length;
-      if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
-        push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
-      }
+  let hasInstructions = false;
+  for (const label of ["AGENTS.md", "CLAUDE.md"]) {
+    const text = readFileCapped(path.join(cwd, label), 1024 * 1024)?.text;
+    if (text === undefined) continue;
+    hasInstructions = true;
+    const lineCount = text.split(/\r?\n/).length, charCount = text.length;
+    if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
+      push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
     }
+  }
+  if (!hasInstructions) {
+    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
   }
 
   let rootEntries: Dirent[] = [];
@@ -312,9 +303,9 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const docFiles = collectMarkdownFiles(cwd);
   const linkCounter = { count: 0 };
   auditMarkdownDocs(cwd, docFiles, docLimits, push, linkCounter);
-  const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push, linkCounter, new Set([...docFiles.living, ...docFiles.linked]));
+  const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push, linkCounter, docFiles.all);
   const checkedAgents = auditProjectAgents(cwd, maxAgentDefLines, push);
-  return { cwd: path.resolve(cwd), checkedDocs: docFiles.living.length + docFiles.linked.length, checkedSkills, checkedAgents, findings };
+  return { cwd: path.resolve(cwd), checkedDocs: docFiles.all.size, checkedSkills, checkedAgents, findings };
 }
 
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {

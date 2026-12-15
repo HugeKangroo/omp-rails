@@ -95,12 +95,16 @@ export const EMPTY_REVIEW_DIFF = {
 export interface BlindReviewExecutorResult {
   result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number;
 }
-export type ReviewStepCallback = (req: {
-  step: StepState; workDir: string; repoRoot: string; diffStat: string; diffPatch: string;
-  truncated?: boolean; workerOutput?: string; reportPath?: string; reportToc?: readonly string[];
-  artifacts?: StepArtifacts; runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+interface ReviewMaterials {
+  diffStat?: string; diffPatch?: string; truncated?: boolean;
+  workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
+  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+}
+interface ReviewRequest extends ReviewMaterials {
+  step: StepState; workDir: string; repoRoot: string;
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
-}) => Promise<BlindReviewExecutorResult>;
+}
+export type ReviewStepCallback = (req: ReviewRequest & { diffStat: string; diffPatch: string }) => Promise<BlindReviewExecutorResult>;
 export async function invokeBlindReviewWithBilling(
   input: RunBlindReviewInput & { reviewStep?: ReviewStepCallback; billUsage: (u: UsageSummary) => void },
 ): Promise<BlindReviewExecutorResult> {
@@ -118,21 +122,14 @@ export async function invokeBlindReviewWithBilling(
   if (!billed) input.billUsage(rev.usage);
   return rev;
 }
-export interface RunBlindReviewInput {
-  pi: any; hostCtx: any; settings: RailsSettings; step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
-  isProjectTrusted: boolean; diffStat?: string; diffPatch?: string; truncated?: boolean;
-  workerOutput?: string; reportPath?: string; reportToc?: readonly string[]; artifacts?: StepArtifacts;
-  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+export interface RunBlindReviewInput extends ReviewRequest {
+  pi: any; hostCtx: any; settings: RailsSettings; launchCwd?: string; isProjectTrusted: boolean;
   verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
-  onUsage?: (usage: UsageSummary) => void; signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+  onUsage?: (usage: UsageSummary) => void;
 }
 function appendDeliverableReviewSections(
   sections: string[],
-  input: {
-    artifacts?: StepArtifacts; visionCapable?: boolean; workerOutput?: string; reportPath?: string;
-    reportToc?: readonly string[]; diffStat?: string; diffPatch?: string; truncated?: boolean;
-    verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean;
-  },
+  input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; visionCapable?: boolean },
 ): void {
   if (input.artifacts?.visual?.length) {
     const list = input.artifacts.visual.join(", ");
@@ -164,12 +161,10 @@ function appendDeliverableReviewSections(
     sections.push(`Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`, `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`);
   }
 }
-export function buildBlindReviewGoal(input: {
+export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "decisionHistory">
     & Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
-  diffStat?: string; diffPatch?: string; truncated?: boolean; workerOutput?: string; reportPath?: string;
-  reportToc?: readonly string[]; artifacts?: StepArtifacts; visionCapable?: boolean;
-  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string; upstreamDeliverables?: readonly UpstreamDeliverable[];
+  visionCapable?: boolean;
   specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
@@ -217,6 +212,9 @@ export function buildBlindReviewGoal(input: {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
+    "A URL ref fingerprints hidden parameters. A different ref means different parameters. If the target cannot be verified, FAIL rather than trusting worker prose.",
+    "Require evidence for the original target, timeframe and mandatory method. A successful call alone cannot resolve an earlier failure. Missing required evidence means FAIL.",
+    "Use UNVERIFIED only for optional human or media checks, never for required facts.",
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
@@ -257,7 +255,7 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
   return { specPath: rootSpecAbs ?? localSpec, localSpecPath: rootSpecAbs && localSpec && !sameSpec ? localSpec : null };
 }
 
-export async function runBlindReview(input: RunBlindReviewInput): Promise<{ result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number }> {
+export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindReviewExecutorResult> {
   const { specPath, localSpecPath } = resolveReviewSpecPaths(input.workDir, input.repoRoot);
   const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
   const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;

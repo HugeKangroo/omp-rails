@@ -54,6 +54,17 @@ function unquoteShellTokens(seg: string): string[] | null {
   return toks;
 }
 
+export function curlQueryUrl(command: string): string | undefined {
+  if (/[\n\r><`;$|]/.test(command) || splitUnquotedShellSegments(command).length !== 1) return;
+  const tokens = unquoteShellTokens(command);
+  if (tokens?.[0] !== "curl") return;
+  const url = tokens.at(-1)!;
+  const options = tokens.slice(1, -1);
+  if (!/^https?:\/\//i.test(url)) return;
+  if (options.at(-2) === "-X" && /^(GET|HEAD)$/.test(options.at(-1)!)) options.splice(-2);
+  if (options.every(t => /^-[fsSLIqg]+$|^--(?:silent|show-error|location|fail|head|globoff)$/.test(t))) return url;
+}
+
 function isSafeReadOnlySegment(seg: string): boolean {
   const toks = unquoteShellTokens(seg);
   if (!toks || toks.length === 0) return false;
@@ -130,7 +141,7 @@ function normalizeErrorLine(line: string): string {
 }
 
 const normalizeBashKey = (input: unknown): string => String(asRecord(input)?.command ?? "").trim().replace(/\s+/g, " ").slice(0, 80).toLowerCase();
-const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
 function buildErrorSignature(toolName: string, details: Record<string, unknown> | undefined, content: unknown, input: unknown): string {
   const exitVal = typeof details?.exitCode === "number" ? details.exitCode : (typeof details?.code === "number" ? details.code : "err");
@@ -154,38 +165,23 @@ function canonicalizeArgs(input: unknown): string {
   return `{${keys.map((k) => `${k}:${canonicalizeArgs(rec[k])}`).join(",")}}`;
 }
 
-export function appendLoopGuardNotice(content: unknown, notice: string): unknown[] | undefined {
-  if (!notice) return undefined;
-  if (typeof content === "string") {
-    if (content.includes(`${LOOP_GUARD_MARKER} `)) return undefined;
-    return [{ type: "text", text: content }, { type: "text", text: notice }];
-  }
-  if (!Array.isArray(content)) return undefined;
-  const last = asRecord(content.at(-1))?.text;
-  if (typeof last === "string" && last.startsWith(`${LOOP_GUARD_MARKER} `)) return undefined;
-  return [...content, { type: "text", text: notice }];
-}
-
 export class StageLoopGuard {
-  private readonly strict: boolean;
   private readonly repeatThreshold: number;
   private readonly convergenceNudgeAt: number;
-  private lastEditFail: { target: string; count: number } | null = null;
   private lastErrorConsecutive: { sig: string; count: number } | null = null;
-  private lastErrorAcrossEdits: { sig: string; count: number } | null = null;
   private errorHistory = new Map<string, number>();
   private lastReadCall: { key: string; count: number } | null = null;
   private recentReadKeys: string[] = [];
   private totalToolCalls = 0; private totalNudges = 0; private totalEscalations = 0;
 
   constructor(options?: { strict?: boolean; repeatThreshold?: number; convergenceNudgeAt?: number }) {
-    this.strict = options?.strict === true;
-    this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2 ? Math.round(options.repeatThreshold) : (this.strict ? 2 : 3);
-    this.convergenceNudgeAt = typeof options?.convergenceNudgeAt === "number" && options.convergenceNudgeAt >= 5 ? Math.round(options.convergenceNudgeAt) : (this.strict ? 20 : 30);
+    const strict = options?.strict === true;
+    this.repeatThreshold = typeof options?.repeatThreshold === "number" && options.repeatThreshold >= 2 ? Math.round(options.repeatThreshold) : (strict ? 2 : 3);
+    this.convergenceNudgeAt = typeof options?.convergenceNudgeAt === "number" && options.convergenceNudgeAt >= 5 ? Math.round(options.convergenceNudgeAt) : (strict ? 20 : 30);
   }
 
   reset(): void {
-    this.lastEditFail = null; this.lastErrorConsecutive = null; this.lastErrorAcrossEdits = null;
+    this.lastErrorConsecutive = null;
     this.errorHistory.clear(); this.lastReadCall = null; this.recentReadKeys = [];
     this.totalToolCalls = 0; this.totalNudges = 0; this.totalEscalations = 0;
   }
@@ -215,43 +211,36 @@ export class StageLoopGuard {
   private handleEditFailure(toolName: string, input: unknown): LoopGuardDecision {
     this.lastErrorConsecutive = null;
     const target = extractTargetPath(input) || "(unknown target)";
-    const count = this.lastEditFail?.target === target ? this.lastEditFail.count + 1 : 1;
-    this.lastEditFail = { target, count };
-    const totalOnTarget = (this.errorHistory.get(`edit:${target}`) ?? 0) + 1;
-    this.errorHistory.set(`edit:${target}`, totalOnTarget);
-    const effCount = Math.max(count, totalOnTarget);
-    if (effCount >= 3) {
+    const count = (this.errorHistory.get(`edit:${target}`) ?? 0) + 1;
+    this.errorHistory.set(`edit:${target}`, count);
+    if (count >= 3) {
       return this.escalateOrStop(
-        "repeated_edit_failure", effCount, target, `persistent ${toolName} failure (${effCount}x) on ${target}`,
-        `${LOOP_GUARD_MARKER} Persistent ${toolName} failure (${effCount}x) on "${target}". Stop repeating the same edit; re-read the exact surrounding lines or rewrite the section cleanly.`,
+        "repeated_edit_failure", count, target, `persistent ${toolName} failure (${count}x) on ${target}`,
+        `${LOOP_GUARD_MARKER} Persistent ${toolName} failure (${count}x) on "${target}". Stop repeating the same edit; re-read the exact surrounding lines or rewrite the section cleanly.`,
       );
     }
-    if (effCount === 2) {
-      const notice = `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${effCount}x) on "${target}". Re-read the exact lines around your target before retrying.`;
-      return this.nudgeOrEscalate("repeated_edit_failure", effCount, target, `repeated thrash across tools (${toolName} on ${target})`, notice);
+    if (count === 2) {
+      const notice = `${LOOP_GUARD_MARKER} Repeated ${toolName} failure (${count}x) on "${target}". Re-read the exact lines around your target before retrying.`;
+      return this.nudgeOrEscalate("repeated_edit_failure", count, target, `repeated thrash across tools (${toolName} on ${target})`, notice);
     }
-    return { severity: "none", count: effCount };
+    return { severity: "none", count };
   }
 
   private handleCommandFailure(toolName: string, details: Record<string, unknown> | undefined, content: unknown, input: unknown): LoopGuardDecision {
-    this.lastEditFail = null;
     const sig = buildErrorSignature(toolName, details, content, input);
     const consec = this.lastErrorConsecutive?.sig === sig ? this.lastErrorConsecutive.count + 1 : 1;
-    const across = this.lastErrorAcrossEdits?.sig === sig ? this.lastErrorAcrossEdits.count + 1 : 1;
-    const seen = (this.errorHistory.get(sig) ?? 0) + 1;
-    this.errorHistory.set(sig, seen);
+    const count = (this.errorHistory.get(sig) ?? 0) + 1;
+    this.errorHistory.set(sig, count);
     this.lastErrorConsecutive = { sig, count: consec };
-    this.lastErrorAcrossEdits = { sig, count: across };
-    const effAcross = Math.max(across, seen), count = Math.max(consec, effAcross);
-    if (consec >= 3 || effAcross >= this.repeatThreshold + 1) {
+    if (consec >= 3 || count >= this.repeatThreshold + 1) {
       return this.escalateOrStop(
         "repeated_error_loop", count, toolName, `persistent identical ${toolName} error (${count}x): ${sig.split("|")[2] ?? sig}`,
         `${LOOP_GUARD_MARKER} Persistent identical ${toolName} error (${count}x). Stop repeating the same failing approach; inspect the root cause or switch strategy.`,
       );
     }
-    if (consec === 2 || effAcross === this.repeatThreshold) {
-      const hint = effAcross === this.repeatThreshold && consec < 2
-        ? `Repeated identical ${toolName} error (${effAcross}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
+    if (consec === 2 || count === this.repeatThreshold) {
+      const hint = count === this.repeatThreshold && consec < 2
+        ? `Repeated identical ${toolName} error (${count}x across edits). Your recent edits did not resolve the root cause; inspect the failing code/data directly before editing again.`
         : `Repeated identical ${toolName} error (${consec}x). Do not re-run the same failing command unchanged; inspect the error output and change your approach.`;
       return this.nudgeOrEscalate("repeated_error_loop", count, toolName, `repeated thrash across tools (${toolName})`, `${LOOP_GUARD_MARKER} ${hint}`);
     }
@@ -303,7 +292,6 @@ export class StageLoopGuard {
       return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
     if (LOCAL_FILE_MUTATE_TOOLS.has(toolName)) {
-      this.lastEditFail = null;
       this.lastErrorConsecutive = null;
       this.lastReadCall = null;
       this.recentReadKeys = [];
@@ -315,12 +303,8 @@ export class StageLoopGuard {
       const res = this.handleReadRepeat(toolName, ev.input);
       return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
-    this.lastEditFail = null;
     this.lastErrorConsecutive = null;
     const clearPrefix = toolName === "bash" ? `bash:${normalizeBashKey(ev.input)}|` : `${toolName}|`;
-    if (this.lastErrorAcrossEdits?.sig.startsWith(clearPrefix)) {
-      this.lastErrorAcrossEdits = null;
-    }
     for (const key of [...this.errorHistory.keys()]) {
       if (key.startsWith(clearPrefix)) this.errorHistory.delete(key);
     }

@@ -10,7 +10,8 @@ export type JoinPolicy = "all" | "first_pass";
 export type ApplyMode = "auto" | "confirm";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
-export interface RailsSettings { mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
+export type ActionRetry = "auto" | "hold";
+export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; loopGuardRepeatThreshold: number; }
 export interface StepInput {
   id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
@@ -26,9 +27,10 @@ export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
   verifyRuns?: StepVerifyEntry[]; retriesUsed: number; verified?: boolean;
 }
-export interface ActionCallLedger { inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
+export interface ActionCallLedger { unmatched?: boolean; failuresSafe?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface SnapshotEntry { sha256: string; byteSize: number; }
+export interface ConflictSources { merged: string[]; incoming: string; }
 export interface StepState {
   id: string; title: string; goal: string; mode: StepMode; dependsOn: string[]; join: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
@@ -36,6 +38,7 @@ export interface StepState {
   worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
   summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
+  conflictSources?: ConflictSources; originalDependsOn?: string[];
   error?: string; conflictFiles?: string[]; baselineIgnoredFiles?: string[];
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
@@ -49,12 +52,13 @@ export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
-  workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
+  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
+  conflictSources?: ConflictSources;
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
   budgetPaused?: boolean; budgetStopped?: boolean; steps: StepState[];
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
-  applyMode?: ApplyMode; authorizedSensitive?: string[]; autoApplied?: boolean; autoApplyHoldReason?: string;
+  applyMode?: ApplyMode; autoApplySession?: string; autoApplyFiles?: string[]; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
 }

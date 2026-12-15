@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createAssistDelegationGuard, extractDirectWritePaths } from "./core/assist-guard.ts";
-import { findProjectSpecPath, isPathSensitiveInDir } from "./core/doc-governance.ts";
+import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
   summarizeKnowledgeMaintenanceHint,
 } from "./core/knowledge-audit.ts";
-import { normalizeRelPath } from "./core/paths.ts";
+import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import type { RailsSettings } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
@@ -22,7 +22,7 @@ const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
   if (typeof raw === "boolean") return raw;
-  if (typeof raw === "function") { try { return Boolean(raw(cwd)); } catch { return false; } }
+  if (typeof raw === "function") { try { return raw.call(ctx, cwd) === true; } catch { return false; } }
   return false;
 }
 
@@ -32,19 +32,22 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   return setA.size === b.length && b.every((item) => setA.has(item));
 }
 
-function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: string): { block: true; reason: string } | undefined {
+function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: string, trusted: boolean): { block: true; reason: string } | undefined {
   const toolName = String(ev?.toolName ?? "");
   if (!toolName || HARNESS_TOOL_SET.has(toolName) || isHostReadOnlyTool(pi, toolName)) return undefined;
-  const blocked: string[] = [];
-  for (const rawPath of extractDirectWritePaths(ev)) {
-    const abs = path.resolve(cwd, rawPath);
-    const rel = normalizeRelPath(path.relative(repoRoot, abs));
-    if (!rel || rel === "." || rel === ".." || rel.startsWith("../")) continue;
-    const subRel = normalizeRelPath(path.relative(cwd, abs));
-    const hit = isPathSensitiveInDir(repoRoot, rel)
-      || (cwd !== repoRoot && Boolean(subRel) && !subRel.startsWith("../") && isPathSensitiveInDir(cwd, subRel));
-    if (hit) blocked.push(rel);
-  }
+  const paths = extractDirectWritePaths(ev);
+  if (!paths.length) return;
+  const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
+  const files = paths.map((file) => {
+    const abs = path.resolve(base, file.startsWith(prefix) ? path.relative(cwd, file) : file);
+    if (abs.startsWith(root + path.sep)) return normalizeRelPath(path.relative(root, abs));
+    const parent = resolveSafeTargetRealpath(root, path.dirname(abs));
+    return parent.escapesWorkspace ? "" : path.posix.join(parent.relPath, path.basename(abs));
+  }).filter(Boolean);
+  if (!files.length) return;
+  const rules = loadProjectDocSyncRules(cwd, trusted);
+  const { sensitive } = collectSensitiveGovernance(base, root, files, path.relative(root, base), rules);
+  const blocked = [...sensitive];
   if (blocked.length === 0) return undefined;
   return {
     block: true,
@@ -54,28 +57,20 @@ function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: stri
 
 function createToolSurfaceManager(pi: any) {
   let strictBaselineTools: string[] | null = null;
-  const deliverySet = new Set<string>(DELIVERY_ONLY_TOOL_NAMES);
   const apply = async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
     try {
       const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
-      let next: string[], clearBaseline = false;
-      if (mode === "strict_coordinator") {
-        if (strictBaselineTools === null) strictBaselineTools = active.filter((t) => !HARNESS_TOOL_SET.has(t));
-        next = [...new Set([...active.filter((t) => !HARNESS_TOOL_SET.has(t) && t !== "wait" && isHostReadOnlyTool(pi, t)), ...HARNESS_TOOL_NAMES])];
-      } else {
-        const baseNative = strictBaselineTools !== null
-          ? [...new Set([...strictBaselineTools, ...active.filter((t) => !HARNESS_TOOL_SET.has(t))])]
-          : active.filter((t) => !HARNESS_TOOL_SET.has(t));
-        clearBaseline = true;
-        next = mode === "off"
-          ? (keepDeliveryTools ? [...new Set([...baseNative, ...DELIVERY_ONLY_TOOL_NAMES])] : baseNative.filter((t) => !deliverySet.has(t)))
-          : [...new Set([...baseNative, ...HARNESS_TOOL_NAMES])];
-      }
-      if (sameToolSet(active, next)) { if (clearBaseline) strictBaselineTools = null; return false; }
-      await pi.setActiveTools(next);
-      if (clearBaseline) strictBaselineTools = null;
-      return true;
+      const native = active.filter(t => !HARNESS_TOOL_SET.has(t));
+      const strict = mode === "strict_coordinator";
+      if (strict) strictBaselineTools ??= native;
+      const base = strict ? native.filter(t => t !== "wait" && isHostReadOnlyTool(pi, t)) : [...(strictBaselineTools ?? []), ...native];
+      const whenOff = keepDeliveryTools ? DELIVERY_ONLY_TOOL_NAMES : [];
+      const next = [...new Set([...base, ...(mode === "off" ? whenOff : HARNESS_TOOL_NAMES)])];
+      const changed = !sameToolSet(active, next);
+      if (changed) await pi.setActiveTools(next);
+      if (!strict) strictBaselineTools = null;
+      return changed;
     } catch (err) { void err; return false; }
   };
   return { apply, resetBaseline: () => { strictBaselineTools = null; } };
@@ -86,25 +81,18 @@ function registerDiagnosticCommands(
   getScheduler: (cwd: string) => DagScheduler,
   resolveRepoRoot: (cwd: string) => string,
 ): void {
-  pi.registerCommand("dag", {
-    description: "查看当前项目后台任务计划的只读进度摘要（日常直接自然语言对话即可）",
+  const register = (name: string, description: string, report: (cwd: string) => string) => pi.registerCommand(name, {
+    description,
     handler: async (_args: string, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const text = formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd));
+      const text = report(ctx?.cwd ?? process.cwd());
       if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
       else console.log(text);
     },
   });
-
-  pi.registerCommand("audit", {
-    description: "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
-    handler: async (_args: string, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd();
-      const text = formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd)));
-      if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
-      else console.log(text);
-    },
-  });
+  register("dag", "查看当前项目后台任务计划的只读进度摘要（日常直接自然语言对话即可）",
+    cwd => formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd)));
+  register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
+    cwd => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
 
 function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true; reason: string } | undefined {
@@ -131,6 +119,48 @@ async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<v
   finally { if (timer) clearTimeout(timer); }
 }
 
+function createTurnTracker(pi: any) {
+  let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
+  let prompt: { cwd: string; texts: string[] } | undefined;
+  const markHumanTurn = (text: unknown, cwd = process.cwd()) => {
+    turn++;
+    lastPromptAt = Date.now();
+    if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
+    if (typeof text !== "string" || !text.trim()) return;
+    prompt.texts.push(text.trim());
+    if (prompt.texts.length > 6) prompt.texts = prompt.texts.slice(-6);
+  };
+  pi.on("input", (ev: any, ctx: any) => {
+    sawInput = true;
+    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd);
+  });
+  return {
+    reset() {
+      epoch++;
+      prompt = undefined;
+      sawInput = false;
+    },
+    beforeAgentStart(ev: any, ctx: any) {
+      if (ev?.reason !== "prompt") {
+        wakeup++;
+        prompt = undefined;
+      } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
+      sawInput = false;
+    },
+    getTurnState: () => ({ epoch, turn, lastPromptAt }),
+    assistTurnKey: () => `${epoch}:${turn}:${wakeup}`,
+    currentPrompts(cwd: string, params?: Record<string, unknown>) {
+      const texts = prompt?.cwd === cwd ? prompt.texts : [];
+      const count = texts.length;
+      const turns = params?.briefTurns ?? (params && count > 1 ? 0 : 1);
+      if (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > Math.max(count, 1)) {
+        throw new Error(`有 ${count} 条待选用户原话。请自行重试并传 briefTurns 指定本次委托连续的最后几轮，普通澄清传 2，前文无关传 1，无需询问用户。`);
+      }
+      return { humanPrompts: texts.slice(-turns), consume: () => texts.splice(0, count) };
+    },
+  };
+}
+
 export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) return;
 
@@ -138,6 +168,7 @@ export default function railsExtension(pi: any): void {
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
   const toolSurface = createToolSurfaceManager(pi);
+  const turns = createTurnTracker(pi);
   const assistGuard = createAssistDelegationGuard(pi);
   const canWriteCache = new Map<string, boolean>();
   const canWriteInDir = (cwd: string): boolean => {
@@ -148,18 +179,6 @@ export default function railsExtension(pi: any): void {
     canWriteCache.set(abs, ok);
     return ok;
   };
-  let humanTurn = 0, wakeupTurn = 0, lastHumanPromptAt = 0, sessionEpoch = 0;
-  const recentHumanPrompts: string[] = [];
-  const markHumanTurn = (text?: unknown): void => {
-    humanTurn += 1; lastHumanPromptAt = Date.now();
-    const cleaned = typeof text === "string" ? text.trim() : "";
-    if (cleaned && recentHumanPrompts.at(-1) !== cleaned) {
-      recentHumanPrompts.push(cleaned);
-      if (recentHumanPrompts.length > 6) recentHumanPrompts.shift();
-    }
-  };
-  const assistTurnKey = (): string => `${sessionEpoch}:${humanTurn}:${wakeupTurn}`;
-
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
     const cached = gitRootCache.get(abs);
@@ -181,7 +200,11 @@ export default function railsExtension(pi: any): void {
 
   const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
-    if (resetHint) { shownMaintenanceHints.delete(repoKey); toolSurface.resetBaseline(); sessionEpoch += 1; recentHumanPrompts.length = 0; }
+    if (resetHint) {
+      shownMaintenanceHints.delete(repoKey);
+      toolSurface.resetBaseline();
+      turns.reset();
+    }
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
@@ -190,38 +213,36 @@ export default function railsExtension(pi: any): void {
   };
 
   registerHarnessTools({
-    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust,
-    loadSettings, getTurnState: () => ({ epoch: sessionEpoch, turn: humanTurn, lastPromptAt: lastHumanPromptAt }),
-    consumeHumanPrompts: () => recentHumanPrompts.splice(0),
+    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust, loadSettings,
+    getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts,
   });
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
 
-  pi.on("session_start", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, false); });
-  pi.on("session_switch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
-  pi.on("session_branch", async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
-  pi.on("input", (ev: any) => { if (ev?.source !== "extension") markHumanTurn(ev?.text); });
-
+  for (const event of ["session_start", "session_switch", "session_branch"]) {
+    pi.on(event, async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
+  }
   pi.on("tool_call", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
-    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
+    const trusted = resolveProjectTrust(ctx, cwd);
+    const settings = loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
     if (waitBlock) return waitBlock;
     if (settings.mode !== "assist") return undefined;
-    const sensBlock = guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd));
+    const sensBlock = guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd), trusted);
     if (sensBlock) return sensBlock;
-    return assistGuard.beforeToolCall(assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
+    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
   pi.on("tool_result", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     if (settings.mode !== "assist") return undefined;
-    return assistGuard.afterToolResult(assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
+    return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (ev?.reason === "prompt") markHumanTurn(ev?.prompt); else wakeupTurn += 1;
+    turns.beforeAgentStart(ev, ctx);
     const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
