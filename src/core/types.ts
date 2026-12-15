@@ -27,7 +27,7 @@ export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
   verifyRuns?: StepVerifyEntry[]; retriesUsed: number; verified?: boolean;
 }
-export interface ActionCallLedger { unmatched?: boolean; failuresSafe?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
+export interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface SnapshotEntry { sha256: string; byteSize: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }

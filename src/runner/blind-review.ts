@@ -212,7 +212,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
-    "A URL ref fingerprints hidden parameters. A different ref means different parameters. If the target cannot be verified, FAIL rather than trusting worker prose.",
+    "A URL ref fingerprints hidden parameters. A command-ref fingerprints a hidden command. Neither proves the target or outcome. If the target cannot be verified, FAIL.",
     "Require evidence for the original target, timeframe and mandatory method. A successful call alone cannot resolve an earlier failure. Missing required evidence means FAIL.",
     "Use UNVERIFIED only for optional human or media checks, never for required facts.",
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <concrete factual/numerical error, logic contradiction, visual/structural defect, or unmet acceptance item with exact evidence or file:line>",

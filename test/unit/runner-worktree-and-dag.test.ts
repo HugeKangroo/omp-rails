@@ -3336,7 +3336,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
         },
         hostCtx: {}, settings: DEFAULT_SETTINGS, readOnlyRepair: true,
-        step: { id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        step: { id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },
         workDir: repo, repoRoot: repo, isProjectTrusted: true, upstreamSummaries: [],
       });
       expect(sideRes.hadExternalSideEffect).toBe(true);
@@ -4385,7 +4385,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
           executeTurn: async (inp) => {
             if (inp.step.attempt === 1) {
-              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "start", readOnly: true });
+              inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "start" });
               inp.onExternalSideEffect?.({ toolName: "web_fetch", phase: "result", receipt: "HTTP 200 $99" });
               return { outcome: "done", assistantText: "draft 1", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
             }
@@ -4582,8 +4582,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(t09Trace).toBe("a");
       expect(sT09.getRun()!.status).toBe("cancelled");
 
-      // F7a (T13): Long attempt-1 assistant summary NEVER crowds out attempt-2 tool receipt RECEIPT_2:
+      // F7a (T13): Preserve both receipts across a long failure summary, a successful retry and a report-only repair.
       const sT13 = new DagScheduler();
+      const repairModes: Array<boolean | undefined> = [];
       let rev2Receipt = "";
       let t13Rev = 0;
       sT13.startRun({
@@ -4591,9 +4592,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         steps: [{ id: "q", title: "Q", goal: "Q", mode: "action", retryable: true, review: true }],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" },
-          executeTurn: async ({ step, onExternalSideEffect }) => {
-            onExternalSideEffect?.({ toolName: "bash", phase: "start" });
-            onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: `RECEIPT_${step.attempt}` });
+          executeTurn: async ({ step, onExternalSideEffect, readOnlyRepair }) => {
+            repairModes.push(readOnlyRepair);
+            if (!readOnlyRepair) {
+              onExternalSideEffect?.({ toolName: "bash", phase: "start" });
+              onExternalSideEffect?.({ toolName: "bash", phase: "result", isError: step.attempt === 1, receipt: `RECEIPT_${step.attempt}` });
+            }
             const longText = step.attempt === 1 ? Array.from({ length: 500 }, (_, i) => `item-${i}=ok`).join(" ") : "done";
             return { outcome: "done", assistantText: longText, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
@@ -4607,7 +4611,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sT13.waitForIdle();
       expect(sT13.getRun()!.status).toBe("completed");
-      expect(rev2Receipt).toContain("RECEIPT_1");
+      expect(repairModes).toEqual([undefined, undefined, true]);
+      expect(rev2Receipt).toContain("ERROR: RECEIPT_1");
       expect(rev2Receipt).toContain("RECEIPT_2");
 
       // F7b (T17): Parallel write updates of existing quote.txt & summary.txt (29 -> 31) pass via integrated review, while 31 vs 37 fails:
@@ -5536,8 +5541,8 @@ if (mode === "crash") {
         s.startRun({
           cwd: dir, goal: `E04 ${variant}`,
           steps: [
-            { id: "x", title: "X", goal: "Prepare and register", mode: "action", review: true },
-            { id: "y", title: "Y", goal: "Notify downstream", mode: "action", dependsOn: ["x"], review: false },
+            { id: "x", title: "X", goal: "Prepare and register", mode: "action", retryable: false, review: true },
+            { id: "y", title: "Y", goal: "Notify downstream", mode: "action", retryable: false, dependsOn: ["x"], review: false },
           ],
           runtime: rt,
         });
@@ -5620,7 +5625,7 @@ if (mode === "crash") {
           cwd: dir, goal: "E04 option1",
           steps: [
             { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, review: true },
-            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", retryable: false, dependsOn: ["x"], review: false },
           ],
           runtime: optRt,
         });
@@ -5658,7 +5663,7 @@ if (mode === "crash") {
           cwd: dir, goal: "E04 partial",
           steps: [
             { id: "x", title: "X", goal: "Register two items", mode: "action", retryable: false, review: true },
-            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", retryable: false, dependsOn: ["x"], review: false },
           ],
           runtime: partRt,
         });
@@ -5700,7 +5705,7 @@ if (mode === "crash") {
           cwd: dir, goal: `E04 fail-file ${kind}`,
           steps: [
             { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, verify: ["test -s ready.txt"], review: true },
-            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["x"], review: false },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", retryable: false, dependsOn: ["x"], review: false },
           ],
           runtime: verifyRt,
         });
@@ -5723,14 +5728,14 @@ if (mode === "crash") {
           cwd: dir, goal: "Retryable query positive control",
           steps: [
             { id: "q", title: "Q", goal: "Query order", mode: "action", retryable: true, review: true },
-            { id: "y", title: "Y", goal: "Notify", mode: "action", dependsOn: ["q"], review: false },
+            { id: "y", title: "Y", goal: "Notify", mode: "action", retryable: false, dependsOn: ["q"], review: false },
           ],
           runtime: {
             isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
             executeTurn: async ({ step, onExternalSideEffect }) => {
               if (step.id === "y") { yRuns += 1; return { outcome: "done", assistantText: "y", usage }; }
               qAttempts += 1;
-              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "start", readOnly: true });
+              onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "start" });
               onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "result", isError: qAttempts === 1, receipt: qAttempts === 1 ? "transient err" : "order=OK" });
               return { outcome: "done", assistantText: qAttempts === 1 ? "failed once" : "order=OK", usage };
             },
@@ -5966,7 +5971,7 @@ if (mode === "crash") {
             settings: { ...DEFAULT_SETTINGS, rigor },
             executeTurn: async ({ step, onExternalSideEffect }) => {
               attempts += 1;
-              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "start", readOnly: true });
+              onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "start" });
               if (step.attempt === 1) {
                 onExternalSideEffect?.({ toolName: "bash", callId: `c-${step.attempt}`, phase: "result", isError: true, receipt: "transient exit 1" });
                 return { outcome: "done", assistantText: "first probe errored", usage };

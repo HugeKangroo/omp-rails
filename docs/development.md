@@ -1,99 +1,68 @@
-# 开发与验证
+# omp-rails v2 开发与验证
 
-在源码检出中先读根目录的 `AGENTS.md`。本页说明如何为一次改动选择验证方法。运行路径见[架构](architecture.md)，字段与配置见[协议](protocol-and-roles.md)。
+先读[项目规范](../AGENTS.md)。[使用说明](../README.md)面向使用者，[运行架构](architecture.md)说明调度、隔离、复核和交付，[知识与执行治理](knowledge-and-execution-governance.md)说明项目规则与宿主能力的边界。本页只说明如何复现和验证改动。
 
-## 1. 从用户结果倒推改动
+## 1. 在源码检出中运行
 
-1. 写清触发条件、期望、实际结果和不能破坏的约束。小改动用几句话即可。先找当前版本的调用链和已有测试。
-2. 找出哪一步首次偏离预期。沿输入、授权、工具、状态转移、持久化、通知和展示核对。界面文字、模型判断、工具外层成功都可能和实际结果不同。
-3. 优先修复负责该事实的模块。跨模块修改说明谁写、谁读、何时失效。涉及协议、SQLite、检查点或配置时，验证旧数据读取、新旧窗口交错和失败后的恢复。改变默认行为前说明受影响用户及回退路径。
-4. 保留能失败的最小反例和一个相邻成功对照。优先复用现有夹具。按场景补取消、延迟、重复、乱序、重启或跨项目对照。修复前后运行同一输入，比较用户能观察到的结果。
-5. 同步入口说明、架构或协议中的相关承诺。说明哪些是项目规则、哪些是已实测行为、哪些仍待验。历史评审只代表它标明的版本。
-
-## 2. 开发环境与命令
-
-用 Bun 1.4.0 或以上，TypeScript 版本随项目依赖。准备 Git、Python 3 和可执行的 OMP。新检出先在仓库根目录执行 `bun install --frozen-lockfile`。全量套件包含真实宿主的 schema 检查。该测试使用 `OMP_COMMAND` 指向的文件，或回退到 `~/.local/bin/omp`。切换 HOME 前先解析绝对路径。
-
-| 命令 | 可以证明什么 | 限制和副作用 |
-| --- | --- | --- |
-| `bun run typecheck` | 按 [tsconfig](../tsconfig.json) 检查 src、test 和 scripts | 无法证明运行时外部输入符合类型 |
-| `bun run check:loc` | 检查静态分层、AST 零运行时循环、权限内核收口、领域校验外壳隔离、内置角色 YAML 可满足性、已移除参数防漂移与体量约束 | 下节列出人工审查范围 |
-| `bun run check:quality` | AST 代码质量与品味棘轮门禁（总行数、高压文件、超大函数、高分支函数、空 `catch {}`、胖类 `>= 10` 字段），上限只降不升 | 不替代逻辑正确性与运行时行为测试 |
-| `bun run check:e2e` | 零 API 费用的真实 OMP RPC 9 场景发布烟测（本机 loopback 确定性模型）：① 默认关闭原生无侵入；② TypeBox 严格 Schema + `start → waiting_input → reply → resume → completed` + L1 载荷上限与单条 conditioning 块；③ 单活跃任务拦截 + `cancel` + 上下文体量上限；④ 越界写入断点授权暂停 + 真人放行原位续跑；⑤ `bun pm pack` 洁净室解包 → `omp plugin link` & `omp plugin doctor` → 无 `-e` 自动发现加载并完成真实 Flow；⑥ Git 实机 `/pause` 保留 worktree → 续跑 → 落盘；⑦ 本地斜杠命令与 Turn 1→2 澄清零孤儿 hold；⑧ 发布中途崩溃阻断盲目续跑与撤回自动回收死租约；⑨ 运行中动态 DAG `patch` 扩图 + 并行 `join` + 局部修订复用 | 不验证真实云端模型推理质量、实时人工终端肉眼交互与多窗交互 |
-| `bun test test/unit/某文件.test.ts`、`bun run test` | 分别执行指定文件、整个 test/unit | 目录里既有单元测试，也有真实进程、Git、SQLite 和宿主测试 |
-| `bun run check` | 依次执行类型、静态和全套测试 | 提交前运行，任一失败要定位。单项绿灯不能替代整套结果 |
-| `bun run probe:phase0` | 探测本机公开 SDK、注册表、账号存储对象及隔离会话创建与释放 | 会启动本机 OMP。不能证明账号能成功请求模型 |
-| `bun run verify:omp` | 在临时项目里运行单窗及跨窗场景 | [脚本](../scripts/verify-omp-e2e.ts)继承环境，默认用真实 `@task`，启用自动批准，关闭 Advisor、上下文发现等。可能实际计费和执行工具。不能据此声称审核共存或项目规则加载已验证 |
-| `bun run eval:ci-pilot`、`eval:ambiguous-pilot`、`eval:sim-pilot`、`eval:partial-pilot` | 分别覆盖故障诊断、意图澄清、参数扫描、残缺数据报告，均通过 `bun run` 调用 | 先用 `--dry-run` 自检。真实模型评测使用 `--live`，核对账号、数据范围、权限和费用 |
-
-真实调用只在任务授权和预算内进行。对宿主兼容、提示词加载、Advisor 或跨窗行为，另用启用相应能力的场景。不得以关闭功能的基准替代开启时的验证。
-
-### 在隔离配置下运行全量检查
-
-以下 POSIX 示例适用于依赖就绪的检出。模型条目仅用于让宿主初始化，地址指向本机占位端口。子 shell 隔离环境改动，并在退出时清理本次临时目录。不要把真实密钥复制进去。需要保留失败现场时可移除清理行，检查完再删除自己创建的临时目录。
+准备 Bun 1.4.0 或以上、Git、`sh`、`tar` 和 OMP 19.4.9 或以上。新检出先安装开发依赖。若可执行文件名不是 `omp`，可通过环境变量 `OMP_COMMAND` 向 RPC 脚本指定路径。
 
 ```sh
-(
-  set -eu
-  host="${OMP_COMMAND:-$(command -v omp)}"
-  test -x "$host"
-  h="$(mktemp -d)"
-  trap 'rm -rf -- "$h"' EXIT
-  mkdir -p "$h/.omp/agent"
-  cat >"$h/.omp/agent/models.yml" <<'YAML'
-providers:
-  lab:
-    baseUrl: http://127.0.0.1:1/v1
-    api: openai-completions
-    apiKey: synthetic
-    models:
-      - id: primary
-        name: primary
-        reasoning: true
-        contextWindow: 131072
-        maxTokens: 8192
-YAML
-  printf '%s\n' 'modelRoles: {default: lab/primary}' 'advisor: {enabled: false}' >"$h/.omp/agent/config.yml"
-  env -i PATH="$PATH" HOME="$h" OMP_ENHANCE_HOME="$h" OMP_COMMAND="$host" \
-    LANG=en_US.UTF-8 TERM=dumb bun run check
-)
+bun install --frozen-lockfile
+bun run check
+bun pm pack --dry-run --ignore-scripts
+bun run check:e2e
 ```
 
-这个示例隔离常用配置和凭证变量，仍使用本机文件系统和工具。需要网络隔离时另行控制。Windows 或其他 shell 按相同原则准备独立目录、环境和清理步骤。报告实际系统、终端、Bun 和 OMP 版本。
-
-## 3. 哪些规则由工具检查
-
-[静态脚本](../scripts/check-loc.ts)的常量与允许依赖表是机器检查的依据。改脚本时一起复核下表。
-
-| 项目 | 自动检查 | 仍需开发者审查 |
+| 检查 | 核对内容 | 证据边界 |
 | --- | --- | --- |
-| 布局和层级 | 常规模式扫描 `src/**/*.ts`。根目录只允许 `entry.ts`。检查子层中匹配到的相对导入、越界路径与允许目标层；用 TypeScript AST + Tarjan SCC 强制全仓运行时模块图零循环（`SCCs > 1` 为 0）；拦截核心交接/阶段模块直接绕过 `src/flow/domain-verifiers.ts` 导入领域校验实现 | 动态拼接路径、入口装配边界等仍需人工复核。不可用旧布局豁免绕开限制 |
-| 宿主接口 | 正则匹配部分 `@oh-my-pi/*/*` 私有子路径 | 仅用公开入口。检查真实版本、接口形状、能力缺失、兼容分支和子会话递归。直接使用 SDK 与散落的版本特判应分开审查 |
-| 文件规模与契约 | 单文件最多 600 行；超过 200 字符的行按整个 src 累计，上限已棘轮收紧至 480；校验内置 `roles/**/*.yaml` 可解析且满足出口契约；拦截 `core/` 外调用遗留 `resolveDelegatedRole` 及重新引用已移除的 `enhance_flow_*(cwd=...)` | 上限只降不升依赖评审。避免新增长行、压缩逻辑或无意义拆分。按内聚职责拆模块 |
-| 类型与边界 | `strict`、`noUncheckedIndexedAccess` 等由 TypeScript 检查 | 相对导入写 `.ts`，核实可空值、序列化边界和错误路径。禁止无依据的 `any`、强制断言与吞掉影响交付的异常 |
+| `bun run check` | 按 [package.json](../package.json) 顺序执行类型检查、[分层与依赖检查](../scripts/check-loc.ts)、[质量检查](../scripts/check-quality.ts)和 [test/unit](../test/unit) | 静态扫描不能覆盖动态拼接的加载路径。测试中既有模拟事件，也有真实 Git、文件系统和子进程操作。 |
+| `bun pm pack --dry-run --ignore-scripts` | 比对包清单与 `package.json` 的 `files`。只随包分发 README、AGENTS、架构和治理四份说明，以及源码、内置技能和包元数据。 | 仓库有文件不代表安装包里也有。从随包文档链接其他材料时，检查解包后能否访问。 |
+| `bun run check:e2e` | [发布脚本](../scripts/verify-release-gate.ts) 在临时项目中启动真实 OMP RPC，使用本地模拟模型覆盖 11 个场景。含工作区隔离、审批、撤回、恢复和洁净安装。 | 不调用云端模型。成功只说明这些宿主路径能按给定输入工作，无法据此判断模型理解需求、识别一次性操作或独立评审的准确率。 |
 
-## 4. 按风险选择回归
+## 2. 从用户结果选择回归
 
-下表按改动列出验收要求。最后一列是 `aca465c` 或此前复核中已观察到的缺口，供定位和构造测试。不能假定新版本仍然失败，也不能仅凭实现了同名函数就宣布关闭。修复时给出版本、覆盖路径和仍有限制。无需在无关变更中重跑所有专项。
+先固定原始要求、触发顺序、预期结果和实际结果。复现失败后，在负责该判断的模块修正，并保留相邻的成功对照。可先运行针对性测试，再按项目规范完成全量检查。
 
-| 触及范围 | 应观测的结果 | 需要保留的反例 |
+| 修改范围 | 优先运行 | 观察结果 |
 | --- | --- | --- |
-| 用户输入与宿主事件 | 在真实 RPC 或忠实回放中检查输入 ID、最新有效来源、工具结果、待判表和检查点。覆盖直接答、排队、一次或多次补答、耗尽 | 旧 Advisor 意见或旧完成通知后，用户要求暂停，先 thinking 再调用。补答前输入已误结算，随后调用被判 unknown。关闭 Advisor 仍能复现旧通知情形 |
-| 多条输入、取消与预算 | 每条请求分别结算。区分已请求、已接受、已停止和已清理。只在原授权仍有效时恢复相应节点 | 连续两个问题都答了仍挂起。识别“取消”但只口头承诺时任务仍完成。“不取消”清掉草稿，“别再花钱”与修改词同现时重派 |
-| Git 与交付 | 用真实仓库比较基线、候选提交、实际目标和评审摘要。检查预览无主目录副作用、失败保留现场、合法后继覆盖可通过 | 下游等待后改动、删除、已暂存重命名、沙箱内先提交、提交钩子改写、空暂存。并行预览有文件却查错目录，应用已写回才报阻断 |
-| QA 与权限边界 | 用独立的 Git 差异、受保护文件内容、实际复测退出码与持久化交接交叉核对。区分强制限制和事后发现 | 忽略规则匹配已跟踪源码时，旧回执可能通过。单纯比较两个使用同一过滤器的指纹查不出漏项。另测忽略生成物、规则变更、符号链接和大文件指纹类型 |
-| SQLite、租约和通知 | 使用独立连接或进程。覆盖冷启动、陈旧所有者、领取、释放、发送、确认、重启与分支切换。观察事件循环间隔、落库、重试和实际可见次数 | 释放争锁后停在 claimed。后台重复写仍可阻塞约 5 秒。重放时采错用户游标可能要求重复答复 |
-| 计费、长作业和 Supervisor | 按唯一调用或交接核对各层总量、预算分段及真实进程状态。覆盖启动失败、超时、取消、复用、重试和旧 PID | 违规退出后同一交接计费两次。当前工具运行较久时，上个调用的旧错误仍可能触发中止。重开任务不自动证明作业已接管 |
-| 交互与性能 | 同一窗口跨多次轮询，对照实际调用、工作区快照、列表、详情和聊天。测空状态、窄屏、重绑、解绑及冲突。用超过 200 条归档任务验证精确 ID、专员名和无匹配提示，检查连续导航有无重复查询 | 工具已执行却显示零步，待验标记刷新后消失，历史中文专员名漏搜，返回提示与实际层级不符 |
-| 配置和跨项目 | 在来源与目标分别设可识别的规则，检查实际请求、工作目录、工具权限和配置来源。覆盖明确拒绝、目标授权及无宿主 API | 仅看角色列表或 SDK 参数不能证明规则进入对应会话。项目配置受信任也不能替代具体操作授权 |
+| 原话交接 | [task-brief](../test/unit/task-brief.test.ts) | 省略 `briefTurns` 时需求与澄清同时进入执行和评审。显式选择排除无关前文。非法选择不消费输入。 |
+| 重试和恢复 | [evidence-recovery](../test/unit/evidence-recovery.test.ts)、[decision-outcome](../test/unit/decision-outcome.test.ts) | 记录工具调用次数、成功和失败回执、评审收到的原始目标与重启后的权限。补证不能抹掉失败，一次性提交遇错只调用一次。 |
+| 授权和自动写回 | [host-delivery-policy](../test/unit/host-delivery-policy.test.ts)、[apply-governance](../test/unit/apply-governance.test.ts)、[apply-session](../test/unit/apply-session.test.ts) | 比较合格普通文件、显式先看、受保护路径、无 UI 和会话变化。核对主目录文件，不只看状态字段。 |
+| 工作区与撤回 | [runner-native-cow](../test/unit/runner-native-cow.test.ts)、[backup-delivery](../test/unit/backup-delivery.test.ts)、[concurrent-apply](../test/unit/concurrent-apply.test.ts) | 分别核对 Git 与非 Git 路径的基线、备份、写后指纹，以及写回前或撤回前发生编辑时原件是否保留。 |
+| 调度和成品复验 | [conflict-recovery](../test/unit/conflict-recovery.test.ts)、[preview-verify-baseline](../test/unit/preview-verify-baseline.test.ts)、[delivery-review-regressions](../test/unit/delivery-review-regressions.test.ts) | 合并后对最终候选重新检查整单要求。发生冲突时，保留原任务目标，验证受阻后继能继续完成。 |
 
-**验证方法。** 优先把反例固化为可独立运行的测试，沿用 `test/unit/phase<N>-<topic>.test.ts` 或扩充现有相关文件。临时数据用独立目录并在测试结束时清理。故障注入尽量只控制一个变量，记录真实顺序。异步用可观察条件和有界等待。不要靠固定长睡眠、`test.skip`、弱化断言或抬高阈值掩盖失败。
+例如只验证交接和重试可运行以下命令。
 
-**性能与平台。** 区分加载、首个请求、稳定运行、锁等待和关闭。测冷暖路径、实际任务规模、主线程最长停顿、请求次数与用量。调整快照或缓存时覆盖十万文件容量边界和刚超过容量的连续扫描，防止每轮大面积重新哈希。界面修改区分组件按键注入和真实终端，关注 macOS、Linux、Windows 上宿主映射及终端保留键。未测平台明确列出。
+```sh
+bun test test/unit/task-brief.test.ts test/unit/evidence-recovery.test.ts test/unit/decision-outcome.test.ts
+```
 
-## 5. 交付说明与文档维护
+## 3. 核对项目规则
 
-- 简述用户可见变化、影响范围、取舍、失败时行为和回退办法。普通小改动简写即可。架构或默认策略变更应保留原生方案对照、选择依据和重新评估条件。
-- 列出实际执行的命令、版本、结果、失败和未测项。区分静态推断、组件替身、真实宿主配脚本模型、真实供应商。说明证据能证明到哪一步，保留反例及正常对照。
-- 项目规则放在根目录，运行时职责归架构说明，字段、信任和配置归协议，设计哲学与知识沉淀边界归[知识与执行治理](knowledge-and-execution-governance.md)，用户操作归 README，验证办法归本页。避免在入口复制易过期的文件清单或测试总数。
-- 提交前分别检查已跟踪修改和新增文件。共享规范需要进入相应版本。不要把未跟踪的用户审查材料顺带提交。打包时另用 `bun pm pack --dry-run --ignore-scripts` 检查清单，核对 `package.json` 的 `files` 白名单与实际打包内容，确认接收范围后再分发。
+可信项目可在 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 下声明规则。下面是一个独立示例，假设项目需要保证使用说明存在，并对发布说明的修改要求确认。该文件受保护，修改前按[项目规范](../AGENTS.md)预览并取得同意。
+
+```json
+{
+  "settings": {
+    "omp-rails": {
+      "actionRetry": "hold",
+      "fastVerifyCommands": [
+        { "id": "readme", "when": ["src/**"], "command": "test -s README.md" }
+      ],
+      "docSyncRules": [
+        { "when": ["src/**"], "docs": ["docs/release.md"], "requireApproval": true }
+      ]
+    }
+  }
+}
+```
+
+- 修改 `src/` 时，[校验器](../src/runner/fast-verify.ts)检查 `README.md` 是否非空。命令退出码不能证明文档内容正确。
+- 只改源码而未同步 `docs/release.md` 时，[治理检查](../src/core/doc-governance.ts)提示检查发布说明。单独修改发布说明也需要审批。该规则不会把整个 `src/` 设为受保护目录。
+- 新增外部操作默认遇错暂停。模板和自定义步骤的参数位置见[运行架构](architecture.md)。`retryable: false` 限制调度器重试，业务系统仍需自行提供幂等或状态查询。
+
+## 4. 交付和历史资料
+
+说明运行过的命令、宿主版本、结果、失败和未测平台。只有在获得相应预算与授权后，才使用真实供应商测量任务完成率、返工次数和费用。提交前检查暂存区和未跟踪文件，保留现场与历史证据。
+
+旧版 YAML 角色、SQLite 流程和跨窗口交接属于 Git 标签 `archive/v1-form-b`。可用 `git show archive/v1-form-b:docs/development.md` 查阅旧开发指南。当前命令以 [package.json](../package.json) 为准。

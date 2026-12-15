@@ -93,7 +93,7 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
   const tag = ev.callId ? ` (${ev.callId})` : "";
   const pending = `[${ev.toolName}]${tag} started (outcome unconfirmed)`;
   if (ev.phase === "start") {
-    if (!isStepRetryable(step) || step.mode === "write" || (!ev.readOnly && ev.effect !== "pending")) step.hadExternalSideEffect = true;
+    if (!isStepRetryable(step) || step.mode === "write") step.hadExternalSideEffect = true;
     ledger.inFlight.push(ev.callId ? receiptKey(ev.toolName, ev.callId) : `anon:${ev.toolName}:${++ledger.seq}`);
     tools.push(pending);
     appendStepReceiptLog(run, step, `START [${ev.toolName}]${tag}`);
@@ -101,10 +101,8 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     ledger.unmatched = true;
     appendStepReceiptLog(run, step, `UNMATCHED [${ev.toolName}]${tag}`);
   } else {
-    if (ev.effect === "possible") step.hadExternalSideEffect = true;
     if (ev.isError) {
       ledger.failedCalls.push(ev.callId ? ev.toolName + ":" + ev.callId : ev.toolName);
-      ledger.failuresSafe = !step.hadExternalSideEffect;
     } else ledger.succeededCalls++;
     step.lastExternalFailed = !!ev.isError;
     const rec = sanitizeReceiptText(ev.receipt || (ev.isError ? "failed" : "completed"), 600);

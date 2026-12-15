@@ -152,11 +152,11 @@ function createTurnTracker(pi: any) {
     currentPrompts(cwd: string, params?: Record<string, unknown>) {
       const texts = prompt?.cwd === cwd ? prompt.texts : [];
       const count = texts.length;
-      const turns = params?.briefTurns ?? (params && count > 1 ? 0 : 1);
-      if (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > Math.max(count, 1)) {
-        throw new Error(`有 ${count} 条待选用户原话。请自行重试并传 briefTurns 指定本次委托连续的最后几轮，普通澄清传 2，前文无关传 1，无需询问用户。`);
+      const turns = params?.briefTurns;
+      if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > count)) {
+        throw new Error(`当前有 ${count} 条待用用户原话。briefTurns 必须为不超过该数量的正整数，省略时使用全部。`);
       }
-      return { humanPrompts: texts.slice(-turns), consume: () => texts.splice(0, count) };
+      return { humanPrompts: turns === undefined ? texts.slice() : texts.slice(-turns), consume: () => texts.splice(0, count) };
     },
   };
 }

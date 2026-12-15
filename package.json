@@ -20,7 +20,7 @@
           "strict_coordinator"
         ],
         "default": "assist",
-        "description": "assist (default: native OMP + 4 harness tools, Route A deterministic cut-off on multi-file/heavy ops & lean playbook), off (zero-intrusion native OMP), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated, verified delivery)"
+        "description": "assist (default: native OMP + 4 harness tools, Route A deterministic cut-off on multi-file/heavy ops & lean playbook), off (no new plans, existing plans retain delivery controls), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated, verified delivery)"
       },
       "rigor": {
         "type": "enum",
@@ -45,7 +45,7 @@
           "@tiny"
         ],
         "default": "inherit",
-        "description": "OMP model role for planning, read-only exploration, blind review, and escalated repairs (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
+        "description": "OMP model role for read-only steps, blind review, and escalated repairs (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
       },
       "workerModel": {
         "type": "enum",
@@ -66,7 +66,7 @@
         "type": "enum",
         "values": ["auto", "hold"],
         "default": "auto",
-        "description": "Retry failed queries (auto) or pause for confirmation (hold). Review replacement evidence independently. Never replay a successful or uncertain submission."
+        "description": "Retry actions with only matched failure receipts (auto) or pause (hold). Replacement evidence requires independent review. Set retryable=false for one-time submissions to avoid retrying after timeouts."
       },
       "maxCostUsd": {
         "type": "number",

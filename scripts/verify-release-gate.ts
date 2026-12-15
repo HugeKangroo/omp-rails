@@ -855,9 +855,10 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
 async function scenario6CustomAgentAndAudit(): Promise<void> {
   let sawCustomAgentProfile = false;
   let sawAuditOutput = false;
-  let briefCorrected = false, workerBrief = false, reviewBrief = false;
+  let workerBrief = false, reviewBrief = false;
   const plan = {
     goal: "Run custom agent",
+    briefTurns: 2,
     steps: [{ id: "chk", title: "Custom check", goal: "Check repo", mode: "read", agent: "custom-checker", review: true }],
   };
 
@@ -891,10 +892,6 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
       if (isBgWakeup(last)) return sseText("后台自定义检查已完成。");
       if (last?.role === "tool") {
         if (msgText(last).includes("自定义 Agent 1 个")) sawAuditOutput = true;
-        if (!briefCorrected && msgText(last).includes("briefTurns")) {
-          briefCorrected = true;
-          return sseToolCall("m-ag-brief", "dag_run", { ...plan, briefTurns: 2 });
-        }
         return sseText("体检完成。");
       }
       const prompt = msgText(last ?? {});
@@ -922,7 +919,7 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
         }, "custom agent settled"),
       ]);
       assert.equal(sawCustomAgentProfile, true, "custom-checker.md body must be injected into child prompt");
-      assert.ok(briefCorrected && workerBrief && reviewBrief, "worker and reviewer need both task turns without the unrelated audit");
+      assert.ok(workerBrief && reviewBrief, "worker and reviewer need both task turns without the unrelated audit");
     },
   });
   console.log("  ✓ Scenario 6: project_audit, native agent dispatch and two-turn brief isolation for worker and reviewer");

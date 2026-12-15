@@ -13,6 +13,7 @@ import { buildPlaybookBlock, injectPlaybookOnce, PLAYBOOK_OPEN_TAG } from "../..
 import { formatReadOnlyDagSummary, formatStatusLine, syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { createSubagentBridge } from "../../src/host/subagent-bridge.ts";
 import { buildDagApplyTool } from "../../src/host/tool-apply.ts";
+import { registerHarnessTools } from "../../src/host/tools.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
 import { executeRunApply } from "../../src/runner/run-delivery.ts";
@@ -800,6 +801,70 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       }
     } finally {
       rmSync(nonGit, { recursive: true, force: true });
+    }
+  });
+
+  test("a successful retryable action needs host approval to reopen tools after an ordinary decision", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "rails-retry-approval-"));
+    try {
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd, goal: "Compare prices",
+        steps: [{ id: "price", title: "Price", goal: "Fetch price", mode: "action", retryable: true, review: false }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+          executeTurn: async ({ onExternalSideEffect }) => {
+            onExternalSideEffect?.({ toolName: "mcp_price", callId: "p1", phase: "start" });
+            onExternalSideEffect?.({ toolName: "mcp_price", callId: "p1", phase: "result", receipt: "USD 99" });
+            return {
+              outcome: "needs_decision", assistantText: "", decision: { question: "Check another date?", askedAt: Date.now() },
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const step = scheduler.getRun()!.steps[0]!;
+      expect(step.hadExternalSideEffect).toBeUndefined();
+      expect(step.actionLedger?.succeededCalls).toBe(1);
+
+      const tools = new Map<string, any>();
+      const scopes: string[][] = [];
+      registerHarnessTools({
+        getScheduler: () => scheduler, resolveRepoRoot: () => cwd, resolveTrust: () => true, loadSettings: () => DEFAULT_SETTINGS,
+        pi: {
+          registerTool: (tool: any) => tools.set(tool.name, tool),
+          pi: { createAgentSession: async () => ({
+            session: {
+              getActiveToolNames: () => ["read", "mcp_price"],
+              setActiveToolsByName: (next: string[]) => scopes.push(next),
+              messages: [{ role: "assistant", content: "USD 99" }], prompt: async () => undefined,
+            },
+          }) },
+        },
+      });
+      const control = tools.get("dag_control")!;
+      const status = await control.execute("status", { action: "status" }, undefined, undefined, { cwd });
+      expect(status.content[0].text).toContain("allowActionRetry=true");
+      const params = { action: "answer", stepId: "price", answer: "Check another date", allowActionRetry: true };
+      const blocked = await control.execute("headless", params, undefined, undefined, { cwd });
+      expect(blocked.details?.blocked).toBe(true);
+      expect(blocked.content[0].text).toContain("重新开放外部操作已拦截");
+      expect(scheduler.getRun()!.status).toBe("waiting_decision");
+      expect(scopes).toHaveLength(0);
+
+      const prompts: string[] = [];
+      const approved = await control.execute("approve", params, undefined, undefined, {
+        cwd, hasUI: true, ui: { confirm: async (_title: string, body: string) => { prompts.push(body); return true; } },
+      });
+      await scheduler.waitForIdle();
+      expect(approved.details?.blocked).toBeUndefined();
+      expect(prompts).toHaveLength(1);
+      expect(prompts[0]).toContain("USD 99");
+      expect(scopes).toEqual([["read", "mcp_price"]]);
+      expect(scheduler.getRun()!.status).toBe("completed");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 

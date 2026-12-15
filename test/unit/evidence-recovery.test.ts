@@ -75,7 +75,7 @@ for (const scenario of ["alternative", "same-turn", "wrong-target", "disabled", 
         if (readOnlyRepair) return done;
         const call = (toolName: string, receipt: string, isError = false) => {
           const callId = String(++calls);
-          emit!({ toolName, phase: "start", callId, readOnly: true });
+          emit!({ toolName, phase: "start", callId });
           emit!({ toolName, phase: "result", receipt, isError, callId: scenario === "unmatched" ? "wrong" : callId });
         };
         if (step.attempt === 1) {
@@ -103,9 +103,10 @@ for (const scenario of ["alternative", "same-turn", "wrong-target", "disabled", 
 }
 
 for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "clean"]) {
-  test("a non-repeatable external effect occurs once even when retries are enabled: " + scenario, async () => {
+  test("a one-time timeout, uncertain outcome or prior success prevents replay: " + scenario, async () => {
     let submissions = 0, reviews = 0, next = 0;
-    const r = await run([step("submit", "action", [], { retryable: true, review: true }), step("next", "read", ["submit"])], {
+    const submit = step("submit", "action", [], { retryable: scenario !== "timeout", review: true });
+    const r = await run([submit, step("next", "read", ["submit"])], {
       async executeTurn({ step, readOnlyRepair, onExternalSideEffect: emit }) {
         if (step.id === "next") { next++; return done; }
         if (readOnlyRepair) return done;
@@ -113,7 +114,7 @@ for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "cl
         emit!({ ...id, phase: "start" });
         if (scenario !== "missing") emit!({ ...id, callId: scenario === "wrong-id" ? "2" : id.callId, phase: "result", isError: scenario === "timeout", receipt: "response" });
         if (scenario === "mixed") {
-          emit!({ toolName: "status", callId: "2", phase: "start", readOnly: true });
+          emit!({ toolName: "status", callId: "2", phase: "start" });
           emit!({ toolName: "status", callId: "2", phase: "result", isError: true });
         }
         return done;
@@ -127,6 +128,11 @@ for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "cl
     expect(r.status).toBe(settled ? "completed" : "waiting_decision");
     expect(next).toBe(settled ? 1 : 0);
     expect(submissions).toBe(1);
+    if (!settled) {
+      expect(reviews).toBe(0);
+      expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+    }
+    if (scenario === "repair") expect(reviews).toBe(2);
     if (scenario === "wrong-id") {
       expect(r.steps[0]!.priorReceipt).not.toContain("response");
       expect(r.steps[0]!.actionLedger?.succeededCalls).toBe(0);
@@ -155,21 +161,21 @@ test("a failed verifier without details blocks single-step delivery", async () =
 
 interface HostTurn {
   attempt: number;
-  call(toolName: string, input: Record<string, unknown>, isError?: boolean, id?: string, statusCode?: number): void;
+  call(toolName: string, input: Record<string, unknown>, outcome?: "ok" | "timeout" | "missing" | number, id?: string): void;
   ask(question: string): Promise<void>;
 }
 
-function actionHost(prompt: (turn: HostTurn) => void | Promise<void>, trustAllTools = false) {
+function actionHost(prompt: (turn: HostTurn) => void | Promise<void>) {
   let attempts = 0;
   const calls: string[] = [];
   const pi = { pi: {
-    isReadOnlyAgent: ({ tools }: { tools: string[] }) => trustAllTools || tools.every(t => ["read", "web_search"].includes(t)),
+    isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every(t => ["read", "web_search"].includes(t)),
     async createAgentSession(opts: any) {
       const hooks: Record<string, (ev: any) => any> = {};
       opts.preloadedPreparedExtensions[0].factory({ on: (key: string, fn: any) => { hooks[key] = fn; } });
       const messages: any[] = [];
       let start: (ev: any) => void;
-      let active = ["read", "web_search", "bash", "mcp_query", "mcp_sql_query", "mcp_graphql_query", "memory_edit", "fetch", "submit", "need_decision"];
+      let active = ["read", "web_search", "bash", "browser", "mcp_query", "mcp_sql_query", "mcp_graphql_query", "memory_edit", "fetch", "submit", "need_decision"];
       return { session: {
         messages,
         getActiveToolNames: () => active,
@@ -178,12 +184,15 @@ function actionHost(prompt: (turn: HostTurn) => void | Promise<void>, trustAllTo
         async prompt() {
           await prompt({
             attempt: ++attempts,
-            call(toolName, input, isError = false, toolCallId = String(calls.length + 1), statusCode) {
+            call(toolName, input, outcome = "ok", toolCallId = String(calls.length + 1)) {
               const ev = { toolName, toolCallId };
               if (!active.includes(toolName) || hooks.tool_call?.({ ...ev, input })?.block) return;
               calls.push(toolName);
               start({ ...ev, type: "tool_execution_start", args: input });
-              hooks.tool_result!({ ...ev, input, content: statusCode ? "too many requests" : isError ? "timeout" : "ok", isError, details: { statusCode } });
+              if (outcome === "missing") return;
+              const statusCode = typeof outcome === "number" ? outcome : undefined;
+              const content = statusCode ? "HTTP " + statusCode : outcome;
+              hooks.tool_result!({ ...ev, input, content, isError: outcome !== "ok", details: { statusCode } });
             },
             ask: question => opts.customTools[0].execute("ask", { question }),
           });
@@ -204,9 +213,9 @@ for (const toolName of ["read", "web_search", "bash", "memory_edit"]) {
       for (const id of ["A", "B"]) {
         const args = toolName === "read" ? { path: "https://user:secret@example.org/" + id + "?token=private" }
           : toolName === "bash" ? { command: "cat " + id } : { query: id };
-        call(toolName, args, id === "A", id);
+        call(toolName, args, id === "A" ? "timeout" : "ok", id);
       }
-    }, true);
+    });
     const result = await run([step("check", "action", [], { retryable: true })], { pi, hostCtx: {} });
     const state = result.steps[0]!;
     expect(attempts).toBe(1);
@@ -215,50 +224,68 @@ for (const toolName of ["read", "web_search", "bash", "memory_edit"]) {
     expect(state.actionLedger?.succeededCalls).toBe(1);
     expect(state.priorReceipt).not.toContain("private");
     expect(state.priorReceipt).not.toContain("secret");
-    if (toolName === "memory_edit") expect(state.hadExternalSideEffect).toBe(true);
-    else {
-      expect(state.hadExternalSideEffect).not.toBe(true);
+    if (toolName === "bash") {
+      const targets = [...state.priorReceipt!.matchAll(/target=command-ref=([a-f0-9]+) • /g)].map(match => match[1]);
+      expect(targets).toHaveLength(2);
+      expect(targets[0]).not.toBe(targets[1]);
+      expect(state.priorReceipt).not.toMatch(/cat [AB]/);
+    } else {
       expect(state.priorReceipt).toMatch(/target=.*A .*timeout/);
       expect(state.priorReceipt).toMatch(/target=.*B .*ok/);
     }
   });
 }
 
-for (const scenario of ["curl", "mcp_query", "cross-tool", "same-tool", "declared-mcp", "curl-explicit-get", "fetch"]) {
-  test("host query failures and replacement evidence both reach review: " + scenario, async () => {
-    const sameTurn = scenario === "same-tool" || scenario === "cross-tool";
-    const { pi, calls } = actionHost(({ attempt, call }) => {
-      if (attempt === 1) {
-        if (scenario === "mcp_query") call("mcp_query", { query: "A" }, true, undefined, 429);
-        else if (scenario === "declared-mcp") call("mcp_query", { query: "A" }, true);
-        else if (scenario === "curl-explicit-get") call("bash", { command: "curl -fsS -X GET https://example.org/A" }, true);
-        else if (scenario === "fetch") call("fetch", { url: "https://example.org/A" }, true);
-        else call("bash", { command: "curl https://example.org/status?name=A" }, true);
-        if (!sameTurn) return;
-      }
-      if (scenario === "curl" || scenario === "same-tool") call("bash", { command: "curl https://example.org/v2/status?name=A" });
-      else call("mcp_query", { query: "A" });
-    }, scenario === "declared-mcp");
-    const receipts: { text: string; failures: string[]; successes: number }[] = [];
-    const check = step("check", "action", [], { review: true, retryable: scenario === "mcp_query" ? true : undefined });
-    const r = await run([check], {
-      pi, hostCtx: {},
-      settings: scenario === "mcp_query" ? { ...settings, actionRetry: "hold" } : settings,
-      async reviewStep({ step }) {
-        const ledger = step.actionLedger!;
-        receipts.push({ text: step.priorReceipt ?? "", failures: [...ledger.failedCalls], successes: ledger.succeededCalls });
-        return { result: pass, usage };
-      },
-    });
-    expect(r.status).toBe("completed");
-    expect(r.steps[0]!.attempt).toBe(sameTurn ? 1 : 2);
-    expect(calls).toHaveLength(2);
-    expect(receipts).toHaveLength(1);
-    expect(receipts[0]!.failures).toEqual([calls[0] + ":1"]);
-    expect(receipts[0]!.successes).toBe(1);
-    const reason = scenario === "mcp_query" ? "too many requests" : "timeout";
-    expect(receipts[0]!.text).toMatch(new RegExp("ERROR.*" + reason + ".*ok", "s"));
-  });
+const queryCases = [
+  ["bash", { command: "curl https://example.org/status?name=A" }],
+  ["bash", { command: "curl -X GET -fsS https://example.org/A" }],
+  ["bash", { command: 'curl -fsS -H "Accept: application/json" https://example.org/A' }],
+  ["bash", { command: "curl -fsS --max-time 10 https://example.org/A" }],
+  ["bash", { command: "curl -fsS https://example.org/A | jq .ok" }],
+  ["bash", { command: "gh pr list" }],
+  ["bash", { command: "kubectl get pods" }],
+  ["browser", { url: "https://example.org/A" }],
+  ["fetch", { url: "https://example.org/A" }],
+  ["mcp_query", { query: "A" }, 500],
+  ["mcp_query", { query: "A" }, 429],
+] as const;
+
+for (const [tool, input, statusCode] of queryCases) {
+  const label = "command" in input ? input.command : [tool, statusCode].join(" ").trim();
+  for (const policy of ["auto", "explicit"] as const) {
+    for (const recovery of ["retry", "same-turn", "cross-tool"] as const) {
+      test(`review receives both the failed and successful receipts: ${label} / ${policy} / ${recovery}`, async () => {
+        const crossTool = recovery === "cross-tool";
+        const { pi, calls } = actionHost(({ attempt, call }) => {
+          if (attempt === 1) {
+            call(tool, input, statusCode ?? "timeout");
+            if (recovery === "retry") return;
+          }
+          if (crossTool) call("web_search", { query: "A" });
+          else call(tool, input);
+        });
+        const receipts: { text: string; failures: string[]; successes: number }[] = [];
+        const check = step("check", "action", [], { review: true, retryable: policy === "explicit" ? true : undefined });
+        const r = await run([check], {
+          pi, hostCtx: {},
+          settings: policy === "explicit" ? { ...settings, actionRetry: "hold" } : settings,
+          async reviewStep({ step }) {
+            const ledger = step.actionLedger!;
+            receipts.push({ text: step.priorReceipt ?? "", failures: [...ledger.failedCalls], successes: ledger.succeededCalls });
+            return { result: pass, usage };
+          },
+        });
+        expect(r.status).toBe("completed");
+        expect(r.steps[0]!.attempt).toBe(recovery === "retry" ? 2 : 1);
+        expect(calls).toEqual([tool, crossTool ? "web_search" : tool]);
+        expect(receipts).toHaveLength(1);
+        expect(receipts[0]!.failures).toEqual([tool + ":1"]);
+        expect(receipts[0]!.successes).toBe(1);
+        const reason = statusCode ? "HTTP " + statusCode : "timeout";
+        expect(receipts[0]!.text).toMatch(new RegExp("ERROR.*" + reason + ".*ok", "s"));
+      });
+    }
+  }
 }
 
 for (const toolName of ["read", "bash", "mcp_query"]) {
@@ -267,8 +294,10 @@ for (const toolName of ["read", "bash", "mcp_query"]) {
       for (const target of ["A", "A", "B"]) {
         const url = `https://user:secretPwd@example.org/status?token=privateFirst&name=${target}&access_token=privateLast`;
         if (toolName === "read") call(toolName, { path: url });
-        else if (toolName === "bash") call(toolName, { command: `curl '${url}'` });
-        else call(toolName, { query: target, api_key: "privateApiKey" });
+        else if (toolName === "bash") {
+          const command = `curl -u demo:privateAuth -H "Cookie: sid=privateCookie" -H "X-Client: privateClient" '${url}'`;
+          call(toolName, { command });
+        } else call(toolName, { query: target, api_key: "privateApiKey" });
       }
     });
     let reviewPrompt = "";
@@ -283,7 +312,8 @@ for (const toolName of ["read", "bash", "mcp_query"]) {
     expect(calls).toHaveLength(3);
     const log = readFileSync(r.steps[0]!.receiptPath!, "utf8");
     for (const evidence of [reviewPrompt, log]) {
-      expect(evidence).not.toMatch(/privateFirst|privateLast|privateApiKey|secretPwd/);
+      expect(evidence).not.toMatch(/privateFirst|privateLast|privateApiKey|secretPwd|privateAuth|privateCookie|privateClient/);
+      if (toolName === "bash") expect(evidence).not.toMatch(/curl -u|Cookie:|X-Client:|example\.org/);
       const rows = evidence.split("\n")
         .filter(line => line.includes(`[${toolName}] `) && line.endsWith("ok"))
         .map(line => line.split(`[${toolName}] `)[1]?.replace(/^\(\d+\): /, ""));
@@ -295,19 +325,41 @@ for (const toolName of ["read", "bash", "mcp_query"]) {
 }
 
 for (const [tool, input] of [
+  ["submit", { id: "once" }],
+  ["bash", { command: "curl -X POST https://example.org/submit" }],
+  ["bash", { command: "curl -d payload https://example.org/submit" }],
   ["mcp_sql_query", { query: "UPDATE example SET x=2" }],
   ["mcp_graphql_query", { query: "mutation { assign }" }],
   ["mcp_query", { query: "A" }],
   ["fetch", { method: "POST", url: "https://example.org/A" }],
   ["bash", { command: "curl https://example.org/status && submit" }],
 ] as const) {
-  test("a query-shaped argument does not authorize a retry after an uncertain result: " + tool, async () => {
-    const { pi, calls } = actionHost(({ call }) => call(tool, input, true));
-    const r = await run([step("submit", "action", [], { retryable: true })], { pi, hostCtx: {} });
-    expect(calls).toEqual([tool]);
-    expect(r.status).toBe("waiting_decision");
-  });
+  for (const policy of ["retryable=false", "hold"]) {
+    const label = "command" in input ? input.command : tool;
+    test(`external failure stops after one call: ${label} / ${policy}`, async () => {
+      const { pi, calls } = actionHost(({ call }) => call(tool, input, "timeout"));
+      const submit = step("submit", "action", [], { retryable: policy === "hold" ? undefined : false, review: true });
+      const r = await run([submit], {
+        pi, hostCtx: {},
+        settings: policy === "hold" ? { ...settings, actionRetry: "hold" } : settings,
+        reviewStep: async () => ({ result: pass, usage }),
+      });
+      expect(calls).toEqual([tool]);
+      expect(r.status).toBe("waiting_decision");
+      expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      expect(r.steps[0]!.hadExternalSideEffect).toBe(true);
+    });
+  }
 }
+
+test("the default policy can repeat a timed-out submission when retryable=false was omitted", async () => {
+  const { pi, calls } = actionHost(({ attempt, call }) => call("submit", { id: "once" }, attempt === 1 ? "timeout" : "ok"));
+  const r = await run([step("submit", "action", [], { review: true })], {
+    pi, hostCtx: {}, reviewStep: async () => ({ result: pass, usage }),
+  });
+  expect(calls).toEqual(["submit", "submit"]);
+  expect(r.status).toBe("completed");
+});
 
 test("changing only credentials preserves target identity while typed identifiers and account scope stay distinct", async () => {
   const { pi } = actionHost(({ call }) => {
@@ -325,20 +377,25 @@ test("changing only credentials preserves target identity while typed identifier
   expect(targets[4]).not.toBe(targets[5]);
 });
 
-for (const tool of ["submit", "curl -X POST", "curl -d payload"]) {
-  test("host submission timeout stops after one call: " + tool, async () => {
-    const { pi, calls } = actionHost(({ call }) => {
-      if (tool === "submit") call("submit", { id: "once" }, true);
-      else call("bash", { command: tool + " https://example.org/submit" }, true);
-    });
-    const r = await run([step("submit", "action", [], { review: true })], {
-      pi, hostCtx: {}, reviewStep: async () => ({ result: pass, usage }),
-    });
-    expect(r.status).toBe("waiting_decision");
-    expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-    expect(calls).toHaveLength(1);
+test("manual confirmation after cold restart keeps a submission locked when read-only follow-up fails", async () => {
+  const { pi, calls } = actionHost(({ attempt, call }) => {
+    if (attempt === 1) call("submit", { id: "once" }, "missing");
+    else if (attempt === 2) call("web_search", { query: "proof" }, "timeout");
+    else call("submit", { id: "once" });
   });
-}
+  const runtime = { pi, hostCtx: {}, isProjectTrusted: true, settings, reviewStep: async () => ({ result: pass, usage }) };
+  const first = await run([step("submit", "action", [], { review: true })], runtime);
+  expect(first.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+  const scheduler = new DagScheduler();
+  scheduler.hydrate(cwd);
+  await scheduler.answerDecision("submit", "已人工核实完成", runtime);
+  await scheduler.waitForIdle();
+  expect(calls).toEqual(["submit", "web_search"]);
+  const result = scheduler.getRun()!;
+  expect(result.status).toBe("waiting_decision");
+  expect(result.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+  expect(result.steps[0]!.actionLedger?.failedCalls).toEqual(["web_search:2"]);
+});
 
 for (const scenario of ["answer", "resume"]) {
   test("a successful submission stays locked across cold " + scenario, async () => {
@@ -346,7 +403,7 @@ for (const scenario of ["answer", "resume"]) {
       call("submit", { id: "once" });
       if (attempt > 1) return;
       if (scenario === "answer") return ask("What report format?");
-      call("mcp_query", { query: "A" }, true);
+      call("mcp_query", { query: "A" }, "timeout");
       throw new Error("worker interruption");
     });
     const runtime = { pi, hostCtx: {}, isProjectTrusted: true, settings, reviewStep: async () => ({ result: pass, usage }) };
@@ -400,7 +457,7 @@ for (const policy of ["auto", "hold", "override"] as const) {
       settings: { ...settings, actionRetry: policy === "override" ? "hold" : policy },
       async executeTurn({ onExternalSideEffect: emit }) {
         const callId = String(++calls), toolName = calls === 1 ? "web_search" : "read";
-        emit!({ toolName, callId, phase: "start", readOnly: true });
+        emit!({ toolName, callId, phase: "start" });
         emit!({ toolName, callId, phase: "result", receipt: calls === 1 ? "A timeout" : "A healthy", isError: calls === 1 });
         return done;
       },

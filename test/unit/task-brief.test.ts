@@ -38,26 +38,41 @@ afterEach(async () => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
-test("selecting the original request and clarification keeps both verbatim while excluding unrelated prior dialogue", async () => {
-  await prompt("解释 AGENTS.md 的用途");
-  const request = "含税 USD 31，不得发送";
-  const answer = "选方案 1，开工吧";
-  await prompt(request, "host prefix: " + request);
-  await prompt(answer);
-  expect(await call("dag_run", plan)).toContain("briefTurns");
+for (const narrow of [false, true]) {
+  const scenario = narrow ? "explicitly selecting the last two turns excludes unrelated history" : "omitting briefTurns includes the request and clarification";
+  test(scenario + " for both worker and reviewer", async () => {
+    if (narrow) await prompt("解释 AGENTS.md 的用途");
+    const request = "含税 USD 31，不得发送";
+    const answer = "选方案 1，开工吧";
+    await prompt(request, "host prefix: " + request);
+    await prompt(answer);
+    await call("dag_run", narrow ? { ...plan, briefTurns: 2 } : plan);
+    const run = state();
+    expect(run.userBrief).toBe(`[1] ${request}\n\n[2] ${answer}`);
+    const input = { step: run.steps[0], userBrief: run.userBrief, verifyRuns: [], upstreamSummaries: [], workerOutput: "done", diffStat: "", diffPatch: "" };
+    for (const text of [buildStepUserPrompt(input), buildBlindReviewGoal(input)]) {
+      expect(text).toContain(request);
+      expect(text).toContain(answer);
+      expect(text).not.toContain("AGENTS.md");
+    }
+  });
+}
+
+test("no pending input permits omission but does not permit selecting one turn", async () => {
+  expect(await call("dag_run", { ...plan, briefTurns: 1 })).toContain("briefTurns");
   expect(existsSync(runStateFilePath(cwd))).toBe(false);
-  for (const briefTurns of [0, 1.5, -2, 4, "2"]) {
+  await call("dag_run", plan);
+  expect(state().goal).toBe(plan.goal);
+});
+
+test("invalid explicit selections retain all pending turns up to the six-turn limit", async () => {
+  for (let i = 1; i <= 7; i++) await prompt("turn " + i);
+  for (const briefTurns of [null, 0, 1.5, -2, 7, "2"]) {
     expect(await call("dag_run", { ...plan, briefTurns })).toContain("briefTurns");
+    expect(existsSync(runStateFilePath(cwd))).toBe(false);
   }
-  await call("dag_run", { ...plan, briefTurns: 2 });
-  const run = state();
-  expect(run.userBrief).toBe(`[1] ${request}\n\n[2] ${answer}`);
-  const input = { step: run.steps[0], userBrief: run.userBrief, verifyRuns: [], upstreamSummaries: [], workerOutput: "done", diffStat: "", diffPatch: "" };
-  for (const text of [buildStepUserPrompt(input), buildBlindReviewGoal(input)]) {
-    expect(text).toContain(request);
-    expect(text).toContain(answer);
-    expect(text).not.toContain("AGENTS.md");
-  }
+  await call("dag_run", plan);
+  expect(state().userBrief).toBe([2, 3, 4, 5, 6, 7].map((n) => `[${n - 1}] turn ${n}`).join("\n\n"));
 });
 
 test("failed start and extension preserve pending input until accepted, then a fresh task starts clean", async () => {
@@ -70,9 +85,9 @@ test("failed start and extension preserve pending input until accepted, then a f
   const ext = { action: "extend", steps: [{ ...step, id: "verify", dependsOn: ["check"] }] };
   await prompt("核对配送费");
   await prompt("按每单算");
-  expect(await call("dag_control", ext)).toContain("briefTurns");
+  expect(await call("dag_control", { ...ext, briefTurns: 3 })).toContain("briefTurns");
   expect(state().userBrief).toBe("fresh task");
-  await call("dag_control", { ...ext, briefTurns: 2 });
+  await call("dag_control", ext);
   expect(state().userBrief).toEndWith("[1] 核对配送费\n\n[2] 按每单算");
   await prompt("cancel");
   await call("dag_control", { action: "cancel" });
@@ -81,7 +96,7 @@ test("failed start and extension preserve pending input until accepted, then a f
   expect(state().userBrief).toBe("unrelated");
 });
 
-test("answer appends the selected originals and ambiguity cannot resume a step", async () => {
+test("answer appends all pending originals by default and an invalid selection cannot resume a step", async () => {
   await prompt("先询价");
   await call("dag_run", plan);
   const run = state();
@@ -92,9 +107,9 @@ test("answer appends the selected originals and ambiguity cannot resume a step",
   await prompt("含税 USD 31");
   await prompt("只发给我");
   const answer = { action: "answer", stepId: "check", answer: "含税" };
-  expect(await call("dag_control", answer)).toContain("briefTurns");
+  expect(await call("dag_control", { ...answer, briefTurns: 0 })).toContain("briefTurns");
   expect(state().status).toBe("waiting_decision");
-  await call("dag_control", { ...answer, briefTurns: 2 });
+  await call("dag_control", answer);
   expect(state().userBrief).toEndWith("[1] 含税 USD 31\n\n[2] 只发给我");
 });
 

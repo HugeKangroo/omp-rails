@@ -54,17 +54,6 @@ function unquoteShellTokens(seg: string): string[] | null {
   return toks;
 }
 
-export function curlQueryUrl(command: string): string | undefined {
-  if (/[\n\r><`;$|]/.test(command) || splitUnquotedShellSegments(command).length !== 1) return;
-  const tokens = unquoteShellTokens(command);
-  if (tokens?.[0] !== "curl") return;
-  const url = tokens.at(-1)!;
-  const options = tokens.slice(1, -1);
-  if (!/^https?:\/\//i.test(url)) return;
-  if (options.at(-2) === "-X" && /^(GET|HEAD)$/.test(options.at(-1)!)) options.splice(-2);
-  if (options.every(t => /^-[fsSLIqg]+$|^--(?:silent|show-error|location|fail|head|globoff)$/.test(t))) return url;
-}
-
 function isSafeReadOnlySegment(seg: string): boolean {
   const toks = unquoteShellTokens(seg);
   if (!toks || toks.length === 0) return false;

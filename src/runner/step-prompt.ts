@@ -8,8 +8,8 @@ export interface DiscoveredAgentSpec {
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 export interface ExternalSideEffectEvent {
-  toolName: string; phase: "start" | "result"; callId?: string; readOnly?: boolean;
-  effect?: "pending" | "possible"; receipt?: string; fullReceipt?: string; isError?: boolean;
+  toolName: string; phase: "start" | "result"; callId?: string;
+  receipt?: string; fullReceipt?: string; isError?: boolean;
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
@@ -48,7 +48,9 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
     : (input.step.mode === "read"
       ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
       : (input.step.mode === "action"
-        ? `You have full OMP external/interactive capabilities (browser/eval, MCP, LSP, commands) inside a clean session, but MUST NOT modify local workspace files.${decisionRule} Finish with a concise factual report noting any generated preview/media paths and unverified boundaries.`
+        ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "
+          + "Never repeat a one-time submission, even after a timeout. Check its status before taking further action. "
+          + `Keep tool evidence that identifies the target without exposing credentials.${decisionRule} Report facts, preview/media paths and unverified boundaries.`
         : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`));
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,

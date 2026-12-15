@@ -3,7 +3,7 @@ import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowl
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState, type TemplateName } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { externalIssue, formatBudgetPauseQuestion, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
+import { externalIssue, formatBudgetPauseQuestion, requiresReconciliation, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
@@ -11,7 +11,7 @@ import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, type HostBindings } from "./tool-apply.ts";
 
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; }
-const BRIEF_TURNS = "How many consecutive pending user messages belong to this request (1–6). Use 2 after a clarification, 1 to exclude unrelated earlier dialogue.";
+const BRIEF_TURNS = "Optional. Omit to include all pending user messages (up to 6). Set a positive integer N to keep only the last N when earlier messages are unrelated.";
 interface DecisionSeenRecord { epoch: number; turn: number; askedAt: number; }
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
@@ -105,7 +105,7 @@ function formatCompactStep(s: StepState): string {
   if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
   if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
   if (s.decision) {
-    const retryNote = s.hadExternalSideEffect ? " (re-run needs user approval + allowActionRetry=true)" : "";
+    const retryNote = needsRetryApproval(s) ? " (re-run needs user approval + allowActionRetry=true)" : "";
     bits.push(`question="${s.decision.question}"${s.decision.options?.length ? ` options=[${s.decision.options.join(" | ")}]` : ""}${retryNote}`);
   }
   if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
@@ -237,13 +237,15 @@ function checkDecisionTurnBarrier(
   return `拍板回复已拦截：步骤 "${waitTarget.id}" 的问题尚未经用户确认，严禁在后台唤醒同一轮替用户擅自拍板。`
     + `请先用人话向用户转述问题（${waitTarget.decision.question}）并立即结束本轮，待用户下一轮明确回复后再调用 answer。`;
 }
+function needsRetryApproval(step: StepState): boolean {
+  return step.decision?.kind === "unconfirmed_action" || requiresReconciliation(step) || externalIssue(step) === "retry";
+}
 async function resolveActionRetryAnswerOpts(
   ctx: any, curRun: RunState | null, waitTarget: StepState | undefined, ans: string, allowRetry: boolean,
 ): Promise<{ opts?: { allowActionRetry?: boolean; expectedRunId?: string; expectedRevision?: number }; blockedReason?: string }> {
   if (!allowRetry || !curRun) return {};
-  const needsConfirm = waitTarget && (waitTarget.decision?.kind === "unconfirmed_action" || waitTarget.hadExternalSideEffect || externalIssue(waitTarget));
-  if (!needsConfirm) return { opts: { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
-  const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget!, ans);
+  if (!waitTarget || !needsRetryApproval(waitTarget)) return { opts: { expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
+  const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget, ans);
   if (!approval.approved) return { blockedReason: approval.reason ?? "重新开放外部操作已取消。" };
   return { opts: { allowActionRetry: true, expectedRunId: curRun.runId, expectedRevision: curRun.revision ?? 0 } };
 }
@@ -256,7 +258,7 @@ async function handleControlAnswer(
   const curRun = scheduler.getRun();
   const explicitWaitStep = stepId ? curRun?.steps.find((s) => s.id === stepId && s.status === "waiting_decision") : undefined;
   const budgetAnswer = curRun?.budgetPaused && !explicitWaitStep;
-  const brief = deps.currentPrompts?.(ctx?.cwd ?? process.cwd(), budgetAnswer ? undefined : params);
+  const brief = deps.currentPrompts?.(ctx?.cwd ?? process.cwd(), params);
   const runtime = buildRuntime(deps, ctx, settings, isTrusted, decisionTurns);
   if (params.applyMode === "confirm") runtime.canAutoApply = undefined;
   if (budgetAnswer) {

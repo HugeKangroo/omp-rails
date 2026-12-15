@@ -14,12 +14,23 @@
 
 1. **自然对话优先，拒绝黑话自造词。** 用户只需在 OMP 主会话说自然语言，不强迫背 `/命令`；前台总 Agent 对用户禁吐 DAG / worktree / commit hash / rigor 等内部术语。
 2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp`（`>= 19.4.9`）原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
-3. **控制流交给确定性代码，安全划清真实边界。** DAG 拓扑（单步 / 模板 / 自由 DAG / Swarm `join`）、Append-Only `extend`、统一 `WorkspaceDriver` 隔离（Git 仓走 `git worktree`，非 Git 目录走 OS 原生 CoW 隔离且零 `.git` 污染，仅根目录/家目录/超限大目录 fail-closed 提示传 `scopeDir`）、文本三路合并与二进制哈希冲突拦截、`assist` 模式多文件/重操作确定性硬切、`fastVerifyCommands` 真实 `exitCode`、防空转（`loop-guard`）、零历史盲审与安全自动落盘均由确定性代码执行。不在 JS 层造假沙箱（防误改靠隔离工作区 + 通过校验与盲审且无漂移/全量可撤回/未擅动未约定受保护文件时自动落盘 + 指纹安全撤回，触发安全例外、显式 `applyMode="confirm"` 或无 UI 时经宿主交互确认 `dag_apply`；因后台子会话非交互且 `autoApprove=true`，OS 对抗安全须依赖 OMP `tools.approval.*` 拒绝策略或外部容器/沙箱）。
+3. **控制流交给确定性代码，安全划清真实边界。** DAG 拓扑（单步 / 模板 / 自由 DAG / Swarm `join`）、Append-Only `extend`、统一 `WorkspaceDriver` 隔离（Git 仓走 `git worktree`，非 Git 目录走 OS 原生 CoW 隔离且零 `.git` 污染，仅根目录/家目录/超限大目录 fail-closed 提示传 `scopeDir`）、文本三路合并与二进制哈希冲突拦截、`assist` 模式多文件/重操作确定性硬切、`fastVerifyCommands` 真实 `exitCode`、防空转（`loop-guard`）、零历史盲审与写回授权检查均由确定性代码执行。受信任的交互会话中，普通文件默认 `applyMode="auto"`，免开工前弹窗。仅当任务完整、声明的校验与独立盲审通过、无未核验项、原件与 Git 分支引用及提交无漂移且已完整备份时自动写回。用户要求先看（`applyMode="confirm"`）、缺盲审（含部分 `fast` 任务）、有未核验项、项目不可信、切换会话或分支、恢复任务、只读转写或扩围追加时，须暂存并经预览与宿主确认。同范围修补须重新验收。无 UI 时不得写回，基线漂移须重新验证。撤回前后核对文件指纹。外部 `action` 默认 `actionRetry="auto"`，全局或可信项目可设 `hold`，一次性不可逆操作须独立成步并设 `retryable: false`。缺失或错配回执、部分成功后再失败须暂停核实。已成功的提交只读修报告，人工核实完成后不自动重放。JS 层不提供系统级沙箱。因后台子会话非交互且 `autoApprove=true`，OS 对抗安全须依赖 OMP `tools.approval.*` 拒绝策略或外部容器/沙箱。
 4. **零热会话复用，主会话零污染，完整继承 OMP 执行能力。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills 与其他已启用扩展，零历史盲审与不可信项目保持精简隔离；所有子步骤通过原生 `createSubagentSettings` / `overlay` 强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 自身）；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
-5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；任何触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**` 或 `.omp/plugin-overrides.json` 的改动，若用户未在事前提示中显式点名授权（或经软链间接触及、或命中自定义 `requireApproval` 规则），自动落盘会强制拦截并暂存隔离区，必须在 `dag_apply(preview)` 高亮提醒并经真人同意；用户事前明确点名要求的更新经隔离校验与盲审后可安全自动落盘并支持一键撤回；禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
-6. **面向用户的设置只留极简 5 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
+5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止自动写回。即使用户已点名要求修改，也必须先用 `dag_apply(action="preview")` 高亮并逐项说明，等待用户下一轮明确同意，再调用 `dag_apply(action="apply")` 经宿主确认写回。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
+6. **面向用户的设置只留极简 6 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
 
-## 2. 工程约束与提交前门禁
+## 2. 开发纪律与投入重心（硬性红线）
+
+1. **拒绝考虑不清的补丁行为（先收敛单一真源，后写代码）。** 禁止“见一个反例就在调用点加一个 `if`”的堆砌式修法。改代码前必须先核查该判断（授权范围、交付完整性、验证证据、外部副作用）在全仓有几处实现，优先收敛为单一真源纯函数并删除其余重复分支（统一判定逻辑不等于省去确认时与动手前不同时间点的重新读盘复核）；每次改动须说清根因、影响面与正反回归，避免修一处撞坏另一处。
+2. **禁止为过门禁而牺牲可读性。** `8,000` LOC、单文件与分支门禁的目的是逼迫删减冗余抽象，绝不是逼迫压行。严禁靠多语句挤单行（塞超长行）、深层嵌套三元、缩短语义变量名或把同一判断切碎来过 `check:loc` / `check:quality`；若真实去重后必要改动仍超预算，必须停止硬塞，单列净增量与已删重复项交负责人拍板。
+3. **投入重心严格按价值排序，杜绝过度防御跑偏。** 工程精力必须按以下顺序分配，不得倒置：
+   - **第一重心（交付质量与低打扰体验）**：任务理解与对齐、独立盲审准确度、自然顺滑流（长期设计取向为普通文件以隔离校验 + 独立盲审 + 真备份一键撤回为主兜底，不靠全量弹窗转嫁逐行审核负担）。
+   - **第二重心（关键文件硬边界与高发真缺陷）**：守住关键文件/文件夹（内建受保护路径 + 项目自定义 `requireApproval`）的前后台一致强审批，以及真实使用中会导致丢编辑、交草稿、重复提交的高发缺陷。
+   - **第三重心（真实模型与真实任务验证）**：优先用真实云端模型与日常任务（代码、运维/脚本、调研方案、文档素材）的实盘对照结果指导取舍与删改，而非仅凭理论推演迭代。
+   - **明确停止线（极端边缘防御）**：对人为构造的多进程精确交错、极低概率目录破坏等极端理论竞态，做到清晰报错或保守降级即止，禁止陷入无休止的纯对抗边缘探针加固循环（已复现会静默丢编辑、漏交成品或重复外部提交的缺陷不在豁免内，须先阻断）。
+4. **默认产品口径变更须经负责人拍板。** 任何改变默认用户体感或风险/摩擦边界的策略切换（普通文件默认写回方式、外部操作默认重试策略、受保护路径范围、增删用户设置），必须经负责人明确批准后才可改动，禁止在缺陷修复中单方面悄悄改写默认口径。
+
+## 3. 工程约束与提交前门禁
 
 - **3 层单向依赖与零循环**：`src/core/` → `src/runner/` → `src/host/` → `src/entry.ts`（`src/` 禁止引入外部 npm 运行时依赖，保持插件包零依赖自包含）。
 - **静态与质量棘轮**：由 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制拦截：
@@ -28,5 +39,5 @@
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）
-  2. `bun run check:e2e`（零 API 费用真实 `omp` RPC 11 场景门禁，含 Git 与非 Git CoW 隔离写、路线 A 硬切、受保护文件未授权拦截与事前授权自动落盘、安全自动落盘/宿主确认/防漂移一键撤回、集成复验、跨进程崩溃续跑与 `bun pm pack` 洁净室零断链自动发现）
+  2. `bun run check:e2e`（零 API 费用真实 `omp` RPC 11 场景门禁，含 Git 与非 Git CoW 隔离写、路线 A 硬切、普通文件默认静默自动写回与显式先看确认、受保护文件即使被点名也须预览与跨轮确认、未核验 PDF 暂存待确认、无 UI 拦截写回、防漂移撤回、集成复验、跨进程崩溃续跑与 `bun pm pack` 洁净室零断链自动发现）
 - **保护工作区**：严禁修改、删除或 `git add -A` 混入 `docs/` 下已有的未跟踪历史评审与证据文件；打包前用 `bun pm pack --dry-run --ignore-scripts` 核对文件清单；未经用户明确要求不推送、不执行破坏性 Git 操作。

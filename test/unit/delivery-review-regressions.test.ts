@@ -478,7 +478,7 @@ describe("F6-F11 delivery & review regressions", () => {
     expect(block).toContain("review:false");
     expect(block).toContain("已证实/不符/未核实");
     expect(block).toContain("重试失败的查询，补证交独立盲审");
-    expect(block).toContain("缺回执、可能已提交或成功后又失败时先核实");
+    expect(block).toContain("缺回执、成功后又失败或已人工核实完成时不重放");
     expect(block).toContain("retryable=false");
     expect(block).toContain("一次性不可逆提交");
     const reviewPrompt = buildBlindReviewGoal({

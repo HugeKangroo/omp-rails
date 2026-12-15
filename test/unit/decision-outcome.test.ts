@@ -2,9 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import type { RunState } from "../../src/core/types.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
+import { externalIssue, requiresReconciliation } from "../../src/runner/run-store.ts";
 import type { SchedulerRuntime } from "../../src/runner/step-verify.ts";
 
 const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
@@ -73,6 +75,17 @@ test("old v4 omitted retry policy and explicit retryable still respect pending c
   }
 });
 
+test("a failure flag alone cannot authorize a retry without a matched failure receipt", () => {
+  const step = buildDagSteps([{ id: "query", title: "query", goal: "check", mode: "action", retryable: true }])[0]!;
+  step.lastExternalFailed = true;
+  step.actionLedger = { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 1 };
+  expect(externalIssue(step)).toBe("hold");
+  expect(requiresReconciliation(step)).toBe(true);
+  step.actionLedger.failedCalls.push("query:1");
+  expect(externalIssue(step)).toBe("retry");
+  expect(requiresReconciliation(step)).toBe(false);
+});
+
 test("ordinary questions distinguish stopping from pausing, asking, and choosing a pause option", async () => {
   const answerUrl = "https://example.invalid/catalog?query=two";
   for (const reply of ["取消", "停止", "stop", "cancel", answerUrl]) {
@@ -102,9 +115,12 @@ test("ordinary questions distinguish stopping from pausing, asking, and choosing
   }
 });
 
-test("external error or missing receipt blocks write and action even with a passing file check", async () => {
+test("a one-time action error, external write error or missing receipt blocks delivery despite a passing file check", async () => {
   for (const mode of ["write", "action"] as const) {
-    for (const result of ["error", "missing", "retryable-missing", "ok"]) {
+    for (const [result, retryable] of [
+      ["error", false], ["missing", undefined], ["missing", true], ["ok", undefined],
+      ...(mode === "write" ? [["error", true] as const] : []),
+    ] as const) {
       const cwd = project(), s = new DagScheduler(), trace: string[] = [];
       const runtime: SchedulerRuntime = {
         settings, isProjectTrusted: true,
@@ -114,18 +130,18 @@ test("external error or missing receipt blocks write and action even with a pass
             if (mode === "write") writeFileSync(join(workDir, "draft.txt"), "ready");
             trace.push("register");
             onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1" });
-            if (!result.includes("missing")) onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: result === "error" });
+            if (result !== "missing") onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: result === "error" });
           }
           return done;
         },
         async reviewStep() { return { result: { passed: true, verdict: "PASS", issues: [] }, usage }; },
       };
       s.startRun({ cwd, goal: "notify only after registration", runtime, steps: [
-        { id: "first", title: "first", goal: "register", mode, verify: ["test -d ."], ...(result === "retryable-missing" ? { retryable: true } : {}) },
+        { id: "first", title: "first", goal: "register", mode, verify: ["test -d ."], retryable },
         after,
       ] });
       await s.waitForIdle();
-      expect(s.getRun()!.steps[0]!.retryable).toBe(mode === "action" || result === "retryable-missing");
+      expect(s.getRun()!.steps[0]!.retryable).toBe(retryable ?? (mode === "action"));
       if (result !== "ok") {
         expect(trace).toEqual(["register"]);
         expect(s.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
@@ -150,13 +166,13 @@ test("a generic successful command cannot resolve an external failure without re
         const call = (toolName: string, isError = false) => {
           const callId = toolName + step.attempt;
           trace.push(toolName);
-          emit?.({ phase: "start", toolName, callId, readOnly: true });
+          emit?.({ phase: "start", toolName, callId });
           emit?.({ phase: "result", toolName, callId, isError, receipt: toolName + (isError ? " failed" : " completed") });
         };
         if (step.attempt === 1) call("query", true);
         else if (outcome === "twice") call("query", step.attempt === 2);
         else if (outcome === "wrongTool") {
-          emit?.({ phase: "start", toolName: "log", callId: "same", readOnly: true });
+          emit?.({ phase: "start", toolName: "log", callId: "same" });
           emit?.({ phase: "result", toolName: "query", callId: "same" });
         } else if (outcome === "orphan") emit?.({ phase: "result", toolName: "query", callId: "orphan" });
         else if (outcome !== "empty") call(outcome === "corrected" ? "query" : "log");

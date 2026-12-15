@@ -1,18 +1,19 @@
 # 跨平台无 Git 工作区隔离架构设计（`WorkspaceDriver`）
 
-> **文档状态：首期已落地（macOS/Linux + `WorkspaceDriver` + `NativeCowDriver` + 路线 A 硬切已实现；Windows ReFS/NTFS 接口已预留、待 Windows 实机验证）**
-> 现状与运行边界同步维护于 [docs/architecture.md](architecture.md)。
+> **历史设计提案。** 本页保留引入非 Git 隔离之前的问题、候选设计和当时的实施计划。文中的接口草案、体量预算和性能预期不代表现行承诺。当前行为见[运行架构](architecture.md)，验证方法见[开发指南](development.md)。
+>
+> **当前实现**。具备有效提交且未指定子目录的 Git 项目使用独立工作区。非 Git、空仓和显式指定 `scopeDir` 的任务已支持隔离写入，按文件系统能力选择写时复制或受控复制。普通文件符合条件时自动写回，受保护改动须预览和确认。路由、容量限制、写回与撤回分别见 [workspace-driver](../src/runner/workspace-driver.ts)、[cow-manifest](../src/runner/cow-manifest.ts)、[run-delivery](../src/runner/run-delivery.ts) 和 [fs-diff](../src/runner/fs-diff.ts)。Windows 行为仍需实机验证。
 
 ---
 
-## 1. 问题定义与当前事实
+## 1. 提案背景
 
-### 1.1 当前实现事实（截至 `v0.2.1`）
+### 1.1 引入非 Git 隔离前的限制
 
 1. **隔离强绑定 Git**：`src/runner/worktree.ts` 直接基于 `git worktree`、`git merge --no-ff`、`git diff --binary`、`git apply` 实现步骤隔离、多分支合并与候选取样；`run.steps` 与 `run-delivery.ts` 全链路传递 `commitSha`。
 2. **非 Git 目录写任务被阻断**：非 Git 目录或尚无首个提交的空 Git 仓仅允许 `mode: "read"` 与不改本地文件的 `mode: "action"`；涉及修改本地文件的 `mode: "write"` 会直接 fail-closed 阻断。
 3. **大文件撤回存在上限**：`src/runner/fs-diff.ts` 当前将 `<= 2 MB` 的覆盖前原件以 base64 存入 `.omp-rails/last-apply-undo.json`，`2–32 MB` 依赖 Git 基线对象还原，`> 32 MB` 或非 Git 大文件无法一键撤回。
-4. **代码行数现状**：`v0.2.1` 发布时 `src/` 为 `6,922 / 7,000` LOC（由 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 守护），后续落地驱动抽离时须同步评估重构空间与 LOC 上限。
+4. **当时的代码规模**：`v0.2.1` 发布时 `src/` 为 `6,922 / 7,000` LOC（由 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 守护），后续落地驱动抽离时须同步评估重构空间与 LOC 上限。
 
 ### 1.2 第一性产品原则
 
@@ -150,7 +151,7 @@ flowchart TB
 
 ---
 
-## 5. 已对齐的联动设计决策与推进顺序
+## 5. 提案时的联动设计与实施顺序
 
 结合真实非 Git 会话日志实证（`honymoon` 日志 `L744`–`L1326`：模型先主动调用 `dag_run` 被非 Git 检查拒绝产生“习得性无助”，随后在 `assist` 软提醒下通过增量 `bash`/`edit` 连续绕过 25 次），已将以下 3 项关联设计统一对齐：
 

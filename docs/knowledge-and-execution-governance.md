@@ -49,8 +49,8 @@
 
 | 能力域 | 归 **OMP 原生** 负责 | 归 **`omp-rails`** 负责 |
 | --- | --- | --- |
-| **个人跨项目软记忆**（个人偏好、通用习惯） | 原生 `retain`/`recall`/`memory_edit` 与 `~/.omp/agent/memories/` | 不建第二套个人记忆库；受管后台专员强制 `memory=off`、`autolearn=off` 且禁止直调 `manage_skill`/`learn`/`memory_edit`/`retain`，避免中途半成品与幻觉回流污染个人记忆 |
-| **Skill 扫描与按需加载** | OMP 原生自动发现与按需加载机制 | 不重造加载器、**默认不自动生成新 Skill**；对 OMP 原生 Skill 做**兼容读取 + 防守性治理**：① 原生模式（设置 `mode="off"`）不干扰宿主；② 受管后台阶段默认屏蔽 `state_mutate`（`manage_skill`/`learn`/`memory_edit`/`retain`），阻止后台偷偷向全局写 Skill；③ 把 `.omp/skills/**` 纳入强审批边界并支持零成本只读防腐体检（防缺头、超长、近亲重复） |
+| **个人跨项目软记忆**（个人偏好、通用习惯） | 原生 `retain`、`recall`、`memory_edit` 与 `~/.omp/agent/memories/` | 个人记忆由宿主管理。后台专员应关闭记忆和自动学习，禁止将试错内容写入全局状态。当前执行限制见第 5 节。 |
+| **Skill 扫描与按需加载** | OMP 原生发现与加载机制 | 默认不生成新 Skill。后台专员不得自行调用 `manage_skill` 等工具写入全局内容。`.omp/skills/**` 受项目审批保护，体检检查缺失的头部信息、过长内容和近似重复。 |
 | **项目级事实底座**（`AGENTS.md`、项目文档、快检与漂移规则） | OMP 原生只负责读取注入 `AGENTS.md` | 负责全生命周期治理：初始化对齐、目录落位约定、漂移检测、反膨胀/反死链/反重复体检，以及**证据化最小 diff 的真人审批闸门** |
 | **踩坑后的经验沉淀** | 原生 `learn` 偏自由文本自动写全局 | 按第 2 节 4 级阶梯沉淀：先锁脚本/配置/校验器，再修单一真源文档，最后才以提案 diff 更新 `AGENTS.md` 或用户明确要求的极少数项目 SOP——**绝不未经对齐静默落盘** |
 
@@ -82,15 +82,17 @@
 ## 5. 现状与已识别缺口（v2 Thin Harness 基线）
 
 ### 已落地能力
-- **后台防污染隔离**：所有子步骤短命会话强制 `advisor=false`、`memory=off`、`autolearn=off`，并统一屏蔽 `manage_skill`/`learn`/`memory_edit`/`retain`/`context_notes`/`new_context`（见 [step-executor.ts](../src/runner/step-executor.ts)），彻底杜绝中途试错回流污染全局记忆或 Skill。
-- **规范文件、需求真源与自定义 Agent/Skill 分层审批边界**：[doc-governance.ts](../src/core/doc-governance.ts) 识别 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`（不区分大小写，含符号链接解析）、`.omp/agents/**`、`.omp/skills/**` 与 `.omp/plugin-overrides.json` 以及 `docSyncRules` 漂移；前台直接编辑与后台写回复用 `requireApproval` 规则。受保护改动先在 `dag_apply(preview)` 高亮，等用户下一轮明确同意后再由宿主确认。锁内重核规则与软链指向，按需发出 `SPEC.md` 同步/沉淀轻提醒，前台每轮为已有 `SPEC.md` 的项目注入 1 行路径指针，且默认触发零历史盲审（[blind-review.ts](../src/runner/blind-review.ts) 亦自动对照 `SPEC.md` 核查），配套 [doc-sync](../skills/doc-sync/SKILL.md)、[sharpen](../skills/sharpen/SKILL.md) 与 [interrogate](../skills/interrogate/SKILL.md) 闭环执行。
+- **后台子会话**。[会话执行器](../src/runner/step-executor.ts) 每次尝试新建会话，传入 `memoryEnabled: false`，并通过可用的宿主设置接口请求关闭记忆后端、自动学习和 Advisor。工具可用性取决于宿主挂载、步骤模式和专员声明。第 3 节关于全局写入的要求仍需宿主能力配合，不能据此假定插件已逐一拦截所有相关工具。
+- **规范文件与需求核对**。[治理检查](../src/core/doc-governance.ts) 识别内建保护路径、软链映射和项目自定义审批项。受保护改动须在 `dag_apply(action="preview")` 中高亮，等用户下一轮明确同意后再由宿主确认。写回前在锁内重核规则与映射。
+- **文档同步规则**。`docSyncRules` 的 `when` 匹配本次变更且没有任何 `docs` 路径随之变更时，提示检查文档。`requireApproval: true` 将 `docs` 匹配的路径列入强审批，即使这次没有改动 `when` 指定的源码。审批只约束写回，不能证明文档内容已经更新。
+- **需求文档**。已有 `SPEC.md` 或 `docs/SPEC.md` 时，主会话获得路径提示。[独立评审](../src/runner/blind-review.ts) 启动后，提示词要求在影响项目目标或用户行为时读取相关条款。仅存在需求文件不会强制启动盲审，系统也没有逐条核验评审是否实际读过这些条款。
 - **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、统一的活文档两层渐进防膨胀（`doc_oversized`：`SPEC.md`/`docs/SPEC.md > 300` 行、`README.md`/`docs/spec/** > 400` 行、其余非归档活文档 `> 500` 行，自动跳过 `archive/`、`adr/` 与带日期历史快照）、Markdown 相对路径死链与越界链接（含根目录 `SPEC.md`）、根目录散落野文档，以及 `.omp/skills/` 与 `.omp/agents/` 的纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
 - **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **6 个**内置技能（由仓库门禁 `scripts/check-quality.ts` 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
   - **3 个自动按需触发**（自然语言直达）：`sharpen`（只读：概念重构 + 逐题访谈 + 可执行契约 3 合 1）、`interrogate`（只读：对抗审计 + 影响面 5 级安全证明 + Git 历史 `why` 考古）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）；
   - **3 个低频手动触发**（`disable-model-invocation: true`，0 常驻上下文）：`doc-sync`（含重复错归类与红灯证伪转检查）、`skill-distill`、`unslop`。
 - **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、宿主可核实确认写回与显式预算续批（[approval.ts](../src/host/approval.ts)）、原生 `ctx.startAgent` 接入 Agent Hub（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[run-store.ts](../src/runner/run-store.ts)）、同构子工具边界（只读按 `isHostReadOnlyTool` 白名单收口，写步骤继承完整 OMP 原生工具并屏蔽全局状态污染与递归工具）、确定性空转熔断（[loop-guard.ts](../src/core/loop-guard.ts)）、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG / Swarm 调度与真实 Git worktree 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，`scripts/check-quality.ts`）与实机 OMP RPC 发布门禁（`scripts/verify-release-gate.ts`）。
-- **极简意图设置**：[package.json](../package.json) 面向用户仅暴露 6 项意图级全局设置（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry`），`mode` 默认 `"assist"` 并支持 `"off"`（零侵入）与 `"strict_coordinator"`（严格只读总控），`rigor` 统一派生返修轮次、盲审策略与空转灵敏度。
-- **查询失败偏好**。`actionRetry` 默认为 `auto`，查询失败可重试，设为 `hold` 时暂停核实。缺回执、可能已提交或成功后又失败时，两档都不自动重放。补证须由独立盲审对照原话与回执判断。它决定是否再次调用外部工具，与复核严格度独立，项目脚本无法统一控制宿主的工具调用。两种偏好都禁止为了返修报告而重复已成功的提交。用户能否准确预判这两种行为仍需实测。
+- **极简意图设置**。[插件配置](../package.json) 公开 `mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry` 六项。`mode` 默认为 `assist`，`off` 停止接管新任务，`strict_coordinator` 将主会话限制为只读和调度。`rigor` 决定返修轮次、盲审策略和空转灵敏度。
+- **外部重试偏好**。`actionRetry` 默认 `auto`，允许在仅收到匹配的失败回执时重试。`hold` 遇错暂停。显式 `retryable` 优先。回执缺失、错配或成功后又失败时，两档都暂停核实。补证须独立盲审，已成功的提交只读修报告，人工核实完成后不自动重放。工具超时报错时服务端可能已受理，发送、登记等一次性操作须独立成步并设 `retryable: false`。此设置约束调度器的重试，无法保证同一轮工具只调用一次。用户能否准确预判这些行为仍需实测。
 
 ### 明确缺口（后续按优先级补齐，当前不得宣称已具备）
 1. **真实云端多档模型实测尚缺**：现有全量单测与 11 场景 `check:e2e` 均为零 API 费用的确定性本地/RPC 门禁；不同档位真实云端模型（含纯 Flash 次级模型与强模型）在 `fast` / `balanced` / `strict` 档位下的实际交付率、返工次数与 Token 成本对比尚待用户授权计费后执行实盘对照评测。

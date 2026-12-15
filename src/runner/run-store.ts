@@ -247,9 +247,8 @@ function resolveOptionAnswer(answer: string, opts?: readonly string[]): string {
 export function externalIssue(step: StepState): "unknown" | "hold" | "retry" | "review" | undefined {
   const ledger = step.actionLedger;
   if (step.externalOutcomeUnconfirmed || ledger?.unmatched || ledger?.inFlight.length) return "unknown";
-  if (!step.lastExternalFailed && !ledger?.failedCalls.length) return;
-  if (step.mode !== "action" || !isStepRetryable(step) || !ledger) return "hold";
-  if (step.hadExternalSideEffect && !ledger.failuresSafe) return "hold";
+  if (!ledger?.failedCalls.length) return step.lastExternalFailed ? "hold" : undefined;
+  if (step.mode !== "action" || !isStepRetryable(step) || step.hadExternalSideEffect) return "hold";
   if (ledger.succeededCalls) return step.lastExternalFailed === false ? "review" : "hold";
   return "retry";
 }

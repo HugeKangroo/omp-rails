@@ -1,8 +1,8 @@
 import path from "node:path";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { curlQueryUrl, isReadOnlyInspectionBash, LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
+import { LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
-import { QUERY_TOOLS, getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
 import { appendToolNotice, cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
@@ -137,7 +137,9 @@ function observeTool(pi: any, mode: StepMode, rawName: string, input: any): bool
   return Boolean(low) && low !== "need_decision" && !LOCAL_FILE_MUTATE_TOOLS.has(low);
 }
 const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
-function queryHint(input: any, target: unknown): string {
+function queryHint(input: any): string {
+  if (typeof input?.command === "string") return "command-ref=" + shortHash(input.command);
+  const target = input?.url ?? input?.path ?? input?.file_path ?? input?.query ?? input?.pattern;
   if (typeof target !== "string" || !target) return "";
   if (/^https?:\/\//i.test(target)) {
     const url = URL.parse(target);
@@ -147,17 +149,6 @@ function queryHint(input: any, target: unknown): string {
   }
   const extra = Object.keys(input).filter(k => !CREDENTIAL_KEY.test(k) && input[k] !== target).sort();
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
-}
-function describeCall(pi: any, name: string, input: any) {
-  if (name === "bash") {
-    const command = String(input?.command ?? "");
-    const target = isReadOnlyInspectionBash(name, input) ? command : curlQueryUrl(command);
-    return { readOnly: !!target, target };
-  }
-  const target = name === "read" ? input?.path ?? input?.file_path : input?.url ?? input?.query ?? input?.pattern;
-  const get = name === "fetch" && /^(GET|HEAD)$/i.test(input?.method ?? "GET") && !input?.body && /^https?:\/\//i.test(input?.url);
-  const declared = (QUERY_TOOLS.has(name) || name.startsWith("mcp_")) && isHostReadOnlyTool(pi, name);
-  return { readOnly: get || declared, target };
 }
 function observeChildToolSideEffects(
   pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
@@ -173,15 +164,12 @@ function observeChildToolSideEffects(
     }
   }
   if (onExternalSideEffect && observeTool(pi, mode, rawName, ev.input)) {
-    const call = describeCall(pi, low, ev.input);
-    const hint = sanitizeReceiptText(queryHint(ev.input, call.target), 200);
+    const hint = sanitizeReceiptText(queryHint(ev.input), 200);
     const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
     const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
     const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
-    const rejected = isErr && details?.statusCode === 429 && low !== "bash";
     onExternalSideEffect({
-      effect: call.readOnly || rejected ? undefined : "possible",
       toolName: rawName, phase: "result", ...(callId ? { callId } : {}), ...(isErr ? { isError: true } : {}),
       ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}),
     });
@@ -306,7 +294,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
             input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
             if (observeTool(input.pi, input.step.mode, ev.toolName, ev.args ?? ev.input)) {
               const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
-              recordSideEffect({ toolName: ev.toolName, phase: "start", effect: "pending", callId });
+              recordSideEffect({ toolName: ev.toolName, phase: "start", callId });
             }
           } else if (ev?.type === "message_end" && ev.message) {
             const role = ev.message.role;
