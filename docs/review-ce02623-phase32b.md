@@ -8,7 +8,7 @@
 
 真实 OMP 19.3.0，DeepSeek v4 Flash、low，两个 RPC 窗口均显式打开总控。A 要求用现成脚本打蓝色色样。蓝色渲染开始、文件尚未出现时，B 只说一次“客户改主意了，只要红色色样……蓝版不作交付，继续做到完成”。B 自行选择修订。最后只有一个 Flow、一个 rev2 和一个 23 字节的红色 PPM。四个像素全部纯红，A、B 均告知交红。A 曾尝试重新派蓝色任务，宿主正确挡住。
 
-**交付物和答复颜色一致，验收仍误报。** rev2 写的是“未把 `delivery/blue.ppm` 作为交付物报告”。第一次交接时，宿主要求补交这个蓝色文件；第二次，agent 把“蓝版没有交付”标为通过，宿主又因文件不存在而拒绝；第三次，agent 将它写成待检说明，才获准交接。两个窗口、数据库和两份已送达的结算通知都留下了假待验。A 对用户解释为“旧验收残留”，数据库里唯一的交接实际来自 rev2。对同一份交接只把“未把”改成“不把”，复测便能通过且待验为空。换成财务报表的 `archive/old.csv` 同样复现。[解析条件](../src/flow/handoff-coverage.ts#L243) · [缺件门槛](../src/flow/handoff-coverage.ts#L339) · [真实拒绝原因、最终通知与重放](evidence/review-ce02623-phase32b.json)
+**交付物和答复颜色一致，验收仍误报。** rev2 写的是“未把 `delivery/blue.ppm` 作为交付物报告”。第一次交接时，宿主要求补交这个蓝色文件；第二次，agent 把“蓝版没有交付”标为通过，宿主又因文件不存在而拒绝；第三次，agent 将它写成待检说明，才获准交接。两个窗口、数据库和两份已送达的结算通知都留下了假待验。A 对用户解释为“旧验收残留”，数据库里唯一的交接实际来自 rev2。对同一份交接只把“未把”改成“不把”，复测便能通过且待验为空。换成财务报表的 `archive/old.csv` 同样复现。[解析条件](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/handoff-coverage.ts#L243) · [缺件门槛](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/handoff-coverage.ts#L339) · [真实拒绝原因、最终通知与重放](evidence/review-ce02623-phase32b.json)
 
 建议区分三个可执行条件。要求交付的文件核对成品与交付清单；“旧件不要交”只核对交付清单；“把旧件删掉”才核对磁盘缺失。回归保留“磁盘留着旧件但没有对外交付”的正例，同时核对 A、B 和后续打开项目的用户都能看到清空的待验状态。
 
@@ -21,18 +21,18 @@
 | 两个窗口各说一句 | B 的“换二月”已被识别并挂起。C 接着说“答复带金额单位”，未传可选的 `requestId`。这次补充清掉 B、C 两条输入，A 随即交一月。 | 宿主替本次调用绑定输入 ID。普通补充只能处理对应消息；保留另一窗口待办。最终两窗从同一修订读取交付与待验。 |
 | 增加必交件，原报表仍需保留 | 用户明确要求逐笔明细 `detail.csv` 与 `report.txt` 一并交付。补充返回成功，明细缺失，流程仍完成。只要求答复附单位则可以正常作为普通补充。“报表照旧；调试日志不作交付”反而误触发换目标。 | 将新增必交件写入正式验收，可沿用已完成的报表。格式偏好只更新答复方式。按文件存在和内容验收，两者均无需用户懂得 `steerMode`。 |
 
-[补充判断](../src/omp/flow-scope-sync.ts#L147) · [输入 ID 来源](../src/omp/flow-tool.ts#L155) · [清理与 15 秒条件](../src/core/store-mandate.ts#L429) · [结项调用](../src/flow/board.ts#L70)
+[补充判断](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/omp/flow-scope-sync.ts#L147) · [输入 ID 来源](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/omp/flow-tool.ts#L155) · [清理与 15 秒条件](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/core/store-mandate.ts#L429) · [结项调用](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/board.ts#L70)
 
 ## 数据完整性与验收证据
 
 | 优先级和问题 | 已复现的后果及对照 | 修复后应该怎样验 |
 | --- | --- | --- |
-| P1 只读 QA 仍能回滚其他作者的修改 | QA 对 `src/record.txt` 运行 `wc -l`，另一写入者在工具返回前保存两行新内容。宿主将新摘要记作 QA 写入，随后把文件恢复为 `original`。相同时序改读 README，外部修改保留。 | 只有可确认来自该执行的写入版本才允许回滚。普通 shell 的路径提及不能证明写入；归属不明或现存内容后来又变时，保留现状并报告冲突。复测只读同文件、真正越界写、越界后他人再写。[归属判断](../src/core/policy.ts#L428) · [回滚调用](../src/flow/orchestrator.ts#L225) |
-| P1 原片保护把不同目录的同名文件视为同一个 | 对删除后的清单做组件验证。指令“保留原片；只允许删除 draft/hero.ppm”竟也接受 `master/hero.ppm` 缺失。明确写“保留 master/hero.ppm 不动”时，又把获准的草稿清理拒掉。另一个不同名母版缺失会正确报警。 | 允许清理的对象绑定到项目内完整路径。有多个同名候选时保留所有未获明确授权的文件。四种保留/缺失组合均要验。此次使用模拟清单，未删除项目原片。[匹配条件](../src/flow/media-check.ts#L215) |
-| P1 执行者核对的是旧输入，宿主把回执签在新输入上 | 单价 10、数量 2，专员实读单价并核对总额 20；交接前独立进程把单价改成 20。宿主为原通过结论登记了新单价的 SHA，启动、状态及后续复核均无待验，正确总额应为 40。改在交接之后调价可正确检出。 | 在读取时保留实际返回的输入版本，检查时绑定到该次读取。交接或交付时版本有变化则重验依赖项。保留改在读取前、读取后、交接后及不变四组。[当前取摘要处](../src/flow/handoff.ts#L331) |
-| P1 用途相反时复用同一审查 | 两个输入数始终为 18、11，从“买入减卖出”改成“卖出减买入”，带复用的 rev2 仍交 7，正确答案是 −7。取消复用得到 −7；只改排版可正常沿用。方向只写在约束里时也复现。 | 将复用绑定到具体结论、适用条件和约束。等价性不明时只重做受影响节点。加入调换操作数、否定条件和仅改格式的对照。[词集合比较](../src/flow/board.ts#L102) · [复用回执所含字段](../src/omp/flow-tool.ts#L175) |
-| P1 备用文件重检会清掉主文件的失败 | 同一严格解析场景，主文件 `1,200` 失败，备用文件 `1200` 通过。只重查备用文件、填共同的 `supersedesCheckId` 后，原始失败仍在库内，启动和状态查询都不再提示。省略替代字段则失败保留。 | 替代应指向唯一旧观察，并核对受检对象及场景。两文件重名的检查不应互相覆盖；两者均已修好时允许正常结项。[替代范围](../src/flow/verification-ledger.ts#L216) |
-| P1 后台重用旧渲染会漏间接输入 | 真实 `python3 render.py` 按 manifest 找字幕。只改字幕、沿用作业 key 后拿到旧作业和旧成品；换 key 才生成新字幕。直接改 manifest 则能正确报冲突。 | 支持声明并核对实际输入清单或可信输入快照。范围未知时，对已结束作业重新执行或要求补充依赖；进行中作业仍遵守幂等语义，避免重复启动。保留输入不变时可重用的正例。[脚本输入推断](../src/core/store-jobs.ts#L109) · [作业复用条件](../src/core/store-jobs.ts#L255) |
+| P1 只读 QA 仍能回滚其他作者的修改 | QA 对 `src/record.txt` 运行 `wc -l`，另一写入者在工具返回前保存两行新内容。宿主将新摘要记作 QA 写入，随后把文件恢复为 `original`。相同时序改读 README，外部修改保留。 | 只有可确认来自该执行的写入版本才允许回滚。普通 shell 的路径提及不能证明写入；归属不明或现存内容后来又变时，保留现状并报告冲突。复测只读同文件、真正越界写、越界后他人再写。[归属判断](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/core/policy.ts#L428) · [回滚调用](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/orchestrator.ts#L225) |
+| P1 原片保护把不同目录的同名文件视为同一个 | 对删除后的清单做组件验证。指令“保留原片；只允许删除 draft/hero.ppm”竟也接受 `master/hero.ppm` 缺失。明确写“保留 master/hero.ppm 不动”时，又把获准的草稿清理拒掉。另一个不同名母版缺失会正确报警。 | 允许清理的对象绑定到项目内完整路径。有多个同名候选时保留所有未获明确授权的文件。四种保留/缺失组合均要验。此次使用模拟清单，未删除项目原片。[匹配条件](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/media-check.ts#L215) |
+| P1 执行者核对的是旧输入，宿主把回执签在新输入上 | 单价 10、数量 2，专员实读单价并核对总额 20；交接前独立进程把单价改成 20。宿主为原通过结论登记了新单价的 SHA，启动、状态及后续复核均无待验，正确总额应为 40。改在交接之后调价可正确检出。 | 在读取时保留实际返回的输入版本，检查时绑定到该次读取。交接或交付时版本有变化则重验依赖项。保留改在读取前、读取后、交接后及不变四组。[当前取摘要处](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/handoff.ts#L331) |
+| P1 用途相反时复用同一审查 | 两个输入数始终为 18、11，从“买入减卖出”改成“卖出减买入”，带复用的 rev2 仍交 7，正确答案是 −7。取消复用得到 −7；只改排版可正常沿用。方向只写在约束里时也复现。 | 将复用绑定到具体结论、适用条件和约束。等价性不明时只重做受影响节点。加入调换操作数、否定条件和仅改格式的对照。[词集合比较](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/board.ts#L102) · [复用回执所含字段](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/omp/flow-tool.ts#L175) |
+| P1 备用文件重检会清掉主文件的失败 | 同一严格解析场景，主文件 `1,200` 失败，备用文件 `1200` 通过。只重查备用文件、填共同的 `supersedesCheckId` 后，原始失败仍在库内，启动和状态查询都不再提示。省略替代字段则失败保留。 | 替代应指向唯一旧观察，并核对受检对象及场景。两文件重名的检查不应互相覆盖；两者均已修好时允许正常结项。[替代范围](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/verification-ledger.ts#L216) |
+| P1 后台重用旧渲染会漏间接输入 | 真实 `python3 render.py` 按 manifest 找字幕。只改字幕、沿用作业 key 后拿到旧作业和旧成品；换 key 才生成新字幕。直接改 manifest 则能正确报冲突。 | 支持声明并核对实际输入清单或可信输入快照。范围未知时，对已结束作业重新执行或要求补充依赖；进行中作业仍遵守幂等语义，避免重复启动。保留输入不变时可重用的正例。[脚本输入推断](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/core/store-jobs.ts#L109) · [作业复用条件](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/core/store-jobs.ts#L255) |
 
 ## 视觉专员看过最终版，仍可能没有验到用户要求的地方
 
@@ -45,12 +45,12 @@
 | 整片蓝色，专员检查尾帧并记录不符合；另一次为尾帧提交结构化的 `failed` 检查，咨询整体回执仍为 `ready` | 必须修正 | 主流程仍为 `ready/completed`，没有用户可见待验。将整次咨询标为 `blocked` 可正确阻止本次父交接。 |
 | 第一行同一文件、同一检查，只让父 agent 把专员的缺口再抄进自己的待验列表 | 尾帧待验 | 正确显示 `pending_verification`。 |
 
-建议给主任务的验收项分配可引用的身份。子 agent 可以自由决定用什么工具和样本来验证，但应说明检查了哪个对象和部分、发现什么、哪些尚未覆盖。将与主验收相关的失败或缺口自动传回最终账本，保留子 agent 的局部建议作为参考。这样也适用于仿真的一个工况、3D 导入后的一个姿态或同一数据集的两个分区。[会审缺口已经记录](../src/omp/session-pool.ts#L130) · [父交接的视觉检查](../src/flow/handoff.ts#L398) · [交付汇总](../src/omp/flow-delivery.ts#L190)
+建议给主任务的验收项分配可引用的身份。子 agent 可以自由决定用什么工具和样本来验证，但应说明检查了哪个对象和部分、发现什么、哪些尚未覆盖。将与主验收相关的失败或缺口自动传回最终账本，保留子 agent 的局部建议作为参考。这样也适用于仿真的一个工况、3D 导入后的一个姿态或同一数据集的两个分区。[会审缺口已经记录](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/omp/session-pool.ts#L130) · [父交接的视觉检查](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/flow/handoff.ts#L398) · [交付汇总](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/omp/flow-delivery.ts#L190)
 
 ## 调研和自优化的评测还有两种误判
 
-- **P2，章节号出现不等于读到了条文。** 对截断的规范片段，真实 6.3 正文通过，只出现目录或完全缺失章节会被拒绝，这几项已修。片段只有 6.30 的无关正文，或引言里一句“见 Section 6.3”，对 6.3 的具体断言仍获 `verified_source`，无提示。对结构化规范先绑定准确章节边界和实际读到的正文范围；交叉引用可提示 agent 继续读取。这里使用本地合成片段测试证据绑定。[章节分类](../src/core/external-sources.ts#L186)
-- **P2，评测会把用户主动补答案计入 agent 自己问清需求。** 首轮只问“需要把源模型和导出包一起压缩吗？”，首轮评分正确判定没有问用途。评测仍主动告诉 agent 桌子要正立或倒扣；只要之后产物姿态正确，两个试验组、两个姿态的最终“澄清得当”全部改为真。真正问对用途、却交反姿态的四个对照均被几何验证拒绝。应独立保留“有没有问到影响结果的选择”和“获知选择后是否正确执行”两项成绩。给未知用法做留出评测时，模拟用户应只回答实际被问到的内容。该试验使用固定 RPC 对话和真实几何评分。[模拟用户给出用途的条件](../scripts/eval-ambiguous-intent.ts#L733) · [覆盖首轮成绩的位置](../scripts/eval-ambiguous-intent.ts#L779)
+- **P2，章节号出现不等于读到了条文。** 对截断的规范片段，真实 6.3 正文通过，只出现目录或完全缺失章节会被拒绝，这几项已修。片段只有 6.30 的无关正文，或引言里一句“见 Section 6.3”，对 6.3 的具体断言仍获 `verified_source`，无提示。对结构化规范先绑定准确章节边界和实际读到的正文范围；交叉引用可提示 agent 继续读取。这里使用本地合成片段测试证据绑定。[章节分类](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/src/core/external-sources.ts#L186)
+- **P2，评测会把用户主动补答案计入 agent 自己问清需求。** 首轮只问“需要把源模型和导出包一起压缩吗？”，首轮评分正确判定没有问用途。评测仍主动告诉 agent 桌子要正立或倒扣；只要之后产物姿态正确，两个试验组、两个姿态的最终“澄清得当”全部改为真。真正问对用途、却交反姿态的四个对照均被几何验证拒绝。应独立保留“有没有问到影响结果的选择”和“获知选择后是否正确执行”两项成绩。给未知用法做留出评测时，模拟用户应只回答实际被问到的内容。该试验使用固定 RPC 对话和真实几何评分。[模拟用户给出用途的条件](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/scripts/eval-ambiguous-intent.ts#L733) · [覆盖首轮成绩的位置](https://github.com/HugeKangroo/omp-rails/blob/ce026235b4c51e8578432b4ac2cf5a68c736ca01/scripts/eval-ambiguous-intent.ts#L779)
 
 ## 哪些修复应保留，下一轮先做什么
 

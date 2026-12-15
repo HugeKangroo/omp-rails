@@ -12,15 +12,15 @@
 | 一月小计已算好，正在发布时，用户改口一次要二月 | 读取二月数据并交 20 | 取数节点只运行一次。发布节点按 rev2 重跑，却收到写明“一月为 10”的 rev1 交接，写出 10，最终为 rev2、`ready / completed` |
 | 同一时点，让旧执行者迟交验收草案及“本单总额为 10”的事实 | 都应保留产生它们的版本 | 草案因旧版本冲突被拒；事实以 `verified` 写入，没有来源版本，随后出现在 rev2 发布节点的执行上下文里 |
 
-这里的图只有一个上游，也没有复用模型会话。现有终态保护确实挡住了 rev1 末节点直接结项；它检查了末节点回执的版本，却没有检查该回执赖以成立的上游。**“一月合计 10”可以永久为真，“本单要报告 10”会随用户改口而改变。** 按任务 ID 保存事实、按最新一次交接送给下游，表达不出这两个命题的差别。[末节点版本检查](../src/flow/board.ts#L138) · [上游回执选择](../src/flow/executor-gate.ts#L52) · [阶段草案写入](../src/omp/tools.ts#L208) · [事实写入](../src/omp/flow-scope-sync.ts#L261)
+这里的图只有一个上游，也没有复用模型会话。现有终态保护确实挡住了 rev1 末节点直接结项；它检查了末节点回执的版本，却没有检查该回执赖以成立的上游。**“一月合计 10”可以永久为真，“本单要报告 10”会随用户改口而改变。** 按任务 ID 保存事实、按最新一次交接送给下游，表达不出这两个命题的差别。[末节点版本检查](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/board.ts#L138) · [上游回执选择](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/executor-gate.ts#L52) · [阶段草案写入](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/tools.ts#L208) · [事实写入](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/flow-scope-sync.ts#L261)
 
 **建议。** 为会影响交付的上游结论保留产生时的目标版本、实际输入和下游用途。改口后让主 agent 判断哪些依赖仍适用、哪些需要重取或另行验证；宿主将尚待判断的旧结论从“本版已验证”中移出。仅改排版时，允许沿用同一账本的小计并留下理由。用户只需改口一次。
 
 ## 2. 验收账本缺少两个能改变判定的维度（P1）
 
-**第一，回执依赖哪个版本的输入。** 两件货、单价 10，agent 实际核算总价 20，通过验证。下一阶段把单价改成 20，总价仍为 20，应为 40。账本甚至明确列出了检查依赖 `rates.txt`，但仍保留 `passed`。启动结果、状态查询以及通过 `verifyFromFlowId` 发起的后续复查均没有待验提示。直接改总价文件会正确重开检查，只改说明会保留通过，改价后重新计算也能正确通过。根因可定位到输入只保留了路径，当前次检查的输出才参与阶段内的摘要失效判断。[失效条件与已读输入](../src/flow/verification-ledger.ts#L113) · [后续复查的漂移判断](../src/flow/verification-ledger.ts#L245)
+**第一，回执依赖哪个版本的输入。** 两件货、单价 10，agent 实际核算总价 20，通过验证。下一阶段把单价改成 20，总价仍为 20，应为 40。账本甚至明确列出了检查依赖 `rates.txt`，但仍保留 `passed`。启动结果、状态查询以及通过 `verifyFromFlowId` 发起的后续复查均没有待验提示。直接改总价文件会正确重开检查，只改说明会保留通过，改价后重新计算也能正确通过。根因可定位到输入只保留了路径，当前次检查的输出才参与阶段内的摘要失效判断。[失效条件与已读输入](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/verification-ledger.ts#L113) · [后续复查的漂移判断](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/verification-ledger.ts#L245)
 
-**第二，两张回执是在独立检查，还是后一次在复验前一次。** 两个只读节点分别把同一份 `1,200` 导入两种消费者，目标明确要求两边都能读出 1200。严格解析得到 `NaN`，本地化解析得到 1200。两张回执都存在，产物 SHA 相同。只交换两个兄弟节点的声明顺序，一组十次都显示待验，另一组十次都以 `completed` 结束且没有待验项。给各场景不同的检查 ID 后可以保住失败；把内容换成 `1200`，两边都成功。投影以“检查 ID＋产物路径”更新同一条记录，缺少“本回执在哪个消费场景成立、明确替代了哪次失败”。[回执合并键](../src/flow/verification-ledger.ts#L6) · [回执覆盖位置](../src/flow/verification-ledger.ts#L136)
+**第二，两张回执是在独立检查，还是后一次在复验前一次。** 两个只读节点分别把同一份 `1,200` 导入两种消费者，目标明确要求两边都能读出 1200。严格解析得到 `NaN`，本地化解析得到 1200。两张回执都存在，产物 SHA 相同。只交换两个兄弟节点的声明顺序，一组十次都显示待验，另一组十次都以 `completed` 结束且没有待验项。给各场景不同的检查 ID 后可以保住失败；把内容换成 `1200`，两边都成功。投影以“检查 ID＋产物路径”更新同一条记录，缺少“本回执在哪个消费场景成立、明确替代了哪次失败”。[回执合并键](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/verification-ledger.ts#L6) · [回执覆盖位置](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/flow/verification-ledger.ts#L136)
 
 **建议。** 区分一项用户验收义务和履行这项义务的多次观测。每次观测保留检查者、适用场景、实际使用的输入版本、产物版本及结果。工具或 agent 声明该检查真正依赖哪些输入，宿主尽可能用实际读取记录核对；无法确定的依赖按影响标为待验。独立场景各保留结论，同一场景的后续复验明确引用它替代的回执。用户要求两个环境都可用时，任一环境失败就应显示；若只要求其中一个可用，则按该义务约定汇总。这样既能留住失败，也允许有效返工关闭它。
 
@@ -31,11 +31,11 @@
 | 作业已预登记，尚未持久化 PID，另一连接取消 | 取消返回 `cancelled`，旧启动者随后返回 `running`，写出标记文件，数据库最后为 `completed`。正常登记 PID 后立即取消的对照组保持 `cancelled`，也没有写文件 | 在这个尚未放行子进程的时点，取消一旦获确认，旧启动者就失去放行权。登记 PID 必须有条件地更新同一次尝试；若该尝试已取消，关闭执行门并回收子进程 |
 | 同一键、同一条复制命令，工作输入已经变了 | 通配符复制最初得到蓝色；目标升为 rev2 且输入改红，同键仍返回原 `completed` 和蓝色输出，换键才得到红色。相反，普通 `cp` 首次创建输出后，输入完全不变，同键重复却报 `JobIdempotencyConflictError` | 分开“重送原请求”和“新工作能否沿用旧结果”。前者返回原尝试及所属版本；后者检查声明的读集、参数、产物当前版本和副作用语义。无法确认时，应让调用者知道旧结果的适用范围 |
 
-代码已在 PID 登记前设置子进程执行门；问题发生在登记使用无条件整行替换，旧启动者能覆盖已取消的记录。作业输入摘要则从 shell 参数和部分脚本文本猜测，普通命令就能同时造成漏算输入和误算输出。应先修已确认取消仍执行的竞态。对可能已执行的外部操作，恢复时应能标明“结果未知”，让 agent 查询实际效果；自动重试和复用需要各自的依据。[作业放行](../src/jobs/runner.ts#L137) · [作业写入](../src/core/store-jobs.ts#L124) · [输入识别](../src/core/store-jobs.ts#L48) · [已完成作业的复用判断](../src/core/store-jobs.ts#L197)
+代码已在 PID 登记前设置子进程执行门；问题发生在登记使用无条件整行替换，旧启动者能覆盖已取消的记录。作业输入摘要则从 shell 参数和部分脚本文本猜测，普通命令就能同时造成漏算输入和误算输出。应先修已确认取消仍执行的竞态。对可能已执行的外部操作，恢复时应能标明“结果未知”，让 agent 查询实际效果；自动重试和复用需要各自的依据。[作业放行](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/jobs/runner.ts#L137) · [作业写入](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/core/store-jobs.ts#L124) · [输入识别](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/core/store-jobs.ts#L48) · [已完成作业的复用判断](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/core/store-jobs.ts#L197)
 
 ## 4. 单 agent 能否把任务长成协作图，取决于起单写法（P2）
 
-同一个 `dev`，同一个盘点目标，同一个有权限的总控。执行中查询均为 `running`，总控都尝试在其后追加一名独立审查者。通过 `roles:["dev"]` 起单时，追加工具回答任务“当前没有运行”，最终只有 `dev` 执行。改用等价的显式单节点 `nodes` 起单，追加成功，`dev → reviewer` 都实际执行，状态中可查到两个节点。两组都显示 `completed`。简写入口其实已经编译出图，但普通角色启动时只把角色链交给执行层。子会话另有可用的即时咨询能力，本例专测把新责任加入原单、持久追踪它直至交付的能力。[简写编译](../src/omp/graph-dispatch.ts#L133) · [启动分支](../src/omp/flow-tool-start.ts#L123) · [改图入口](../src/omp/flow-tool.ts#L398) · [角色即时咨询](../src/omp/session.ts#L218)
+同一个 `dev`，同一个盘点目标，同一个有权限的总控。执行中查询均为 `running`，总控都尝试在其后追加一名独立审查者。通过 `roles:["dev"]` 起单时，追加工具回答任务“当前没有运行”，最终只有 `dev` 执行。改用等价的显式单节点 `nodes` 起单，追加成功，`dev → reviewer` 都实际执行，状态中可查到两个节点。两组都显示 `completed`。简写入口其实已经编译出图，但普通角色启动时只把角色链交给执行层。子会话另有可用的即时咨询能力，本例专测把新责任加入原单、持久追踪它直至交付的能力。[简写编译](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/graph-dispatch.ts#L133) · [启动分支](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/flow-tool-start.ts#L123) · [改图入口](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/flow-tool.ts#L398) · [角色即时咨询](https://github.com/HugeKangroo/omp-rails/blob/8bb147c41c1537a2c7490f905dd33efd12f8c535/src/omp/session.ts#L218)
 
 **建议。** 新的单角色任务从同一个单节点表示启动，或在第一次需要追加责任时原地升级，保留原任务 ID、目标版本、已做工作与待验项。让执行者可以提出“需要谁解决哪个缺口、需要交回什么证据”，由有权的宿主路径校验、接纳并反馈。短咨询继续轻量执行；一旦它承担交付所必需的验证，就能一直追踪到原单结项。两种入口均应允许执行者单独完成简单任务。
 
