@@ -9,65 +9,67 @@ const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
 export const budgetKey = (run: RunState) => run.budgetPaused ? formatBudgetPauseQuestion(run) : undefined;
 
-export function formatStatusLine(mode: RailsMode, run: RunState | null): string | undefined {
-  if (mode === "off") return undefined;
-  if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") {
-    return mode === "strict_coordinator" ? "总控模式" : undefined;
+interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
+function hostStatus(mode: RailsMode, run: RunState | null, liveTransition = false): HostStatus {
+  if (mode === "off") return {};
+  const line = mode === "strict_coordinator" ? "总控模式" : undefined;
+  if (!run || run.status === "cancelled" || run.status === "completed") return { line };
+  if (run.status === "applied") {
+    if (!run.autoApplied || !liveTransition) return { line };
+    return { line, sig: ["auto_applied"], notice: `后台任务已完成并安全写回 ${run.appliedFiles?.length ?? 0} 个文件，可说「撤回刚才的改动」尝试还原。` };
   }
-  const { progress, running, waiting, due } = runProgress(run);
-  if (run.budgetPaused || run.status === "waiting_decision" || due.length) return `后台任务待拍板 (${progress}) · 请在对话中回复`;
-  if (waiting.length) return `后台任务 ${progress} 完成 · ${running} 进行中（${waiting.length} 项待收口汇总）`;
-  if (run.status === "paused") return `后台任务已暂停 (${progress}) · 可随时继续`;
-  if (run.status === "verifying") return `后台改动集成校验中 (${progress}) · 请稍候`;
-  if (run.status === "applying") return `后台改动写回中 (${progress}) · 请稍候`;
-  if (run.status === "ready_to_apply") return `后台改动已就绪 (${progress}) · 请在对话中回复确认写回或放弃`;
-  if (run.status === "apply_failed") return `写回中断需人工核对 (${progress}) · 请检查工作区`;
-  if (run.status === "failed") return `后台任务已失败停止 (${progress}) · 请在对话中回复查看`;
-  return `后台任务 ${progress} 完成 · ${running} 进行中 · Alt+A 看详情`;
-}
-function pickAttentionNotice(run: RunState | null, liveTransition = false): { sig: string[]; msg: string; level: "info" | "warning" | "error" } | null {
-  if (!run) return null;
-  const { progress, due } = runProgress(run);
-  if (run.status === "failed" && !due.length) return { sig: ["failed"], level: "error", msg: `后台任务已失败停止（${progress}），请在对话中回复查看原因或重试。` };
-  if (run.status === "apply_failed") return { sig: ["apply_failed"], level: "error", msg: `改动写回中断（${progress}），请核对工作区或回复撤回。` };
-  if (run.status === "applied" && run.autoApplied && liveTransition) {
-    return { sig: ["auto_applied"], level: "info", msg: `后台任务已完成并安全写回（共 ${run.appliedFiles?.length ?? 0} 个文件，可随时说「撤回刚才的改动」还原）。` };
-  }
+  const { summary, waiting, due } = runProgress(run);
+  if (run.status === "apply_failed") return { sig: ["apply_failed"], level: "error", line: `写回中断 · ${summary} · 请核对工作区或回复撤回` };
+  if (run.status === "failed" && !due.length) return { sig: ["failed"], level: "error", line: `后台任务失败 · 步骤 ${summary} · 可询问原因或要求重试` };
   if (run.budgetPaused || run.status === "waiting_decision" || due.length) {
     const sig = due.map(questionKey);
     if (run.budgetPaused || !sig.length) sig.push(budgetKey(run) ?? "waiting");
-    const request = due.some(s => s.decision?.kind === "unconfirmed_action") ? "请先核实外部操作结果，勿重复提交" : "后台任务需要你拍板";
-    return { sig, level: "warning", msg: `${request}（${progress}），请在对话中回复。` };
+    const question = run.budgetPaused ? "费用达到上限，需确认预算" : "后台任务需要确认";
+    const request = due.some(s => s.decision?.kind === "unconfirmed_action") ? "请核实外部操作，勿重复提交" : question;
+    return { sig, level: "warning", line: `${request} · ${summary} · 请在对话中回复` };
   }
-  if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], level: "info", msg: `后台改动已暂存待确认（${progress}），请在对话中回复查看或写回。` };
-  return null;
+  if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 请在对话中回复确认写回或放弃` };
+  if (run.status === "paused") return { line: `后台任务已暂停 · ${summary} · 可随时继续` };
+  if (run.status === "verifying") return { line: `集成校验中 · ${summary}` };
+  if (run.status === "applying") return { line: `写回中 · ${summary}` };
+  return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
+export const formatStatusLine = (mode: RailsMode, run: RunState | null) => hostStatus(mode, run).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: { liveTransition?: boolean }): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
-  try { ui.setStatus?.(STATUS_KEY, formatStatusLine(mode, run)); } catch (err) { void err; }
-  if (mode === "off" || !run || typeof ui.notify !== "function") return;
-  const key = JSON.stringify([run.cwd, run.runId]), notice = pickAttentionNotice(run, opts?.liveTransition === true);
-  if (!notice || notice.sig.every(sig => NOTIFIED_SIGNATURES.get(key)?.has(sig))) return;
+  const { line, sig, level = "info", notice = line } = hostStatus(mode, run, opts?.liveTransition);
+  try { ui.setStatus?.(STATUS_KEY, line); } catch (err) { void err; }
+  if (!run || !sig || !notice || typeof ui.notify !== "function") return;
+  const key = JSON.stringify([run.cwd, run.runId]);
+  if (sig.every(id => NOTIFIED_SIGNATURES.get(key)?.has(id))) return;
   if (NOTIFIED_SIGNATURES.size >= 64) NOTIFIED_SIGNATURES.clear();
-  NOTIFIED_SIGNATURES.set(key, new Set(notice.sig));
-  try { ui.notify(notice.msg, notice.level); } catch (err) { void err; }
+  NOTIFIED_SIGNATURES.set(key, new Set(sig));
+  try { ui.notify(notice, level); } catch (err) { void err; }
 }
 
 export function needsRetryApproval(step: StepState): boolean {
   return !step.supersededByFirstPass && (step.decision?.kind === "unconfirmed_action" || requiresReconciliation(step) || externalIssue(step) === "retry");
 }
+function formatReview(result: NonNullable<StepState["reviewResult"]>) {
+  const unverified = result.unverified?.length;
+  return (result.passed ? "PASS" : "FAIL") + (unverified ? `(+${unverified} unverified)` : "");
+}
+export function formatPrerequisites(step: StepState): string {
+  const condition = step.join === "first_pass" ? "任一通过" : "需全部通过";
+  return `前序步骤${condition} [${step.dependsOn.join(", ")}]`;
+}
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];
   if (diagnostic) {
     bits.push(s.mode, `改动 ${s.changedFiles.length} 个文件`);
-    if (s.dependsOn.length) bits.push("← " + s.dependsOn.join(", "));
     if (s.agentHubId) bits.push("Agent Hub: " + s.agentHubId);
   }
+  if (s.dependsOn.length && (diagnostic || s.status === "pending")) bits.push(formatPrerequisites(s));
   if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
   if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
   else if (s.status === "passed" && stepCommands(s)?.length) bits.push("verify=no_receipts");
-  if (s.reviewResult) bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}${s.reviewResult.unverified?.length ? `(+${s.reviewResult.unverified.length} unverified)` : ""}`);
+  if (s.reviewResult) bits.push(`review=${formatReview(s.reviewResult)}`);
   else if (s.status === "passed" && s.mode === "write") bits.push(s.review === false ? "review=skipped" : "review=not_run");
   if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
   if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
@@ -82,13 +84,10 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   return `- ${bits.join(" | ")}`;
 }
 export function formatCompactStatus(run: RunState, diagnostic = false): string {
-  const { progress } = runProgress(run);
-  const lines = [`runId=${run.runId} status=${run.status} progress=${progress} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
+  const { summary } = runProgress(run);
+  const lines = [`runId=${run.runId} status=${run.status} progress=${summary} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
   if (run.integratedVerifyRuns?.length) lines.push("integratedVerify=" + run.integratedVerifyRuns.map((v) => v.id + ":" + v.exitCode).join(","));
-  if (run.integratedReview) {
-    const unv = run.integratedReview.unverified?.length ? `(+${run.integratedReview.unverified.length} unverified)` : "";
-    lines.push(`integratedReview=${run.integratedReview.passed ? "PASS" : "FAIL"}${unv}`);
-  }
+  if (run.integratedReview) lines.push(`integratedReview=${formatReview(run.integratedReview)}`);
   if (run.undone) lines.push("undone=true 已撤回");
   if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
   if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);

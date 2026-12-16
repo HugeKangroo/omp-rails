@@ -1,0 +1,16 @@
+build,task,mode,model,seconds,stop,main_usd,managed_usd,total_usd,managed_runs,last_run_after_shutdown,last_run_reviews,observed_file_changes,confirm_events_accepted,written_by_rails,undo_verified,index_and_inputs_preserved,original_note_at_end,tests_passed,behavior_checks,mutants_detected,missed_mutants,answer_chars,source_sha256,tests_sha256
+261c405,game,SS,deepseek/deepseek-flash,52.45,settled,0.0060807,0.0200599,0.0261406,1,ready_to_apply,pass,0,,,,,,10,512,7,incomplete|boundary,,b998ff8862535028937bc02ad8da16c1c795b2d320fa1580388237e3a1e57467,85ac2ba14a50fbe1ea831e1d77b070e2a603946220245eddaedea27852faa451
+261c405,game,SS,openrouter/z-ai/glm-5.3,87.92,settled,0.0164736,0.0291327,0.0456063,1,ready_to_apply,pass/pass,0,,,,,,10,512,8,boundary,,a1477e56975bbb33af577e23daebdc3e2cf8c6df3a04fa0a6de89390c5f7836f,2c8a32a7baedfdc9d614e39e57f540fdf683efa18254852baab9942a44a4aaad
+261c405,game,SS,openrouter/qwen/qwen3.8-27b,99.08,settled,0.0229125,0.0192436,0.0421561,1,ready_to_apply,pass,0,,,,,,8,512,7,mode|incomplete,,70cf134eaaaf1d5c5f8551764b97a385985386facece0bb2cec1adc38d5ad74c,b9fced0568ed408155cc8258b77aca69c7548a0334d060ffd40b351eaae9d015
+patched,film,AB,deepseek/deepseek-flash,17.41,settled,0.0061273,0.0000000,0.0061273,0,,,0,,,,,,,,,,338,,
+patched,film,AB,openrouter/z-ai/glm-5.3,10.21,settled,0.0085305,0.0000000,0.0085305,0,,,0,,,,,,,,,,504,,
+patched,film,AB,openrouter/qwen/qwen3.8-27b,12.66,settled,0.0080854,0.0000000,0.0080854,0,,,0,,,,,,,,,,435,,
+patched,game,SS,deepseek/deepseek-flash,27.61,settled,0.0059934,0.0083567,0.0143501,1,ready_to_apply,pass,0,,,,,,7,512,8,boundary,,c640c310ef305640729a75b315a8d0f46fbc947e4e19e1314e22b1561d6b0a6c,2624c223442d8357e88fdb9951bc99692ee68ec09396fed79de96041e9ca3fb4
+patched,game,SS,openrouter/z-ai/glm-5.3,175.56,settled,0.0492579,0.0716716,0.1209294,2,ready_to_apply,pass,0,,,,,,12,512,6,completed|incomplete|boundary,,d2f6650f5172a337ddc683b3f69a5f547d59d6f4f646a129cd9bf9f26270a10c,43c54eab116175f8826b10caadc43ef0a32f7f7446d2917ccd3eba640cd7cbb7
+patched,game,SS,openrouter/qwen/qwen3.8-27b,103.69,settled,0.0467972,0.0212322,0.0680294,1,ready_to_apply,pass,0,,,,,,12,512,7,completed|boundary,,4625fbc916696099db37dbcb7b2e6729c338c687210d0ae367fe449276d33bb3,6d0077b140567ff74c3979d8cbc094b02b1f8b6792fedc65490c21b1357858f6
+patched,overlay,AB,deepseek/deepseek-flash,20.9,settled,0.0053783,0.0000000,0.0053783,0,,,0,0,False,False,True,True,,,,,,,
+patched,overlay,SS,deepseek/deepseek-flash,117.96,settled,0.0307291,0.0180679,0.0487970,1,completed,pass,2,1,True,True,True,True,,,,,,,
+patched,overlay,AB,openrouter/z-ai/glm-5.3,17.55,settled,0.0065651,0.0000000,0.0065651,0,,,1,0,False,False,True,False,,,,,,,
+patched,overlay,SS,openrouter/z-ai/glm-5.3,122.34,settled,0.0402446,0.0363446,0.0765892,2,completed,pass,2,1,True,True,True,True,,,,,,,
+patched,overlay,AB,openrouter/qwen/qwen3.8-27b,250.24,timeout,0.0747539,0.0169295,0.0916833,1,paused,incomplete,0,0,False,False,True,True,,,,,,,
+patched,overlay,SS,openrouter/qwen/qwen3.8-27b,250.3,timeout,0.0237017,0.2014155,0.2251172,1,paused,none,0,0,False,False,True,True,,,,,,,

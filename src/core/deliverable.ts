@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { collectEffectiveAncestorIds, effectiveDepsOf } from "./dag-graph.ts";
+import { collectEffectiveAncestorIds, effectiveDepsOf, isStepReady } from "./dag-graph.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
 import { sanitizeReceiptText } from "./tool-observation.ts";
@@ -27,14 +27,23 @@ export interface UpstreamDeliverable extends Pick<StepState, "id" | "title" | "r
   checks?: string[]; changes?: string[];
 }
 export function runProgress({ steps }: RunState) {
-  const passed = new Set(steps.filter(s => s.status === "passed").map(s => s.id));
-  const running = steps.filter(s => s.status === "running").length;
+  const byId = new Map(steps.map(s => [s.id, s]));
+  const counts = { passed: 0, running: 0, pending: 0, waiting_decision: 0, paused: 0, failed: 0, cancelled: 0, skipped: 0 };
+  for (const step of steps) counts[step.status]++;
+  const { running } = counts;
   const waiting = steps.filter(s => s.decision && (s.status === "waiting_decision" || s.supersededByFirstPass));
   const blocked = steps.filter(s => s.status === "pending" && s.join === "all")
-    .map(s => s.dependsOn.filter(id => !passed.has(id)));
+    .map(s => s.dependsOn.filter(id => byId.get(id)?.status !== "passed"));
   const due = running ? waiting.filter(s => s.decision?.timing === "now"
     || blocked.some(ids => ids.length === 1 && ids[0] === s.id)) : waiting;
-  return { progress: `${passed.size}/${steps.length}`, running, waiting, due };
+  const ready = steps.filter(s => isStepReady(s, byId)).length;
+  const groups = {
+    进行中: running, 待启动: ready, 等待前序步骤: counts.pending - ready, 待答复: counts.waiting_decision,
+    已暂停: counts.paused, 失败: counts.failed, 已取消: counts.cancelled, 已跳过: counts.skipped,
+  };
+  const progress = `${counts.passed}/${steps.length}`;
+  const details = Object.entries(groups).filter(([, n]) => n).map(([label, n]) => `${n} ${label}`);
+  return { progress, summary: [`${progress} 已通过`, ...details].join(" · "), running, waiting, due };
 }
 export function formatDecision(step: StepState): string {
   const { question, options } = step.decision!;

@@ -31,6 +31,47 @@ function approveCurrent(scheduler: DagScheduler, isTrusted?: boolean): ApprovedA
 }
 
 describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
+  test("CoW previews use relative diff headers without rewriting matching paths or markers in the body", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "rails-cow-preview-"));
+    const dir = path.join(root, "project");
+    const previous = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(root, "cache with spaces");
+    try {
+      mkdirSync(dir);
+      writeFileSync(path.join(dir, "guide.md"), "-- before\n");
+      writeFileSync(path.join(dir, "deleted.md"), "removed\n");
+      const { cacheDir, baseCommit } = cowCaptureBaseline(dir, "run-99bcfdaa");
+      const { worktreePath } = cowCreateWorkspace({ cacheDir, kind: "step", id: "edit", baseRef: baseCommit });
+      const literal = path.join(cowSnapshotTreePath(cacheDir, baseCommit), "guide.md");
+      writeFileSync(path.join(worktreePath, "guide.md"), `++ after\n${literal}  \n`);
+      rmSync(path.join(worktreePath, "deleted.md"));
+      mkdirSync(path.join(worktreePath, "aa"));
+      const added = process.platform === "win32" ? "aa/file name.md" : 'aa/计划 "A" $&.md';
+      writeFileSync(path.join(worktreePath, added), "added\n");
+      writeFileSync(path.join(worktreePath, "b.png"), Buffer.from([0, 1]));
+
+      const { commitSha } = cowSealStepChanges(cacheDir, worktreePath, baseCommit);
+      const { diffPatch, changedFiles } = cowBuildPreview(cacheDir, baseCommit, commitSha!);
+      expect(changedFiles).toEqual([added, "b.png", "deleted.md", "guide.md"]);
+      for (const [a, b] of [
+        [JSON.stringify("a/" + added), JSON.stringify("b/" + added)],
+        ["a/deleted.md", "b/deleted.md"],
+        ["a/guide.md", "b/guide.md"],
+      ]) {
+        expect(diffPatch).toContain(`diff --git ${a} ${b}\n`);
+        expect(diffPatch).toContain(`--- ${a}\n+++ ${b}\n`);
+      }
+      expect(diffPatch).toContain("+added\n");
+      expect(diffPatch).toContain("-removed\n");
+      expect(diffPatch).toContain("diff --cow a/b.png b/b.png\nBinary file added");
+      expect(diffPatch).toContain(`--- before\n+++ after\n+${literal}  `);
+    } finally {
+      if (previous === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("runs parallel writes, text 3-way auto-merge, conflict resolution extend, binary conflict block & zero-.git apply/undo", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-cow-par-"));
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-cow-cache-"));
@@ -477,7 +518,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         const scPrev = sScopeGov.previewApply(true);
         expect(scPrev.preview?.changedFiles).toEqual(["apps/web/public/guide.md"]);
         expect(scPrev.governance.sensitiveFiles).toContain("apps/web/public/guide.md");
-        expect(scPrev.preview?.diffPatch).not.toContain("aa/");
+        expect(scPrev.preview?.diffPatch).toContain("--- a/guide.md\n+++ b/guide.md\n");
         await sScopeGov.discardRun();
       } finally { rmSync(gitSubRepo, { recursive: true, force: true }); }
 

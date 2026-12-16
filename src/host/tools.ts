@@ -7,7 +7,7 @@ import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { isRunActive, resolveDisplayArtifactPaths, resolveWaitingDecisionStep } from "../runner/run-store.ts";
 import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval } from "./approval.ts";
-import { budgetKey, formatCompactStatus, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
+import { budgetKey, formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
@@ -99,6 +99,7 @@ function parseStepsParam(raw: unknown): StepInput[] {
 }
 function formatStepDetail(run: RunState, step: StepState): string {
   const lines = [`runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`];
+  if (step.dependsOn.length) lines.push(formatPrerequisites(step));
   if (step.method?.source) lines.push(`agent: ${step.method.source}`);
   if (step.method?.skills.length) lines.push(`preloaded: ${step.method.skills.map(s => s.name).join(", ")}`);
   if (step.acceptance?.length) lines.push(`acceptance:\n- ${step.acceptance.join("\n- ")}`);
@@ -133,6 +134,12 @@ function parseDagRunOptions(params: Record<string, unknown>) {
     acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
+}
+function nextActionHint(run: RunState): string {
+  const { due } = runProgress(run);
+  if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
+  if (run.status === "running" || run.status === "verifying") return "请简报进度并结束本轮，等待自动唤醒，无需轮询。";
+  return "";
 }
 function buildDagRunTool(
   deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown,
@@ -174,9 +181,8 @@ function buildDagRunTool(
           applyMode: autoApplySession ? "auto" : "confirm", autoApplySession,
         });
         brief?.consume();
-        const asyncHint = run.status === "running" || run.status === "verifying" ? "\n请用 1–2 句人话告知用户已开始推进并立即结束本轮，等待自动唤醒，切勿轮询状态。" : "";
         return textResult(
-          `已启动后台计划 ${run.runId}（共 ${run.steps.length} 步，状态：${run.status}）。${asyncHint}\n${formatCompactStatus(run)}`,
+          `已启动后台计划（共 ${run.steps.length} 步）。${nextActionHint(run)}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
@@ -203,7 +209,7 @@ function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading
   syncHostStatusUi(ctx, settings.mode, run);
   if (scope?.clauses.length && (scope.budget || runProgress(run).waiting.some(step => scope.questions.has(questionKey(step))))) {
     heading += "若用户本轮还有明确答复，请逐项转交。未回答的继续等待。";
-  } else if (run.status === "running" || run.status === "verifying") heading += "请结束本轮等待自动唤醒，切勿轮询。";
+  } else heading += nextActionHint(run);
   return textResult(`${heading}\n${formatCompactStatus(run)}`, blocked ? { blocked: true } : undefined);
 }
 async function handleControlAnswer(
@@ -255,10 +261,9 @@ async function handleControlAnswer(
 }
 function controlStatus(run: RunState | null, stepId?: string) {
   if (!run) return textResult("当前项目没有任务计划。");
-  const waitHint = run.status === "running" ? "\n（后台仍在运行，请结束本轮等待自动唤醒，切勿反复轮询。）" : "";
-  if (!stepId) return textResult(formatCompactStatus(run) + waitHint);
-  const step = run.steps.find(s => s.id === stepId);
-  return textResult(step ? formatStepDetail(run, step) + waitHint : `未找到步骤 "${stepId}"。`);
+  const step = stepId && run.steps.find(s => s.id === stepId);
+  if (stepId && !step) return textResult(`未找到步骤 "${stepId}"。请使用步骤 id，省略 stepId 可查看整份计划。`);
+  return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run)].filter(Boolean).join("\n"));
 }
 
 async function continuePlan(

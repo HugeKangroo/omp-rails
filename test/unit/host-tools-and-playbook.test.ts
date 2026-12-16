@@ -4,6 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import type { RunState } from "../../src/core/types.ts";
 import { extractDirectWritePaths } from "../../src/core/tool-observation.ts";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash } from "../../src/core/loop-guard.ts";
@@ -18,7 +20,7 @@ import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.t
 import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
 import { executeRunApply } from "../../src/runner/run-delivery.ts";
 import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
-import { formatStepLaneDelivery } from "../../src/runner/run-store.ts";
+import { formatDeliveryReport, formatStepLaneDelivery } from "../../src/runner/run-store.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -49,6 +51,46 @@ function initGitCandidate(dir: string, files: Record<string, string>): { repoRoo
 }
 
 describe("host/playbook, status-ui, subagent-bridge & entry", () => {
+  test("all four steps are accounted for in the status bar, tools, coordinator and delivery", () => {
+    const steps = buildDagSteps(["a", "b", "c", "out"].map(id => ({
+      id, title: id, goal: id, mode: "read", dependsOn: id === "out" ? ["a", "c"] : [],
+    })));
+    const run: RunState = {
+      runId: "four", cwd: "/tmp", goal: "Review", status: "running", steps, isGitRepo: false,
+      spentUsd: 0, maxCostUsd: 1, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    };
+    steps[0]!.status = steps[1]!.status = "passed";
+    steps[2]!.status = "running";
+    const last = steps[3]!;
+    const counts = "2/4 已通过 · 1 进行中 · 1 等待前序步骤";
+    for (const text of [formatStatusLine("assist", run), formatReadOnlyDagSummary(run), buildPlaybookBlock("assist", run),
+      formatDeliveryReport(run), formatStepLaneDelivery(run, steps[1]!)]) {
+      expect(text).toContain(counts);
+    }
+    expect(formatReadOnlyDagSummary(run)).toContain("需全部通过");
+    last.join = "first_pass";
+    expect(formatReadOnlyDagSummary(run)).toContain("任一通过");
+    expect(formatStatusLine("strict_coordinator", run)).toContain("1 待启动");
+    for (const [status, description] of [
+      ["paused", "已暂停"], ["failed", "失败"], ["cancelled", "已取消"], ["skipped", "已跳过"],
+    ] as const) {
+      last.status = status;
+      expect(formatStatusLine("assist", run)).toContain("2/4 已通过 · 1 进行中 · 1 " + description);
+    }
+    last.supersededByFirstPass = true;
+    last.decision = { question: "已提交吗？", askedAt: 1, timing: "now" };
+    const alert = formatStatusLine("assist", run);
+    expect(alert).toContain("1 已跳过");
+    expect(alert).not.toContain("1 待答复");
+    expect(alert).toContain("请在对话中回复");
+    delete last.decision;
+    steps[2]!.status = "passed";
+    run.status = "ready_to_apply";
+    run.candidateCommit = "candidate";
+    expect(formatStatusLine("assist", run)).toContain("3/4 已通过 · 1 已跳过");
+    expect(buildPlaybookBlock("assist", run)).toContain("3/4 已通过 · 1 已跳过");
+  });
+
   test("injects playbook at most once and stays silent in off mode", () => {
     expect(buildPlaybookBlock("off", null)).toBeNull();
     const block = buildPlaybookBlock("assist", null)!;
@@ -97,10 +139,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     };
     const multiBlock = buildPlaybookBlock("assist", multiWaitRun)!;
-    expect(multiBlock).toContain("2 个后台步骤正在等待用户拍板");
+    expect(multiBlock).toContain("共 2 个问题");
     expect(multiBlock).toContain("Q1?");
     expect(multiBlock).toContain("Q2?");
-    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中（2 项待收口汇总）");
+    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中 · 2 待答复");
+    expect(formatStatusLine("assist", multiWaitRun)).not.toContain("请在对话中回复");
 
     const [first, second, slow] = multiWaitRun.steps;
     const prerequisite = { ...slow, id: "ready" };
@@ -112,6 +155,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(wake).toContain("Q1?");
     expect(wake).not.toContain("Q2?");
     expect(formatStatusLine("assist", multiWaitRun)).toContain("请在对话中回复");
+    expect(buildPlaybookBlock("assist", multiWaitRun)).toContain("共 2 个问题，本次先问 1 个");
     expect(buildPlaybookBlock("assist", multiWaitRun)).not.toContain("Q2?");
     consumer.join = "first_pass";
     expect(formatStepLaneDelivery(multiWaitRun, prerequisite)).not.toContain("Q1?");
@@ -381,6 +425,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       }, { cwd: dir, isProjectTrusted: true });
       expect(blockMultiPatch?.block).toBe(true);
       expect(blockMultiPatch?.reason).toContain("skills/demo/SKILL.md");
+      expect(blockMultiPatch?.reason).toContain("预览并经用户确认");
       expect(onToolCall({ toolName: "edit", input: { input: "@@:open README.md\n@@:find\nx\n@@:rep\ny\n" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       expect(onToolCall({ toolName: "edit", input: { path: "README.md" } }, { cwd: dir, isProjectTrusted: true })).toBeUndefined();
       // Future unknown mutating tool targeting protected path is automatically blocked via !isHostReadOnlyTool:
@@ -673,6 +718,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const hardBlock2 = toolCallHook({ toolName: "ast_edit", input: { path: "b.md" } }, ctx);
       expect(hardBlock2?.block).toBe(true);
       expect(hardBlock2?.reason).toContain("dag_run");
+      expect(hardBlock2?.reason).toContain("计入本次将涉及 2 个文件");
+      expect(hardBlock2?.reason).toContain("后台撤回不会还原这些编辑");
 
       // Turn 2 (Route A): non-read-only bash calls 1-3 pass, 4th gives soft warning on tool_result, 6th hard-blocks at tool_call:
       inputHook({ source: "user" }, ctx);
@@ -683,6 +730,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(toolCallHook({ toolName: "bash", input: { command: "echo 4" } }, ctx)).toBeUndefined();
       const softWarn4 = toolResultHook({ toolName: "bash", input: { command: "echo 4" }, content: [{ type: "text", text: "ok" }] }, ctx);
       expect(softWarn4?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+      expect(softWarn4?.content?.at(-1)?.text).not.toContain("scopeDir");
       expect(toolCallHook({ toolName: "bash", input: { command: "echo 5" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "bash", input: { command: "echo 5" }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
       const hardBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
@@ -703,6 +751,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const postDelBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
       expect(postDelBlock6?.block).toBe(true);
       expect(postDelBlock6?.reason).toContain("已有待处理");
+      for (const block of [hardBlock6, postDelBlock6]) {
+        expect(block?.reason).toContain("已拦截，未执行");
+        expect(block?.reason).toContain("计为本轮第 6 次");
+        expect(block?.reason).toContain("仍可用原生只读工具");
+        expect(block?.reason).not.toContain("主会话只读");
+      }
+      expect(toolCallHook({ toolName: "read", input: { path: "a.md" } }, ctx)).toBeUndefined();
       expect(cli("dag_run -j '{\"goal\":\"check A & B; then compare cost $10\"}'")).toBeUndefined();
       expect(cli("dag_run --help && echo more")?.block).toBeTrue();
       expect(cli("dag_run --help > report.txt")?.block).toBeTrue();
@@ -942,6 +997,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         }
         const secondNudge = toolResultHook({ toolName: "bash", input: { command: "echo 12" }, content: [{ type: "text", text: "ok" }] }, homeCtx);
         expect(secondNudge?.content?.at(-1)?.text).toContain("再次提醒");
+        for (const nudge of [firstNudge, secondNudge]) {
+          const notice = nudge?.content?.at(-1)?.text;
+          expect(notice).toContain('template="investigate"');
+          expect(notice).toContain("scopeDir");
+          expect(notice).not.toMatch(/mode=|retryable=/);
+        }
 
         // Pure web_search never hard-blocks in writable dir, only soft-nudges at 6:
         inputHook({ source: "user" }, ctx);
@@ -1065,6 +1126,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         await Promise.resolve();
         const blockedWaitAll = toolCallHook({ toolName: "wait", input: {} }, ctx);
         expect(blockedWaitAll?.block).toBe(true);
+        expect(blockedWaitAll?.reason).toContain("自动唤醒主会话");
         const blockedWaitOwn = toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx);
         expect(blockedWaitOwn?.block).toBe(true);
         const blockedWaitHub = toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx);
@@ -1271,12 +1333,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(notices.length).toBe(0);
 
       const failedRun = { ...baseRun, status: "failed", steps: [{ ...baseRun.steps[0], status: "failed" }, baseRun.steps[1]] };
-      expect(formatStatusLine("assist", failedRun)).toBe("后台任务已失败停止 (0/2) · 请在对话中回复查看");
+      expect(formatStatusLine("assist", failedRun)).toContain("后台任务失败");
+      const failedMerge = { ...failedRun, steps: baseRun.steps.map((step: any) => ({ ...step, status: "passed" })) };
+      expect(formatStatusLine("assist", failedMerge)).toContain("后台任务失败 · 步骤 2/2 已通过");
+      expect(formatStatusLine("assist", failedRun)).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
       syncHostStatusUi({ ui }, "assist", failedRun);
       syncHostStatusUi({ ui }, "assist", failedRun);
       expect(notices).toHaveLength(1);
       expect(notices[0]!.level).toBe("error");
-      expect(notices[0]!.msg).toContain("已失败停止（0/2）");
+      expect(notices[0]!.msg).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
 
       const waitRun = { ...baseRun, status: "waiting_decision", steps: [{ ...baseRun.steps[0], status: "waiting_decision" }, baseRun.steps[1]] };
       syncHostStatusUi({ ui }, "assist", waitRun);

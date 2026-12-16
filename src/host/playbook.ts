@@ -1,6 +1,6 @@
 import { formatDecision, runProgress } from "../core/deliverable.ts";
 import type { RailsMode, RunState } from "../core/types.ts";
-import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
+import { formatBudgetPauseQuestion, formatDeliveryOutcome } from "../runner/run-store.ts";
 
 export const PLAYBOOK_OPEN_TAG = "<omp-rails-playbook>";
 export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
@@ -20,7 +20,7 @@ const CORE_PLAYBOOK = [
     + "   - 修改 ≥2 处/文件、修 bug、重构、整理多文件或触及 AGENTS.md/CLAUDE.md/SPEC.md/.omp 用 `implement` / `refactor`（超大目录传 `scopeDir`）。体检用 `project_audit`。",
   "4. 分工与做法可分别指定。先找已获准的 Skill 和 .omp/agents/*.md，可自主选用，新增须确认。用 instructions 写清临时视角、必做项和可调整处，需预载用 useSkills，requiredTools 只列宿主工具名，命令写在 verify 且只写可执行命令，预期结果放 acceptance。"
     + "先用小样和反例验证做法，失效就换方法。必经条件拆成前置步骤并实测，仅交接时有效的要求放 handoff。范围变化先暂停旧去向，按证据用 `dag_control(action=\"extend\")` 追加，只重做受影响部分。",
-  "5. 启动、恢复或转交本轮答复后，简报并结束本轮等自动唤醒，禁止用 `wait`、`dag_control(status)` 或 `proc://` 轮询。"
+  "5. 启动、恢复或转交答复后，先处理本轮剩余答复和需立即转达的问题。无需交互时简报并结束本轮等自动唤醒，禁止用 `wait`、`dag_control(status)` 或 `proc://` 轮询。"
     + "主会话是唯一交互窗口，不代替人授权。关键阻塞、人工检查点或高成本返工风险及时问，普通问题顺带合并，独立工作继续。已问过的不重复打扰。"
     + "说明影响、选项并等用户回复。先用 `pause` 或 `cancel` 按 stepId 落实限制，失败先核对。定向 `resume` 须指定 stepId。按题依次用 `answer` 转交本轮明确答复的完整分句，进度询问、暂缓和限制不能充当选择。后台唤醒不可沿用上轮答复。仅用户明确同意重跑被锁提交时附 `allowActionRetry=true`。",
   "6. 交代证据、基线和未验证范围，分清推演与实跑。核对报告要列已证实/不符/未核实。`review:false` 仅适用于 fast 或 balanced 中间步骤，受保护改动仍须复核。按实际复核记录交代范围，保留限定和未核实项。"
@@ -36,34 +36,21 @@ const STRICT_ADDENDUM =
 
 export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") return null;
-  const { progress, waiting, due } = runProgress(run);
+  const { summary, waiting, due } = runProgress(run);
+  const prefix = `后台步骤 ${summary}。\n`;
   const questions: string[] = [];
   if (run.budgetPaused) {
-    questions.push(`当前项目后台任务已因费用上限暂停（已完成 ${progress}）：${formatBudgetPauseQuestion(run)}（继续执行 / 停止并保留已完成结果）。仅答复预算时调用 dag_control(action="answer", answer=...)，省略 stepId。`);
+    questions.push(`已因费用上限暂停。${formatBudgetPauseQuestion(run)}（继续执行 / 停止并保留已完成结果）。仅答复预算时调用 dag_control(action="answer", answer=...)，省略 stepId。`);
   }
   if (waiting.length) {
-    const when = due.length ? "及时核对下列问题" : "等自然交互或收尾时合并询问";
+    const when = due.length ? `本次先问 ${due.length} 个` : "等自然交互或收尾时合并询问";
     const items = (due.length ? due : waiting).map(formatDecision).join("；");
-    questions.push(`当前项目有 ${waiting.length} 个后台步骤正在等待用户拍板。${when}：${items}。按对应 stepId 分别调用 dag_control(action="answer", stepId=..., answer=...)。`);
+    questions.push(`共 ${waiting.length} 个问题，${when}。\n${items}。按对应 stepId 分别调用 dag_control(action="answer", stepId=..., answer=...)。`);
   }
-  if (questions.length) return questions.join("\n");
-  if (run.status === "paused") {
-    return `当前项目后台任务已暂停（已完成 ${progress}）。按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel，整单操作才省略 stepId。`;
-  }
-  if (run.status === "verifying") {
-    return `当前项目后台改动正在执行集成校验（${progress}），暂时不可写回工作区，请等待校验完成后自动唤醒。`;
-  }
-  if (run.status === "ready_to_apply") {
-    const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `当前项目后台任务已完成（${progress}），改动暂存于隔离区${why}。请用 dag_apply(action="preview") 向用户确认后再 apply 或 discard。`;
-  }
-  if (run.status === "apply_failed") {
-    return `当前项目上次写回工作区过程中断，主目录部分文件可能已变更。请先向用户说明受影响文件并核对磁盘状态或撤回备份，严禁重复写回。`;
-  }
-  if (run.status === "failed") {
-    return `当前项目后台任务已停止（${progress}）：${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;
-  }
-  return `当前项目有后台任务正在执行（${progress}），用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。`;
+  if (questions.length) return prefix + questions.join("\n");
+  if (run.status === "paused") return prefix + '任务已暂停。按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel，整单操作才省略 stepId。';
+  if (run.status === "failed") return prefix + `任务已停止，${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;
+  return prefix + (formatDeliveryOutcome(run) ?? '用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。');
 }
 
 export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null): string | null {

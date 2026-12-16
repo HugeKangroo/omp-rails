@@ -1949,6 +1949,9 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
         assert.equal(step("sample").status, "waiting_decision");
         assert.equal(step("sample").decision?.timing, "now");
         assert.equal(step("analysis").status, "running");
+        const firstQuestion = events.filter(e => e.type === "extension_ui_request" && e.method === "notify");
+        assert.ok(firstQuestion.some(e => e.message.includes("0/5 已通过 · 1 进行中 · 3 等待前序步骤 · 1 待答复")),
+          "all five steps are visible while the user decides and independent work continues");
         assert.equal(analysisFinished, false);
         await send({ type: "prompt", id: "p2", message: sampleReply });
         await waitForState(() => ["unit", "file"].every(id => step(id).status === "waiting_decision"), "only the selected work resumed");

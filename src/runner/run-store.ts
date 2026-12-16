@@ -347,8 +347,10 @@ export function formatBudgetPauseQuestion(run: RunState): string {
   const nextCap = computeSuggestedBudgetCap(run);
   return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
 }
-function formatDeliveryOutcome(run: RunState): string | null {
-  if (run.status === "verifying") return "候选改动正在执行集成校验，请等待校验通过后再预览或写回工作区。";
+export function formatDeliveryOutcome(run: RunState): string | null {
+  if (run.status === "verifying") return "正在执行集成校验，请等自动唤醒，校验通过后才能预览或写回。";
+  if (run.status === "applying") return "正在写回工作区，请等待结果，勿重复写回。";
+  if (run.status === "apply_failed") return "写回中断，部分文件可能已变更。请说明影响，先核对磁盘状态或撤回备份，勿重复写回。";
   if (run.undone) return "本次写回已撤回，文件已恢复。";
   if (run.status === "applied") {
     const f = run.appliedFiles ?? [];
@@ -357,7 +359,7 @@ function formatDeliveryOutcome(run: RunState): string | null {
   }
   if (run.status === "ready_to_apply" && run.candidateCommit) {
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区待确认${why}；请调用 dag_apply(action="preview") 查看改动摘要并征得用户确认后再写回工作区。`;
+    return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 展示差异，再按用户确认写回或放弃。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   return null;
@@ -369,8 +371,7 @@ function formatWriteEvidence(run: RunState, s: StepState): string {
   return `  命令校验：${checks}，独立复核：${s.reviewResult?.verdict ?? missing}`;
 }
 export function formatDeliveryReport(run: RunState): string {
-  const { progress } = runProgress(run);
-  const lines = [`计划完成度 ${progress}（状态：${run.status}）`];
+  const lines = [`后台步骤 ${runProgress(run).summary}（计划状态 ${run.status}）`];
   for (const s of run.steps) {
     const files = s.changedFiles.length > 0 ? `，改 ${s.changedFiles.length} 个文件` : "";
     const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
@@ -398,10 +399,10 @@ export function formatDeliveryReport(run: RunState): string {
   return lines.join("\n");
 }
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
-  const { progress, running, due } = runProgress(run);
-  if (run.budgetPaused) return `计划已因费用上限暂停：${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）`;
-  if (due.length) return `请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
-  if (running) return `步骤「${step.title}」阶段结束（总进度 ${progress}），其余分支仍在后台运行，请勿提前打断用户，等待汇合。`;
-  if (step.status === "paused" || run.status === "paused") return `任务计划已暂停（已完成 ${progress}），保留了全部现场，随时可恢复继续。`;
+  const { summary, running, due } = runProgress(run);
+  if (run.budgetPaused) return `计划已因费用上限暂停（${summary}）。${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）`;
+  if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
+  if (running) return `步骤「${step.title}」本轮结束（${summary}）。仍有分支在运行，请勿提前打断用户。`;
+  if (step.status === "paused" || run.status === "paused") return `任务已暂停（${summary}），可从保留的现场继续。`;
   return formatDeliveryReport(run);
 }

@@ -254,9 +254,14 @@ function diffSingleTextFile(baseAbs: string | null, candAbs: string | null, rel:
   if (empty) writeFileSync(empty, "", "utf8");
   try {
     const left = baseAbs ?? empty!, right = candAbs ?? empty!;
-    const res = spawnSync("git", ["-c", "core.quotePath=false", "diff", "--no-index", "--no-prefix", "--", left, right], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+    const args = ["diff", "--no-index", "--no-color", "--no-ext-diff", "--text", "--", left, right];
+    const res = spawnSync("git", args, { encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
     if (res.error || !res.stdout) return `diff --cow a/${rel} b/${rel}\n(${baseAbs ? (candAbs ? "modified" : "deleted") : "added"})`;
-    return res.stdout.replaceAll(left, `a/${rel}`).replaceAll(right, `b/${rel}`).trimEnd();
+    const label = (name: string) => /[\s"\\]/.test(name) ? JSON.stringify(name) : name;
+    const a = label(`a/${rel}`), b = label(`b/${rel}`);
+    return res.stdout.replace(/^diff --git .*/, () => `diff --git ${a} ${b}`)
+      .replace(/^--- .*\n\+\+\+ .*/m, () => `--- ${a}\n+++ ${b}`)
+      .replace(/\n$/, "");
   } finally { if (empty) rmSync(empty, { force: true }); }
 }
 export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef: string): CandidatePreview {

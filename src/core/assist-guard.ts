@@ -18,28 +18,28 @@ function harnessCall(toolName: string, ev: any): boolean {
 const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
 
 function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number, hasPlan: boolean): string {
-  const detail = kind === "multi_file" ? `已超过伴随模式单文件直改上限（涉及 ${count} 个本地文件）` : `已在主会话连续执行 ${count} 次非只读实质操作`;
-  const state = hasPlan ? "当前项目已有待处理的后台计划，本次主会话直接操作已拦截" : "本次操作已拦截，当前没有待处理的后台计划";
-  const handoff = editedCount > 0
-    ? `${state}；此前已直接修改的 ${editedCount} 个本地文件仍保留在当前目录。之前直改不属于后台写回或撤回范围，先核对已有编辑。`
-    : `${state}（Git 与非 Git 目录均支持隔离写、联网、浏览器、MCP 与零历史盲审）。`;
-  return `${COORD_NUDGE_TAG} ${detail}。${handoff}`
-    + (hasPlan ? "请根据已有计划的状态继续处理，切勿在主会话并行直改或连续代办。"
-      : '请改用 dag_run（改文件用 template="implement"，外部/浏览器/本地复算用 template="action"，并附清晰 acceptance）；切勿继续在主会话拆步代办。');
+  const detail = kind === "multi_file"
+    ? `伴随模式每轮只允许直接修改 1 个文件，计入本次将涉及 ${count} 个文件`
+    : `本次调用未识别为只读，计为本轮第 ${count} 次。伴随模式从第 ${ROUTE_A_HARD_CALLS} 次起要求转交后台`;
+  const prior = editedCount ? `先核对已有编辑。主会话此前直接修改了 ${editedCount} 个文件，后台撤回不会还原这些编辑。` : "";
+  const next = hasPlan
+    ? "当前项目已有待处理的后台计划，请按计划状态继续，勿并行直改。"
+    : '当前没有待处理的后台计划。请用 dag_run 派发后续操作并附 acceptance，改文件用 template="implement"，外部操作或复算用 template="action"。';
+  return `${COORD_NUDGE_TAG} 本次操作已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}`;
 }
 
 function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: number, subCalls: number): string | null {
   if (canWrite) {
     return nudgeCount === 0 && subCalls === ROUTE_A_SOFT_CALLS
-      ? `${COORD_NUDGE_TAG} 你已在主会话连续执行 ${subCalls} 次实质操作（无隔离与零历史盲审）；修改第 2 个本地文件或第 ${ROUTE_A_HARD_CALLS} 次实质操作会被拦截，请优先派入 dag_run 并附 acceptance。`
+      ? `${COORD_NUDGE_TAG} 伴随模式提醒。本轮已有 ${subCalls} 次调用未识别为只读。第 ${ROUTE_A_HARD_CALLS} 次此类调用或直接修改第 2 个文件前会拦截。后续操作请用 dag_run 并附 acceptance，只读核查可继续。`
       : null;
   }
   const first = nudgeCount === 0 && (editedCount >= 2 || subCalls >= ROUTE_A_HARD_CALLS);
   const esc = nudgeCount >= 1 && subCalls >= ROUTE_A_HARD_CALLS * 2 && subCalls % ROUTE_A_HARD_CALLS === 0;
   if (!first && !esc) return null;
-  const reason = editedCount >= 2 && !esc ? `直接修改了 ${editedCount} 个本地文件` : `连续执行了 ${subCalls} 次实质工具调用`;
-  const prefix = esc ? `⚠️ ${COORD_NUDGE_TAG} 再次提醒：你仍在主会话${reason}！` : `${COORD_NUDGE_TAG} 你正在主会话${reason}（无流程编排与零历史盲审）；`;
-  return `${prefix}请优先派入 dag_run（研究/外部/复算可用 mode="action", retryable=true）并附 acceptance。`;
+  const reason = editedCount >= 2 && !esc ? `已直接修改 ${editedCount} 个文件` : `已有 ${subCalls} 次调用未识别为只读`;
+  const prefix = `${COORD_NUDGE_TAG} ${esc ? "再次提醒" : "伴随模式提醒"}。本轮${reason}，本次未拦截。`;
+  return `${prefix}当前目录无法隔离。只读核查可用 dag_run(template="investigate") 并附 acceptance。写入或外部操作前，请恢复隔离，或选择涵盖输入、产出和校验依赖的可隔离项目目录或 scopeDir。`;
 }
 
 export const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolean =>
@@ -89,7 +89,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => b
     if (low === "web_search") {
       if (hasPlan(cwd) || failed || ++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
       nudgeCount += 1;
-      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 你已连续联网调研 ${webSearchCalls} 次；复杂多源核查请优先派入 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
+      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 本轮已联网查询 ${webSearchCalls} 次，可继续只读核查。复杂多源核查可用 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
       return next ? { content: next } : undefined;
     }
     if (isRo) return undefined;

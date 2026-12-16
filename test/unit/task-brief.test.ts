@@ -193,6 +193,21 @@ test("answers require live, distinct, complete quotes and cannot come from a syn
   expect(state().steps[1].decisionHistory[0].answer).toBe("不允许上传");
 });
 
+test("status identifies an urgent question during parallel work instead of telling the coordinator to wait", async () => {
+  seedRun(false);
+  const run = state();
+  run.steps[0].decision.timing = "now";
+  run.steps.push({ ...run.steps[1], id: "other", status: "running", decision: undefined });
+  run.status = "running";
+  run.ownerPid = process.ppid;
+  writeFileSync(runStateFilePath(cwd), JSON.stringify(run));
+  await prompt("现在的进度怎么样？");
+  const summary = await call("dag_control", { action: "status" });
+  expect(summary).toContain("progress=0/3 已通过 · 1 进行中 · 2 待答复");
+  expect(summary).toContain("优先转达步骤 check");
+  expect(summary).not.toContain("等待自动唤醒");
+});
+
 test("strict mode guards calls even when the current tools are stale or the host rejects a refresh", async () => {
   let active = ["read", "edit", "write", "bash"];
   let reject = false;
@@ -220,6 +235,8 @@ test("strict mode guards calls even when the current tools are stale or the host
   expect(warnings.some(s => s.includes("工具列表同步失败"))).toBe(true);
   expect(guard("write", "AGENTS.md")?.block).toBe(true);
   expect(guard("bash", "ignored")?.block).toBe(true);
+  expect(guard("bash", "ignored")?.reason).toContain("严格总控模式");
+  expect(guard("bash", "ignored")?.reason).toContain("read、grep");
   expect(guard("read", "local.txt")).toBeUndefined();
   reject = false;
   await start();

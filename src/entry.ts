@@ -51,7 +51,7 @@ function guardDirectWrite(ev: any, cwd: string, repoRoot: string, trusted: boole
   if (blocked.length === 0) return undefined;
   return {
     block: true,
-    reason: `受保护的规范/需求/技能文件 (${blocked.join(", ")}) 不能在主会话直接修改，请改用 dag_run 隔离校验后交付（bash 中可直接执行：dag_run -j '{"goal":"...","template":"implement"}'）；切勿改用 bash 直接覆写文件。`,
+    reason: `本次修改已拦截，未执行。受保护文件（${blocked.join(", ")}）须用 dag_run 隔离修改，预览并经用户确认后写回。若工具折叠到 bash，可用 dag_run -j '{"goal":"...","template":"implement"}'，勿直接覆写。`,
   };
 }
 
@@ -105,7 +105,7 @@ function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true
   if (ids.length > 0 && !ids.some((id: unknown) => typeof id === "string" && (hubIds.has(id) || (Boolean(runId) && id.includes(runId))))) return undefined;
   return {
     block: true,
-    reason: "后台任务由 omp-rails 托管并会在完成或需要拍板时自动唤醒，禁止调用 wait 阻塞轮询；请用 1–2 句人话告知用户进展并立即结束本轮。",
+    reason: "本次 wait 已拦截，未执行。后台任务完成或需要用户确认时会自动唤醒主会话。若无待转达的问题或答复，简报进度后结束本轮，无需轮询。",
   };
 }
 
@@ -250,7 +250,7 @@ export default function railsExtension(pi: any): void {
     if (!readOnly) {
       const blocked = guardDirectWrite(ev, cwd, resolveRepoKey(cwd), trusted);
       if (blocked) return blocked;
-      if (settings.mode === "strict_coordinator") return { block: true, reason: "严格总控模式下主会话只读，请将写入或外部操作交由 dag_run 执行。" };
+      if (settings.mode === "strict_coordinator") return { block: true, reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。` };
     }
     if (settings.mode !== "assist") return;
     return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
