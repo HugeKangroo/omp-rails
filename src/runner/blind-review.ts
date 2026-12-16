@@ -208,10 +208,14 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
-    "A URL ref fingerprints hidden parameters. A command-ref fingerprints a hidden command. Neither proves the target or outcome. If the target cannot be verified, FAIL.",
+    "A URL ref or command-ref is a harness redaction fingerprint of hidden parameters/commands and does not by itself prove which target or flags were passed. "
+      + "When verifying recovery after a failed call or checking claims against receipts, verify the original target, timeframe, and figures from actual tool outputs "
+      + "(FAIL if outputs contradict claims, omit required facts, or fail to prove the original target after an earlier failure). "
+      + "Do NOT FAIL solely because the harness redacted a bash command into command-ref when no call failed and the captured tool outputs substantiate the report.",
     "Require evidence for the original target, timeframe and mandatory method. A successful call alone cannot resolve an earlier failure. Missing required evidence means FAIL.",
     "Use UNVERIFIED only for optional human or media checks, never for required facts. Report missing mandatory inputs as blockers, not completed deliverables.",
-    "Treat harness snapshots of isolated steps separately from changes to the user branch. For no-commit requests, check for actual user-branch or worker commits.",
+    "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. "
+      + "For no-commit requests, check only actual user-branch or worker-created commits — NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED.",
     "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",

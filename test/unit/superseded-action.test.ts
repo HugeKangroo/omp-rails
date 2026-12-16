@@ -277,7 +277,7 @@ for (const [resolution, threw] of [["已人工核实完成", false], ["已人工
     const before = cold.hydrate(cwd)!;
     expect(before.steps[0]).toMatchObject({ status: retired, decision: { kind: "unconfirmed_action" } });
     const notices: string[] = [];
-    syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "assist", before);
+    syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "assist", before, { liveTransition: true });
     expect(notices[0]).toContain("核实");
     expect(notices[0]).not.toContain("重试");
     expect(before.steps[3]?.blockedByReceipt).toBe("once");

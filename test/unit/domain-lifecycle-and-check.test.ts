@@ -12,13 +12,16 @@ import {
   shouldObserveToolSideEffect,
 } from "../../src/core/tool-observation.ts";
 import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/types.ts";
+import railsExtension from "../../src/entry.ts";
 import { formatActiveRunAnchor } from "../../src/host/playbook.ts";
+import { syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
 import {
   formatDeliveryOutcome,
   formatDeliveryReport,
   formatStepLaneDelivery,
+  runStateFilePath,
 } from "../../src/runner/run-store.ts";
 import { applyChildToolScope, executeStepTurn } from "../../src/runner/step-executor.ts";
 
@@ -485,5 +488,136 @@ describe("Domain 4: exhaustive RunStatus delivery outcome coverage", () => {
 
     const laneDoneFail = formatStepLaneDelivery(failRun, failRun.steps[1]!);
     expect(laneDoneFail).toContain("切勿汇报已完成");
+  });
+});
+
+describe("Cold-start UI, thinking inheritance, and blind-review invariants", () => {
+  test("cold-start hydration shows quiet stale-run bottom bar with /dag hint and fires zero top ui.notify banners", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-cold-ui-"));
+    try {
+      const staleRun: RunState = {
+        schemaVersion: 4,
+        runId: "run-stale-1",
+        cwd: dir,
+        goal: "Old VPS check",
+        isGitRepo: false,
+        status: "waiting_decision",
+        steps: [{
+          id: "probe",
+          title: "Probe",
+          goal: "Probe",
+          mode: "action",
+          dependsOn: [],
+          join: "all",
+          status: "waiting_decision",
+          decision: { kind: "unconfirmed_action", question: "Verify external status?", askedAt: 1000 },
+          attempt: 1,
+          changedFiles: [],
+          verifyRuns: [],
+          spentUsd: 0,
+        }],
+        spentUsd: 0.1,
+        maxCostUsd: 0,
+        rigor: "balanced",
+        createdAt: 1000,
+        updatedAt: 1000,
+      };
+      mkdirSync(path.dirname(runStateFilePath(dir)), { recursive: true });
+      writeFileSync(runStateFilePath(dir), JSON.stringify(staleRun));
+
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "bash"],
+        setActiveTools: async () => undefined,
+      });
+
+      const statuses: Array<string | undefined> = [];
+      const notices: Array<{ msg: string; level: string }> = [];
+      const ctx = {
+        cwd: dir,
+        isProjectTrusted: true,
+        ui: {
+          setStatus: (_key: string, line?: string) => statuses.push(line),
+          notify: (msg: string, level: string) => notices.push({ msg, level }),
+        },
+      };
+
+      await handlers.get("session_start")?.({}, ctx);
+      expect(notices).toEqual([]);
+      expect(statuses.at(-1)).toContain("上次未完");
+      expect(statuses.at(-1)).toContain("/dag 查看或取消");
+      expect(statuses.at(-1)).not.toContain("请在对话中回复");
+
+      // Passive sync (without liveTransition) also never fires top toast, while liveTransition=true still notifies once:
+      syncHostStatusUi(ctx, "assist", staleRun);
+      expect(notices).toEqual([]);
+      syncHostStatusUi(ctx, "assist", staleRun, { liveTransition: true });
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.level).toBe("warning");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("executeStepTurn inherits host pi.getThinkingLevel() when model/agent leave thinking unset, while explicit suffixes and custom agent levels win", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-thinking-"));
+    try {
+      const captured: Array<string | undefined> = [];
+      const baseModel = { provider: "openrouter", id: "z-ai/glm-5.3" };
+      const mkPi = (hostThinking?: string) => ({
+        getThinkingLevel: () => hostThinking,
+        pi: {
+          createAgentSession: async (opts: any) => {
+            captured.push(opts.thinkingLevel);
+            return {
+              session: {
+                messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }],
+                prompt: async () => undefined,
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      });
+      const step: StepState = {
+        id: "s1", title: "S1", goal: "G1", mode: "read", dependsOn: [], join: "all",
+        status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      };
+      const hostCtx = { model: baseModel, modelRegistry: { getAll: () => [baseModel] } };
+
+      // 1) Default inherit model inherits host session thinkingLevel ("low")
+      await executeStepTurn({
+        pi: mkPi("low"), hostCtx, settings: DEFAULT_SETTINGS, step,
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      // 2) Explicit model :high suffix overrides host "low"
+      await executeStepTurn({
+        pi: mkPi("low"), hostCtx, settings: { ...DEFAULT_SETTINGS, brainModel: "openrouter/z-ai/glm-5.3:high" }, step,
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
+      });
+      // 3) Custom project agent thinkingLevel overrides host "low"
+      await executeStepTurn({
+        pi: mkPi("low"), hostCtx, settings: DEFAULT_SETTINGS, step,
+        reviewerSpec: { name: "custom", source: "project", thinkingLevel: "medium" },
+        workDir: dir, repoRoot: dir, isProjectTrusted: true, upstreamSummaries: [],
+      });
+
+      expect(captured).toEqual(["low", "high", "medium"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("blind-review prompt prevents command-ref redaction deadlock and excludes internal omp-rails/* snapshot commits from UNVERIFIED", () => {
+    const goal = buildBlindReviewGoal({
+      step: { goal: "Read-only SSH check without committing" },
+      verifyRuns: [],
+    });
+    expect(goal).toContain("Do NOT FAIL solely because the harness redacted a bash command into command-ref");
+    expect(goal).toContain("fail to prove the original target after an earlier failure");
+    expect(goal).toContain("NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED");
   });
 });

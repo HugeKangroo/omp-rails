@@ -320,6 +320,25 @@ function subscribeChildSession(
     }
   });
 }
+function resolveHostThinkingLevel(pi: any): string | undefined {
+  if (typeof pi?.getThinkingLevel !== "function") return undefined;
+  try {
+    const raw = pi.getThinkingLevel();
+    return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+  } catch (err) {
+    void err;
+    return undefined;
+  }
+}
+function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
+  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
+  const usedAgentModel = Boolean(
+    agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model)
+      && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)),
+  );
+  const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? resolveHostThinkingLevel(input.pi);
+  return { model, thinkingLevel };
+}
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
   const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
@@ -337,9 +356,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode, lockWriteExternal } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
   const enableLsp = fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp"));
-  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
-  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
-  const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
+  const { model, thinkingLevel } = resolveChildModelAndThinking(input, agentSpec);
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });

@@ -324,7 +324,7 @@ describe("F6-F11 delivery & review regressions", () => {
         { id: "sib", title: "Sib", goal: "Sib", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
       ],
     });
-    syncHostStatusUi({ ui }, "assist", q1StepOnly);
+    syncHostStatusUi({ ui }, "assist", q1StepOnly, { liveTransition: true });
     expect(notices).toHaveLength(0);
 
     // 2. Sibling finishes and run settles to waiting_decision for the SAME question (askedAt: 1000) -> notifies ONCE:
@@ -335,15 +335,15 @@ describe("F6-F11 delivery & review regressions", () => {
         { ...q1StepOnly.steps[1], status: "passed" },
       ],
     });
-    syncHostStatusUi({ ui }, "assist", q1RunFlipped);
+    syncHostStatusUi({ ui }, "assist", q1RunFlipped, { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 2b. Next turn before_agent_start passes a fresh ctx.ui wrapper while the SAME question is still waiting -> NO duplicate notify:
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q1RunFlipped);
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q1RunFlipped, { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 2c. Answering clears waiting (transient running sync) -> a subsequent new question notifies again even on a fresh ctx.ui wrapper:
-    syncHostStatusUi({ ui }, "assist", mkRun({ status: "running" }));
+    syncHostStatusUi({ ui }, "assist", mkRun({ status: "running" }), { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 3. A second question arrives (new askedAt: 2000) -> notifies again:
@@ -354,7 +354,7 @@ describe("F6-F11 delivery & review regressions", () => {
         { ...q1StepOnly.steps[1], status: "passed" },
       ],
     });
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q2);
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q2, { liveTransition: true });
     expect(notices).toHaveLength(2);
 
     // 4. Budget pause with no running steps notifies once across status syncs; higher cap hit again notifies again:
@@ -363,18 +363,18 @@ describe("F6-F11 delivery & review regressions", () => {
       { ...q1StepOnly.steps[1], status: "passed" },
     ];
     const b1 = mkRun({ status: "running", steps: settledSteps, budgetPaused: true, spentUsd: 0.06, maxCostUsd: 0.05 });
-    syncHostStatusUi({ ui }, "assist", b1);
-    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision" });
+    syncHostStatusUi({ ui }, "assist", b1, { liveTransition: true });
+    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision" }, { liveTransition: true });
     expect(notices).toHaveLength(3);
-    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision", spentUsd: 0.12, maxCostUsd: 0.10 });
+    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision", spentUsd: 0.12, maxCostUsd: 0.10 }, { liveTransition: true });
     expect(notices).toHaveLength(4);
 
     // 5. Ready candidate notifies once per candidateCommit, again on new commit:
     const r1 = mkRun({ status: "ready_to_apply", steps: settledSteps, candidateCommit: "c1" });
-    syncHostStatusUi({ ui }, "assist", r1);
-    syncHostStatusUi({ ui }, "assist", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) });
+    syncHostStatusUi({ ui }, "assist", r1, { liveTransition: true });
+    syncHostStatusUi({ ui }, "assist", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) }, { liveTransition: true });
     expect(notices).toHaveLength(5);
-    syncHostStatusUi({ ui }, "assist", { ...r1, candidateCommit: "c2" });
+    syncHostStatusUi({ ui }, "assist", { ...r1, candidateCommit: "c2" }, { liveTransition: true });
     expect(notices).toHaveLength(6);
 
     // 6. Auto-applied notice fires ONLY on liveTransition, NEVER on cold restart sync:

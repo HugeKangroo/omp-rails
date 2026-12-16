@@ -188,14 +188,10 @@ function createTurnTracker(pi: any) {
   };
 }
 
-export default function railsExtension(pi: any): void {
-  if (isRecursiveExtensionReentry(pi)) return;
-
+function createExtensionRuntimeCaches() {
   const schedulers = new Map<string, DagScheduler>();
   const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
-  const toolSurface = createToolSurfaceManager(pi);
-  const turns = createTurnTracker(pi);
   const canWriteCache = new Map<string, boolean>();
   const canWriteInDir = (cwd: string): boolean => {
     const abs = path.resolve(cwd);
@@ -210,13 +206,21 @@ export default function railsExtension(pi: any): void {
     if (info.isGit) gitRootCache.set(abs, info.root);
     return info.root || abs;
   };
-
   const getScheduler = (cwd: string): DagScheduler => {
     const key = resolveRepoKey(cwd);
     let inst = schedulers.get(key);
     if (!inst) { inst = new DagScheduler(); schedulers.set(key, inst); }
     return inst;
   };
+  return { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, getScheduler };
+}
+
+export default function railsExtension(pi: any): void {
+  if (isRecursiveExtensionReentry(pi)) return;
+
+  const { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
+  const toolSurface = createToolSurfaceManager(pi);
+  const turns = createTurnTracker(pi);
 
   const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
@@ -227,8 +231,9 @@ export default function railsExtension(pi: any): void {
       turns.reset();
     }
     const settings = loadSettings(ctx, cwd);
-    const run = getScheduler(cwd).hydrate(cwd);
-    syncHostStatusUi(ctx, settings.mode, run);
+    const scheduler = getScheduler(cwd);
+    const run = scheduler.hydrate(cwd);
+    syncHostStatusUi(ctx, settings.mode, run, { coldStart: resetHint && !scheduler.hasOwnedActiveRun() });
     await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx);
     return { cwd, repoKey, settings, run };
   };

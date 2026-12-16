@@ -1361,7 +1361,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         setStatus: (_k: string, text: string | undefined) => statuses.push(text),
         notify: (msg: string, level: string) => notices.push({ msg, level }),
       };
-      syncHostStatusUi({ ui }, "assist", baseRun);
+      syncHostStatusUi({ ui }, "assist", baseRun, { liveTransition: true });
       expect(notices.length).toBe(0);
 
       const failedRun = { ...baseRun, status: "failed", steps: [{ ...baseRun.steps[0], status: "failed" }, baseRun.steps[1]] };
@@ -1370,29 +1370,31 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(formatStatusLine("assist", failedMerge)).toContain("后台任务失败 · 步骤 2/2 已通过");
       expect(formatStatusLine("assist", failedRun)).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
       syncHostStatusUi({ ui }, "assist", failedRun);
-      syncHostStatusUi({ ui }, "assist", failedRun);
+      expect(notices).toHaveLength(0);
+      syncHostStatusUi({ ui }, "assist", failedRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "assist", failedRun, { liveTransition: true });
       expect(notices).toHaveLength(1);
       expect(notices[0]!.level).toBe("error");
       expect(notices[0]!.msg).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
 
       const waitRun = { ...baseRun, status: "waiting_decision", steps: [{ ...baseRun.steps[0], status: "waiting_decision" }, baseRun.steps[1]] };
-      syncHostStatusUi({ ui }, "assist", waitRun);
+      syncHostStatusUi({ ui }, "assist", waitRun, { liveTransition: true });
       expect(notices).toHaveLength(2);
       expect(notices[1]!.level).toBe("warning");
 
       const readyRun = { ...baseRun, status: "ready_to_apply", steps: [{ ...baseRun.steps[0], status: "passed" }, { ...baseRun.steps[1], status: "passed" }] };
-      syncHostStatusUi({ ui }, "assist", readyRun);
+      syncHostStatusUi({ ui }, "assist", readyRun, { liveTransition: true });
       expect(notices).toHaveLength(3);
       expect(notices[2]!.level).toBe("info");
 
       const applyFailedRun = { ...readyRun, status: "apply_failed" };
-      syncHostStatusUi({ ui }, "assist", applyFailedRun);
+      syncHostStatusUi({ ui }, "assist", applyFailedRun, { liveTransition: true });
       expect(notices).toHaveLength(4);
       expect(notices[3]!.level).toBe("error");
 
       // Off mode stays silent on notify even for a failed run:
       const offNotices: string[] = [];
-      syncHostStatusUi({ ui: { setStatus: () => undefined, notify: (m: string) => offNotices.push(m) } }, "off", failedRun);
+      syncHostStatusUi({ ui: { setStatus: () => undefined, notify: (m: string) => offNotices.push(m) } }, "off", failedRun, { liveTransition: true });
       expect(offNotices).toEqual([]);
       expect(statuses.length).toBeGreaterThan(0);
     } finally {
