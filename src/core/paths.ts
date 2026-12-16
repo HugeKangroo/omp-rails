@@ -5,6 +5,11 @@ const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const compiledGlobCache = new Map<string, Bun.Glob | null>();
 export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+export const normalizeSessionId = (sessionId?: string): string | undefined => {
+  const trimmed = sessionId?.trim();
+  return trimmed && SAFE_SESSION_ID_RE.test(trimmed) ? trimmed : undefined;
+};
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 function getCompiledGlob(pattern: string): Bun.Glob | null {
   const existing = compiledGlobCache.get(pattern);

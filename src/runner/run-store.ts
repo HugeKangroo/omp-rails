@@ -15,12 +15,12 @@ import {
   isStepActive, isStepRetired, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
-import { isRunActive, isRunOwnerAlive, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
+import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
 import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedFiles, removeWorkspaceHandle, resolveSealedArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
-  isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
-  RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
+  isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
+  pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
@@ -41,6 +41,10 @@ export function cleanupPriorRunArtifacts(prior: RunState | null, next?: RunState
   if (!prior || !SAFE_RUN_ID_RE.test(prior.runId) || !prior.cwd) return;
   cleanupRunWorkspaces(prior, collectRunBranches(prior));
   cleanupReports(prior, next);
+}
+export function cleanupAfterRunStart(prior: RunState | null, next: RunState): void {
+  cleanupPriorRunArtifacts(prior, next);
+  pruneStaleSessionRuns(next.cwd, next.sessionId, (stale) => cleanupPriorRunArtifacts(stale));
 }
 export function collectRunBranches(run: RunState): string[] {
   const set = new Set<string>([`omp-rails/${run.runId}/_integrate`, `omp-rails/${run.runId}/_verify`]);
@@ -96,15 +100,16 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   return loaded;
 }
 export function createInitialRunState(params: {
-  runId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
+  runId?: string; sessionId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
   steps: StepState[]; settings: RailsSettings;
 }, prior: RunState | null = null): RunState {
-  const now = Date.now(), planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
+  const now = Date.now(), sid = normalizeSessionId(params.sessionId);
+  const planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   const run: RunState = {
-    schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
+    schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid, ...(sid ? { sessionId: sid } : {}),
     runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
     ...(planVer?.length ? { verify: planVer } : {}), ...(params.template ? { template: params.template } : {}),

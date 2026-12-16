@@ -74,9 +74,11 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const runtime: SchedulerRuntime = {
     pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
     canAutoApply: run => run.autoApplySession === currentSession(deps) && ctx?.hasUI === true
-      && ctx.cwd === run.launchCwd && deps.resolveTrust(ctx, ctx.cwd),
+      && ctx.cwd === run.launchCwd && deps.resolveTrust(ctx, ctx.cwd)
+      && (!deps.resolveSessionId || deps.resolveSessionId(ctx) === run.sessionId),
     onStateChange: (run) => {
       if (run.status === "ready_to_apply" && run.applyMode === "auto" && !run.autoApplyHoldReason) return;
+      if (deps.resolveSessionId && deps.resolveSessionId(ctx) !== run.sessionId) return;
       syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run, { liveTransition: true });
     },
   };
@@ -171,7 +173,7 @@ function buildDagRunTool(
         const steps = opt.customSteps
           ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
           : expandTemplateSteps({ ...opt, template, rigor: settings.rigor });
-        const scheduler = deps.getScheduler(cwd);
+        const scheduler = deps.getScheduler(cwd, ctx);
         const brief = deps.currentPrompts?.(cwd, params, scheduler.hydrate(cwd));
         const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
         const autoApplySession = auto ? currentSession(deps) : undefined;
@@ -304,7 +306,7 @@ function buildDagControlTool(
     }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const { cwd, settings, runtime } = buildRuntime(deps, ctx);
-      const scheduler = deps.getScheduler(cwd);
+      const scheduler = deps.getScheduler(cwd, ctx);
       scheduler.hydrate(cwd);
       const action = params.action;
       const stepId = typeof params.stepId === "string" ? params.stepId.trim() : undefined;

@@ -7,7 +7,6 @@ import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
 import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
 import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
-
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
 export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
@@ -21,6 +20,7 @@ export interface StartRunInput {
   applyMode?: ApplyMode; autoApplySession?: string; steps: StepInput[]; runtime: SchedulerRuntime;
 }
 export class DagScheduler {
+  private readonly sessionId?: string;
   private run: RunState | null = null;
   private readonly controllers = new Map<string, AbortController>();
   private readonly laneCancels = new Map<string, () => Promise<void> | void>();
@@ -30,11 +30,12 @@ export class DagScheduler {
   private finalizing: Promise<void> | null = null;
   private verifyAbort: AbortController | null = null;
 
+  constructor(sessionId?: string) { this.sessionId = store.normalizeSessionId(sessionId); }
   getRun(): RunState | null { return this.run; }
   hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying" || this.run.status === "applying")); }
   hydrate(cwd: string): RunState | null {
     if (this.activeTasks.size > 0 && this.run) return this.run;
-    const loaded = store.loadActiveRun(cwd);
+    const loaded = store.loadActiveRun(cwd, this.sessionId);
     this.run = loaded ? store.normalizeHydratedRun(loaded) : null;
     return this.run;
   }
@@ -77,15 +78,15 @@ export class DagScheduler {
     const nextRun = store.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
       const created = store.createInitialRunState({
-        ...input, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
+        ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
         scopeDir: probe.scopeRel, settings: input.runtime.settings,
       }, prior);
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
-    });
-    store.cleanupPriorRunArtifacts(prior, nextRun);
+    }, this.sessionId);
+    store.cleanupAfterRunStart(prior, nextRun);
     this.kickSchedule();
     return nextRun;
   }

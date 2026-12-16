@@ -7,15 +7,14 @@ import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
   summarizeKnowledgeMaintenanceHint,
 } from "./core/knowledge-audit.ts";
-import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
+import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import { extractDirectWritePaths } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { budgetKey, formatReadOnlyDagSummary, isStaleRunClearable, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
+import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
-import { isActivelyOwnedElsewhere } from "./runner/run-store.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { probeWorkspace } from "./runner/workspace-driver.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
@@ -77,22 +76,12 @@ function createToolSurfaceManager(pi: any) {
   };
 }
 
-async function handleDagClearCommand(deps: ToolBindingDeps, ctx: any, cwd: string): Promise<string> {
-  const scheduler = deps.getScheduler(cwd);
-  const run = scheduler.hydrate(cwd);
-  if (!run) return "当前项目没有可清理的任务计划记录。";
-  if (["cancelled", "completed", "applied"].includes(run.status)) return "当前任务计划已结束，无需清理。";
-  if (scheduler.hasOwnedActiveRun() || isActivelyOwnedElsewhere(run) || ["running", "verifying", "applying"].includes(run.status)) {
-    return "当前任务仍在运行或写回中，无法直接清理；请先在对话中暂停或取消。";
-  }
-  if (run.status === "apply_failed") return "上次写回工作区曾中断，请先核对磁盘改动状态或撤回，不可直接清理。";
-  if (!isStaleRunClearable(run)) {
-    return "当前任务包含尚未写回的隔离文件改动，为防误丢成果已拒绝直接清理；请在对话中预览写回或明确说“放弃候选”。";
-  }
-  await scheduler.cancelRun();
-  const mode = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode;
-  syncHostStatusUi(ctx, mode, scheduler.getRun());
-  return `已清理停滞的遗留任务（${run.runId}），并清空状态提示。`;
+function resolveSessionId(ctx: any): string | undefined {
+  const sm = ctx?.sessionManager;
+  const file = typeof sm?.getSessionFile === "function" ? sm.getSessionFile() : undefined;
+  if (typeof file !== "string" || !file.trim()) return undefined;
+  const id = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
+  return normalizeSessionId(typeof id === "string" ? id : undefined);
 }
 
 function registerDiagnosticCommands(deps: ToolBindingDeps): void {
@@ -105,10 +94,8 @@ function registerDiagnosticCommands(deps: ToolBindingDeps): void {
       else console.log(text);
     },
   });
-  register("dag", "查看后台任务进度摘要，或运行 /dag clear 零费用清理无待写回改动的停滞遗留任务",
-    (args, ctx, cwd) => (args.trim().toLowerCase() === "clear"
-      ? handleDagClearCommand(deps, ctx, cwd)
-      : formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd))));
+  register("dag", "查看当前会话后台任务进度摘要（只读）",
+    (_args, ctx, cwd) => formatReadOnlyDagSummary(getScheduler(cwd, ctx).hydrate(cwd)));
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
     (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
@@ -228,41 +215,45 @@ function createExtensionRuntimeCaches() {
     if (info.isGit) gitRootCache.set(abs, info.root);
     return info.root || abs;
   };
-  const getScheduler = (cwd: string): DagScheduler => {
-    const key = resolveRepoKey(cwd);
+  const scopeKeyOf = (cwd: string, ctx?: any): string => {
+    const repoKey = resolveRepoKey(cwd), sid = resolveSessionId(ctx);
+    return sid ? `${repoKey}::${sid}` : repoKey;
+  };
+  const getScheduler = (cwd: string, ctx?: any): DagScheduler => {
+    const sid = resolveSessionId(ctx), key = scopeKeyOf(cwd, ctx);
     let inst = schedulers.get(key);
-    if (!inst) { inst = new DagScheduler(); schedulers.set(key, inst); }
+    if (!inst) { inst = new DagScheduler(sid); schedulers.set(key, inst); }
     return inst;
   };
-  return { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, getScheduler };
+  return { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, scopeKeyOf, getScheduler };
 }
 
 export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) return;
 
-  const { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
+  const { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, scopeKeyOf, getScheduler } = createExtensionRuntimeCaches();
   const toolSurface = createToolSurfaceManager(pi);
   const turns = createTurnTracker(pi);
 
   const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
   const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
-    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
+    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd), scopeKey = scopeKeyOf(cwd, ctx);
     if (resetHint) {
-      shownMaintenanceHints.delete(repoKey);
+      shownMaintenanceHints.delete(scopeKey);
       turns.reset();
     }
     const settings = loadSettings(ctx, cwd);
-    const scheduler = getScheduler(cwd);
+    const scheduler = getScheduler(cwd, ctx);
     const run = scheduler.hydrate(cwd);
-    syncHostStatusUi(ctx, settings.mode, run, { coldStart: resetHint && !scheduler.hasOwnedActiveRun() });
+    syncHostStatusUi(ctx, settings.mode, run);
     await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx);
-    return { cwd, repoKey, settings, run };
+    return { cwd, repoKey, scopeKey, settings, run };
   };
 
-  const assistGuard = createAssistDelegationGuard(pi, cwd => runNeedsDeliveryTools(getScheduler(cwd).getRun()));
+  const assistGuard = createAssistDelegationGuard(pi, (cwd, ctx) => runNeedsDeliveryTools(getScheduler(cwd, ctx).getRun()));
   const bindings = {
-    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust, loadSettings,
+    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId, resolveTrust: resolveProjectTrust, loadSettings,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
   };
   registerHarnessTools(bindings);
@@ -277,10 +268,10 @@ export default function railsExtension(pi: any): void {
     const settings = loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     if (event === "tool_result") {
-      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
+      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
       return;
     }
-    const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
+    const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd, ctx));
     if (waitBlock) return waitBlock;
     const name = ev?.toolName;
     const readOnly = !name || name === "wait" || HARNESS_TOOL_SET.has(name) || isHostReadOnlyTool(pi, name);
@@ -290,11 +281,11 @@ export default function railsExtension(pi: any): void {
       if (settings.mode === "strict_coordinator") return { block: true, reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。` };
     }
     if (settings.mode !== "assist") return;
-    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
+    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
+    const { repoKey, scopeKey, settings, run } = await syncSessionSurface(ctx, false);
     turns.beforeAgentStart(ev, ctx, run);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
@@ -303,7 +294,7 @@ export default function railsExtension(pi: any): void {
     let onceHint: string | null = null;
     try {
       const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
-      if (rawHint && shownMaintenanceHints.get(repoKey) !== rawHint) { shownMaintenanceHints.set(repoKey, rawHint); onceHint = rawHint; }
+      if (rawHint && shownMaintenanceHints.get(scopeKey) !== rawHint) { shownMaintenanceHints.set(scopeKey, rawHint); onceHint = rawHint; }
     } catch (err) { void err; }
     const block = buildPlaybookBlock(settings.mode, run, onceHint, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);

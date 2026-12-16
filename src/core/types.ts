@@ -56,7 +56,7 @@ export interface StepState extends StepInput {
   spentUsd: number; startedAt?: number; finishedAt?: number;
 }
 export interface RunState {
-  schemaVersion?: number; revision?: number; ownerPid?: number;
+  schemaVersion?: number; revision?: number; ownerPid?: number; sessionId?: string;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
   reportInputs?: Record<string, string>;
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;

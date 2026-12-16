@@ -127,7 +127,7 @@ omp
 
 可选诊断命令（日常无需记忆）：
 - **`Alt+A`**：OMP 原生 Agent Hub（查看每个后台子代理实时输出或单点中止）
-- **`/dag`**：打印当前项目后台任务计划的只读进度摘要（运行 **`/dag clear`** 可零费用清理已停滞且无未写回改动的遗留任务）
+- **`/dag`**：打印当前会话后台任务计划的只读进度摘要（不同 OMP 会话各自隔离状态，按 `F5` 切回历史会话或在对话中直接说明即可继续或取消）
 - **`/audit`**：立即执行一次零费用项目知识库只读体检
 - **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`sharpen` 动手前只读对齐、`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律），自然对话即可命中。
 
@@ -149,5 +149,5 @@ omp
 ```sh
 bun run check          # typecheck + check:loc（3 层单向/零循环）+ check:quality + test/unit
 bun pm pack --dry-run --ignore-scripts
-bun run check:e2e      # 14 个本地 OMP RPC 场景，含方法升级与复用、专员预载技能、并行提问与答复、自动保存、预览确认、撤回和洁净安装
+bun run check:e2e      # 15 个本地 OMP RPC 场景，含方法升级与复用、专员预载技能、并行提问与答复、本地 check 核验、自动保存、预览确认、撤回和洁净安装
 ```

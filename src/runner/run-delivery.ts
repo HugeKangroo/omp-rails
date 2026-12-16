@@ -291,7 +291,7 @@ function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): st
 export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, onPersist: () => void, isCurrent: () => boolean): void {
   if (run.applyMode !== "auto" || run.status !== "ready_to_apply" || !run.candidateCommit) return;
   withRunLock(run.cwd, () => {
-    const disk = loadActiveRun(run.cwd);
+    const disk = loadActiveRun(run.cwd, run.sessionId);
     if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
     if (disk.applyMode !== "auto" || disk.status !== "ready_to_apply" || run.status !== "ready_to_apply") return;
     const hold = (reason: string): void => { run.autoApplyHoldReason = reason; run.summary = formatDeliveryReport(run); onPersist(); };

@@ -1,16 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
+import { normalizeSessionId, resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./native-cow.ts";
 import { inspectGitRepo } from "./worktree.ts";
 
-const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock";
-const LOCK_WAIT_MS = 1_500;
-export { SAFE_RUN_ID_RE };
+const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
+const LOCK_WAIT_MS = 1_500, MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+export { normalizeSessionId, SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
 const HELD_LOCKS = new Set<string>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
@@ -29,11 +29,18 @@ export const isRunActive = (run: RunState | null): boolean =>
   Boolean(run && (run.status === "running" || run.status === "verifying" || run.status === "applying" || run.status === "waiting_decision" || run.status === "paused"));
 export const isActivelyOwnedElsewhere = (run: RunState): boolean =>
   (run.status === "running" || run.status === "verifying" || run.status === "applying") && isRunOwnerAlive(run);
-export const runStateFilePath = (repoRoot: string): string => path.join(repoRoot, RUN_FILE_REL);
+export const runStateFilePath = (repoRoot: string, sessionId?: string): string => {
+  const sid = normalizeSessionId(sessionId);
+  return sid ? path.join(repoRoot, RUNS_DIR_REL, `${sid}.json`) : path.join(repoRoot, RUN_FILE_REL);
+};
+const runLockFilePath = (repoRoot: string, sessionId?: string): string => {
+  const sid = normalizeSessionId(sessionId);
+  return sid ? path.join(repoRoot, RUNS_DIR_REL, `${sid}.lock`) : path.join(repoRoot, LOCK_FILE_REL);
+};
 
 const safeUnlink = (filePath: string): void => { try { unlinkSync(filePath); } catch (err) { void err; } };
 const interruptedLock = (file: string) => new StaleRunStateError(
-  `无法确认项目锁的完整性（.omp-rails/${path.basename(file)}）。已暂停写入。请先只读检查，关闭所有访问本项目的会话并确认无写入进程后再人工移走该锁文件。`,
+  `无法确认项目锁的完整性（${file}）。已暂停写入。请先只读检查，关闭所有访问本项目的会话并确认无写入进程后再人工移走该锁文件。`,
 );
 function readStaleLockPayload(lockFile: string): string | null {
   const st = safeLstat(lockFile);
@@ -79,10 +86,10 @@ function tryAcquire(lockFile: string, payload: string): boolean {
     return staleLock !== null && compareAndDeleteLock(lockFile, staleLock) && tryCreateLockFile(lockFile, payload);
   } finally { releaseOwnedLock(reapFile, payload); }
 }
-export function withRunLock<T>(repoRoot: string, fn: () => T): T {
-  const lockFile = path.resolve(repoRoot, LOCK_FILE_REL), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
+export function withRunLock<T>(repoRoot: string, fn: () => T, sessionId?: string): T {
+  const lockFile = path.resolve(runLockFilePath(repoRoot, sessionId)), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
   mkdirSync(path.dirname(lockFile), { recursive: true });
-  const key = safeRealpath(repoRoot);
+  const key = path.join(safeRealpath(path.dirname(lockFile)), path.basename(lockFile));
   if (HELD_LOCKS.has(key)) return fn();
   const deadline = Date.now() + LOCK_WAIT_MS;
   while (!tryAcquire(lockFile, payload)) {
@@ -109,32 +116,75 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
   return checkPathIn(parsed.candidateWorktree, gitWtPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, gitWtPrefix));
 }
 
-export function loadActiveRun(cwd: string): RunState | null {
-  const repo = inspectGitRepo(cwd), file = runStateFilePath(repo.root);
+function parseValidatedRun(file: string, repoRoot: string, expectedSessionId?: string): RunState | null {
   try {
     const parsed = readJsonRecord(file) as RunState | null;
     if (!parsed || typeof parsed.runId !== "string" || !SAFE_RUN_ID_RE.test(parsed.runId) || !Array.isArray(parsed.steps)) return null;
-    if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repo.root) || !hasValidPersistedWorkspace(parsed)) return null;
-    parsed.cwd = repo.root;
+    if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repoRoot) || !hasValidPersistedWorkspace(parsed)) return null;
+    const storedSid = normalizeSessionId(parsed.sessionId);
+    if (expectedSessionId) {
+      if (parsed.sessionId !== undefined && storedSid !== expectedSessionId) return null;
+      parsed.sessionId = expectedSessionId;
+    } else if (storedSid) parsed.sessionId = storedSid;
+    parsed.cwd = repoRoot;
     return parsed;
   } catch { return null; }
 }
+export function loadActiveRun(cwd: string, sessionId?: string): RunState | null {
+  const repo = inspectGitRepo(cwd), sid = normalizeSessionId(sessionId);
+  return parseValidatedRun(runStateFilePath(repo.root, sid), repo.root, sid);
+}
 export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
+  const sid = normalizeSessionId(run.sessionId);
   withRunLock(run.cwd, () => {
-    const file = runStateFilePath(run.cwd);
+    const file = runStateFilePath(run.cwd, sid);
     const disk = readJsonRecord(file) as RunState | null;
     if (disk && typeof disk.runId === "string") {
       if (disk.runId === run.runId && (disk.revision ?? 0) > (run.revision ?? 0)) {
         throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${disk.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
       }
       if (disk.runId !== run.runId) {
-        if (!options?.replaceExisting) throw new StaleRunStateError(`当前项目已切换为任务 ${disk.runId}，已阻止旧会话覆盖磁盘记录。`);
+        if (!options?.replaceExisting) throw new StaleRunStateError(`当前会话已切换为任务 ${disk.runId}，已阻止旧记录覆盖磁盘状态。`);
         if ((isRunActive(disk) && isRunOwnerAlive(disk)) || ["ready_to_apply", "applying", "apply_failed"].includes(disk.status)) {
-          throw new StaleRunStateError(`当前项目已由另一会话启动任务 ${disk.runId} (${disk.status})，已阻止并发覆盖。`);
+          throw new StaleRunStateError(`当前会话已启动任务 ${disk.runId} (${disk.status})，已阻止并发覆盖。`);
         }
       }
     }
     run.schemaVersion = RUN_SCHEMA_VERSION; run.revision = (run.revision ?? 0) + 1;
+    if (sid) run.sessionId = sid;
     writeFileAtomic(file, JSON.stringify(run, null, 2));
+  }, sid);
+}
+const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
+export function pruneStaleSessionRuns(
+  repoRoot: string, currentSessionId?: string, onRemove?: (run: RunState) => void,
+  opts?: { maxRetained?: number; ttlMs?: number; now?: number },
+): number {
+  const runsDir = path.join(repoRoot, RUNS_DIR_REL);
+  if (!safeLstat(runsDir)?.isDirectory()) return 0;
+  const keepSid = normalizeSessionId(currentSessionId);
+  const maxRetained = opts?.maxRetained ?? MAX_RETAINED_TERMINAL_SESSION_RUNS;
+  const ttlMs = opts?.ttlMs ?? TERMINAL_SESSION_TTL_MS, now = opts?.now ?? Date.now();
+  const candidates: Array<{ sid: string; file: string; run: RunState; ts: number }> = [];
+  let entries: string[];
+  try { entries = readdirSync(runsDir); } catch { return 0; }
+  for (const name of entries) {
+    if (!name.endsWith(".json")) continue;
+    const sid = normalizeSessionId(name.slice(0, -5));
+    if (!sid || sid === keepSid) continue;
+    const file = path.join(runsDir, name);
+    if (!safeLstat(file)?.isFile()) continue;
+    const run = parseValidatedRun(file, repoRoot, sid);
+    if (!run || !TERMINAL_GC_STATUSES.has(run.status) || run.candidateCommit || isRunOwnerAlive(run)) continue;
+    candidates.push({ sid, file, run, ts: run.updatedAt || run.createdAt || 0 });
+  }
+  candidates.sort((a, b) => b.ts - a.ts);
+  let removed = 0;
+  candidates.forEach((item, index) => {
+    if (index < maxRetained && (now - item.ts) <= ttlMs) return;
+    try { onRemove?.(item.run); } catch (err) { void err; }
+    safeUnlink(item.file);
+    removed += 1;
   });
+  return removed;
 }

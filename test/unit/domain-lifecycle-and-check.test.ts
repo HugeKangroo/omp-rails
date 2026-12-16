@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
@@ -21,6 +21,8 @@ import {
   formatDeliveryOutcome,
   formatDeliveryReport,
   formatStepLaneDelivery,
+  loadActiveRun,
+  pruneStaleSessionRuns,
   runStateFilePath,
 } from "../../src/runner/run-store.ts";
 import { applyChildToolScope, executeStepTurn } from "../../src/runner/step-executor.ts";
@@ -547,9 +549,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
 
       await handlers.get("session_start")?.({}, ctx);
       expect(notices).toEqual([]);
-      expect(statuses.at(-1)).toContain("上次未完");
-      expect(statuses.at(-1)).toContain("/dag 查看或 /dag clear 清理");
-      expect(statuses.at(-1)).not.toContain("请在对话中回复");
+      expect(statuses.at(-1)).toContain("请核实外部操作，勿重复提交");
+      expect(statuses.at(-1)).not.toContain("/dag clear");
 
       // Passive sync (without liveTransition) also never fires top toast, while liveTransition=true still notifies once:
       syncHostStatusUi(ctx, "assist", staleRun);
@@ -626,76 +627,179 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     expect(pb).toContain("只读外部查询");
   });
 
-  test("/dag clear removes stalled non-deliverable runs at zero LLM cost and refuses to discard unapplied write commits or active runs", async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), "rails-dag-clear-"));
+  test("session-scoped DAG storage isolates new sessions, restores on session_switch, keeps /dag strictly read-only, and guards cross-session writes & GC", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-session-scope-"));
     try {
+      const rawRepo = path.join(dir, "repo");
+      mkdirSync(rawRepo, { recursive: true });
+      const repo = realpathSync(rawRepo);
+      writeFileSync(path.join(repo, "shared.txt"), "base\n");
+      const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+      git("init", "-b", "main");
+      git("add", "-A");
+      git("commit", "-m", "init");
+
+      const handlers = new Map<string, (...args: any[]) => any>();
       const commands = new Map<string, any>();
+      const tools = new Map<string, any>();
       railsExtension({
-        registerTool: () => undefined,
+        registerTool: (t: any) => tools.set(t.name, t),
         registerCommand: (name: string, def: any) => commands.set(name, def),
-        on: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
         getActiveTools: () => ["read", "bash"],
         setActiveTools: async () => undefined,
       });
-      const dagCmd = commands.get("dag");
-      expect(dagCmd).toBeDefined();
 
-      const runFile = runStateFilePath(dir);
-      mkdirSync(path.dirname(runFile), { recursive: true });
-      const invoke = async (args: string) => {
+      const sessA = "01a27f5b-0000-0000-0000-00000000000a";
+      const sessB = "01a27f5b-0000-0000-0000-00000000000b";
+      const makeCtx = (sid: string | undefined, persisted = true) => {
         const statuses: Array<string | undefined> = [];
-        const notes: string[] = [];
-        await dagCmd.handler(args, {
-          cwd: dir,
-          isProjectTrusted: true,
-          ui: {
-            setStatus: (_k: string, line?: string) => statuses.push(line),
-            notify: (msg: string) => notes.push(msg),
+        const notices: Array<{ msg: string; level: string }> = [];
+        return {
+          statuses,
+          notices,
+          ctx: {
+            cwd: repo,
+            hasUI: true,
+            isProjectTrusted: true,
+            sessionManager: sid ? {
+              getSessionId: () => sid,
+              getSessionFile: () => (persisted ? path.join(dir, `${sid}.jsonl`) : undefined),
+            } : undefined,
+            ui: {
+              setStatus: (_k: string, line?: string) => statuses.push(line),
+              notify: (msg: string, level: string) => notices.push({ msg, level }),
+            },
           },
-        });
-        return { text: notes.at(-1) ?? "", status: statuses.at(-1) };
+        };
       };
 
-      const makeStale = (extra: Partial<RunState> = {}): RunState => ({
-        schemaVersion: 4,
-        runId: "run-stale-clear",
-        cwd: dir,
-        goal: "Stalled read-only probe",
-        isGitRepo: false,
-        status: "waiting_decision",
+      // Persist a stalled waiting_decision run in session A + legacy active-run.json
+      const runAFile = runStateFilePath(repo, sessA);
+      expect(runAFile).toContain(path.join(".omp-rails", "runs", `${sessA}.json`));
+      expect(runStateFilePath(repo)).toContain(path.join(".omp-rails", "active-run.json"));
+      const stalledA: RunState = {
+        schemaVersion: 4, sessionId: sessA, runId: "run-sessa1", cwd: repo, goal: "Session A probe",
+        isGitRepo: true, status: "waiting_decision",
         steps: [{
           id: "probe", title: "Probe", goal: "Probe", mode: "action", dependsOn: [], join: "all",
-          status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify?", askedAt: 1000 },
+          status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify A?", askedAt: 1000 },
           attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
         }],
         spentUsd: 0.1, maxCostUsd: 0, rigor: "balanced", createdAt: 1000, updatedAt: 1000,
-        ...extra,
+      };
+      mkdirSync(path.dirname(runAFile), { recursive: true });
+      writeFileSync(runAFile, JSON.stringify(stalledA));
+      writeFileSync(runStateFilePath(repo), JSON.stringify({ ...stalledA, sessionId: undefined, runId: "run-legacy1" }));
+
+      // 1) Opening brand-new session B is 100% clean: ignores session A and legacy active-run.json
+      const b = makeCtx(sessB, true);
+      await handlers.get("session_start")?.({}, b.ctx);
+      expect(b.notices).toEqual([]);
+      expect(b.statuses.at(-1)).toBeUndefined();
+      const promptB = await handlers.get("before_agent_start")?.({ reason: "prompt", prompt: "hello", systemPrompt: "BASE" }, b.ctx);
+      expect(promptB?.systemPrompt ?? "BASE").not.toContain("Verify A?");
+      expect(promptB?.systemPrompt ?? "BASE").not.toContain("当前状态：");
+
+      // 2) Switching to session A (F5 / session_switch) restores session A's exact DAG without firing a noisy top toast
+      const a = makeCtx(sessA, true);
+      await handlers.get("session_switch")?.({}, a.ctx);
+      expect(a.notices).toEqual([]);
+      expect(a.statuses.at(-1)).toContain("请核实外部操作，勿重复提交");
+      const promptA = await handlers.get("before_agent_start")?.({ reason: "prompt", prompt: "status?", systemPrompt: "BASE" }, a.ctx);
+      expect(promptA?.systemPrompt).toContain("Verify A?");
+
+      // 3) /dag is strictly read-only even if passed "clear" (never mutates session A's state)
+      await commands.get("dag").handler("clear", a.ctx);
+      expect(a.notices.at(-1)?.msg).toContain("run-sessa1");
+      expect(a.notices.at(-1)?.msg).not.toContain("/dag clear");
+      expect(loadActiveRun(repo, sessA)?.status).toBe("waiting_decision");
+
+      // 4) --no-session (getSessionFile() === undefined) falls back to legacy active-run.json for headless/E2E compatibility
+      const ephemeral = makeCtx("ephemeral-uuid", false);
+      await handlers.get("session_start")?.({}, ephemeral.ctx);
+      expect(ephemeral.statuses.at(-1)).toContain("请核实外部操作，勿重复提交");
+
+      // 5) Cross-session write runs execute independently without blocking launch, preserve each other's worktrees,
+      //    and detect workspace overlap/drift before apply instead of silently overwriting landed edits.
+      const schedA = new DagScheduler("sess-write-a");
+      const schedB = new DagScheduler("sess-write-b");
+      const writeRun = (sched: DagScheduler, text: string) => {
+        sched.startRun({
+          cwd: repo,
+          goal: `Edit shared to ${text}`,
+          applyMode: "confirm",
+          steps: [{ id: "edit", title: "Edit", goal: `Write ${text}`, mode: "write", review: false }],
+          runtime: {
+            settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            isProjectTrusted: true,
+            executeTurn: async ({ workDir }) => {
+              writeFileSync(path.join(workDir, "shared.txt"), `${text}\n`);
+              return { outcome: "done", assistantText: `Wrote ${text}`, usage: USAGE };
+            },
+          },
+        });
+        return sched.waitForIdle();
+      };
+      await writeRun(schedA, "from-A");
+      expect(schedA.getRun()?.status).toBe("ready_to_apply");
+      const wtA = schedA.getRun()!.steps[0]!.worktreePath!;
+      expect(existsSync(wtA)).toBe(true);
+
+      // Session B launches and completes independently while Session A is ready_to_apply, without removing Session A's worktree
+      await writeRun(schedB, "from-B");
+      expect(schedB.getRun()?.status).toBe("ready_to_apply");
+      expect(existsSync(wtA)).toBe(true);
+
+      // Session B applies first
+      const prevB = schedB.previewApply(true);
+      const applyB = schedB.applyChanges(true, {
+        runId: prevB.run.runId, revision: prevB.run.revision ?? 0, baseCommit: prevB.run.baseCommit,
+        candidateCommit: prevB.run.candidateCommit, verifiedConfigHash: prevB.run.verifiedConfigHash,
+        changedFiles: prevB.preview!.changedFiles, unrestorableFiles: prevB.unrestorableFiles,
       });
+      expect(applyB.ok).toBe(true);
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("from-B\n");
 
-      // Negative 1: refuses when sealed write commit exists even if status is failed/waiting_decision
-      writeFileSync(runFile, JSON.stringify(makeStale({
-        steps: [{
-          id: "w1", title: "Write", goal: "Edit", mode: "write", dependsOn: [], join: "all",
-          status: "passed", commitSha: "abc123", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0,
-        }],
-      })));
-      const blockedWrite = await invoke("clear");
-      expect(blockedWrite.text).toContain("尚未写回的隔离文件改动");
-      expect(JSON.parse(readFileSync(runFile, "utf8")).status).toBe("waiting_decision");
+      // Session A now attempts to apply -> blocked cleanly by workspace dirty overlap, preserving Session B's edit
+      const prevA = schedA.previewApply(true);
+      const applyA = schedA.applyChanges(true, {
+        runId: prevA.run.runId, revision: prevA.run.revision ?? 0, baseCommit: prevA.run.baseCommit,
+        candidateCommit: prevA.run.candidateCommit, verifiedConfigHash: prevA.run.verifiedConfigHash,
+        changedFiles: prevA.preview!.changedFiles, unrestorableFiles: prevA.unrestorableFiles,
+      });
+      expect(applyA.ok).toBe(false);
+      expect(applyA.error).toContain("重叠");
+      expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("from-B\n");
 
-      // Negative 2: refuses on apply_failed and running owned by another live process
-      writeFileSync(runFile, JSON.stringify(makeStale({ status: "apply_failed" })));
-      expect((await invoke("clear")).text).toContain("写回工作区曾中断");
-      writeFileSync(runFile, JSON.stringify(makeStale({ status: "running", ownerPid: process.ppid })));
-      expect((await invoke("clear")).text).toContain("仍在运行");
-
-      // Positive: /dag shows clear hint and /dag clear cancels stalled read/action run & clears status bar
-      writeFileSync(runFile, JSON.stringify(makeStale()));
-      expect((await invoke("")).text).toContain("/dag clear");
-      const cleared = await invoke("clear");
-      expect(cleared.text).toContain("已清理停滞的遗留任务");
-      expect(cleared.status).toBeUndefined();
-      expect(JSON.parse(readFileSync(runFile, "utf8")).status).toBe("cancelled");
+      // 6) Auto-GC prunes expired/excess terminal session runs while strictly preserving waiting/ready/active/current sessions
+      const now = Date.now() + 60_000;
+      const oldTs = now - 30 * 24 * 60 * 60 * 1000;
+      const writeRec = (sid: string, status: RunState["status"], updatedAt: number) => {
+        const rec: RunState = {
+          schemaVersion: 4, sessionId: sid, runId: `run-${sid}`, cwd: repo, goal: sid,
+          isGitRepo: true, status, steps: [], spentUsd: 0, maxCostUsd: 0, rigor: "fast",
+          createdAt: updatedAt, updatedAt,
+        };
+        writeFileSync(runStateFilePath(repo, sid), JSON.stringify(rec));
+      };
+      writeRec("gc-old-done", "completed", oldTs);
+      writeRec("gc-fresh-1", "completed", now - 1_000);
+      writeRec("gc-fresh-2", "applied", now - 2_000);
+      writeRec("gc-fresh-3", "cancelled", now - 3_000);
+      writeRec("gc-old-waiting", "waiting_decision", oldTs);
+      writeRec("gc-old-ready", "ready_to_apply", oldTs);
+      const pruned = pruneStaleSessionRuns(repo, "gc-fresh-3", undefined, { maxRetained: 1, ttlMs: 7 * 24 * 60 * 60 * 1000, now });
+      expect(pruned).toBe(3); // gc-old-done + gc-fresh-2 + sess-write-b (all terminal beyond maxRetained=1)
+      expect(existsSync(runStateFilePath(repo, "gc-old-done"))).toBe(false);
+      expect(existsSync(runStateFilePath(repo, "gc-fresh-2"))).toBe(false);
+      expect(existsSync(runStateFilePath(repo, "sess-write-b"))).toBe(false);
+      expect(existsSync(runStateFilePath(repo, "gc-fresh-1"))).toBe(true);
+      expect(existsSync(runStateFilePath(repo, "gc-fresh-3"))).toBe(true);
+      expect(existsSync(runStateFilePath(repo, "gc-old-waiting"))).toBe(true);
+      expect(existsSync(runStateFilePath(repo, "gc-old-ready"))).toBe(true);
+      expect(existsSync(runStateFilePath(repo, "sess-write-a"))).toBe(true);
+      expect(existsSync(runStateFilePath(repo, sessA))).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

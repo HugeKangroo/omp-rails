@@ -45,7 +45,7 @@ function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: numb
 export const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolean =>
   !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(toolName.toLowerCase(), ev?.input));
 
-export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => boolean) {
+export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?: any) => boolean) {
   let turnKey = "", nudgeCount = 0, substantiveCalls = 0, anonInFlightSub = 0, webSearchCalls = 0;
   const inFlightSubIds = new Set<string>(), editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
   const callIdOf = (ev: any): string => (typeof ev?.toolCallId === "string" ? ev.toolCallId : (typeof ev?.id === "string" ? ev.id : ""));
@@ -65,7 +65,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => b
     if (isMut && anonInFlight.length > 0) anonInFlight.shift();
   };
 
-  const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { block: true; reason: string } | undefined => {
+  const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { block: true; reason: string } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
     if (!toolName || harnessCall(toolName, ev) || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
@@ -73,28 +73,28 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => b
     const incoming = isMut ? extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)) : [];
     if (isMut) {
       const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
-      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size, editedPaths.size, hasPlan(cwd)) };
+      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size, editedPaths.size, hasPlan(cwd, ctx)) };
     }
     const activeSub = substantiveCalls + inFlightSubIds.size + anonInFlightSub;
-    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size, hasPlan(cwd)) };
+    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size, hasPlan(cwd, ctx)) };
     const id = callIdOf(ev);
     if (id) inFlightSubIds.add(id); else anonInFlightSub += 1;
     if (isMut) { if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
     return undefined;
   };
 
-  const recordResult = (low: string, isMut: boolean, isRo: boolean, failed: boolean, ev: any, cwd: string, getCanWrite: () => boolean): { content: unknown[] } | undefined => {
+  const recordResult = (low: string, isMut: boolean, isRo: boolean, failed: boolean, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { content: unknown[] } | undefined => {
     if (isMut && !failed) for (const p of extractDirectWritePaths(ev)) editedPaths.add(path.resolve(cwd, p));
     if (isMut && failed) return undefined;
     if (low === "web_search") {
-      if (hasPlan(cwd) || failed || ++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
+      if (hasPlan(cwd, ctx) || failed || ++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
       nudgeCount += 1;
       const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 本轮已联网查询 ${webSearchCalls} 次，可继续只读核查。复杂多源核查可用 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
       return next ? { content: next } : undefined;
     }
     if (isRo) return undefined;
     const nextSub = ++substantiveCalls;
-    if (hasPlan(cwd)) return undefined;
+    if (hasPlan(cwd, ctx)) return undefined;
     const notice = pickSoftNotice(getCanWrite(), nudgeCount, editedPaths.size, nextSub);
     if (!notice) return undefined;
     nudgeCount += 1;
@@ -102,7 +102,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => b
     return next ? { content: next } : undefined;
   };
 
-  const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean): { content: unknown[] } | undefined => {
+  const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { content: unknown[] } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
     if (!toolName) return undefined;
@@ -111,7 +111,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string) => b
     if (harnessCall(toolName, ev)) return undefined;
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
     if (!isRo) release(ev, isMut, unexecuted);
-    return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite);
+    return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite, ctx);
   };
 
   return { beforeToolCall, afterToolResult };

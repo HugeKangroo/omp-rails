@@ -7,7 +7,8 @@ import { syncHostStatusUi } from "./status-ui.ts";
 
 export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
 export interface HostBindings {
-  getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
+  getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
+  resolveSessionId?: (ctx: any) => string | undefined;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
   currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | null) => { humanPrompts: string[]; consume: (runId?: string) => void };
@@ -52,7 +53,7 @@ function handleApplyPreview(
   return textResult(lines.join("\n\n"), { sensitiveFiles: governance.sensitiveFiles, changedFiles: preview?.changedFiles ?? [], unrestorableFiles });
 }
 async function handleApplyCommit(
-  deps: ApplyToolDeps, ctx: any, repoKey: string, scheduler: DagScheduler,
+  deps: ApplyToolDeps, ctx: any, repoKey: string, previewKey: string, scheduler: DagScheduler,
   isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, finish: () => void,
 ) {
   const cur = scheduler.getRun();
@@ -65,7 +66,7 @@ async function handleApplyCommit(
     return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
   }
   const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
-  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), repoKey, cur, governance, changedFiles, previewTurns);
+  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), previewKey, cur, governance, changedFiles, previewTurns);
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
@@ -109,18 +110,19 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
+      const sessionId = deps.resolveSessionId?.(ctx), previewKey = sessionId ? `${repoKey}::${sessionId}` : repoKey;
       const isTrusted = deps.resolveTrust(ctx, cwd), settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const scheduler = deps.getScheduler(cwd); scheduler.hydrate(cwd);
+      const scheduler = deps.getScheduler(cwd, ctx); scheduler.hydrate(cwd);
       const action = typeof params?.action === "string" ? params.action : "";
       try {
-        if (action === "preview") return handleApplyPreview(deps, repoKey, scheduler, isTrusted, previewTurns);
+        if (action === "preview") return handleApplyPreview(deps, previewKey, scheduler, isTrusted, previewTurns);
         const pending = deps.currentPrompts?.(cwd);
         const finish = () => {
           pending?.consume();
-          previewTurns.delete(repoKey);
+          previewTurns.delete(previewKey);
           syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
         };
-        if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, scheduler, isTrusted, previewTurns, finish);
+        if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, previewKey, scheduler, isTrusted, previewTurns, finish);
         if (action === "undo") return handleApplyUndo(cwd, scheduler, finish);
         if (action === "discard") return await handleApplyDiscard(scheduler, finish);
         return textResult(`未知 action "${action}"。`);
