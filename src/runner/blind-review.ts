@@ -160,7 +160,10 @@ function appendDeliverableReviewSections(
     sections.push(`Worker deliverable / report:${pathHint}\n~~~~\n${body}\n~~~~`);
   }
   const checks = input.verifyRuns.map(v => `- ${checkEvidence(v)}`).join("\n");
-  if (checks || input.hasDiff) sections.push(`Automated checks:\n${checks || "- (no automated fastVerify commands configured)"}`);
+  if (checks || input.hasDiff) {
+    const head = "Automated checks (executed deterministically by the harness on this exact snapshot; exit 0 is primary verification evidence — do NOT mark these checks UNVERIFIED solely because you lack bash to rerun them):";
+    sections.push(`${head}\n${checks || "- (no automated fastVerify commands configured)"}`);
+  }
   if (input.hasDiff) {
     const truncNote = input.truncated ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary." : "";
     sections.push(`Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`, `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`);

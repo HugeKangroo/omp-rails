@@ -21,7 +21,7 @@ function assertActionPrerequisites(run: RunState, step: StepState): void {
   step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
   if (step.blockedByReceipt) throw new Error(`外部操作未启动。请先核对上游 ${step.blockedByReceipt} 的外部回执，勿重复提交。`);
   const source = collectUpstreamDeliverables(run, step).find(item => item.unverified?.length);
-  if (source) throw new Error(`外部操作未启动。上游 ${source.id} 仍有未核验项。可用 read 只读补查资料，或直接依赖原写步骤用 verify 核对已有回执。补查不会自动放行外部操作。`);
+  if (source) throw new Error(`外部操作未启动。上游 ${source.id} 仍有未核验项。可用 read 只读补查，或用 check 在隔离副本运行本地核验。补查不会自动放行外部操作。`);
 }
 export function prepareStepWorkDir(
   run: RunState,
@@ -34,7 +34,7 @@ export function prepareStepWorkDir(
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     const workDir = step.worktreePath, source = workspace.resolveRunTargetDir(run);
-    if (step.mode === "action" && !upstreamWrites.length && step.pendingReview) {
+    if ((step.mode === "action" || step.mode === "check") && !upstreamWrites.length && step.pendingReview) {
       for (const { path: file } of step.basis?.files ?? []) {
         if (isProtectedRepoRelPath(file) || [source, workDir].some(dir => hasSymlinkAncestor(dir, file) || !safeLstat(path.join(dir, file))?.isFile())) {
           throw new Error(`续审前无法核对原始材料 ${file}，请检查文件类型或位置。`);
@@ -105,14 +105,20 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
   const tag = ev.callId ? ` (${ev.callId})` : "";
   const pending = `[${ev.toolName}]${tag} started (outcome unconfirmed)`;
   if (ev.phase === "start") {
-    if (!isStepRetryable(step) || step.mode === "write") step.hadExternalSideEffect = true;
     ledger.inFlight.push(ev.callId ? receiptKey(ev.toolName, ev.callId) : `anon:${ev.toolName}:${++ledger.seq}`);
     tools.push(pending);
     appendStepReceiptLog(run, step, `START [${ev.toolName}]${tag}`);
   } else if (!popInFlightCall(ledger.inFlight, ev.toolName, ev.callId)) {
-    ledger.unmatched = true;
-    appendStepReceiptLog(run, step, `UNMATCHED [${ev.toolName}]${tag}`);
+    if (ev.phase === "result") {
+      ledger.unmatched = true;
+      appendStepReceiptLog(run, step, `UNMATCHED [${ev.toolName}]${tag}`);
+    }
+  } else if (ev.phase === "unexecuted") {
+    const idx = tools.lastIndexOf(pending);
+    if (idx >= 0) tools.splice(idx, 1);
+    appendStepReceiptLog(run, step, `UNEXECUTED [${ev.toolName}]${tag}`);
   } else {
+    if (!isStepRetryable(step) || step.mode === "write") step.hadExternalSideEffect = true;
     if (ev.isError) {
       ledger.failedCalls.push(ev.callId ? ev.toolName + ":" + ev.callId : ev.toolName);
     } else ledger.succeededCalls++;
@@ -141,7 +147,9 @@ async function invokeWorkerTurn(
   readOnlyRepair: boolean,
   escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
-  const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
+  const onExternalSideEffect = step.mode === "action" || step.mode === "write"
+    ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist)
+    : undefined;
   const changes = changesSince(run, step, workDir);
   if (!readOnlyRepair || !step.basis) step.basis = { brief: briefVersion(run), files: [] };
   const shared = {
@@ -184,7 +192,7 @@ function settleGateOutcome(
     if (!gate.fatal) step.repair = undefined;
     step.status = "failed"; step.error = gate.feedback; step.finishedAt = Date.now();
   } else {
-    const draft = step.mode === "read" ? offloadStepSummary(run, step, assistantText).summary : undefined;
+    const draft = step.mode === "read" || step.mode === "check" ? offloadStepSummary(run, step, assistantText).summary : undefined;
     step.repair = { feedback: gate.feedback, round: attempt, draft };
     return false;
   }
@@ -208,7 +216,7 @@ export async function runStepPipeline(input: {
     if (attempt > 1 && isBudgetExceeded(run)) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     let assistantText: string, gate: StepGateOutcome | undefined;
     const pending = step.pendingReview;
-    const readOnlyRepair = step.mode !== "read" && requiresReconciliation(step);
+    const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
     const preConflictFps = new Map<string, FileFingerprint>();
     if (pending) {
       assistantText = pending.output; step.reviewResult = undefined; step.error = undefined;

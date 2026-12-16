@@ -535,7 +535,7 @@ for (const policy of ["auto", "hold", "override"] as const) {
 
 const check = "echo verified";
 const verifySource = step("make", "write", [], { verify: [check], review: true });
-const inspect = step("inspect", "read", ["make"], { verify: [check], review: true });
+const inspect = step("inspect", "check", ["make"], { verify: [check], review: true });
 const note = "只读复核未亲自重跑";
 function receiptRuntime(): Partial<SchedulerRuntime> {
   return {
@@ -548,7 +548,7 @@ function receiptRuntime(): Partial<SchedulerRuntime> {
     },
   };
 }
-test("read verifier checks the sealed upstream receipt without rerunning it or erasing the review caveat", async () => {
+test("check verifier runs isolated verification even when upstream has unverified caveats, without erasing them", async () => {
   const calls: string[] = [];
   const runtime = receiptRuntime();
   const result = await run([verifySource, inspect], {
@@ -559,19 +559,19 @@ test("read verifier checks the sealed upstream receipt without rerunning it or e
     },
     async executeTurn(input) {
       if (input.step.id === "inspect") {
-        expect(input.step.mode).toBe("read");
+        expect(input.step.mode).toBe("check");
         expect(input.upstreamSummaries[0]?.checks?.join(" ")).toContain("exit 0");
       }
       return runtime.executeTurn!(input);
     },
   });
-  expect(calls).toEqual([check]);
+  expect(calls).toEqual([check, check]);
   expect(result.status).toBe("ready_to_apply");
   expect(result.steps[0]!.reviewResult?.unverified).toEqual([note]);
   expect(result.steps[1]!.reviewResult?.passed).toBe(true);
 });
 
-test("handoff receipt evidence cannot silently release an otherwise automatic delivery", async () => {
+test("check handoff verification cannot silently erase an upstream review caveat for automatic delivery", async () => {
   const scheduler = new DagScheduler();
   scheduler.startRun({
     cwd, goal: "prepare and check", applyMode: "auto",
@@ -580,74 +580,36 @@ test("handoff receipt evidence cannot silently release an otherwise automatic de
   });
   await scheduler.waitForIdle();
   const result = scheduler.getRun()!;
-  expect(result.steps[1]?.verifyRuns).toMatchObject([{ id: "upstream:make:verify-1", command: check, exitCode: 0 }]);
+  expect(result.steps[1]?.verifyRuns).toMatchObject([{ command: check, exitCode: 0 }]);
   expect(result.steps[1]?.reviewResult?.passed).toBe(true);
   expect(result.status).toBe("ready_to_apply");
   expect(result.autoApplyHoldReason).toContain("未核验");
 });
 
-test("read verification requires a complete seal even for a successful upstream command", async () => {
+test("check verify runs against the untouched sealed snapshot even if the check worker dirtied its disposable copy", async () => {
   const runtime = receiptRuntime();
-  const result = await run([verifySource, inspect], {
+  const result = await run([verifySource, { ...inspect, verify: ["grep -qx candidate asset.txt"] }], {
     ...runtime,
-    onStateChange(run) {
-      const source = run.steps[0]!;
-      if (source.status === "passed") source.omittedFiles = undefined;
+    async executeTurn(input) {
+      if (input.step.id === "inspect") writeFileSync(join(input.workDir, "asset.txt"), "tampered");
+      return runtime.executeTurn!(input);
     },
   });
-  expect(result.steps[0]?.verifyRuns[0]?.exitCode).toBe(0);
-  expect(result.steps[1]?.status).toBe("failed");
-  expect(result.steps[1]?.error).toContain("封存");
-  expect(result.steps[1]?.verifyRuns).toEqual([]);
+  expect(result.steps[1]?.status).toBe("passed");
+  expect(result.steps[1]?.verifyRuns[0]?.exitCode).toBe(0);
 });
 
-for (const change of ["command", "missing", "failed", "modified", "config-change", "wrong-order"]) {
-  test("read verification refuses incompatible evidence: " + change, async () => {
-    const runtime = receiptRuntime();
-    const requested = change === "command" ? ["echo other"] : [check];
-    const result = await run([verifySource, { ...inspect, verify: requested }], {
-      ...runtime,
-      async executeTurn(input) {
-        if (input.step.id === "inspect" && change === "config-change") {
-          mkdirSync(join(cwd, ".omp"));
-          const settings = { "omp-rails": { fastVerifyCommands: ["echo changed"] } };
-          writeFileSync(join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings }));
-        }
-        if (input.step.id === "inspect" && change === "modified") writeFileSync(join(input.workDir, "asset.txt"), "edited");
-        return runtime.executeTurn!(input);
-      },
-      async verifyStep() {
-        const ran = change === "missing" ? [] : [{ id: "v", command: check, exitCode: change === "failed" ? 1 : 0 }];
-        if (change === "wrong-order") ran.unshift({ id: "x", command: "echo other", exitCode: 0 });
-        return { ok: true, ran };
-      },
-    });
-    expect(result.steps[1]?.status).toBe("failed");
-    expect(result.steps[1]?.verifyRuns).toEqual([]);
-  });
-}
 for (const retryable of [false, true]) {
-  test("a matching command cannot authorize external execution, retryable=" + retryable, async () => {
+  test("upstream unverified notes still block external action steps, retryable=" + retryable, async () => {
     const result = await run([verifySource, { ...inspect, mode: "action", retryable }], receiptRuntime());
     expect(result.steps[1]?.attempt).toBe(0);
     expect(result.steps[1]?.status).toBe("failed");
   });
 }
 
-test("the project and the write step can require the same command without making a receipt ambiguous", async () => {
-  mkdirSync(join(cwd, ".omp"));
-  const config = { settings: { "omp-rails": { fastVerifyCommands: [check] } } };
-  writeFileSync(join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify(config));
-  const result = await run([verifySource, inspect], receiptRuntime());
-  expect(result.steps[0]?.verifyRuns.map(v => v.command)).toEqual([check, check]);
-  expect(result.steps[1]?.verifyRuns.map(v => v.command)).toEqual([check]);
-  expect(result.status).toBe("ready_to_apply");
-});
-
-
-test("invalid receipt sources are rejected before launching the worker", () => {
+test("read-only steps reject verify commands and direct callers to mode=check", () => {
   const other = step("reference", "read");
-  for (const dependsOn of [[], [other.id], [verifySource.id, other.id]]) {
-    expect(() => buildDagSteps([other, verifySource, { ...inspect, dependsOn }])).toThrow(/one direct write/);
+  for (const dependsOn of [[], [other.id], [verifySource.id]]) {
+    expect(() => buildDagSteps([other, verifySource, { ...inspect, mode: "read", dependsOn }])).toThrow(/mode="check"/);
   }
 });

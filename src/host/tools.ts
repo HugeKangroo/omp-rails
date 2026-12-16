@@ -43,9 +43,10 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     title: kit.str("Short plain-language step title."),
     goal: kit.str("Clear concrete goal for this step."),
     mode: kit.en(
-      ["read", "action", "write"],
-      "'read' for evidence gathering via available read-only tools, including search when available (no bash/eval, supports need_decision). "
-      + "'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without local file edits (non-Git ok & need_decision); "
+      ["read", "check", "action", "write"],
+      "'read' for strictly read-only evidence gathering (no bash/eval/verify, supports need_decision). "
+      + "'check' for isolated local verification, tests, builds, or recomputation on a clean snapshot (read-only + bash/eval/lsp/debug + verify; no file edits, no MCP/browser/external tools, not blocked by upstream unverified). "
+      + "'action' for external OMP tools (browser, MCP, external commands) without local file edits (subject to receipt & unverified gates). "
       + "'write' for isolated local file edits (Git worktree in Git repos, OS-native CoW isolation in non-Git directories).",
     ),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids. For mandatory order, split the work and verify prerequisite inputs and results on the producing step before dependent work runs."),
@@ -57,12 +58,12 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
     handoff: kit.obj({
       acceptance: kit.arr(kit.str(), "Requirements only for this handoff, e.g. a temporary draft. Write acceptance outside handoff also applies to the finished product."),
-      verify: kit.arr(kit.str(), "Handoff only. Same receipt lookup on read as verify, never executes there. At most five commands total per step."),
+      verify: kit.arr(kit.str(), "Handoff only (check/action/write). At most five commands total per step."),
     }, []),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-    verify: kit.arr(kit.str(), "Run after write/action. Write checks also apply to the merged result. Read: only match receipts from one direct write dependency. No rerun."),
+    verify: kit.arr(kit.str(), "Run after check/action/write. Write checks also apply to the merged result. Not allowed on read; use mode='check' for isolated local verification."),
     review: kit.bool("True requests blind review. False may skip fast or intermediate balanced review. Protected changes, balanced deliverables and all strict steps require review."),
-    retryable: kit.bool("Retry policy only. Actions inherit actionRetry. Writes default to false. Set false for one-time submissions. Use read to investigate unresolved inputs."),
+    retryable: kit.bool("Retry policy for action/write only. Actions inherit actionRetry. Writes default to false. Set false for one-time submissions."),
   }, ["id", "title", "goal", "mode"]);
 }
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
@@ -127,7 +128,7 @@ function parseDagRunOptions(params: Record<string, unknown>) {
     goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
     scopeDir: typeof params.scopeDir === "string" ? params.scopeDir.trim() || undefined : undefined,
     template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
-    branchMode: parseEnumParam(params.branchMode, ["read", "action"], " branchMode"),
+    branchMode: parseEnumParam(params.branchMode, ["read", "check", "action"], " branchMode"),
     applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
     acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
@@ -155,9 +156,9 @@ function buildDagRunTool(
       context: kit.str("Optional constraints, user preferences, or background context."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
       acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints."),
-      verify: kit.arr(kit.str(), "Run from isolated cwd with relative paths. Commands only, no prose or expected output. Write/action only."),
+      verify: kit.arr(kit.str(), "Run from isolated cwd with relative paths. Commands only, no prose or expected output. Check/write/action only."),
       branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore'."),
-      branchMode: option(["read", "action"], "For swarm_explore only. Default read. Choose action for external tools or commands."),
+      branchMode: option(["read", "check", "action"], "For swarm_explore only. Default read. Choose check for isolated local commands/tests or action for external tools."),
       retryable: kit.bool("Override actionRetry for action/swarm_explore. Set false for one-time submissions."),
       applyMode: option(["auto", "confirm"], "For preview use confirm. Default auto requires trusted UI and verified ordinary files."),
     }, ["goal"]),

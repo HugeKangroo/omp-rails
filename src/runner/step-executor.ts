@@ -4,8 +4,11 @@ import { recordSource } from "./step-evidence.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
 import { referencesOriginalWorkspace, resolveSafeTargetRealpath } from "../core/paths.ts";
-import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { appendToolNotice, extractDirectWritePaths, sanitizeReceiptText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { getRigorPolicy, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import {
+  appendToolNotice, classifyToolCapability, extractDirectWritePaths, isToolAllowedInMode,
+  isUnexecutedToolResult, sanitizeReceiptText, shouldObserveToolSideEffect,
+} from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -96,12 +99,7 @@ export async function applyChildToolScope(
   const allMounted = new Set<string>(childSession.getAllToolNames?.() ?? enabled);
   const declaredRaw = agentSpec?.tools;
   const available = declaredRaw?.length ? declaredRaw.filter(t => allMounted.has(t)) : enabled;
-  const scoped = available.filter(name => {
-    if (name === "manage_skill") return false;
-    if (mode === "read") return isHostReadOnlyTool(pi, name);
-    if (mode === "action") return !LOCAL_FILE_MUTATE_TOOLS.has(name.toLowerCase());
-    return !lockWriteExternal || !isWriteExternalTool(pi, name);
-  });
+  const scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, lockWriteExternal));
   if (declaredRaw?.length && !scoped.length) {
     throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
   }
@@ -144,17 +142,54 @@ function isFullCurrentRead(ev: any): boolean {
   if (inp && (inp.rev !== undefined || inp.offset !== undefined || inp.limit !== undefined)) return false;
   return !ELIDED_READ_RE.test(extractRawContentText(ev?.content));
 }
-function isWriteExternalTool(pi: any, rawName: string): boolean {
-  const low = rawName.toLowerCase();
-  return Boolean(low) && low !== "need_decision" && low !== "bash" && low !== "read" && !LOCAL_FILE_MUTATE_TOOLS.has(low) && !isHostReadOnlyTool(pi, rawName);
+interface ToolLifecycleTracker {
+  onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
+  onResult: (toolName: string, callId: string | undefined, input: unknown, details: Record<string, unknown> | undefined, build: () => Omit<ExternalSideEffectEvent, "toolName" | "phase" | "callId">) => void;
+  onEnd: (toolName: string, callId: string | undefined, isError: boolean) => void;
+  hadExternalSideEffect: () => boolean;
 }
-function observeTool(pi: any, mode: StepMode, rawName: string, input: any): boolean {
-  if (mode === "write") return isWriteExternalTool(pi, rawName);
-  if (mode !== "action") return false;
-  const low = rawName.toLowerCase();
-  if (low === "read") return /^https?:\/\//i.test(String(input?.path ?? input?.file_path ?? "").trim());
-  return Boolean(low) && low !== "need_decision" && !LOCAL_FILE_MUTATE_TOOLS.has(low);
+function createToolLifecycleTracker(
+  pi: any, mode: StepMode, emit?: (ev: ExternalSideEffectEvent) => void,
+): ToolLifecycleTracker {
+  const pending: Array<{ toolName: string; callId?: string }> = [];
+  let executed = false;
+  const take = (toolName: string, callId?: string) => {
+    if (callId) {
+      for (let i = pending.length - 1; i >= 0; i -= 1) {
+        if (pending[i]!.callId === callId && pending[i]!.toolName === toolName) return pending.splice(i, 1)[0];
+      }
+      return undefined;
+    }
+    const idx = pending.findIndex(e => !e.callId && e.toolName === toolName);
+    return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
+  };
+  return {
+    onStart(toolName, callId, input) {
+      if (!shouldObserveToolSideEffect(pi, mode, toolName, input)) return;
+      pending.push({ toolName, callId });
+      emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
+    },
+    onResult(toolName, callId, input, details, build) {
+      if (isUnexecutedToolResult(details)) {
+        const tracked = take(toolName, callId);
+        if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+        return;
+      }
+      if (!shouldObserveToolSideEffect(pi, mode, toolName, input)) return;
+      take(toolName, callId);
+      executed = true;
+      emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
+    },
+    onEnd(toolName, callId, isError) {
+      if (!isError) return;
+      const tracked = take(toolName, callId);
+      if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+    },
+    hadExternalSideEffect: () => executed || pending.length > 0,
+  };
 }
+const normalizeCallId = (raw: unknown): string | undefined =>
+  typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
 function queryHint(input: any): string {
   if (typeof input?.command === "string") return "command-ref=" + shortHash(input.command);
@@ -170,59 +205,62 @@ function queryHint(input: any): string {
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
 }
 function observeChildToolSideEffects(
-  pi: any, mode: StepMode, workDir: string, ev: any, details: Record<string, unknown> | undefined,
-  onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
+  workDir: string, ev: any, details: Record<string, unknown> | undefined,
+  onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
 ): void {
-  if (isUnexecutedToolResult(details)) return;
   const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
-  if (onReadPath && ev?.isError !== true && low === "read" && isFullCurrentRead(ev)) {
+  const callId = normalizeCallId(ev?.toolCallId);
+  if (onReadPath && !isUnexecutedToolResult(details) && ev?.isError !== true && low === "read" && isFullCurrentRead(ev)) {
     const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
     if (rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
       const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
       if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
     }
   }
-  if (onExternalSideEffect && observeTool(pi, mode, rawName, ev.input)) {
+  tracker.onResult(rawName, callId, ev?.input, details, () => {
     const hint = sanitizeReceiptText(queryHint(ev.input), 200);
     const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
     const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
-    const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
-    onExternalSideEffect({
-      toolName: rawName, phase: "result", ...(callId ? { callId } : {}), ...(isErr ? { isError: true } : {}),
-      ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}),
-    });
-  }
+    return { ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}) };
+  });
 }
 function buildLoopGuardExtension(
   pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, repoRoot: string, readOnlyRepair: boolean,
-  onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
+  onStop: (reason: string) => void, onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
 ) {
   const policy = getRigorPolicy(rigor);
   const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
     if (mode !== "read") {
       childPi.on("tool_call", (ev: any) => {
-        const rawName = String(ev?.toolName ?? ""), name = rawName.toLowerCase();
-        if (name === "need_decision" || isHostReadOnlyTool(pi, rawName)) return;
-        if (LOCAL_FILE_MUTATE_TOOLS.has(name)) {
-          if (mode === "action") return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。` };
+        const rawName = String(ev?.toolName ?? ""), cls = classifyToolCapability(pi, rawName);
+        if (cls === "control" || cls === "read_only") return;
+        if (cls === "local_file_mutate") {
+          if (mode === "action" || mode === "check") {
+            return { block: true, reason: `当前步骤为 mode="${mode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。` };
+          }
           if (extractDirectWritePaths(ev).some(file => resolveSafeTargetRealpath(workDir, file).escapesWorkspace)) {
             return { block: true, reason: "请使用当前副本内的文件路径，交付由主会话处理。" };
           }
-        } else if (referencesOriginalWorkspace(repoRoot, workDir, ev?.input)) {
-          return { block: true, reason: "请在当前副本中用相对路径执行，禁止操作原项目。请将写回交给主会话。" };
+        } else {
+          if (mode === "check" && cls === "external") {
+            return { block: true, reason: `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。` };
+          }
+          if (referencesOriginalWorkspace(repoRoot, workDir, ev?.input)) {
+            return { block: true, reason: "请在当前副本中用相对路径执行，禁止操作原项目。请将写回交给主会话。" };
+          }
         }
-        if (!readOnlyRepair || (mode === "write" && !isWriteExternalTool(pi, rawName))) return;
+        if (!readOnlyRepair || (mode === "write" && cls !== "external")) return;
         const reason = mode === "write"
-          ? `上一轮已执行过外部工具，为防重复提交外部副作用，本返修轮次已锁定外部工具 ${rawName}（仅可修改本地文件、运行 bash 或补充说明）；如需重放请调用 need_decision。`
+          ? `上一轮已执行过外部工具，为防重复提交外部副作用，本返修轮次已锁定外部工具 ${rawName}（仅可修改本地文件、运行本地工具或补充说明）；如需重放请调用 need_decision。`
           : `上一轮已执行过外部工具，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`;
         return { block: true, reason };
       });
     }
     childPi.on("tool_result", (ev: any) => {
       const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
-      observeChildToolSideEffects(pi, mode, workDir, ev, details, onReadPath, onExternalSideEffect);
+      observeChildToolSideEffects(workDir, ev, details, onReadPath, tracker);
       const res = loopGuard.observeToolResult({ toolName: String(ev?.toolName ?? ""), input: ev?.input, content: ev?.content, details, isError: Boolean(ev?.isError) });
       if (res.severity === "stop") { onStop(res.reason ?? "loop guard stopped repeated thrashing"); return undefined; }
       if ((res.severity === "nudge" || res.severity === "escalate") && res.notice) {
@@ -265,6 +303,23 @@ function resolveRepairLock(input: ExecuteStepTurnInput) {
   const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
   return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode, lockWriteExternal };
 }
+function subscribeChildSession(
+  childSession: any, stepTitle: string, tracker: ToolLifecycleTracker,
+  onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void,
+): (() => void) | undefined {
+  if (typeof childSession?.subscribe !== "function") return undefined;
+  return childSession.subscribe((ev: any) => {
+    if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
+      onActivity?.(`${stepTitle}: ${ev.toolName}`);
+      tracker.onStart(ev.toolName, normalizeCallId(ev?.toolCallId), ev.args ?? ev.input);
+    } else if (ev?.type === "tool_execution_end" && typeof ev.toolName === "string") {
+      tracker.onEnd(ev.toolName, normalizeCallId(ev?.toolCallId), ev?.isError === true);
+    } else if (ev?.type === "message_end" && ev.message) {
+      const role = ev.message.role;
+      if (role === "user" || role === "assistant" || role === "toolResult") onMessage?.(ev.message);
+    }
+  });
+}
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
   const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
@@ -278,23 +333,20 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
     };
   }
-  const fullOmp = input.isProjectTrusted && input.noContextFiles !== true;
-  const enableLsp = fullOmp || Boolean(agentSpec?.tools?.includes("lsp"));
+  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null;
+  const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode, lockWriteExternal } = resolveRepairLock(input);
+  const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
+  const enableLsp = fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp"));
   const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
   const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined);
-  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null, hadExternalSideEffect = false;
-  const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode, lockWriteExternal } = resolveRepairLock(input);
-  const recordSideEffect = (ev: ExternalSideEffectEvent): void => { hadExternalSideEffect = true; input.onExternalSideEffect?.(ev); };
+  const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildLoopGuardExtension(
     input.pi, input.settings.rigor, input.step.mode, input.workDir, input.repoRoot, repairLock,
     (reason) => { loopStopReason = reason; safeAbortChild(); },
-    (rel) => {
-      readPaths.add(rel);
-      recordSource(input.step, input.workDir, rel);
-    }, recordSideEffect,
+    (rel) => { readPaths.add(rel); recordSource(input.step, input.workDir, rel); }, tracker,
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -319,20 +371,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, lockWriteExternal, repairLock ? undefined : input.step.requiredTools);
     await method.load?.(childSession);
     if (input.signal?.aborted) return finish();
-    const unsubscribe = typeof childSession?.subscribe === "function"
-      ? childSession.subscribe((ev: any) => {
-          if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
-            input.onActivity?.(`${input.step.title}: ${ev.toolName}`);
-            if (observeTool(input.pi, input.step.mode, ev.toolName, ev.args ?? ev.input)) {
-              const callId = typeof ev?.toolCallId === "string" && ev.toolCallId.trim() ? ev.toolCallId.trim() : undefined;
-              recordSideEffect({ toolName: ev.toolName, phase: "start", callId });
-            }
-          } else if (ev?.type === "message_end" && ev.message) {
-            const role = ev.message.role;
-            if (role === "user" || role === "assistant" || role === "toolResult") input.onMessage?.(ev.message);
-          }
-        })
-      : undefined;
+    const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, input.onActivity, input.onMessage);
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
       await childSession.prompt(buildStepUserPrompt(effectiveInput));
@@ -346,6 +385,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   }
   function finish(thrownErr?: unknown) {
     const messages = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr, readPaths: [...readPaths], hadExternalSideEffect });
+    return classifyTurnOutcome(messages, {
+      decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr,
+      readPaths: [...readPaths], hadExternalSideEffect: tracker.hadExternalSideEffect(),
+    });
   }
 }

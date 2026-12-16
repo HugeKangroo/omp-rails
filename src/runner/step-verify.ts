@@ -2,11 +2,11 @@ import path from "node:path";
 import { outputMismatch } from "./agent-method.ts";
 import { changesSince, sourceChanges } from "./step-evidence.ts";
 import { safeLstat } from "../core/paths.ts";
-import { endedWithoutPassing, findTerminalModeIds, receiptSource, stepCommands } from "../core/dag-graph.ts";
+import { endedWithoutPassing, findTerminalModeIds, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
-import { hasVerifiedCommands, formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
+import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { externalIssue, isBudgetExceeded, offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
@@ -143,41 +143,21 @@ function checkWorkerOutcome({ step, runtime, workerOutput }: VerifyAttempt): Ste
   return unconfirmedGate("外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。");
 }
 
-function checkUpstreamReceipts({ run, step, runtime, workDir }: VerifyAttempt, commands: string[]): StepGateOutcome | null {
-  const source = receiptSource(step, run.steps);
-  if (source?.status !== "passed" || !source.commitSha || source.commitSha !== source.verifiedCommitSha ||
-      source.incompleteSeal || source.omittedFiles?.length !== 0 || step.baseCommit !== source.commitSha || !workspace.isWorkspaceClean(run, workDir, source.commitSha)) {
-    return { passed: false, feedback: "只读核验需要直接依赖一个已封存且完整的写步骤。", fatal: true };
-  }
-  const cwd = run.launchCwd ?? run.cwd, isProjectTrusted = runtime.isProjectTrusted;
-  const extraCommands = stepCommands(source);
-  const config = snapshotVerifyConfig(cwd, isProjectTrusted, run.rigor, extraCommands, runScopeOptions(run));
-  const evidence = { cwd, isProjectTrusted, extraCommands, rules: config.rules, changedFiles: workspace.toProjectRelPaths(run, source.changedFiles) };
-  const requested: StepState["verifyRuns"] = [];
-  for (const receipt of source.verifyRuns) {
-    if (receipt.command === commands[requested.length]) requested.push(receipt);
-  }
-  if (config.hash !== source.verifiedConfigHash || config.error || !hasVerifiedCommands(evidence, source.verifyRuns)
-      || requested.length !== commands.length) {
-    return { passed: false, feedback: "当前版本缺少匹配且成功的上游校验回执，只读步骤不会运行命令。", fatal: true };
-  }
-  step.verifyRuns = requested.map(v => ({ ...v, id: `upstream:${source.id}:${v.id}` }));
-  return null;
-}
 export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readOnlyRepair: boolean): Promise<StepGateOutcome> {
   const { step, run, runtime, effectiveSettings, workDir, workerOutput } = input;
   const commands = stepCommands(step);
-  if (step.mode === "read" && commands?.length) {
-    const failure = checkUpstreamReceipts(input, commands);
-    if (failure) return failure;
-  }
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
   const issue = checkWorkerOutcome(input);
   const verifySnap = step.mode !== "read" && commands?.length ? snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, commands) : undefined;
   if (verifySnap) {
-    const failed = await runStepVerifyPhase(input, verifySnap);
-    if (failed?.aborted) return failed;
-    if (failed && !issue) return readOnlyRepair ? { ...failed, fatal: true } : failed;
+    const cleanWt = step.mode === "check" && step.baseCommit ? workspace.createInternalWorkspace(run, "clean", step.baseCommit, step.id) : null;
+    try {
+      const failed = await runStepVerifyPhase(cleanWt ? { ...input, workDir: cleanWt.worktreePath } : input, verifySnap);
+      if (failed?.aborted) return failed;
+      if (failed && !issue) return readOnlyRepair ? { ...failed, fatal: true } : failed;
+    } finally {
+      if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName);
+    }
   }
   if (issue) return issue;
   const recovering = externalIssue(step) === "review";

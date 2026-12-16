@@ -1,8 +1,9 @@
-import type { ActionRetry, RunStatus, StepInput, StepState } from "./types.ts";
+import type { ActionRetry, RunStatus, StepInput, StepMode, StepState } from "./types.ts";
 
 const MAX_STEPS_PER_RUN = 16;
 const MAX_FANOUT_PER_WAVE = 4;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
+const STEP_MODES = new Set<StepMode>(["read", "check", "action", "write"]);
 
 export const cleanStringList = (raw: unknown): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -22,6 +23,7 @@ export function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
   const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
   const handoff = input.handoff && { acceptance: cleanStringList(input.handoff.acceptance), verify: cleanStringList(input.handoff.verify) };
+  const tracksRetry = input.mode === "action" || input.mode === "write";
   const retryable = typeof input.retryable === "boolean" ? input.retryable : input.mode === "action" && retry === "auto";
   return {
     id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join: input.join ?? "all",
@@ -30,26 +32,22 @@ export function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     acceptance, verify, handoff, useSkills: cleanStringList(input.useSkills), requiredTools: cleanStringList(input.requiredTools),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(input.mode !== "read" ? { retryable } : {}),
+    ...(tracksRetry ? { retryable } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
-}
-
-export function receiptSource(step: StepState, steps: readonly StepState[]) {
-  if (step.dependsOn.length === 1) return steps.find(s => s.id === step.dependsOn[0] && s.mode === "write");
 }
 
 function validateStepFields(step: StepState, steps: readonly StepState[]): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
-  if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
+  if (!STEP_MODES.has(step.mode)) throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "check", "action", or "write".`);
   if (step.join !== "all" && step.join !== "first_pass") throw new Error(`Step "${step.id}" has invalid join "${String(step.join)}"; expected "all" or "first_pass".`);
   if (step.dependsOn.includes(step.id)) throw new Error(`Step "${step.id}" cannot depend on itself.`);
   const count = stepCommands(step)?.length ?? 0;
   if (count > 5) throw new Error(`Step "${step.id}" has ${count} verify commands (max 5).`);
   for (const dep of step.dependsOn) if (!steps.some(s => s.id === dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
-  if (step.mode === "read" && count && !receiptSource(step, steps)) {
-    throw new Error(`Read-only step "${step.id}" can only match verification receipts from one direct write dependency. No commands will run.`);
+  if (step.mode === "read" && count) {
+    throw new Error(`Read-only step "${step.id}" cannot run verify commands; use mode="check" for isolated local verification.`);
   }
 }
 
@@ -72,7 +70,7 @@ export const skippedStepOutcome = (step: StepState, finishedAt: number): Partial
   decision: undefined, pausedByBudget: undefined, finishedAt,
 });
 export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): boolean =>
-  step.mode !== "read" && step.retryable === true;
+  (step.mode === "action" || step.mode === "write") && step.retryable === true;
 
 export function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");

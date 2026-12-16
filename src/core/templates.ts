@@ -1,12 +1,12 @@
 import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds, isStepRetired } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
-const EXEC_MODES = new Set(["action", "write"]);
+const EXEC_MODES = new Set(["check", "action", "write"]);
 const WRITE_MODES = new Set(["write"]);
 
 export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
   if (verify?.length && !steps.some(s => EXEC_MODES.has(s.mode))) {
-    throw new Error("顶层 verify 用于实际执行命令，需要 write 或 action 步骤。纯只读补查请省略 verify。");
+    throw new Error("顶层 verify 用于实际执行命令，需要 write、check 或 action 步骤。纯只读补查请省略 verify。");
   }
   const referenced = new Set(steps.flatMap((s) => s.dependsOn ?? []));
   const terminalExec = findTerminalModeIds(steps, EXEC_MODES);
@@ -70,7 +70,7 @@ export function restoreSkippedDependents(steps: StepState[], restored: Set<strin
 
 export interface ExpandTemplateInput {
   template: TemplateName; goal: string; context?: string; rigor: RigorMode;
-  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "action"; retryable?: boolean;
+  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action"; retryable?: boolean;
 }
 
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
@@ -102,15 +102,15 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean);
   if (branchGoals.length === 1) throw new Error('template="swarm_explore" 的 branches 至少需提供 2 路（或省略 branches 使用默认 2 路对比）；单路探索请用 template="investigate" 或 "action"。');
   if (branchGoals.length > 4) throw new Error(`template="swarm_explore" 最多支持 4 路并行分支（当前传入 ${branchGoals.length} 路），请拆分批次执行。`);
-  const bMode = input.branchMode === "action" ? "action" : "read";
-  if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需命令校验请设 branchMode="action"。');
+  const bMode = input.branchMode === "action" || input.branchMode === "check" ? input.branchMode : "read";
+  if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需本地命令校验请设 branchMode="check"，外部工具设 branchMode="action"。');
   const specs = branchGoals.length >= 2
     ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}`)
     : ["方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。", "方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。"];
   const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
   const steps: StepInput[] = specs.map((goal, idx) => ({
     id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal: `${goal}\n\n目标：${fullGoal}`, mode: bMode,
-    ...(bMode === "action" ? retryOpt : {}), ...(bMode === "action" && input.verify?.length ? { verify: input.verify } : {}),
+    ...(bMode === "action" ? retryOpt : {}), ...(bMode !== "read" && input.verify?.length ? { verify: input.verify } : {}),
   }));
   steps.push({
     id: "synthesize", title: "多路汇合综合", mode: "read", dependsOn: branchIds, join: "all",

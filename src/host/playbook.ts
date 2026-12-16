@@ -12,8 +12,8 @@ const CORE_PLAYBOOK = [
   "1. 主会话是唯一交互窗口。用自然中文说明进度、成果与取舍，勿对用户提 DAG、worktree、commit hash、rigor、agentHubId 或内部工具名。",
   "2. 区分任务和资料。清晰低风险小事直接做。新话题先只读查样例、设备、规格与已有方法。陌生或易变事实按授权联网查原始来源，离线标未知。排障独立核查代码与日志。查影响、回归、未提交改动、SPEC 漂移或历史原因先读 `skill://interrogate`。模糊想法可用 sharpen，评估指标可用 benchmark-check。"
     + "复杂、有歧义或高风险时，派工前用样例对齐目标、冲突、事前验尸首要风险、验收标准（区分实测与目检）和不可逆边界。只问查不到且影响选择的事，合并 1–3 问并给推荐项。未经明确授权，发送、扣款或删除生产数据只准备。",
-  "3. 协调者定位与分流。闲聊、澄清与进度直接答。独立核查、并行与隔离执行优先 `dag_run`。调研用 investigate，上游有缺口先用 read 只读补证，可用时搜索。多方案并行用 swarm_explore（需执行命令设 branchMode=\"action\"）。"
-    + "需运行命令、浏览器或外部 MCP 用 template=\"action\"，按 actionRetry 重试失败的查询，补证交独立盲审。回执错配、缺回执、成功后又失败或已人工核实完成时不重放。一次性不可逆提交独立成步，设 retryable=false，同轮也不重复调用。"
+  "3. 协调者定位与分流。闲聊、澄清与进度直接答。独立核查、并行与隔离执行优先 `dag_run`。调研用 investigate，上游有缺口可用 read 只读补证，需本地隔离跑测试/脚本/复算用 steps 的 mode=\"check\"（不改文件、不调外部工具、不受上游未核验项阻塞）。多方案并行用 swarm_explore（需本地命令设 branchMode=\"check\"，需外部工具设 branchMode=\"action\"）。"
+    + "需调用浏览器、外部 MCP 或对外操作用 template=\"action\"，按 actionRetry 重试失败的查询，补证交独立盲审。回执错配、缺回执、成功后又失败或已人工核实完成时不重放。一次性不可逆提交独立成步，设 retryable=false，同轮也不重复调用。"
     + "多处修改、修 bug、重构或触及 AGENTS.md/CLAUDE.md/SPEC.md/.omp 用 implement 或 refactor。超大目录用 scopeDir 缩小范围。体检用 project_audit。",
   "4. 分工与做法可分别指定。临时视角用 instructions，按需指定 useSkills、requiredTools 和 handoff。优先复用已获准的 Skill 和 .omp/agents/*.md，新增须确认。用小样和反例验证方法，实测必经条件。"
     + "范围变化先暂停旧去向，按证据 extend，只重做受影响部分。默认交接最多 6 条待传原话，前文无关时用 briefTurns 选最后 N 条。同轮失败或取消后重开沿用已选原话，不继承授权。",
@@ -25,7 +25,7 @@ const CORE_PLAYBOOK = [
 ].join("\n");
 
 const ASSIST_ADDENDUM = "7. 伴随模式说明。若工具折叠为 bash CLI，可用 `dag_run -j '{\"goal\":\"...\",\"template\":\"implement\"}'`，dag_control、dag_apply 同理。查资料、单文件轻改可直接做。多文件优先整体派发，首次直改不随后台撤回。改第 2 个文件或连续重操作可能被拦截，受保护文件必须隔离交付。";
-const STRICT_ADDENDUM = "7. 严格总控模式已开启。主会话只读，外部执行走 action，禁止用它落盘或绕过失败步骤。所有本地文件改动走 dag_run 的 write 步骤隔离执行，Git 与非 Git 均可用，写回遵循第 6 条。";
+const STRICT_ADDENDUM = "7. 严格总控模式已开启。主会话只读，本地隔离核验/跑测走 check，外部执行走 action，禁止用它们落盘或绕过失败步骤。所有本地文件改动走 dag_run 的 write 步骤隔离执行，Git 与非 Git 均可用，写回遵循第 6 条。";
 
 export function formatActiveRunAnchor(run: RunState | null): string | null {
   if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") return null;
@@ -41,9 +41,7 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
     questions.push(`共 ${waiting.length} 个问题，${when}。\n${items}。按对应 stepId 分别调用 dag_control(action="answer", stepId=..., answer=...)。`);
   }
   if (questions.length) return prefix + questions.join("\n");
-  if (run.status === "paused") return prefix + '任务已暂停。按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel，整单操作才省略 stepId。';
-  if (run.status === "failed") return prefix + `任务已停止，${run.error ?? "部分步骤失败"}。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。`;
-  return prefix + (formatDeliveryOutcome(run) ?? '用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。');
+  return prefix + formatDeliveryOutcome(run);
 }
 
 export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null): string | null {

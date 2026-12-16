@@ -60,7 +60,7 @@ function normalizeLegacySteps(steps: StepState[]): void {
     if (step.mode === "write" && !Array.isArray(step.omittedFiles) && (step.attempt || step.pendingReview || step.status === "passed")) {
       step.incompleteSeal = true;
     }
-    if (step.mode !== "read" && step.retryable === undefined) {
+    if ((step.mode === "action" || step.mode === "write") && step.retryable === undefined) {
       step.retryable = false;
       if (step.actionLedger || step.receiptPath || externalIssue(step) || step.decision?.kind === "unconfirmed_action") step.hadExternalSideEffect = true;
     }
@@ -320,7 +320,8 @@ export function formatBudgetPauseQuestion(run: RunState): string {
   return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
 }
 export const SEALED_PREVIEW_NOTICE = "整单尚未通过验收，已封存的改动仅供预览，不可写回。请在就绪后重新预览确认。";
-export function formatDeliveryOutcome(run: RunState): string | null {
+export function formatDeliveryOutcome(run: RunState): string {
+  const sealed = run.candidateCommit ? ` ${SEALED_PREVIEW_NOTICE}` : "";
   if (run.status === "verifying") return "正在执行集成校验。" + SEALED_PREVIEW_NOTICE;
   if (run.status === "applying") return "正在写回工作区，请等待结果，勿重复写回。";
   if (run.status === "apply_failed") return "写回中断，部分文件可能已变更。请说明影响，先核对磁盘状态或撤回备份，勿重复写回。";
@@ -330,44 +331,50 @@ export function formatDeliveryOutcome(run: RunState): string | null {
     const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
     return run.autoApplied ? `已自动写回工作区${files}，可说“撤回刚才的改动”尝试还原。` : `已按确认写回工作区${files}。`;
   }
-  if (run.status === "ready_to_apply" && run.candidateCommit) {
+  if (run.status === "ready_to_apply") {
+    if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
     return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 展示差异，再按用户确认写回或放弃。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
-  return run.candidateCommit ? SEALED_PREVIEW_NOTICE : null;
+  if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
+  if (run.status === "paused") return `任务已暂停，尚未完成交付，未写回工作区。按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel，整单操作才省略 stepId。${sealed}`;
+  if (run.status === "failed") return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。${sealed}`;
+  if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";
+  return `计划仍在运行中，尚未完成交付；用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。${sealed}`;
 }
 const formatExitCodes = (runs: StepState["verifyRuns"]) => runs.map((v) => `${v.id}=${v.exitCode}`).join(", ");
 const REVIEW_LABELS = { PASS: "PASS", FAIL: "FAIL", skipped: "已跳过", not_run: "无复核记录" };
+function formatStepReportLines(run: RunState, s: StepState): string[] {
+  const files = s.changedFiles.length > 0 ? `，改 ${s.changedFiles.length} 个文件` : "";
+  const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
+  const note = s.decision ? ` — 待拍板：${formatDecision(s)}` : (s.error ? ` — 失败：${s.error}` : "");
+  const out = [`- ${s.title} [${s.status}${files}${rep}]${note}`];
+  const review = stepReviewStatus(s);
+  if (review) out.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
+  if (s.receiptResolution) out.push(s.receiptResolution === "completed" ? "  已人工核实完成，未重放。" : "  已确认未成功，未重放。");
+  const notes = stepUnverifiedNotes(s);
+  if (notes.length) out.push(`  待人工目检/未核验项：${notes.join("；")}`);
+  if (s.status !== "passed" || s.supersededByFirstPass) return out;
+  if (s.verifyRuns?.length) out.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
+  else if (s.mode === "write") out.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
+  const clean = s.summary?.trim() ?? "";
+  const excerpt = clean && s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
+  if (excerpt) out.push(`  结论摘要：${excerpt}`);
+  if (s.reportToc?.length) out.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
+  if (s.artifacts?.visual?.length) out.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
+  if (s.artifacts?.media3d?.length) out.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
+  return out;
+}
 export function formatDeliveryReport(run: RunState): string {
   const lines = [`后台步骤 ${runProgress(run).summary}（计划状态 ${run.status}）`];
-  for (const s of run.steps) {
-    const files = s.changedFiles.length > 0 ? `，改 ${s.changedFiles.length} 个文件` : "";
-    const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
-    const note = s.decision ? ` — 待拍板：${formatDecision(s)}` : (s.error ? ` — 失败：${s.error}` : "");
-    lines.push(`- ${s.title} [${s.status}${files}${rep}]${note}`);
-    const review = stepReviewStatus(s);
-    if (review) lines.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
-    if (s.receiptResolution) lines.push(s.receiptResolution === "completed" ? "  已人工核实完成，未重放。" : "  已确认未成功，未重放。");
-    const notes = stepUnverifiedNotes(s);
-    if (notes.length) lines.push(`  待人工目检/未核验项：${notes.join("；")}`);
-    if (s.status !== "passed" || s.supersededByFirstPass) continue;
-    if (s.verifyRuns?.length) lines.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
-    else if (s.mode === "write") lines.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
-    const clean = s.summary?.trim() ?? "";
-    const excerpt = clean && s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
-    if (excerpt) lines.push(`  结论摘要：${excerpt}`);
-    if (s.reportToc?.length) lines.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
-    if (s.artifacts?.visual?.length) lines.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
-    if (s.artifacts?.media3d?.length) lines.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
-  }
+  for (const s of run.steps) lines.push(...formatStepReportLines(run, s));
   if (run.integratedVerifyRuns?.length) lines.push(`集成命令退出码：${formatExitCodes(run.integratedVerifyRuns)}`);
   if (run.integratedReview) lines.push(`集成复核：${run.integratedReview.verdict}`);
   if (run.integratedReview?.unverified?.length) lines.push(`集成复核待人工目检/未核验项：${run.integratedReview.unverified.join("；")}`);
   if (run.budgetPaused) lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);
   if (run.error) lines.push(`注意：${run.error}`);
-  const tail = formatDeliveryOutcome(run);
-  if (tail) lines.push(tail);
+  lines.push(formatDeliveryOutcome(run));
   return lines.join("\n");
 }
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {

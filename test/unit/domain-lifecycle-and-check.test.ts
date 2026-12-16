@@ -1,0 +1,489 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { checkEvidence } from "../../src/core/deliverable.ts";
+import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { expandTemplateSteps, normalizeCustomPlanSteps } from "../../src/core/templates.ts";
+import {
+  classifyToolCapability,
+  isToolAllowedInMode,
+  shouldObserveToolSideEffect,
+} from "../../src/core/tool-observation.ts";
+import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/types.ts";
+import { formatActiveRunAnchor } from "../../src/host/playbook.ts";
+import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
+import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
+import {
+  formatDeliveryOutcome,
+  formatDeliveryReport,
+  formatStepLaneDelivery,
+} from "../../src/runner/run-store.ts";
+import { applyChildToolScope, executeStepTurn } from "../../src/runner/step-executor.ts";
+
+const USAGE = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+const PASS_REVIEW = { passed: true, verdict: "PASS", issues: [] as string[] };
+
+function makeFakePi(descriptors: Array<{ name: string; mcpServerName?: string; sourceInfo?: { source?: string }; readOnly?: boolean }>) {
+  const roSet = new Set(descriptors.filter(d => d.readOnly).map(d => d.name));
+  return {
+    getAllTools: () => descriptors.map(({ readOnly: _ro, ...rest }) => rest),
+    pi: {
+      isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every(t => roSet.has(t)),
+    },
+  };
+}
+
+describe("Domain 2: single-source tool capability classifier", () => {
+  const pi = makeFakePi([
+    { name: "read", sourceInfo: { source: "builtin" }, readOnly: true },
+    { name: "grep", sourceInfo: { source: "builtin" }, readOnly: true },
+    { name: "web_search", sourceInfo: { source: "builtin" }, readOnly: true },
+    { name: "write", sourceInfo: { source: "builtin" } },
+    { name: "edit", sourceInfo: { source: "builtin" } },
+    { name: "bash", sourceInfo: { source: "builtin" } },
+    { name: "eval", sourceInfo: { source: "builtin" } },
+    { name: "lsp", sourceInfo: { source: "builtin" } },
+    { name: "debug", sourceInfo: { source: "builtin" } },
+    { name: "python", sourceInfo: { source: "builtin" } },
+    { name: "task", sourceInfo: { source: "builtin" } },
+    { name: "browser", sourceInfo: { source: "builtin" } },
+    { name: "fetch", sourceInfo: { source: "builtin" } },
+    { name: "init_experiment", sourceInfo: { source: "extension" } },
+    { name: "eval_ext", sourceInfo: { source: "extension" } },
+    { name: "mcp_crm_register", mcpServerName: "crm" },
+    { name: "read_remote", mcpServerName: "remote-docs", readOnly: true },
+  ]);
+
+  test("classifies control, read_only, local_compute, local_file_mutate, and fail-closed external tools", () => {
+    expect(classifyToolCapability(pi, "need_decision")).toBe("control");
+    expect(classifyToolCapability(pi, "read")).toBe("read_only");
+    expect(classifyToolCapability(pi, "grep")).toBe("read_only");
+    expect(classifyToolCapability(pi, "web_search")).toBe("read_only");
+    expect(classifyToolCapability(pi, "write")).toBe("local_file_mutate");
+    expect(classifyToolCapability(pi, "edit")).toBe("local_file_mutate");
+    expect(classifyToolCapability(pi, "ast_edit")).toBe("local_file_mutate");
+    expect(classifyToolCapability(pi, "bash")).toBe("local_compute");
+    expect(classifyToolCapability(pi, "eval")).toBe("local_compute");
+    expect(classifyToolCapability(pi, "lsp")).toBe("local_compute");
+    expect(classifyToolCapability(pi, "debug")).toBe("local_compute");
+    expect(classifyToolCapability(pi, "python")).toBe("local_compute");
+
+    // Fail-closed external: MCP (even if readOnly or colliding name), browser, fetch, task, extensions, unknown tools
+    expect(classifyToolCapability(pi, "mcp_crm_register")).toBe("external");
+    expect(classifyToolCapability(pi, "read_remote")).toBe("external");
+    expect(classifyToolCapability(pi, "mcp_anything")).toBe("external");
+    expect(classifyToolCapability(pi, "browser")).toBe("external");
+    expect(classifyToolCapability(pi, "fetch")).toBe("external");
+    expect(classifyToolCapability(pi, "task")).toBe("external");
+    expect(classifyToolCapability(pi, "init_experiment")).toBe("external");
+    expect(classifyToolCapability(pi, "submit")).toBe("external");
+    expect(classifyToolCapability(pi, "")).toBe("external");
+
+    // Non-builtin extension claiming a local compute name stays fail-closed external
+    const spoofedPi = makeFakePi([{ name: "python", sourceInfo: { source: "extension" } }]);
+    expect(classifyToolCapability(spoofedPi, "python")).toBe("external");
+  });
+
+  test("mode permissions and side-effect observation derive from the same capability matrix", () => {
+    expect(isToolAllowedInMode(pi, "read", "read")).toBe(true);
+    expect(isToolAllowedInMode(pi, "read", "eval")).toBe(false);
+
+    expect(isToolAllowedInMode(pi, "check", "read")).toBe(true);
+    expect(isToolAllowedInMode(pi, "check", "bash")).toBe(true);
+    expect(isToolAllowedInMode(pi, "check", "eval")).toBe(true);
+    expect(isToolAllowedInMode(pi, "check", "lsp")).toBe(true);
+    expect(isToolAllowedInMode(pi, "check", "write")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "edit")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "browser")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "fetch")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "mcp_crm_register")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "task")).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "init_experiment")).toBe(false);
+
+    expect(isToolAllowedInMode(pi, "action", "browser")).toBe(true);
+    expect(isToolAllowedInMode(pi, "action", "mcp_crm_register")).toBe(true);
+    expect(isToolAllowedInMode(pi, "action", "write")).toBe(false);
+
+    expect(isToolAllowedInMode(pi, "write", "eval", true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "lsp", true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "browser", true)).toBe(false);
+    expect(isToolAllowedInMode(pi, "write", "mcp_crm_register", true)).toBe(false);
+
+    // Side-effect observation: write observes ONLY external tools; check & read observe nothing; action observes non-file-mutate tools
+    expect(shouldObserveToolSideEffect(pi, "write", "eval")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "write", "lsp")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "write", "bash")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "write", "mcp_crm_register")).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "write", "browser")).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "check", "bash")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "check", "eval")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "read", "read", { path: "https://example.com" })).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "local.txt" })).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "https://example.com" })).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "action", "bash")).toBe(true);
+  });
+});
+
+describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check mode", () => {
+  const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+  let root: string;
+  let cwd: string;
+
+  beforeEach(() => {
+    root = mkdtempSync(path.join(tmpdir(), "rails-domains-"));
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(root, "cache");
+    cwd = path.join(root, "project");
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(path.join(cwd, "app.txt"), "v1\n");
+  });
+
+  afterEach(() => {
+    rmSync(root, { recursive: true, force: true });
+    if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+  });
+
+  function makeLifecycleHost(scenario: (hooks: {
+    callHook: ((ev: any) => any) | undefined;
+    resultHook: ((ev: any) => any) | undefined;
+    emitSub: (ev: any) => void;
+    workDir: string;
+    createOpts: any;
+    activeTools: string[];
+  }) => void) {
+    let lastCreateOpts: any;
+    let lastActiveTools: string[] = [];
+    const allTools = [
+      { name: "read", sourceInfo: { source: "builtin" }, readOnly: true },
+      { name: "grep", sourceInfo: { source: "builtin" }, readOnly: true },
+      { name: "write", sourceInfo: { source: "builtin" } },
+      { name: "edit", sourceInfo: { source: "builtin" } },
+      { name: "bash", sourceInfo: { source: "builtin" } },
+      { name: "eval", sourceInfo: { source: "builtin" } },
+      { name: "lsp", sourceInfo: { source: "builtin" } },
+      { name: "browser", sourceInfo: { source: "builtin" } },
+      { name: "mcp_crm_register", mcpServerName: "crm" },
+      { name: "submit", sourceInfo: { source: "extension" } },
+    ];
+    const basePi = makeFakePi(allTools);
+    const pi = {
+      ...basePi,
+      pi: {
+        ...basePi.pi,
+        createAgentSession: async (opts: any) => {
+          lastCreateOpts = opts;
+          let callHook: ((ev: any) => any) | undefined;
+          let resultHook: ((ev: any) => any) | undefined;
+          let subFn: ((ev: any) => void) | undefined;
+          opts.preloadedPreparedExtensions?.[0]?.factory?.({
+            on: (ev: string, fn: any) => {
+              if (ev === "tool_call") callHook = fn;
+              if (ev === "tool_result") resultHook = fn;
+            },
+          });
+          const mounted = allTools
+            .filter(t => opts.enableMCP !== false || !t.mcpServerName)
+            .filter(t => opts.disableExtensionDiscovery !== true || t.sourceInfo?.source !== "extension")
+            .map(t => t.name);
+          let active = [...mounted];
+          const session = {
+            messages: [{ role: "assistant", content: [{ type: "text", text: "Step finished." }] }],
+            getActiveToolNames: () => active,
+            getAllToolNames: () => [...mounted, "need_decision"],
+            setActiveToolsByName: async (next: string[]) => { active = next; lastActiveTools = next; },
+            subscribe: (fn: (ev: any) => void) => { subFn = fn; return () => { subFn = undefined; }; },
+            prompt: async () => {
+              scenario({
+                callHook,
+                resultHook,
+                emitSub: (ev) => subFn?.(ev),
+                workDir: opts.cwd,
+                createOpts: opts,
+                activeTools: active,
+              });
+            },
+            dispose: async () => undefined,
+          };
+          return { session };
+        },
+      },
+    };
+    return { pi, getLastCreateOpts: () => lastCreateOpts, getLastActiveTools: () => lastActiveTools };
+  }
+
+  test("Domain 1: pre-execution hook block, schema error, unknown tool & synthetic unexecuted result roll back inFlight cleanly", async () => {
+    const { pi } = makeLifecycleHost(({ callHook, resultHook, emitSub }) => {
+      // 1) Pre-execution hook block (e.g. references original workspace): start -> NO tool_result -> end(isError: true)
+      const blockRes = callHook?.({ toolName: "bash", input: { command: `cat ${cwd}/app.txt` } });
+      expect(blockRes?.block).toBe(true);
+      emitSub({ type: "tool_execution_start", toolCallId: "c-hook", toolName: "bash", args: { command: `cat ${cwd}/app.txt` } });
+      emitSub({ type: "tool_execution_end", toolCallId: "c-hook", toolName: "bash", isError: true });
+
+      // 2) Schema validation failure / unknown tool: start -> NO tool_result -> end(isError: true)
+      emitSub({ type: "tool_execution_start", toolCallId: "c-schema", toolName: "submit", args: {} });
+      emitSub({ type: "tool_execution_end", toolCallId: "c-schema", toolName: "submit", isError: true });
+
+      // 3) Synthetic unexecuted tool_result: start -> tool_result({ executed: false }) -> end(isError: true)
+      emitSub({ type: "tool_execution_start", toolCallId: "c-synth", toolName: "submit", args: { id: 1 } });
+      resultHook?.({ toolCallId: "c-synth", toolName: "submit", input: { id: 1 }, details: { executed: false }, isError: true, content: "blocked" });
+      emitSub({ type: "tool_execution_end", toolCallId: "c-synth", toolName: "submit", isError: true });
+    });
+
+    const scheduler = new DagScheduler();
+    scheduler.startRun({
+      cwd, goal: "Pre-execution rejections must not leak inFlight",
+      steps: [{ id: "act", title: "Act", goal: "Run action", mode: "action", retryable: false, review: false }],
+      runtime: { pi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+    });
+    await scheduler.waitForIdle();
+    const run = scheduler.getRun()!;
+    expect(run.status).toBe("completed");
+    expect(run.steps[0]!.status).toBe("passed");
+    expect(run.steps[0]!.hadExternalSideEffect).toBeUndefined();
+    expect(run.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
+    const receiptLog = readFileSync(run.steps[0]!.receiptPath!, "utf8");
+    expect(receiptLog).toContain("UNEXECUTED [bash] (c-hook)");
+    expect(receiptLog).toContain("UNEXECUTED [submit] (c-schema)");
+    expect(receiptLog).toContain("UNEXECUTED [submit] (c-synth)");
+  });
+
+  test("Domain 1 negative: missing tool_execution_end (crash) and non-error end without tool_result remain fail-closed unknown", async () => {
+    for (const kind of ["crash-no-end", "non-error-end-without-result"] as const) {
+      const { pi } = makeLifecycleHost(({ emitSub }) => {
+        emitSub({ type: "tool_execution_start", toolCallId: "c-lost", toolName: "submit", args: { id: 1 } });
+        if (kind === "non-error-end-without-result") {
+          emitSub({ type: "tool_execution_end", toolCallId: "c-lost", toolName: "submit", isError: false });
+        }
+      });
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd, goal: `Fail closed: ${kind}`,
+        steps: [{ id: "act", title: "Act", goal: "Submit", mode: "action", retryable: false, review: false }],
+        runtime: { pi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      expect(run.status).toBe("waiting_decision");
+      expect(run.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      expect(run.steps[0]!.externalOutcomeUnconfirmed).toBe(true);
+      await scheduler.cancelRun();
+    }
+  });
+
+  test("Domain 2: write step running failing eval/lsp does NOT trigger actionLedger or waiting_decision, while MCP failure still pauses", async () => {
+    const { pi: evalPi } = makeLifecycleHost(({ resultHook, emitSub, workDir }) => {
+      emitSub({ type: "tool_execution_start", toolCallId: "e1", toolName: "eval", args: { code: "bad(" } });
+      resultHook?.({ toolCallId: "e1", toolName: "eval", input: { code: "bad(" }, isError: true, content: "SyntaxError" });
+      emitSub({ type: "tool_execution_end", toolCallId: "e1", toolName: "eval", isError: true });
+
+      emitSub({ type: "tool_execution_start", toolCallId: "l1", toolName: "lsp", args: { op: "diagnostics" } });
+      resultHook?.({ toolCallId: "l1", toolName: "lsp", input: { op: "diagnostics" }, isError: true, content: "1 diagnostic" });
+      emitSub({ type: "tool_execution_end", toolCallId: "l1", toolName: "lsp", isError: true });
+
+      writeFileSync(path.join(workDir, "app.txt"), "v2\n");
+    });
+    const s1 = new DagScheduler();
+    s1.startRun({
+      cwd, goal: "Edit with eval and lsp",
+      steps: [{ id: "w", title: "W", goal: "Update app", mode: "write", review: false }],
+      runtime: { pi: evalPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+    });
+    await s1.waitForIdle();
+    expect(s1.getRun()!.status).toBe("ready_to_apply");
+    expect(s1.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+    expect(s1.getRun()!.steps[0]!.actionLedger).toBeUndefined();
+    await s1.cancelRun();
+
+    const { pi: mcpPi } = makeLifecycleHost(({ resultHook, emitSub, workDir }) => {
+      emitSub({ type: "tool_execution_start", toolCallId: "m1", toolName: "mcp_crm_register", args: { id: "1" } });
+      resultHook?.({ toolCallId: "m1", toolName: "mcp_crm_register", input: { id: "1" }, isError: true, content: "503 timeout" });
+      emitSub({ type: "tool_execution_end", toolCallId: "m1", toolName: "mcp_crm_register", isError: true });
+      writeFileSync(path.join(workDir, "app.txt"), "v3\n");
+    });
+    const s2 = new DagScheduler();
+    s2.startRun({
+      cwd, goal: "Write with failing MCP call must still pause",
+      steps: [{ id: "w", title: "W", goal: "Update and register", mode: "write", review: false }],
+      runtime: { pi: mcpPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+    });
+    await s2.waitForIdle();
+    expect(s2.getRun()!.status).toBe("waiting_decision");
+    expect(s2.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+    expect(s2.getRun()!.steps[0]!.hadExternalSideEffect).toBe(true);
+  });
+
+  test("Domain 3: mode='check' isolates without MCP/extensions/file-mutate/external tools and runs unblocked after upstream unverified", async () => {
+    let checkOpts: any;
+    let checkActiveTools: string[] = [];
+    let checkHookBlocks: Record<string, boolean> = {};
+    const { pi } = makeLifecycleHost(({ callHook, workDir, createOpts, activeTools }) => {
+      if (createOpts.agentId.includes("verify-build")) {
+        checkOpts = createOpts;
+        checkActiveTools = activeTools;
+        checkHookBlocks = {
+          write: Boolean(callHook?.({ toolName: "write", input: { path: "app.txt" } })?.block),
+          browser: Boolean(callHook?.({ toolName: "browser", input: { url: "https://example.com" } })?.block),
+          mcp: Boolean(callHook?.({ toolName: "mcp_crm_register", input: {} })?.block),
+          bashOk: !callHook?.({ toolName: "bash", input: { command: "cat app.txt" } })?.block,
+          evalOk: !callHook?.({ toolName: "eval", input: { code: "1+1" } })?.block,
+        };
+        expect(readFileSync(path.join(workDir, "app.txt"), "utf8")).toBe("built-candidate\n");
+        // Even if the check worker leaves a stray file in its disposable copy, main cwd stays clean & verify runs on clean snapshot
+        writeFileSync(path.join(workDir, "stray-cache.tmp"), "scratch");
+      } else {
+        writeFileSync(path.join(workDir, "app.txt"), "built-candidate\n");
+      }
+    });
+
+    const scheduler = new DagScheduler();
+    scheduler.startRun({
+      cwd, goal: "Build then isolated local check",
+      steps: [
+        { id: "build", title: "Build", goal: "Write app.txt", mode: "write", review: true },
+        { id: "verify-build", title: "Verify", goal: "Run isolated checks", mode: "check", dependsOn: ["build"], verify: ["grep -qx built-candidate app.txt", "test ! -e stray-cache.tmp"], review: true },
+      ],
+      runtime: {
+        pi, hostCtx: {}, isProjectTrusted: true, settings: DEFAULT_SETTINGS,
+        reviewStep: async ({ step }) => ({
+          result: step.id === "build" ? { ...PASS_REVIEW, unverified: ["runtime integration not yet verified"] } : PASS_REVIEW,
+          usage: USAGE,
+        }),
+      },
+    });
+    await scheduler.waitForIdle();
+    const run = scheduler.getRun()!;
+
+    expect(run.status).toBe("ready_to_apply");
+    expect(run.steps[1]!.status).toBe("passed");
+    expect(run.steps[1]!.verifyRuns.map(v => v.exitCode)).toEqual([0, 0]);
+    expect(run.steps[1]!.retryable).toBeUndefined();
+    expect(run.steps[1]!.actionLedger).toBeUndefined();
+    expect(existsSync(path.join(cwd, "stray-cache.tmp"))).toBe(false);
+    expect(readFileSync(path.join(cwd, "app.txt"), "utf8")).toBe("v1\n");
+
+    expect(checkOpts.enableMCP).toBe(false);
+    expect(checkOpts.disableExtensionDiscovery).toBe(true);
+    expect(checkOpts.enableLsp).toBe(true);
+    expect(checkActiveTools).toEqual(expect.arrayContaining(["read", "grep", "bash", "eval", "lsp", "need_decision"]));
+    expect(checkActiveTools).not.toContain("write");
+    expect(checkActiveTools).not.toContain("edit");
+    expect(checkActiveTools).not.toContain("browser");
+    expect(checkActiveTools).not.toContain("mcp_crm_register");
+    expect(checkActiveTools).not.toContain("submit");
+    expect(checkHookBlocks).toEqual({ write: true, browser: true, mcp: true, bashOk: true, evalOk: true });
+  });
+
+  test("Domain 3: swarm_explore supports branchMode='check', normalizeCustomPlanSteps attaches top-level verify to check, and blind review preserves 800-char verify output", () => {
+    const swarm = expandTemplateSteps({
+      template: "swarm_explore", goal: "Compare algorithms", rigor: "balanced",
+      branchMode: "check", verify: ["echo ok"], retryable: false,
+    });
+    expect(swarm.map(s => s.mode)).toEqual(["check", "check", "read"]);
+    expect(swarm[0]!.verify).toEqual(["echo ok"]);
+    expect(swarm[0]!.retryable).toBeUndefined();
+
+    const custom = normalizeCustomPlanSteps(
+      [{ id: "c", title: "Check", goal: "Verify locally", mode: "check" }],
+      ["Must pass"],
+      ["bun test"],
+    );
+    expect(custom[0]!.verify).toEqual(["bun test"]);
+    expect(custom[0]!.acceptance).toEqual(["Must pass"]);
+
+    const longSummary = `${"x".repeat(420)} 17 pass, 0 fail`;
+    const rendered = checkEvidence({ id: "verify-1", command: "bun test", exitCode: 0, outputTail: longSummary });
+    expect(rendered).toContain("17 pass, 0 fail");
+
+    const reviewGoal = buildBlindReviewGoal({
+      step: { goal: "Check build" },
+      verifyRuns: [{ id: "verify-1", command: "bun test", exitCode: 0, outputTail: longSummary }],
+    });
+    expect(reviewGoal).toContain("executed deterministically by the harness on this exact snapshot");
+    expect(reviewGoal).toContain("17 pass, 0 fail");
+  });
+
+  test("Domain 3: applyChildToolScope mechanically scopes check mode independently of createAgentSession", async () => {
+    const pi = makeFakePi([
+      { name: "read", sourceInfo: { source: "builtin" }, readOnly: true },
+      { name: "bash", sourceInfo: { source: "builtin" } },
+      { name: "eval", sourceInfo: { source: "builtin" } },
+      { name: "write", sourceInfo: { source: "builtin" } },
+      { name: "browser", sourceInfo: { source: "builtin" } },
+      { name: "mcp_ops_deploy", mcpServerName: "ops" },
+    ]);
+    let applied: string[] = [];
+    const fakeSession = {
+      getActiveToolNames: () => ["read", "bash", "eval", "write", "browser", "mcp_ops_deploy"],
+      getAllToolNames: () => ["read", "bash", "eval", "write", "browser", "mcp_ops_deploy", "need_decision"],
+      setActiveToolsByName: async (names: string[]) => { applied = names; },
+    };
+    await applyChildToolScope(fakeSession, pi, "check", null, true, false);
+    expect(applied).toEqual(["read", "bash", "eval", "need_decision"]);
+  });
+});
+
+describe("Domain 4: exhaustive RunStatus delivery outcome coverage", () => {
+  function makeRun(status: RunStatus, extra: Partial<RunState> = {}): RunState {
+    const step1: StepState = {
+      id: "build", title: "Build", goal: "Build code", mode: "write", dependsOn: [], join: "all",
+      status: "passed", attempt: 1, changedFiles: ["app.ts"], verifyRuns: [{ id: "verify-1", command: "bun test", exitCode: 0 }],
+      reviewResult: { passed: true, verdict: "PASS", issues: [] }, spentUsd: 0,
+    };
+    const step2: StepState = {
+      id: "publish", title: "Publish", goal: "Publish", mode: "action", dependsOn: ["build"], join: "all",
+      status: status === "waiting_decision" ? "waiting_decision" : status === "failed" ? "failed" : "pending",
+      attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      ...(status === "waiting_decision" ? { decision: { kind: "unconfirmed_action", question: "Confirm status?", askedAt: 1 } } : {}),
+      ...(status === "failed" ? { error: "External check failed" } : {}),
+    };
+    return {
+      runId: "r-status", cwd: "/tmp/repo", goal: "Ship feature", isGitRepo: true, status,
+      steps: [step1, step2], spentUsd: 0, maxCostUsd: 1, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      ...extra,
+    };
+  }
+
+  test("covers every RunStatus without returning null and explicitly prevents false completion on waiting_decision/failed", () => {
+    const allStatuses: RunStatus[] = [
+      "running", "verifying", "applying", "paused", "waiting_decision",
+      "ready_to_apply", "completed", "applied", "apply_failed", "failed", "cancelled",
+    ];
+    for (const status of allStatuses) {
+      const run = makeRun(status, status === "ready_to_apply" ? { candidateCommit: "abc123" } : {});
+      const outcome = formatDeliveryOutcome(run);
+      expect(typeof outcome).toBe("string");
+      expect(outcome.trim().length).toBeGreaterThan(0);
+    }
+
+    const waitRun = makeRun("waiting_decision");
+    const waitReport = formatDeliveryReport(waitRun);
+    expect(waitReport).toContain("计划尚未完成");
+    expect(waitReport).toContain("未写回工作区");
+    expect(waitReport).toContain("切勿汇报已完成");
+
+    const failRun = makeRun("failed", { error: "步骤 publish 失败" });
+    const failReport = formatDeliveryReport(failRun);
+    expect(failReport).toContain("尚未完成交付");
+    expect(failReport).toContain("切勿汇报已完成");
+    expect(formatActiveRunAnchor(failRun)).toContain("任务已停止");
+
+    const pauseRun = makeRun("paused");
+    expect(formatDeliveryReport(pauseRun)).toContain("任务已暂停");
+    expect(formatActiveRunAnchor(pauseRun)).toContain('dag_control(action="resume"');
+
+    const cancelRun = makeRun("cancelled");
+    expect(formatDeliveryReport(cancelRun)).toContain("计划已取消");
+    expect(formatDeliveryReport(cancelRun)).toContain("未写回任何改动");
+
+    const missingCandReady = makeRun("ready_to_apply");
+    expect(formatDeliveryOutcome(missingCandReady)).toContain("未写回工作区");
+
+    const undoneRun = makeRun("completed", { undone: true });
+    expect(formatDeliveryOutcome(undoneRun)).toContain("已撤回");
+
+    const laneDoneFail = formatStepLaneDelivery(failRun, failRun.steps[1]!);
+    expect(laneDoneFail).toContain("切勿汇报已完成");
+  });
+});

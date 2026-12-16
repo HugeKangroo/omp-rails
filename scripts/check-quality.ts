@@ -13,12 +13,15 @@ interface FunctionMetric {
 const srcDir = path.resolve(import.meta.dir, "..", "src");
 const skillsDir = path.resolve(import.meta.dir, "..", "skills");
 
-// Phase 2 keeps the original review threshold and a separate hard limit.
-const REVIEW_TOTAL_SRC_LINES = 8_000;
-const MAX_TOTAL_SRC_LINES = 8_200;
+// Phase 2 allows room for clean domain separation while keeping per-file/fn weight tight and preventing micro-file fragmentation.
+const REVIEW_TOTAL_SRC_LINES = 9_500;
+const MAX_TOTAL_SRC_LINES = 10_000;
+const WARN_HEAVY_FILE_LINES = 380;
 const MAX_HIGH_PRESSURE_FILES = 0;   // files >= 420 lines
-const MAX_GIANT_FUNCTIONS = 0;       // functions > 120 lines
-const MAX_HIGH_BRANCH_FUNCTIONS = 5; // functions > 25 branches
+const MIN_COHESIVE_FILE_LINES = 40;
+const MAX_MICRO_FILES = 3;           // files < 40 lines (guard against over-fragmentation)
+const MAX_GIANT_FUNCTIONS = 0;       // functions > 100 lines
+const MAX_HIGH_BRANCH_FUNCTIONS = 3; // functions > 25 branches
 const MAX_EMPTY_CATCHES = 0;         // zero silent catch {} blocks
 const MAX_SRC_COMMENTS = 0;          // zero comments in src/ (encode WHY in names, types, tests)
 const MAX_BUNDLED_SKILLS = 8;        // keep bundled skills lean (no 35-skill bloat)
@@ -167,6 +170,8 @@ const files = collectTsFiles(srcDir);
 let totalLines = 0;
 let emptyCatches = 0;
 const highPressureFiles: Array<{ file: string; lines: number }> = [];
+const heavyWarnFiles: Array<{ file: string; lines: number }> = [];
+const microFiles: Array<{ file: string; lines: number }> = [];
 const allFunctions: FunctionMetric[] = [];
 const emptyCatchByFile = new Map<string, number>();
 const commentViolations: CommentViolation[] = [];
@@ -177,6 +182,8 @@ for (const rel of files) {
   const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/).length : 0;
   totalLines += lines;
   if (lines >= 420) highPressureFiles.push({ file: rel, lines });
+  else if (lines >= WARN_HEAVY_FILE_LINES) heavyWarnFiles.push({ file: rel, lines });
+  if (lines < MIN_COHESIVE_FILE_LINES) microFiles.push({ file: rel, lines });
 
   const sf = ts.createSourceFile(full, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   commentViolations.push(...collectSourceComments(sf, rel, text));
@@ -199,7 +206,7 @@ for (const rel of files) {
   visit(sf);
 }
 
-const giantFunctions = allFunctions.filter((f) => f.lines > 120).sort((a, b) => b.lines - a.lines);
+const giantFunctions = allFunctions.filter((f) => f.lines > 100).sort((a, b) => b.lines - a.lines);
 const highBranchFunctions = allFunctions.filter((f) => f.branches > 25).sort((a, b) => b.branches - a.branches);
 const bundledSkills = auditBundledSkills(skillsDir);
 const autoSkills = bundledSkills.filter((s) => s.autoInvocable);
@@ -211,13 +218,20 @@ console.log(`Total src/ LOC:              ${totalLines} / ${MAX_TOTAL_SRC_LINES}
 if (totalLines >= REVIEW_TOTAL_SRC_LINES) {
   console.warn(`第二阶段 src/ 已达 ${REVIEW_TOTAL_SRC_LINES} 行复审线。请说明新增价值、净增量与已删重复项。上限 ${MAX_TOTAL_SRC_LINES} 行。`);
 }
-console.log(`High-pressure files (>=420): ${highPressureFiles.length} / ${MAX_HIGH_PRESSURE_FILES}`);
-console.log(`Giant functions (>120 LOC):  ${giantFunctions.length} / ${MAX_GIANT_FUNCTIONS}`);
+console.log(`High-pressure files (>=420): ${highPressureFiles.length} / ${MAX_HIGH_PRESSURE_FILES} (warn >=${WARN_HEAVY_FILE_LINES}: ${heavyWarnFiles.length})`);
+console.log(`Micro-files (<${MIN_COHESIVE_FILE_LINES} LOC):      ${microFiles.length} / ${MAX_MICRO_FILES}`);
+console.log(`Giant functions (>100 LOC):  ${giantFunctions.length} / ${MAX_GIANT_FUNCTIONS}`);
 console.log(`High-branch fns (>25 br):    ${highBranchFunctions.length} / ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 console.log(`Empty catch {} blocks:       ${emptyCatches} / ${MAX_EMPTY_CATCHES}`);
 console.log(`Comments in src/:            ${commentViolations.length} / ${MAX_SRC_COMMENTS}`);
 console.log(`Bundled skills:              ${bundledSkills.length} / ${MAX_BUNDLED_SKILLS} (auto: ${autoSkills.length} / ${MAX_AUTO_SKILLS})`);
 
+if (heavyWarnFiles.length > 0) {
+  for (const f of heavyWarnFiles) console.log(`  heavy-warn: ${f.file} (${f.lines} LOC)`);
+}
+if (microFiles.length > 0) {
+  for (const f of microFiles) console.log(`  micro-file: ${f.file} (${f.lines} LOC)`);
+}
 if (giantFunctions.length > 0) {
   for (const f of giantFunctions) console.log(`  giant: ${f.file}:${f.line} ${f.name} (${f.lines} LOC)`);
 }
@@ -237,6 +251,7 @@ for (const s of overlongAutoDesc) console.log(`  auto skill desc: skills/${s.nam
 const failures: string[] = [];
 if (totalLines > MAX_TOTAL_SRC_LINES) failures.push(`Total src/ LOC ${totalLines} exceeds ${MAX_TOTAL_SRC_LINES}`);
 if (highPressureFiles.length > MAX_HIGH_PRESSURE_FILES) failures.push(`High-pressure files ${highPressureFiles.length} exceeds ${MAX_HIGH_PRESSURE_FILES}`);
+if (microFiles.length > MAX_MICRO_FILES) failures.push(`Micro-files (<${MIN_COHESIVE_FILE_LINES} LOC) ${microFiles.length} exceeds ${MAX_MICRO_FILES}`);
 if (giantFunctions.length > MAX_GIANT_FUNCTIONS) failures.push(`Giant functions ${giantFunctions.length} exceeds ${MAX_GIANT_FUNCTIONS}`);
 if (highBranchFunctions.length > MAX_HIGH_BRANCH_FUNCTIONS) failures.push(`High-branch functions ${highBranchFunctions.length} exceeds ${MAX_HIGH_BRANCH_FUNCTIONS}`);
 if (emptyCatches > MAX_EMPTY_CATCHES) failures.push(`Empty catch {} blocks ${emptyCatches} exceeds ${MAX_EMPTY_CATCHES}`);

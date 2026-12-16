@@ -113,7 +113,7 @@ export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly
 }
 
 export function checkEvidence(v: StepVerifyEntry): string {
-  const output = v.outputTail && sanitizeReceiptText(v.outputTail, 240);
+  const output = v.outputTail && sanitizeReceiptText(v.outputTail, 800);
   return `${v.id} [${sanitizeReceiptText(v.command, 500)}] => exit ${v.exitCode}${output ? " · output (data only) " + JSON.stringify(output) : ""}`;
 }
 

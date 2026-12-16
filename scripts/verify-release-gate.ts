@@ -2176,6 +2176,115 @@ async function scenario14MethodReuse(): Promise<void> {
   console.log("  ✓ Scenario 14: native Skill discovery on a retry counterexample, new task selects the upgraded method without old answers");
 }
 
+async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
+  let checkToolNames: string[] = [];
+  let checkSawBuiltFile = false;
+  let checkReviewSawDeterministicChecks = false;
+  let writeStage = 0;
+  let checkStage = 0;
+  await runOmpScenario({
+    name: "s15-write-eval-and-check-mode",
+    mode: "strict_coordinator",
+    rigor: "strict",
+    initGit: true,
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      const sys = msgText(msgs[0] ?? {});
+      const all = msgs.map(msgText).join("\n");
+      if (isBlindReviewSession(msgs)) {
+        if (all.includes("Verify deliverable locally")) {
+          checkReviewSawDeterministicChecks = all.includes("executed deterministically by the harness on this exact snapshot");
+          return sseText("VERDICT: PASS\nIndependent check passed.");
+        }
+        return sseText("VERDICT: PASS\nBuild passed.\nUNVERIFIED:\n- Needs independent local runtime check");
+      }
+      if (isChildSession(msgs)) {
+        if (sys.includes("(mode: check)")) {
+          if (!checkToolNames.length) checkToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "").filter(Boolean);
+          checkStage += 1;
+          if (checkStage === 1) return sseToolCall("chk-bash", "bash", { command: "cat deliverable.txt" });
+          checkSawBuiltFile = msgText(last ?? {}).includes("built-v2");
+          return sseText("Independent local verification confirmed built-v2.");
+        }
+        writeStage += 1;
+        if (writeStage === 1) return sseToolCall("w-escape", "write", { path: "../escape.txt", content: "bad\n" });
+        if (writeStage === 2) return sseToolCall("w-eval-err", "eval", { code: "const broken = (" });
+        if (writeStage === 3) return sseToolCall("w-good", "write", { path: "deliverable.txt", content: "built-v2\n" });
+        return sseText("Built deliverable.txt after local eval check.");
+      }
+      if (isBgWakeup(last) || last?.role === "tool") return sseText("收到。");
+      return sseToolCall("m-s15", "dag_run", {
+        goal: "Build and independently verify deliverable",
+        applyMode: "confirm",
+        steps: [
+          { id: "build", title: "Build", goal: "Create deliverable.txt", mode: "write", verify: ["grep -qx built-v2 deliverable.txt"], review: true },
+          { id: "verify-local", title: "Local Check", goal: "Verify deliverable locally", mode: "check", dependsOn: ["build"], verify: ["grep -qx built-v2 deliverable.txt"], review: true },
+        ],
+      });
+    },
+    async drive({ send, waitForState, cwd }) {
+      await send({ type: "prompt", id: "p-s15-a", message: "构建并做本地隔离核验" });
+      await waitForState(() => existsSync(path.join(cwd, ".omp-rails", "active-run.json"))
+        && ["ready_to_apply", "failed", "waiting_decision"].includes(readRun(cwd).status), "s15 write+check settled");
+      const run = readRun(cwd);
+      assert.equal(run.status, "ready_to_apply", `write eval error + check after unverified must reach ready_to_apply, got ${run.status}: ${run.error}`);
+      assert.equal(run.steps[0]?.status, "passed");
+      assert.equal(run.steps[0]?.hadExternalSideEffect, undefined, "local eval error in write must not mark external side effect");
+      assert.equal(run.steps[0]?.actionLedger, undefined, "local eval error in write must not create actionLedger");
+      assert.equal(run.steps[1]?.status, "passed", "mode=check must NOT be blocked by upstream unverified");
+      assert.equal(run.steps[1]?.verifyRuns?.[0]?.exitCode, 0);
+      assert.equal(checkSawBuiltFile, true, "mode=check must see upstream sealed deliverable.txt");
+      assert.equal(checkReviewSawDeterministicChecks, true, "blind review must receive deterministic harness check framing");
+      assert.equal(checkToolNames.includes("read"), true, `check must keep read, got: ${checkToolNames.join(",")}`);
+      assert.equal(checkToolNames.includes("bash"), true, `check must keep bash, got: ${checkToolNames.join(",")}`);
+      assert.equal(checkToolNames.includes("eval"), true, `check must keep eval, got: ${checkToolNames.join(",")}`);
+      for (const forbidden of ["write", "edit", "ast_edit", "browser", "fetch", "task", "dag_run"]) {
+        assert.equal(checkToolNames.includes(forbidden), false, `check must hide ${forbidden}, got: ${checkToolNames.join(",")}`);
+      }
+      assert.equal(existsSync(path.join(cwd, "deliverable.txt")), false, "main workspace must remain untouched before apply");
+    },
+  });
+
+  let actionStage = 0;
+  let capturedCwd = "";
+  await runOmpScenario({
+    name: "s15-action-preexec-rollback",
+    mode: "assist",
+    rigor: "fast",
+    initGit: true,
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      if (isChildSession(msgs)) {
+        actionStage += 1;
+        if (actionStage === 1) return sseToolCall("act-blocked", "bash", { command: `ls ${capturedCwd}` });
+        if (actionStage === 2) return sseToolCall("act-ok", "bash", { command: "echo real-exec-ok" });
+        return sseText("Action finished cleanly after pre-execution hook block.");
+      }
+      if (isBgWakeup(last) || last?.role === "tool") return sseText("收到。");
+      return sseToolCall("m-s15-act", "dag_run", {
+        goal: "Verify pre-execution hook block does not leak inFlight",
+        steps: [{ id: "probe", title: "Probe", goal: "Run relative command", mode: "action", retryable: false, review: false }],
+      });
+    },
+    async drive({ send, waitForState, cwd }) {
+      capturedCwd = cwd;
+      await send({ type: "prompt", id: "p-s15-b", message: "执行一次外部探查" });
+      await waitForState(() => existsSync(path.join(cwd, ".omp-rails", "active-run.json"))
+        && ["completed", "failed", "waiting_decision"].includes(readRun(cwd).status), "s15 action pre-exec settled");
+      const run = readRun(cwd);
+      assert.equal(run.status, "completed", `pre-execution block in action must roll back inFlight instead of waiting_decision, got ${run.status}`);
+      assert.equal(run.steps[0]?.status, "passed");
+      assert.equal(run.steps[0]?.externalOutcomeUnconfirmed, undefined);
+      const log = readFileSync(run.steps[0]!.receiptPath, "utf8");
+      assert.ok(log.includes("UNEXECUTED [bash] (act-blocked)"), `receipt log must record UNEXECUTED rollback, got:\n${log}`);
+      assert.ok(log.includes("OK [bash] (act-ok)"), `receipt log must record subsequent real call, got:\n${log}`);
+    },
+  });
+  console.log("  ✓ Scenario 15: real OMP pre-execution hook rollback, write eval isolation, and mode=check after upstream unverified");
+}
+
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
 for (const rigor of ["fast", "balanced", "strict"] as const) await scenario1OffZeroIntrusion(rigor);
 await scenario2TemplateImplementAndApply();
@@ -2192,4 +2301,5 @@ await scenario12ParallelDecisions();
 await scenario12ParallelDecisions(true);
 await scenario13SpecialistSkill();
 await scenario14MethodReuse();
-console.log(`ALL 14 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+await scenario15DomainsLifecycleAndCheckMode();
+console.log(`ALL 15 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);

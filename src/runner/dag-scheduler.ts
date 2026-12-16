@@ -322,7 +322,7 @@ export class DagScheduler {
       } finally { await this.kickSchedule(run); }
       return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
-    const agent = first.agent ?? (first.mode === "read" ? "scout" : "task");
+    const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
     if (linear) this.trackLaneTask(agent, run.goal, run.runId, laneWork, run.steps.map(s => s.id));
     else this.trackLaneTask(agent, `${first.title}: ${first.goal}`, first.id, laneWork, [first.id]);
   }

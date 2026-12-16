@@ -1,3 +1,6 @@
+import { isHostReadOnlyTool } from "./settings.ts";
+import type { StepMode } from "./types.ts";
+
 export interface ToolResultObservationInput {
   toolName: string;
   input?: unknown;
@@ -6,9 +9,55 @@ export interface ToolResultObservationInput {
   isError?: boolean;
 }
 
+export type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
+
 export const LOCAL_FILE_MUTATE_TOOLS = new Set([
   "write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit",
 ]);
+export const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
+
+interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; }
+
+function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | undefined {
+  const all = pi?.getAllTools?.();
+  if (!Array.isArray(all)) return undefined;
+  const low = rawName.toLowerCase();
+  return all.find((t: HostToolDescriptor) => t?.name === rawName)
+    ?? all.find((t: HostToolDescriptor) => typeof t?.name === "string" && t.name.toLowerCase() === low);
+}
+
+export function classifyToolCapability(pi: any, rawName: string): ToolCapabilityClass {
+  const low = rawName.trim().toLowerCase();
+  if (!low) return "external";
+  if (low === "need_decision") return "control";
+  const desc = findHostToolDescriptor(pi, rawName);
+  if (desc?.mcpServerName || low.startsWith("mcp_")) return "external";
+  if (isHostReadOnlyTool(pi, rawName)) return "read_only";
+  if (LOCAL_FILE_MUTATE_TOOLS.has(low)) return "local_file_mutate";
+  const source = desc?.sourceInfo?.source;
+  if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";
+  return "external";
+}
+
+export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, lockWriteExternal = false): boolean {
+  if (rawName === "manage_skill") return false;
+  const cls = classifyToolCapability(pi, rawName);
+  if (cls === "control") return false;
+  if (mode === "read") return cls === "read_only";
+  if (mode === "check") return cls === "read_only" || cls === "local_compute";
+  if (mode === "action") return cls !== "local_file_mutate";
+  return !lockWriteExternal || cls !== "external";
+}
+
+export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string, input?: any): boolean {
+  const cls = classifyToolCapability(pi, rawName);
+  if (cls === "control") return false;
+  if (mode === "write") return cls === "external";
+  if (mode !== "action") return false;
+  const low = rawName.trim().toLowerCase();
+  if (low === "read") return /^https?:\/\//i.test(String(input?.path ?? input?.file_path ?? "").trim());
+  return cls !== "local_file_mutate";
+}
 
 export function extractDirectWritePaths(ev: ToolResultObservationInput): string[] {
   if (!ev?.input || typeof ev.input !== "object") return [];

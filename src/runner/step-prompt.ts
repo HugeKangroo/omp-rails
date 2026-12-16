@@ -11,7 +11,7 @@ export interface DiscoveredAgentSpec {
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 export interface ExternalSideEffectEvent {
-  toolName: string; phase: "start" | "result"; callId?: string;
+  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean;
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
@@ -60,11 +60,14 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
       : `You are in READ-ONLY repair/reconciliation mode because an external side-effecting tool ALREADY ran in an earlier attempt. Non-read-only external tools (bash, eval, mutating calls) have been removed from your active tool list. Do NOT fabricate or claim a new external mutation — only revise the report/explanation based on the captured receipt, run read-only verification if available, or call \`need_decision\` if human reconciliation or explicit re-authorization is needed.`)
     : (input.step.mode === "read"
       ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
-      : (input.step.mode === "action"
-        ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "
-          + "Never repeat a one-time submission, even after a timeout. Check its status before taking further action. "
-          + `Keep tool evidence that identifies the target without exposing credentials.${decisionRule} Report facts, preview/media paths and unverified boundaries.`
-        : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`));
+      : (input.step.mode === "check"
+        ? "You are executing an isolated local verification and recomputation step. Use read-only and local workspace tools (bash, eval, lsp, debug) to run tests, scripts, builds, or calculations against this sealed snapshot without modifying project deliverables or calling external services. "
+          + `Cite exact commands, exit codes, and observed outputs; distinguish verified results from remaining gaps.${decisionRule} Finish with a concise verification report.`
+        : (input.step.mode === "action"
+          ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "
+            + "Never repeat a one-time submission, even after a timeout. Check its status before taking further action. "
+            + `Keep tool evidence that identifies the target without exposing credentials.${decisionRule} Report facts, preview/media paths and unverified boundaries.`
+          : `You are working inside an isolated workspace. Produce clean, minimal deliverables directly on disk; this assignment explicitly instructs you to run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`)));
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     modeGuidance,
@@ -132,8 +135,7 @@ export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const commands = stepCommands(input.step);
   if (commands?.length) {
-    const heading = input.step.mode === "read" ? "Upstream verification receipts to check (no rerun)" : "Automated checks that will run after this step";
-    parts.push(`${heading}:\n- ${commands.join("\n- ")}`);
+    parts.push(`Automated checks that will run after this step:\n- ${commands.join("\n- ")}`);
   }
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 
-const MAX_FILE_LINES = 450;
+const MAX_FILE_LINES = 420;
 const WARN_LINE_LENGTH = 200;
 const MAX_LONG_LINES_RATCHET = 40;
 const STALE_V1_TOOL_RE = /\benhance_(?:flow_(?:start|status|steer|control)|handoff|mandate|job|role)\b/;
