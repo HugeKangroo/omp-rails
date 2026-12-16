@@ -222,3 +222,61 @@ test("default action repairs its report without repeating a successful submissio
   expect(s.getRun()!.status).toBe("completed");
   expect(trace).toEqual(["submit", "repair", "notify"]);
 });
+
+for (const repeatHold of [false, true]) {
+  test("raising a budget never releases an interrupted export, repeated hold=" + repeatHold, async () => {
+    const cwd = project();
+    const file = runStateFilePath(cwd);
+    const trace: string[] = [];
+    const began = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const budget = Promise.withResolvers<void>();
+    const runtime: SchedulerRuntime = {
+      settings: { ...settings, rigor: "fast", maxCostUsd: 0.05 }, isProjectTrusted: true,
+      onStateChange(run) { if (run.budgetPaused) budget.resolve(); },
+      async executeTurn({ step, userBrief }) {
+        trace.push(step.id);
+        if (step.id === "prepare") {
+          await began.promise;
+          return { ...done, usage: { ...usage, costUsd: 0.06 } };
+        }
+        if (step.id === "export") {
+          began.resolve();
+          await release.promise;
+        }
+        if (step.id === "local") expect(userBrief).toContain("只在本机处理");
+        return done;
+      },
+    };
+    const first = new DagScheduler();
+    first.startRun({
+      cwd, goal: "process", runtime,
+      steps: [
+        { id: "prepare", title: "prepare", goal: "prepare", mode: "read" },
+        { id: "local", title: "local", goal: "local", mode: "read", dependsOn: ["prepare"] },
+        { id: "export", title: "export", goal: "export", mode: "action", retryable: false },
+      ],
+    });
+    await budget.promise;
+    const snapshot = readFileSync(file);
+    release.resolve();
+    await first.waitForIdle();
+    writeFileSync(file, snapshot);
+    trace.length = 0;
+    const cold = new DagScheduler();
+    expect(cold.hydrate(cwd)?.steps[2]?.status).toBe("paused");
+    if (repeatHold) {
+      cold.pauseRun("export");
+      cold.pauseRun("export");
+    }
+    await cold.answerDecision("", "预算加到2美元", runtime, {
+      budgetDecision: "continue", newMaxCostUsd: 2, humanPrompts: ["预算加到2美元，只在本机处理"],
+    });
+    await cold.waitForIdle();
+    expect(trace).toEqual(["local"]);
+    expect(cold.getRun()?.steps[2]?.status).toBe("paused");
+    expect(cold.getRun()?.steps[1]?.status).toBe("passed");
+    await expect(cold.resumeRun(runtime, true, "local")).rejects.toThrow(/不可恢复/);
+    expect(trace).toEqual(["local"]);
+  });
+}

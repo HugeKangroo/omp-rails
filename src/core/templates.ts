@@ -1,4 +1,4 @@
-import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
+import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds, isStepRetired } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
 const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | undefined => {
@@ -51,13 +51,7 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
       status: "pending", error: undefined, finishedAt: undefined, conflictSources: undefined, conflictFiles: undefined,
     };
   }
-  for (const parent of restored) {
-    for (const [i, step] of steps.entries()) {
-      if (step.status !== "skipped" || step.supersededByFirstPass || !step.dependsOn.includes(parent)) continue;
-      steps[i] = { ...step, status: "pending", finishedAt: undefined };
-      restored.add(step.id);
-    }
-  }
+  restoreSkippedDependents(steps, restored, "pending");
   for (const [i, step] of added.entries()) {
     if (intermediate.has(step.id)) continue;
     step.acceptance = normalized[i]!.acceptance;
@@ -65,6 +59,17 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
   }
   assertAcyclicAndBounded(steps, true);
   return steps;
+}
+
+export function restoreSkippedDependents(steps: StepState[], restored: Set<string>, status: "pending" | "paused"): void {
+  const byId = new Map(steps.map(step => [step.id, step]));
+  for (const parent of restored) {
+    for (const [i, step] of steps.entries()) {
+      if (step.status !== "skipped" || !step.dependsOn.includes(parent) || isStepRetired(step, byId)) continue;
+      steps[i] = { ...step, status, finishedAt: undefined };
+      restored.add(step.id);
+    }
+  }
 }
 
 export interface ExpandTemplateInput {
@@ -93,9 +98,8 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
     return [{ id: "implement", title: "实现与验证", mode: "write", acceptance: input.acceptance, verify: input.verify, review, goal: `在隔离工作区完成以下目标的改动，并确保相关检查与测试通过。\n\n目标：${fullGoal}` }];
   }
   if (input.template === "refactor") {
-    const refNote = input.acceptance?.length ? `\n\n最终验收标准参考（供制定改动方案覆盖，非本只读分析步的落地验收项）：\n- ${input.acceptance.join("\n- ")}` : "";
     return [
-      { id: "analyze", title: "影响面分析", mode: "read", goal: `先只读分析受影响模块、调用方、边界与潜在回归点，并用「事前验尸」视角列出最可能导致改动失败的 2–3 个隐含风险点，输出简洁改动方案。\n\n目标：${fullGoal}${refNote}` },
+      { id: "analyze", title: "影响面分析", mode: "read", goal: `先只读分析受影响模块、调用方、边界与潜在回归点，并用「事前验尸」视角列出最可能导致改动失败的 2–3 个隐含风险点，输出简洁改动方案。\n\n目标：${fullGoal}` },
       { id: "refactor", title: "隔离重构实现", mode: "write", dependsOn: ["analyze"], acceptance: input.acceptance, verify: input.verify, review, goal: `依据上游分析方案完成重构，保持行为与契约一致，补全必要测试。\n\n目标：${fullGoal}` },
     ];
   }
@@ -104,13 +108,12 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   if (branchGoals.length > 4) throw new Error(`template="swarm_explore" 最多支持 4 路并行分支（当前传入 ${branchGoals.length} 路），请拆分批次执行。`);
   const bMode = input.branchMode === "action" ? "action" : "read";
   if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需命令校验请设 branchMode="action"。');
-  const refNote = input.acceptance?.length ? `\n\n最终综合标准参考（供本分支收集对应证据）：\n- ${input.acceptance.join("\n- ")}` : "";
   const specs = branchGoals.length >= 2
-    ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}\n\n目标：${fullGoal}${refNote}`)
-    : [`方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。\n\n目标：${fullGoal}${refNote}`, `方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。\n\n目标：${fullGoal}${refNote}`];
+    ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}`)
+    : ["方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。", "方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。"];
   const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
   const steps: StepInput[] = specs.map((goal, idx) => ({
-    id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal, mode: bMode,
+    id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal: `${goal}\n\n目标：${fullGoal}`, mode: bMode,
     ...(bMode === "action" ? retryOpt : {}), ...(bMode === "action" && input.verify?.length ? { verify: input.verify } : {}),
   }));
   steps.push({

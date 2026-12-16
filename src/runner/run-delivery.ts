@@ -1,4 +1,4 @@
-import { collectTerminalWriteSteps, projectRunStatus } from "../core/dag-graph.ts";
+import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import { resolveSafeScopeDir } from "../core/paths.ts";
@@ -9,9 +9,9 @@ import {
   capturePreApplyBackups, captureWorkspaceFingerprint, fingerprintsEqual, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import { clearRunCandidate, collectRunBranches, collectRunUnverifiedNotes, formatDeliveryReport, hasUnfinishedWork, isCandidateVerified, isRunActive, loadActiveRun, withRunLock } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, collectRunUnverifiedNotes, formatDeliveryReport, isCandidateVerified, isRunActive, loadActiveRun, projectSafeRunStatus, withRunLock } from "./run-store.ts";
 import {
-  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedCommands,
+  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
   isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
   type IntegratedVerifyOptions, type IntegratedVerifyResult,
 } from "./run-verify.ts";
@@ -80,13 +80,7 @@ function buildIntegratedCandidate(
   return { commit: merged.headSha, branch: wt.branchName, worktree: wt.worktreePath };
 }
 export function integrateSettledRun(run: RunState, isProjectTrusted = false): void {
-  const projected = projectRunStatus(run.steps, run.budgetPaused === true);
-  if (projected === "ready_to_apply" && hasUnfinishedWork(run)) {
-    run.status = "failed";
-    run.error = "任务有未完成的步骤，已保留隔离成果。请核对未完成项，不能直接写回部分改动。";
-    run.summary = formatDeliveryReport(run);
-    return;
-  }
+  const projected = projectSafeRunStatus(run, "integrate");
   run.status = projected;
   const hasWorkspace = Boolean(run.baseCommit && (run.isGitRepo || run.workspaceCacheDir));
   const passedWrites = passedWriteSteps(run);
@@ -123,7 +117,6 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
   }
   run.summary = formatDeliveryReport(run);
 }
-export const cleanupCancelledRunArtifacts = (run: RunState, branches?: readonly string[]): void => cleanupRunWorkspaces(run, branches ?? collectRunBranches(run));
 export function detachCancelledStepWorktrees(targets: readonly StepState[]): { worktreePath: string; branchName?: string }[] {
   const handles: { worktreePath: string; branchName?: string }[] = [];
   for (const s of targets) {
@@ -294,7 +287,7 @@ function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): st
   const checks = run.integratedVerifyRuns ?? single?.verifyRuns ?? [];
   const due = resolveDueVerifyEntries({
     cwd: run.launchCwd ?? run.cwd, isProjectTrusted: true, changedFiles,
-    extraCommands: integratedCommands(run, writes), maxExtraRules: Math.max(25, writes.length * 5),
+    ...integratedVerifyPlan(run, writes),
   });
   if (!due.entries || due.entries.length !== checks.length || due.entries.some(({ rule }, i) => checks[i]?.command !== rule.command || checks[i]!.exitCode !== 0)) {
     return "部分校验命令缺少成功执行记录";

@@ -17,6 +17,9 @@
  *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `NativeCowDriver` (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`action` R2 single-shot read-only repair + blind review.
  *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
  *  11. Route A deterministic hard cut-off in `assist` mode (1st file allowed, 2nd file blocked at `tool_call` forcing `dag_run` in non-Git dir).
+ *  12. Interactive local cut markers: urgent input during independent work, batched choices, verification and reviewed delivery.
+ *  13. Project agent applies its preloaded Skill to local samples, keeping manual methods and the independent check separate.
+ *  14. Resolve retries from local logs using on-demand Skill discovery, then select the upgraded method in a fresh task.
  *
  * Run: `bun run check:e2e`
  */
@@ -26,6 +29,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { auditProjectKnowledge } from "../src/core/knowledge-audit.ts";
+import type { StepState } from "../src/core/types.ts";
+import { checkViewer, clips, localViewer } from "./cut-marker-fixture.ts";
 
 type ChatMsg = { role?: string; content?: unknown; tool_calls?: unknown[]; tool_call_id?: string };
 
@@ -103,6 +108,7 @@ async function runOmpScenario(input: {
   mode: "off" | "assist" | "strict_coordinator";
   rigor?: "fast" | "balanced" | "strict";
   extensionMode?: "repo" | "tarball-link";
+  withSkills?: boolean;
   withUI?: boolean;
   initGit?: boolean;
   existingCwd?: string;
@@ -205,7 +211,7 @@ async function runOmpScenario(input: {
       env.OMP_RAILS_PLUGIN_LOCK_PATH = lock;
       cmd = [
         ompBin, "--mode", "rpc", ...(input.withUI ? [] : ["--no-ui"]), "--model", "lab/primary", "--offline",
-        "--no-session", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
+        "--no-session", ...(input.withSkills ? [] : ["--no-skills"]), "--no-rules", "--no-context-files", "--no-lsp", "--no-title",
         "--no-extensions", "-e", root,
       ];
     }
@@ -771,6 +777,9 @@ async function scenario4DynamicExtend(): Promise<void> {
 // Scenario 5: Child need_decision -> preserved worktree -> user answer -> resume -> retain original automatic delivery.
 async function scenario5NeedDecisionAndResume(): Promise<void> {
   let childTurn = 0;
+  const answer = "用 JSON 吧";
+  const question = "请选择配置格式";
+  const choices = ["JSON", "YAML"];
   await runOmpScenario({
     name: "s5-decision",
     mode: "assist",
@@ -781,23 +790,22 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
       const last = msgs.at(-1);
       if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nDraft and JSON configuration match the answer.");
       if (isChildSession(msgs)) {
-        const prompt = msgs.map(msgText).join("\n");
+        const answered = msgs.some(m => msgText(m).includes(answer));
         if (last?.role === "tool") {
-          if (prompt.includes("Use JSON") && !msgs.some((m) => m.role === "assistant" && msgText(m).includes("done"))) {
-            return sseText("Completed with JSON choice.");
-          }
-          if (!prompt.includes("Use JSON")) {
-            return sseToolCall("c-ask", "need_decision", { question: "Use JSON or YAML?", options: ["JSON", "YAML"] });
-          }
-          return sseText("Done.");
+          if (answered) return sseText("Completed with JSON choice.");
+          return sseToolCall("c-ask", "need_decision", { question, options: choices });
         }
         childTurn += 1;
-        if (!prompt.includes("Use JSON")) {
+        if (!answered) {
           return sseToolCall("c-draft", "write", { path: "draft.txt", content: "preserved\n" });
         }
         return sseToolCall("c-final", "write", { path: "config.json", content: "{\"ok\":true}\n" });
       }
-      if (isBgWakeup(last)) return sseText("收到后台任务状态更新。");
+      if (isBgWakeup(last)) {
+        const wake = msgText(last ?? {});
+        if (wake.includes(question) && choices.every(choice => wake.includes(choice))) return sseText("配置用 JSON 还是 YAML？");
+        return sseText("收到后台任务状态更新。");
+      }
       if (last?.role === "tool") return sseText("好的。");
       const prompt = msgText(last ?? {});
       if (prompt.includes("帮我生成配置")) {
@@ -807,8 +815,8 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
           steps: [{ id: "cfg", title: "Write config", goal: "Create config", mode: "write", review: true }],
         });
       }
-      if (prompt.includes("用 JSON 吧")) {
-        return sseToolCall("m-ans", "dag_control", { action: "answer", stepId: "cfg", answer: "Use JSON" });
+      if (prompt.includes(answer)) {
+        return sseToolCall("m-ans", "dag_control", { action: "answer", stepId: "cfg", answer });
       }
       return sseText("好的。");
     },
@@ -824,12 +832,13 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
         }, "waiting_decision"),
       ]);
 
+      await expectMainReply(driver, question, "配置用 JSON 还是 YAML？");
       const initial = readRun(cwd);
       assert.equal(initial.applyMode, "auto");
       assert.equal(existsSync(path.join(cwd, "draft.txt")), false);
       assert.deepEqual(modalRequests(driver.events), []);
       const s2 = waitForNext((e) => e.type === "session_settled", "decision answer settled");
-      await send({ type: "prompt", id: "p2", message: "用 JSON 吧" });
+      await send({ type: "prompt", id: "p2", message: answer });
       await Promise.all([
         s2,
         waitForState(() => {
@@ -999,6 +1008,35 @@ async function scenario8StrictCoordinator(): Promise<void> {
   for (const mut of ["edit", "write", "bash"]) {
     assert.ok(!mainTools.includes(mut), `strict_coordinator must hide native ${mut} from main session`);
   }
+  await runOmpScenario({
+    name: "s8-switch", mode: "assist", withUI: true,
+    onRequest({ tools = [] }) {
+      mainTools = tools.map(t => t.function?.name ?? t.name);
+      return sseText("收到。");
+    },
+    async drive({ home, send, waitForNext }) {
+      async function observe(mode: string, id: string) {
+        writeFileSync(path.join(home, "plugins.json"), JSON.stringify({ settings: { "omp-rails": { mode } } }));
+        const ended = waitForNext(e => e.type === "agent_end", id);
+        mainTools = [];
+        await send({ type: "prompt", id, message: id });
+        await ended;
+        if (mode !== "assist") assert.equal(mainTools.includes("dag_run"), mode === "strict_coordinator", id);
+        for (const tool of ["write", "edit", "bash"]) assert.equal(mainTools.includes(tool), mode !== "strict_coordinator", id + " " + tool);
+      }
+      await observe("assist", "initial");
+      const baseline = mainTools;
+      await observe("strict_coordinator", "strict");
+      const switched = waitForNext(e => e.type === "response" && e.id === "switch", "new session");
+      await send({ type: "new_session", id: "switch" });
+      assert.equal((await switched).success, true);
+      await observe("strict_coordinator", "strict-again");
+      await observe("assist", "restore");
+      assert.ok(baseline.every(tool => mainTools.includes(tool)), "restore original native tools in the same project");
+      await observe("off", "off");
+      await observe("assist", "enable");
+    },
+  });
   console.log("  ✓ Scenario 8: strict_coordinator hides edit/write/bash from real OMP main session while keeping dag_run");
 }
 
@@ -1587,6 +1625,367 @@ async function scenario11AssistRouteAHardCutOff(): Promise<void> {
   console.log("  ✓ Scenario 11: assist Route A allows 1st file edit, hard-blocks 2nd direct file edit & pivots cleanly into non-Git NativeCoW dag_run");
 }
 
+async function expectMainReply({ events, waitFor }: ScenarioDriver, input: string, expected: string, role: "custom" | "user" = "custom"): Promise<void> {
+  const trigger = await waitFor(e => e.type === "message_end" && e.message?.role === role && msgText(e.message).includes(input), input);
+  const offset = events.indexOf(trigger) + 1;
+  const end = await waitFor(e => e.type === "message_end" && e.message?.role === "assistant", expected, 10_000, offset);
+  assert.ok(end.messageId);
+  const stream = events.slice(offset, events.indexOf(end))
+    .filter(e => e.type === "message_update" && e.messageId === end.messageId && e.assistantMessageEvent?.type === "text_delta")
+    .map(e => e.assistantMessageEvent.delta).join("");
+  assert.equal(stream, expected, "first visible reply");
+  assert.equal(msgText(end.message), expected, "final reply");
+  await waitFor(e => e.type === "agent_end", "main session ready", 5000, events.indexOf(end));
+}
+
+// Scenario 12: hold an independent read open until the main session has actually asked and received the critical answer.
+async function scenario12ParallelDecisions(partial = false): Promise<void> {
+  const request = "帮我做个本地切镜标记工具，先让我选测试样片，再确定显示单位和文件名。";
+  const sampleQuestion = "确认用哪段样片检查闪光误切？";
+  const progressQuery = "第一段读到了吗？";
+  const progressReply = "已经读到，仍在等你选片。";
+  const sampleReply = "用第二段，只在本机处理，禁止上传。";
+  const unitQuestion = "时间用秒还是毫秒？";
+  const fileQuestion = "标记页叫什么？";
+  const batchQuestion = unitQuestion + fileQuestion;
+  const batchReply = partial ? "用秒，只在本机处理。" : "用秒，文件名用 cuts.html。";
+  const unitGate = Promise.withResolvers<void>();
+  const artifact = localViewer(clips[1]!);
+  const complete = "已生成本地 cuts.html，样片的两个切点已验证，可跳转并修订。";
+  const slowRead = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const humanTurns: string[][] = [];
+  const beforeAnalysis: string[] = [];
+  const hasBrief = (prompt: string) => [request, sampleReply, batchReply].every(turn => prompt.includes(turn));
+  let analysisStarted = false, analysisFinished = false;
+  let checkedBrief = false, reviewedBrief = false, rejectedReuse = false, rejectedStale = false;
+  const plan = {
+    goal: "交付本地切镜标记页",
+    steps: [
+      { id: "sample", title: "选片", goal: "核对本地样片，请用户选择测试片段", mode: "read" },
+      { id: "analysis", title: "分析", goal: "独立分析本地素材格式", mode: "read" },
+      { id: "unit", title: "单位", goal: "按用户要求确认单位", mode: "read", dependsOn: ["sample"] },
+      { id: "file", title: "文件名", goal: "按用户要求确认文件名", mode: "read", dependsOn: ["sample"] },
+      { id: "build", title: "实现", goal: "识别硬切，过滤闪光，能跳转、修订", mode: "write",
+        dependsOn: ["analysis", "unit", "file"], verify: ["bun verify.mjs"], review: true },
+    ],
+  };
+  await runOmpScenario({
+    name: partial ? "s12-deferred-choice" : "s12-cut-markers", mode: "assist", withUI: true,
+    setupProject(cwd) {
+      writeFileSync(path.join(cwd, "clips.json"), JSON.stringify(clips));
+      writeFileSync(path.join(cwd, "verify.mjs"), checkViewer);
+      execFileSync("git", ["add", "clips.json", "verify.mjs"], { cwd, env: GIT_ENV });
+      execFileSync("git", ["commit", "-m", "test clips and acceptance checks"], { cwd, env: GIT_ENV });
+    },
+    async onRequest({ messages: msgs = [] }) {
+      const last = msgs.at(-1), text = msgText(last ?? {}), sys = msgText(msgs[0] ?? {});
+      const prompt = msgs.map(msgText).join("\n");
+      if (last?.role === "tool") calls.push(last.tool_call_id ?? "missing call id");
+      if (isBlindReviewSession(msgs)) {
+        if (last?.role !== "tool") {
+          reviewedBrief = hasBrief(prompt);
+          return sseToolCall("review", "read", { path: "cuts.html" });
+        }
+        return sseText(text.includes("marks.onchange") && text.includes(JSON.stringify(clips[1]))
+          ? "VERDICT: PASS\nLocal viewer and sample match." : "VERDICT: FAIL\nViewer or sample missing.");
+      }
+      if (isChildSession(msgs)) {
+        if (sys.includes('"分析"')) {
+          if (last?.role !== "tool") return sseToolCall("inspect", "read", { path: "clips.json" });
+          analysisStarted = text.includes(JSON.stringify(clips));
+          await slowRead.promise;
+          analysisFinished = true;
+          return sseText("本地样片为 25 帧每秒的灰度序列。");
+        }
+        if (sys.includes('"选片"')) {
+          if (prompt.includes(sampleReply)) return sseText("用第二段检查单帧闪光。");
+          return sseToolCall("choose", "need_decision", { question: sampleQuestion, timing: "now" });
+        }
+        if (sys.includes('"单位"') || sys.includes('"文件名"')) {
+          const unit = sys.includes('"单位"');
+          if (partial && unit && prompt.includes(batchReply)) await unitGate.promise;
+          if (prompt.includes(batchReply)) return sseText(unit ? "用秒。" : "用 cuts.html。");
+          return sseToolCall(unit ? "unit" : "file", "need_decision", { question: unit ? unitQuestion : fileQuestion, timing: "batch" });
+        }
+        if (last?.role === "tool") return sseText("已生成 cuts.html。");
+        checkedBrief = hasBrief(prompt);
+        return sseToolCall("write-viewer", "write", { path: "cuts.html", content: artifact });
+      }
+      if (isBgWakeup(last)) {
+        if (!analysisFinished) beforeAnalysis.push(text);
+        if (text.includes(sampleQuestion)) return sseText(sampleQuestion);
+        if (text.includes(unitQuestion) && text.includes(fileQuestion)) return sseText(batchQuestion);
+        if (partial && text.includes(fileQuestion)) {
+          return sseToolCall("stale-file", "dag_control", { action: "answer", stepId: "file", answer: "只在本机处理" });
+        }
+        if (text.includes("cuts.html") && text.includes("applied")) return sseText(complete);
+        return sseText("已记录进度。");
+      }
+      if (last?.role === "tool") {
+        if (last.tool_call_id === "scout") {
+          if (!text.includes(JSON.stringify(clips))) return sseText("尚未找到两段样片，请提供素材。");
+          return sseToolCall("plan", "dag_run", plan);
+        }
+        if (last.tool_call_id === "stale") {
+          rejectedStale = text.includes("拦截");
+          return sseToolCall("answer-sample", "dag_control", { action: "answer", stepId: "sample", answer: "用第二段" });
+        }
+        if (last.tool_call_id === "stale-file") return sseText(text.includes("拦截") ? "仍需确认文件名。" : "错误放行");
+        if (last.tool_call_id === "answer-unit") {
+          assert.ok(text.includes("转交") && !text.includes("请结束本轮"), "invite remaining answers before ending the turn");
+          if (partial) return sseText("单位已交接。");
+          return sseToolCall("reuse-unit", "dag_control", { action: "answer", stepId: "file", answer: "用秒" });
+        }
+        if (last.tool_call_id === "reuse-unit") {
+          rejectedReuse = text.includes("拦截");
+          return sseToolCall("answer-file", "dag_control", { action: "answer", stepId: "file", answer: "文件名用 cuts.html" });
+        }
+        return sseText("已开始处理。");
+      }
+      humanTurns.push(msgs.filter(m => m.role === "assistant").map(msgText));
+      if (text.includes(request)) return sseToolCall("scout", "read", { path: "clips.json" });
+      if (text.includes(progressQuery) && prompt.includes(JSON.stringify(clips[0]))) return sseText(progressReply);
+      if (text.includes(sampleReply)) return sseToolCall("stale", "dag_control", { action: "answer", stepId: "sample", answer: "第一段" });
+      if (text.includes(batchReply)) return sseToolCall("answer-unit", "dag_control", { action: "answer", stepId: "unit", answer: "用秒" });
+      return sseText("已核对。");
+    },
+    async drive(driver) {
+      const { send, waitForState, cwd, events } = driver;
+      const step = (id: string): StepState => readRun(cwd).steps.find((s: StepState) => s.id === id);
+      try {
+        await send({ type: "prompt", id: "p1", message: request });
+        await expectMainReply(driver, sampleQuestion, sampleQuestion);
+        await waitForState(() => analysisStarted, "parallel input inspected");
+        await send({ type: "prompt", id: "progress", message: progressQuery });
+        await expectMainReply(driver, progressQuery, progressReply, "user");
+        assert.equal(step("sample").status, "waiting_decision");
+        assert.equal(step("sample").decision?.timing, "now");
+        assert.equal(step("analysis").status, "running");
+        assert.equal(analysisFinished, false);
+        await send({ type: "prompt", id: "p2", message: sampleReply });
+        await waitForState(() => ["unit", "file"].every(id => step(id).status === "waiting_decision"), "only the selected work resumed");
+        assert.equal(rejectedStale, true, "a previous progress question cannot answer the sample choice");
+        await waitForState(() => ["单位", "文件名"].every(name => beforeAnalysis.some(wake => wake.includes(name))), "deferred jobs reported");
+        assert.ok(!beforeAnalysis.some(wake => wake.includes(unitQuestion) || wake.includes(fileQuestion)), "defer non-critical questions");
+        assert.equal(step("sample").status, "passed");
+        assert.equal(step("analysis").status, "running");
+        assert.equal(step("build").status, "pending");
+        assert.equal(existsSync(path.join(cwd, "cuts.html")), false);
+      } finally {
+        slowRead.resolve();
+      }
+      await expectMainReply(driver, unitQuestion, batchQuestion);
+      assert.equal(analysisFinished, true);
+      if (partial) {
+        try {
+          const ended = driver.waitForNext(e => e.type === "agent_end", "user reply handled");
+          await send({ type: "prompt", id: "p3", message: batchReply });
+          await ended;
+        } finally {
+          unitGate.resolve();
+        }
+        await driver.waitFor(e => e.type === "message_end" && e.message?.role === "assistant"
+          && msgText(e.message) === "仍需确认文件名。", "automatic wake has no remaining answer authority", 10_000);
+        assert.equal(step("unit").status, "passed");
+        assert.equal(step("file").status, "waiting_decision");
+        assert.equal(step("file").decisionHistory?.length ?? 0, 0);
+        assert.equal(step("build").attempt, 0);
+        const notices = events.filter(e => e.type === "extension_ui_request" && e.method === "notify");
+        assert.equal(notices.filter(e => e.message.includes("2/5")).length, 1, "a partly answered batch should not notify twice");
+        assert.ok(readRun(cwd).userBrief.includes("只在本机处理"));
+        return;
+      }
+      await send({ type: "prompt", id: "p3", message: batchReply });
+      await expectMainReply(driver, "applied", complete);
+      await send({ type: "prompt", id: "p4", message: "核对上一条回复" });
+      await waitForState(() => humanTurns.length >= 5, "next model request after delivery");
+      for (const [i, reply] of [sampleQuestion, progressReply, batchQuestion, complete].entries()) {
+        assert.equal(humanTurns[i + 1]?.filter(t => t === reply).length, 1, "main history must preserve each reply exactly once");
+      }
+      assertSilentAutoApply(events, cwd);
+      assert.equal(checkedBrief && reviewedBrief, true, "worker and reviewer must receive original request and both verbatim replies");
+      assert.equal(rejectedReuse, true, "an already used answer cannot release a different step");
+      for (const [id, question, answer] of [
+        ["sample", sampleQuestion, "用第二段"], ["unit", unitQuestion, "用秒"], ["file", fileQuestion, "文件名用 cuts.html"],
+      ] as const) {
+        const history = step(id).decisionHistory;
+        assert.deepEqual(history?.map(d => [d.question, d.answer]), [[question, answer]], `decision for ${id} must be routed exactly once`);
+      }
+      assert.equal(step("build").reviewResult?.passed, true);
+      assert.equal(step("build").verifyRuns[0]?.exitCode, 0);
+      assert.deepEqual(calls.sort(), ["answer-file", "answer-sample", "answer-unit", "inspect", "plan", "reuse-unit", "review", "scout", "stale", "write-viewer"]);
+      assert.equal(readFileSync(path.join(cwd, "cuts.html"), "utf8"), artifact);
+      execFileSync("bun", ["verify.mjs"], { cwd });
+    },
+  });
+  if (partial) return console.log("  ✓ Scenario 12: automatic wake cannot spend leftover user restrictions as answers");
+  console.log("  ✓ Scenario 12: urgent main-session question during parallel work, batched choices, flash filtering, reviewed marker navigation and correction");
+}
+
+async function scenario13SpecialistSkill(): Promise<void> {
+  const request = "请用本地专员检查切点，排除单帧闪光。";
+  const skillBody = "Use delta > 80. Reject a flash when the following frame returns to the previous value.";
+  const manualBody = "MANUAL_ONLY_EXPORT_INSTRUCTION";
+  const plan = {
+    goal: request,
+    steps: [{ id: "cuts", title: "切镜", mode: "read", agent: "cut-sampler", requiredTools: ["read"], goal: "列出切点帧号", review: true }],
+  };
+  let mainPrompt = "", workerPrompt = "", reviewPrompt = "";
+  const reads: string[] = [];
+  await runOmpScenario({
+    name: "s13-specialist-skill", mode: "assist", withSkills: true,
+    setupProject(cwd) {
+      const profile = path.join(cwd, ".omp", "agents");
+      mkdirSync(profile, { recursive: true });
+      writeFileSync(path.join(profile, "cut-sampler.md"), [
+        "---", "name: cut-sampler", "description: Inspect local frame samples", "tools: [read]",
+        "autoloadSkills: [flash-pair]", "---", "CUT_SAMPLER_PROFILE",
+      ].join("\n"));
+      for (const [name, body] of [["flash-pair", skillBody], ["manual-export", manualBody]] as const) {
+        const folder = path.join(cwd, ".omp", "skills", name);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(path.join(folder, "SKILL.md"), [
+          "---", `name: ${name}`, `description: Project method ${name}`,
+          `disable-model-invocation: ${name === "manual-export"}`, "---", body,
+        ].join("\n"));
+      }
+      writeFileSync(path.join(cwd, "frames.json"), JSON.stringify(clips[1]));
+    },
+    onRequest({ messages = [] }) {
+      const last = messages.at(-1);
+      const prompt = messages.map(msgText).join("\n");
+      const review = isBlindReviewSession(messages);
+      if (review || isChildSession(messages)) {
+        if (last?.role !== "tool") {
+          if (review) reviewPrompt ||= prompt;
+          else workerPrompt ||= prompt;
+          return sseToolCall(review ? "review-frames" : "inspect-frames", "read", { path: "frames.json" });
+        }
+        const sample = msgText(last).match(/\[\d+(?:,\d+)+\]/)?.[0];
+        if (!sample) return sseText("Sample unavailable");
+        reads.push(last.tool_call_id ?? "");
+        if (review) {
+          const valid = sample === JSON.stringify(clips[1]) && prompt.includes("cuts=[5,8]");
+          return sseText(valid ? "VERDICT: PASS\nFrame marks match." : "VERDICT: FAIL\nCheck the flash.");
+        }
+        const frames = JSON.parse(sample) as number[];
+        const threshold = Number(prompt.match(/Use delta > (\d+)/)?.[1]);
+        if (!Number.isFinite(threshold)) return sseText("缺少切镜阈值。");
+        const marks: number[] = [];
+        for (let i = 1; i < frames.length; i++) {
+          if (Math.abs(frames[i]! - frames[i - 1]!) <= threshold) continue;
+          if (prompt.includes(skillBody) && frames[i + 1] === frames[i - 1]) i++;
+          else marks.push(i);
+        }
+        return sseText("cuts=" + JSON.stringify(marks));
+      }
+      if (isBgWakeup(last) || last?.role === "tool") return sseText("已收到进度。");
+      mainPrompt = prompt;
+      return sseToolCall("inspect", "dag_run", plan);
+    },
+    async drive({ send, waitForState, cwd }) {
+      await send({ type: "prompt", id: "sample", message: request });
+      await waitForState(() => existsSync(path.join(cwd, ".omp-rails", "active-run.json"))
+        && ["completed", "failed"].includes(readRun(cwd).status), "specialist and independent check");
+      const run = readRun(cwd);
+      assert.ok(mainPrompt.includes("Project method flash-pair"), "real Skill discovery must be enabled");
+      assert.ok(!mainPrompt.includes("Project method manual-export"), "manual-only Skill must stay out of the catalog");
+      assert.ok(workerPrompt.includes("CUT_SAMPLER_PROFILE"), "project specialist must run");
+      assert.ok(workerPrompt.includes(skillBody), "the first worker turn needs the method body, beyond the catalog description");
+      assert.ok(!mainPrompt.includes(skillBody) && !reviewPrompt.includes(skillBody), "only the specialist should receive its method");
+      assert.ok(![mainPrompt, workerPrompt, reviewPrompt].some(p => p.includes(manualBody)), "manual Skill must not be preloaded");
+      assert.deepEqual(reads, ["inspect-frames", "review-frames"]);
+      assert.equal(run.status, "completed");
+      assert.equal(run.steps[0].summary, "cuts=[5,8]");
+      assert.ok(run.steps[0].basis?.files.some((f: any) => f.path === "frames.json" && f.sha256?.length === 64), "track real input, without copying frames");
+      assert.equal(run.steps[0].reviewResult?.passed, true);
+    },
+  });
+  console.log("  ✓ Scenario 13: project specialist uses its preloaded Skill on real input, manual and review isolation preserved");
+}
+
+// OMP discovers and loads Skills. The local model makes deterministic choices from the catalog and the actual tool results.
+async function scenario14MethodReuse(): Promise<void> {
+  const project = mkdtempSync(path.join(tmpdir(), "omp-v2-gate-method-reuse-"));
+  const folder = path.join(project, ".omp", "skills", "job-status");
+  const cases = [
+    { file: "trial.log", code: "ERR", log: "oldA ERR\noldA OK\noldB ERR\noldB ERR", expected: "open=oldB" },
+    { file: "today.log", code: "FAIL", log: "newA FAIL\nnewB FAIL\nnewB OK\nnewC FAIL", expected: "open=newA,newC" },
+  ];
+  let previousId: string | undefined;
+  try {
+    mkdirSync(folder, { recursive: true });
+    for (const { file, code, log, expected } of cases) {
+      const reuse = Boolean(previousId);
+      const request = `从 ${file} 找出仍未解决的失败任务，注意重试。`;
+      const rule = `Use each job's final event. Failure code = ${code}.`;
+      writeFileSync(path.join(folder, "SKILL.md"), [
+        "---", "name: job-status", "description: Resolve open jobs after retries", "---", rule,
+      ].join("\n"));
+      writeFileSync(path.join(project, file), log);
+      let firstPrompt = "", reviewPrompt = "";
+      const reads: string[] = [];
+      await runOmpScenario({
+        name: `s14-${file}`, mode: "assist", existingCwd: project, initGit: false, withSkills: true,
+        onRequest({ messages = [] }) {
+          const last = messages.at(-1);
+          const prompt = messages.map(msgText).join("\n");
+          const name = msgText(messages[0] ?? {}).match(/- ([\w-]+): Resolve open jobs after retries/)?.[1];
+          const review = isBlindReviewSession(messages);
+          if (!review && !isChildSession(messages)) {
+            if (isBgWakeup(last) || last?.role === "tool") return sseText("已收到进度。");
+            const useSkills = reuse && name ? [name] : undefined;
+            return sseToolCall("start", "dag_run", {
+              goal: request, steps: [{ id: "jobs", mode: "read", title: "核对日志", goal: request, useSkills, review: true }],
+            });
+          }
+          if (last?.role === "tool") reads.push(last.tool_call_id ?? "");
+          else if (review) reviewPrompt = prompt;
+          else {
+            firstPrompt = prompt;
+            if (!reuse && name) return sseToolCall("discover", "read", { path: `skill://${name}` });
+          }
+          if (last?.role !== "tool" || last.tool_call_id === "discover") {
+            return sseToolCall(review ? "review-log" : "worker-log", "read", { path: file });
+          }
+          const rows = [...msgText(last).matchAll(/((?:old|new)[A-Z]) (ERR|FAIL|OK)/g)];
+          if (review) {
+            const valid = rows.map(row => row[0]).join("\n") === log && prompt.includes(expected);
+            return sseText(valid ? "VERDICT: PASS" : "VERDICT: FAIL\nCheck the last event per job.");
+          }
+          const failure = prompt.match(/Failure code = (\w+)\./)?.[1];
+          const final = new Map(rows.map(row => [row[1], row[2]]));
+          return sseText("open=" + [...final].filter(([, status]) => status === failure).map(([job]) => job).join(","));
+        },
+        async drive({ send, cwd, waitForState }) {
+          await send({ type: "prompt", id: file, message: request });
+          await waitForState(() => {
+            if (!existsSync(path.join(cwd, ".omp-rails", "active-run.json"))) return false;
+            const run = readRun(cwd);
+            return run.runId !== previousId && ["completed", "failed"].includes(run.status);
+          }, "new project log analyzed and reviewed");
+          const run = readRun(cwd);
+          assert.equal(firstPrompt.includes(rule), reuse, "only explicit reuse should preload the current body");
+          assert.ok(!reviewPrompt.includes(rule), "the reviewer should not inherit the method");
+          assert.deepEqual(reads, reuse ? ["worker-log", "review-log"] : ["discover", "worker-log", "review-log"]);
+          assert.deepEqual(run.steps[0].basis.files.map((source: any) => source.path), [file], "Skill URIs are not local input files");
+          if (reuse) {
+            assert.deepEqual(run.steps[0].useSkills, ["job-status"]);
+            assert.doesNotMatch(firstPrompt, /从 trial\.log|oldB|Failure code = ERR/);
+          }
+          assert.equal(run.status, "completed");
+          assert.equal(run.steps[0].attempt, 1);
+          assert.equal(run.steps[0].summary, expected);
+          assert.equal(run.steps[0].reviewResult?.passed, true);
+          previousId = run.runId;
+        },
+      });
+    }
+  } finally { rmSync(project, { recursive: true, force: true }); }
+  console.log("  ✓ Scenario 14: native Skill discovery on a retry counterexample, new task selects the upgraded method without old answers");
+}
+
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
 await scenario1OffZeroIntrusion();
 await scenario2TemplateImplementAndApply();
@@ -1599,4 +1998,8 @@ await scenario8StrictCoordinator();
 await scenario9HeadlessAndNonGitFailClosed();
 await scenario10IntegrationVerifyAndCrashRecovery();
 await scenario11AssistRouteAHardCutOff();
-console.log(`ALL 11 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+await scenario12ParallelDecisions();
+await scenario12ParallelDecisions(true);
+await scenario13SpecialistSkill();
+await scenario14MethodReuse();
+console.log(`ALL 14 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);

@@ -16,35 +16,42 @@ export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" 
 export interface StepInput {
   id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
+  useSkills?: string[]; requiredTools?: string[];
+  handoff?: { acceptance?: string[]; verify?: string[] };
   review?: boolean; retryable?: boolean;
 }
-export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; }
-export interface StepDecisionRecord { question: string; options?: string[]; answer: string; answeredAt: number; }
+export interface StepDecisionRequest {
+  question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; timing?: "now" | "batch";
+}
+export interface StepDecisionRecord extends Partial<StepDecisionRequest> { question: string; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
 export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
 export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
+  newIgnored?: readonly string[];
   verifyRuns?: StepVerifyEntry[]; retriesUsed: number; verified?: boolean;
 }
 export interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
-export interface SnapshotEntry { sha256: string; byteSize: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }
-export interface StepState {
-  id: string; title: string; goal: string; mode: StepMode; dependsOn: string[]; join: JoinPolicy;
-  agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
-  review?: boolean; retryable?: boolean; status: StepStatus; attempt: number;
+export interface StepState extends StepInput {
+  dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number;
+  method?: { source?: string; profile: string; output?: unknown; skills: { name: string; path: string; message: string }[] };
+  basis?: { brief: string; files: { path: string; sha256?: string }[] };
+  repair?: { feedback: string; round: number; draft?: string };
   worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
   summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
   conflictSources?: ConflictSources; originalDependsOn?: string[];
   error?: string; conflictFiles?: string[]; baselineIgnoredFiles?: string[];
+  omittedFiles?: string[]; incompleteSeal?: boolean;
+  receiptResolution?: "completed" | "failed";
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
   supersededByFirstPass?: boolean; winnerStepId?: string; allowConflictWorktree?: boolean;
   pausedByBudget?: boolean; pendingReview?: PendingReviewState; priorReceipt?: string;
-  receiptPath?: string; actionLedger?: ActionCallLedger;
+  receiptPath?: string; actionLedger?: ActionCallLedger; blockedByReceipt?: string;
   hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean; lastExternalFailed?: boolean;
   spentUsd: number; startedAt?: number; finishedAt?: number;
 }

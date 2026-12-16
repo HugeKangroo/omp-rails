@@ -1,9 +1,11 @@
 import path from "node:path";
+import { prepareMethod } from "./agent-method.ts";
+import { recordSource } from "./step-evidence.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { appendToolNotice, cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { appendToolNotice, sanitizeReceiptText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -11,7 +13,7 @@ import {
 } from "./step-prompt.ts";
 
 export {
-  appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  sanitizeReceiptText, appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
 };
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
@@ -49,13 +51,28 @@ export async function resolveNativeAgentSpec(input: { pi: any; cwd: string; isPr
     return match;
   } catch { return null; }
 }
-export function buildIsolatedChildSettings(pi: any): unknown {
+export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
-  const overrides = { "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false };
+  const overrides = {
+    "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false,
+    ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
+    ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),
+  };
   if (typeof pi?.pi?.createSubagentSettings === "function") { try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; } }
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
+}
+function childCapabilities(pi: any, fullOmp: boolean, agent: DiscoveredAgentSpec | null) {
+  let servers = fullOmp ? agent?.mcp : [];
+  if (servers?.length) {
+    const mounted = new Set(pi.getAllTools?.().map((tool: { mcpServerName?: string }) => tool.mcpServerName));
+    servers = servers.filter(name => mounted.has(name));
+  }
+  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize);
+  const enableMCP = servers === undefined || (servers.length > 0 && Boolean(settings));
+  const spawns = Array.isArray(agent?.spawns) ? agent.spawns.join(",") : agent?.spawns;
+  return { settings, enableMCP, spawns: agent ? spawns ?? "" : undefined };
 }
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
   let inputTokens = 0, outputTokens = 0, costUsd = 0;
@@ -68,57 +85,59 @@ function sumSessionUsage(messages: readonly any[]): UsageSummary {
 
 export async function applyChildToolScope(
   childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null, allowDecision = mode !== "read", lockWriteExternal = false,
+  requiredTools?: readonly string[],
 ): Promise<string[] | null> {
-  if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") return null;
-  const baseActive: string[] = childSession.getActiveToolNames();
-  const allMounted = new Set<string>(typeof childSession?.getAllToolNames === "function" ? childSession.getAllToolNames() : baseActive);
-  const filterMode = (list: readonly string[]): string[] =>
-    mode === "read" ? list.filter((t) => isHostReadOnlyTool(pi, t))
-      : (mode === "action" ? list.filter((t) => !LOCAL_FILE_MUTATE_TOOLS.has(t.toLowerCase()))
-        : (lockWriteExternal ? list.filter((t) => !isWriteExternalTool(pi, t)) : [...list]));
+  if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") {
+    if (requiredTools?.length) throw new Error(`宿主无法核对必要工具 ${requiredTools.join(", ")}。`);
+    return null;
+  }
+  const enabledTools = (): string[] => childSession.getEnabledToolNames?.() ?? childSession.getActiveToolNames();
+  const enabled = enabledTools();
+  const allMounted = new Set<string>(childSession.getAllToolNames?.() ?? enabled);
   const declaredRaw = agentSpec?.tools;
-  const declared = declaredRaw?.length ? declaredRaw.filter((t) => allMounted.has(t)) : [];
-  const scoped = declared.length > 0 ? filterMode(declared) : [];
-  if (declaredRaw?.length && scoped.length === 0) {
+  const available = declaredRaw?.length ? declaredRaw.filter(t => allMounted.has(t)) : enabled;
+  const scoped = available.filter(name => {
+    if (name === "manage_skill") return false;
+    if (mode === "read") return isHostReadOnlyTool(pi, name);
+    if (mode === "action") return !LOCAL_FILE_MUTATE_TOOLS.has(name.toLowerCase());
+    return !lockWriteExternal || !isWriteExternalTool(pi, name);
+  });
+  if (declaredRaw?.length && !scoped.length) {
     throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
   }
-  let desired = scoped.length > 0 ? scoped : filterMode(baseActive);
-  if (allowDecision && allMounted.has("need_decision")) desired = [...new Set([...desired, "need_decision"])];
-  await childSession.setActiveToolsByName(desired);
-  return desired;
+  if (allowDecision && allMounted.has("need_decision") && !scoped.includes("need_decision")) scoped.push("need_decision");
+  await childSession.setActiveToolsByName(scoped);
+  if (requiredTools?.length) {
+    const active = new Set(enabledTools());
+    const missing = requiredTools.filter(name => !scoped.includes(name) || !active.has(name));
+    if (missing.length) throw new Error(`该步骤缺少必要工具 ${missing.join(", ")}，请检查授权或调整方法。`);
+  }
+  return scoped;
 }
 function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   return {
     name: "need_decision", label: "Need Decision",
-    description: "Pause this step and ask the human user to resolve a genuine ambiguity or creative/product trade-off.",
+    description: "Pause only this step and report an unresolved decision to the main session. Never contact the user directly.",
     parameters: {
       type: "object", required: ["question"],
       properties: {
-        question: { type: "string", description: "Clear plain-language question for the user." },
+        question: { type: "string", description: "What is missing, what you checked and what depends on the answer." },
+        timing: { type: "string", enum: ["now", "batch"], description: "now for a required human checkpoint, critical blocker or costly rework. Otherwise batch." },
         options: { type: "array", items: { type: "string" }, description: "Optional short choices." },
       },
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
       const q = typeof params?.question === "string" ? params.question.trim() : "";
       const opts = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
-      onDecision({ question: q || "需要你确认下一步做法。", ...(opts?.length ? { options: opts } : {}), askedAt: Date.now() });
+      onDecision({ question: q || "需要你确认下一步做法。", options: opts, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
       return { content: [{ type: "text", text: "Paused for user decision." }] };
     },
   };
 }
-const RECEIPT_SECRET_RE = /((?:authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?))[^\s"',;}{]+/gi;
-const RECEIPT_JSON_SECRET_RE = /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)"\s*:\s*")[^"]*(")/gi;
 const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)|\btruncated\s+to\s+\d+\s+chars?\b/i;
 function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
-}
-export function sanitizeReceiptText(raw: string, maxChars = 600): string {
-  const cleaned = cleanToolResultText(raw).replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2").replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
-  if (cleaned.length <= maxChars) return cleaned;
-  const tailLen = Math.min(1_000, Math.floor(maxChars * 0.35)), headLen = Math.max(0, maxChars - tailLen - 24);
-  const omitted = Math.max(1, cleaned.length - headLen - tailLen);
-  return `${cleaned.slice(0, headLen)}…[已截断 ${omitted} 字符]…${tailLen > 0 ? cleaned.slice(cleaned.length - tailLen) : ""}`;
 }
 function isFullCurrentRead(ev: any): boolean {
   const inp = ev?.input;
@@ -158,7 +177,7 @@ function observeChildToolSideEffects(
   const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
   if (onReadPath && ev?.isError !== true && low === "read" && isFullCurrentRead(ev)) {
     const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
-    if (rawPath.trim()) {
+    if (rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
       const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
       if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
     }
@@ -243,11 +262,11 @@ function resolveRepairLock(input: ExecuteStepTurnInput) {
 }
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-  const agentSpec = await resolveNativeAgentSpec({
-    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent, projectOnly: input.projectAgentOnly,
+  const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
+    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent,
   });
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-  if (!input.projectAgentOnly && input.step.agent?.trim() && !agentSpec) {
+  if (input.reviewerSpec === undefined && input.step.agent?.trim() && !agentSpec) {
     const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
     return {
       outcome: "error", assistantText: "", usage: ZERO_USAGE,
@@ -266,7 +285,11 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildLoopGuardExtension(
     input.pi, input.settings.rigor, input.step.mode, input.workDir, repairLock,
-    (reason) => { loopStopReason = reason; safeAbortChild(); }, (rel) => readPaths.add(rel), recordSideEffect,
+    (reason) => { loopStopReason = reason; safeAbortChild(); },
+    (rel) => {
+      readPaths.add(rel);
+      recordSource(input.step, input.workDir, rel);
+    }, recordSideEffect,
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -274,20 +297,23 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
     const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
-    const childSettings = buildIsolatedChildSettings(input.pi), stepPromptBlock = buildStepSystemPrompt(effectiveInput, agentSpec);
+    const method = prepareMethod(input, agentSpec);
+    const stepPromptBlock = buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
-      ...(childSettings ? { settings: childSettings } : {}),
+      ...childCapabilities(input.pi, fullOmp, agentSpec),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
-      enableMCP: fullOmp, enableLsp,
-      ...(fullOmp ? {} : { disableExtensionDiscovery: true, skills: [], preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [] }),
+      enableLsp, skills: method.skills,
+      ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [] }),
       systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock), customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
     childSession = created.session;
     if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-    await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, lockWriteExternal);
+    await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, lockWriteExternal, repairLock ? undefined : input.step.requiredTools);
+    await method.load?.(childSession);
+    if (input.signal?.aborted) return finish();
     const unsubscribe = typeof childSession?.subscribe === "function"
       ? childSession.subscribe((ev: any) => {
           if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
@@ -306,13 +332,15 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       input.onActivity?.(`${input.step.title}: 运行中`);
       await childSession.prompt(buildStepUserPrompt(effectiveInput));
     } finally { unsubscribe?.(); }
-    const msgs = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(msgs, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), readPaths: [...readPaths], hadExternalSideEffect });
+    return finish();
   } catch (err) {
-    const msgs = Array.isArray(childSession?.messages) ? childSession.messages : [];
-    return classifyTurnOutcome(msgs, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr: err, readPaths: [...readPaths], hadExternalSideEffect });
+    return finish(err);
   } finally {
     input.signal?.removeEventListener("abort", onAbort);
     try { await childSession?.dispose?.(); } catch (disposeErr) { void disposeErr; }
+  }
+  function finish(thrownErr?: unknown) {
+    const messages = Array.isArray(childSession?.messages) ? childSession.messages : [];
+    return classifyTurnOutcome(messages, { decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr, readPaths: [...readPaths], hadExternalSideEffect });
   }
 }

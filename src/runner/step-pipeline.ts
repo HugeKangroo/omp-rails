@@ -1,15 +1,17 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
-import { collectUpstreamDeliverables, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { collectUpstreamDeliverables } from "../core/deliverable.ts";
+import { briefVersion, changesSince, upstreamEvidence } from "./step-evidence.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
+import { blockingReceipt } from "../core/receipts.ts";
 import { getRigorPolicy } from "../core/settings.ts";
-import type { PendingReviewState, RailsSettings, RunState, StepState } from "../core/types.ts";
+import type { RailsSettings, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
-import { offloadStepSummary, requiresReconciliation } from "./run-store.ts";
+import { isBudgetExceeded, offloadStepSummary, requiresReconciliation } from "./run-store.ts";
 import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
 import {
-  isBudgetExceeded, isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
+  isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
 } from "./step-verify.ts";
 import {
@@ -126,19 +128,21 @@ function preserveActionReceipt(step: StepState, assistantText: string, readOnlyR
 }
 async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
-  upstreamSummaries: readonly UpstreamDeliverable[], repairFeedback: string | undefined, readOnlyRepair: boolean,
+  readOnlyRepair: boolean,
   escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
 ): Promise<ExecuteStepTurnResult> {
   const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
+  const changes = changesSince(run, step, workDir);
+  if (!readOnlyRepair || !step.basis) step.basis = { brief: briefVersion(run), files: [] };
   const shared = {
-    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries,
+    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step, workDir), changes,
     runGoal: run.goal, runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, runAcceptance: run.acceptance, runVerify: run.verify,
-    repairFeedback, ...(readOnlyRepair ? { readOnlyRepair: true } : {}), escalateModel, signal,
+    repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onExternalSideEffect,
   };
   return runtime.executeTurn
     ? runtime.executeTurn(shared)
-    : executeStepTurn({ ...shared, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, isProjectTrusted: runtime.isProjectTrusted, readOnlyRepair });
+    : executeStepTurn({ ...shared, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, isProjectTrusted: runtime.isProjectTrusted, persist });
 }
 function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | undefined {
   if (turn.outcome === "done") return;
@@ -147,41 +151,34 @@ function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | unde
 }
 function settleGateOutcome(
   run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
-  attempt: number, maxAttempts: number, signal: AbortSignal, persist: () => void, prevPending?: PendingReviewState,
+  attempt: number, maxAttempts: number, signal: AbortSignal,
 ): boolean {
   if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
     if (step.status !== "skipped" && step.status !== "paused" && step.status !== "failed") { step.status = "cancelled"; step.finishedAt = Date.now(); }
-    persist(); return true;
+    return true;
   }
-  if (gate.budgetPaused) {
+  step.pendingReview = gate.pendingReview;
+  if (gate.pendingReview) {
     run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true;
-    step.pendingReview = {
-      output: assistantText, commitSha: step.commitSha, baseCommit: step.baseCommit,
-      verifiedConfigHash: gate.verifiedConfigHash ?? prevPending?.verifiedConfigHash,
-      verifyRuns: gate.verifyRuns ?? prevPending?.verifyRuns,
-      retriesUsed: (prevPending?.retriesUsed ?? 0) + (gate.reviewAttemptsUsed ?? 0),
-      ...(gate.verifiedBeforeReview || prevPending?.verified ? { verified: true } : {}),
-    };
-    persist(); return true;
-  }
-  step.pendingReview = undefined;
-  if (gate.needsDecision) {
+  } else if (gate.needsDecision) {
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
-    persist(); return true;
-  }
-  if (gate.passed) {
+  } else if (gate.passed) {
+    step.repair = undefined;
     const off = offloadStepSummary(run, step, assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
     step.summary = off.summary;
     if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }
     else { step.status = "passed"; step.priorReceipt = undefined; step.actionLedger = undefined; step.externalOutcomeUnconfirmed = undefined; step.lastExternalFailed = undefined; }
-    step.finishedAt = Date.now(); persist(); return true;
-  }
-  if (gate.fatal || attempt >= maxAttempts) {
+    step.finishedAt = Date.now();
+  } else if (gate.fatal || attempt >= maxAttempts) {
+    if (!gate.fatal) step.repair = undefined;
     step.status = "failed"; step.error = gate.feedback; step.finishedAt = Date.now();
-    persist(); return true;
+  } else {
+    const draft = step.mode === "read" ? offloadStepSummary(run, step, assistantText).summary : undefined;
+    step.repair = { feedback: gate.feedback, round: attempt, draft };
+    return false;
   }
-  return false;
+  return true;
 }
 
 export async function runStepPipeline(input: {
@@ -192,8 +189,8 @@ export async function runStepPipeline(input: {
   const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
   const maxAttempts = policy.maxRepairRounds + 1;
-  const upstreamSummaries = collectUpstreamDeliverables(run, step);
-  if (step.mode === "action" && upstreamSummaries.some((u) => u.unverified?.length)) {
+  step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
+  if (step.mode === "action" && (step.blockedByReceipt || collectUpstreamDeliverables(run, step).some(u => u.unverified?.length))) {
     step.status = "failed";
     step.error = "依赖的上游结果仍有未核验项，已阻止执行外部操作。请先补齐证据。";
     step.finishedAt = Date.now();
@@ -201,17 +198,17 @@ export async function runStepPipeline(input: {
   }
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
     step.baselineIgnoredFiles = listWorkspaceIgnoredFiles(run, workDir);
+    step.omittedFiles ??= [];
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
-  let repairFeedback: string | undefined;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= maxAttempts; attempt += 1) {
     if (attempt > 1 && isBudgetExceeded(run)) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     let assistantText: string, gate: StepGateOutcome | undefined;
-    const pending = attempt === 1 ? step.pendingReview : undefined;
+    const pending = step.pendingReview;
     const readOnlyRepair = step.mode !== "read" && requiresReconciliation(step);
     const preConflictFps = new Map<string, FileFingerprint>();
     if (pending) {
-      assistantText = pending.output; step.pendingReview = undefined; step.reviewResult = undefined; step.error = undefined;
+      assistantText = pending.output; step.reviewResult = undefined; step.error = undefined;
     } else {
       step.attempt += 1;
       step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined; step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
@@ -221,7 +218,7 @@ export async function runStepPipeline(input: {
       }
       if (step.mode === "action") persist();
       const turn = await invokeWorkerTurn(
-        run, runtime, effectiveSettings, step, workDir, upstreamSummaries, repairFeedback,
+        run, runtime, effectiveSettings, step, workDir,
         readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
       );
       step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
@@ -231,10 +228,13 @@ export async function runStepPipeline(input: {
       assistantText = turn.assistantText;
     }
     if (!gate && isStepAbortedOrStopped(step, signal)) gate = { passed: false, aborted: true, feedback: "" };
+    const review = { ...input, effectiveSettings, workerOutput: assistantText, pending };
     gate ??= step.mode === "write"
-      ? await verifyAndReviewWriteStep(run, runtime, effectiveSettings, step, workDir, baselineIgnored, preConflictFps, assistantText, upstreamSummaries, signal, lane, pending)
-      : await verifyAndReviewDeliverableStep(run, runtime, effectiveSettings, step, workDir, assistantText, upstreamSummaries, readOnlyRepair, signal, lane, pending);
-    if (settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal, persist, pending)) return;
-    repairFeedback = gate.feedback; lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${policy.maxRepairRounds} 轮`); persist();
+      ? await verifyAndReviewWriteStep(review, baselineIgnored, preConflictFps, persist)
+      : await verifyAndReviewDeliverableStep(review, readOnlyRepair);
+    const settled = settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal);
+    persist();
+    if (settled) return;
+    lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${policy.maxRepairRounds} 轮`);
   }
 }

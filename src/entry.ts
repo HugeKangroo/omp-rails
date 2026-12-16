@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { createAssistDelegationGuard, extractDirectWritePaths } from "./core/assist-guard.ts";
+import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
 import {
   auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
@@ -8,10 +9,10 @@ import {
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
-import type { RailsSettings } from "./core/types.ts";
+import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { formatReadOnlyDagSummary, syncHostStatusUi } from "./host/status-ui.ts";
-import { registerHarnessTools } from "./host/tools.ts";
+import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
+import { registerHarnessTools, type ReplyScope } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { probeWorkspace } from "./runner/workspace-driver.ts";
@@ -32,9 +33,7 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   return setA.size === b.length && b.every((item) => setA.has(item));
 }
 
-function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: string, trusted: boolean): { block: true; reason: string } | undefined {
-  const toolName = String(ev?.toolName ?? "");
-  if (!toolName || HARNESS_TOOL_SET.has(toolName) || isHostReadOnlyTool(pi, toolName)) return undefined;
+function guardDirectWrite(ev: any, cwd: string, repoRoot: string, trusted: boolean): { block: true; reason: string } | undefined {
   const paths = extractDirectWritePaths(ev);
   if (!paths.length) return;
   const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
@@ -56,24 +55,26 @@ function guardAssistSensitiveWrite(pi: any, ev: any, cwd: string, repoRoot: stri
 }
 
 function createToolSurfaceManager(pi: any) {
-  let strictBaselineTools: string[] | null = null;
-  const apply = async (mode: RailsSettings["mode"], keepDeliveryTools: boolean): Promise<boolean> => {
+  let prior: { cwd: string; baseline: string[]; applied: string[] } | undefined;
+  return async (mode: RailsSettings["mode"], keepDeliveryTools: boolean, ctx: any) => {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
     try {
-      const active: string[] = Array.isArray(pi.getActiveTools()) ? pi.getActiveTools() : [];
+      const active: string[] = pi.getActiveTools();
       const native = active.filter(t => !HARNESS_TOOL_SET.has(t));
       const strict = mode === "strict_coordinator";
-      if (strict) strictBaselineTools ??= native;
-      const base = strict ? native.filter(t => t !== "wait" && isHostReadOnlyTool(pi, t)) : [...(strictBaselineTools ?? []), ...native];
+      const cwd = ctx?.cwd ?? process.cwd();
+      const retained = prior && prior.cwd === cwd && sameToolSet(active, prior.applied) ? prior : undefined;
+      if (strict && retained) return;
+      const baseline = retained?.baseline ?? native;
+      const visible = strict ? baseline.filter(t => t !== "wait" && isHostReadOnlyTool(pi, t)) : baseline;
       const whenOff = keepDeliveryTools ? DELIVERY_ONLY_TOOL_NAMES : [];
-      const next = [...new Set([...base, ...(mode === "off" ? whenOff : HARNESS_TOOL_NAMES)])];
-      const changed = !sameToolSet(active, next);
-      if (changed) await pi.setActiveTools(next);
-      if (!strict) strictBaselineTools = null;
-      return changed;
-    } catch (err) { void err; return false; }
+      const next = [...new Set([...visible, ...(mode === "off" ? whenOff : HARNESS_TOOL_NAMES)])];
+      if (!sameToolSet(active, next)) await pi.setActiveTools(next);
+      prior = strict ? { cwd, baseline, applied: [...pi.getActiveTools()] } : undefined;
+    } catch {
+      ctx.ui?.notify?.("工具列表同步失败，部分工具可能暂时不可用。下一轮会重试。", "warning");
+    }
   };
-  return { apply, resetBaseline: () => { strictBaselineTools = null; } };
 }
 
 function registerDiagnosticCommands(
@@ -121,32 +122,51 @@ async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<v
 
 function createTurnTracker(pi: any) {
   let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
+  let reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined;
   const markHumanTurn = (text: unknown, cwd = process.cwd()) => {
     turn++;
-    lastPromptAt = Date.now();
+    lastPromptAt = 0;
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
+    lastPromptAt = Date.now();
     prompt.texts.push(text.trim());
     if (prompt.texts.length > 6) prompt.texts = prompt.texts.slice(-6);
   };
   pi.on("input", (ev: any, ctx: any) => {
     sawInput = true;
+    reply = undefined;
     if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd);
+    else lastPromptAt = 0;
   });
+  const endAgent = () => {
+    reply = undefined;
+    sawInput = false;
+    lastPromptAt = 0;
+  };
+  pi.on("agent_end", endAgent);
   return {
     reset() {
       epoch++;
+      endAgent();
       prompt = undefined;
-      sawInput = false;
     },
-    beforeAgentStart(ev: any, ctx: any) {
+    beforeAgentStart(ev: any, ctx: any, run: RunState | null) {
       if (ev?.reason !== "prompt") {
         wakeup++;
+        lastPromptAt = 0;
         prompt = undefined;
       } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
-      sawInput = false;
+      else if (reply) return;
+      const original = prompt?.cwd === ctx.cwd ? prompt?.texts.at(-1) : undefined;
+      const numbered = !!original && /^\d+(?:\s*[,，、;；\n]\s*\d+)+[。.!！]?$/.test(original);
+      reply = run && lastPromptAt && original ? {
+        runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
+        original, numbered, paused: new Set(),
+        clauses: numbered ? original.match(/\d+/g)! : original.split(/[,，;；。\n]/).map(part => part.trim()).filter(Boolean),
+      } : undefined;
     },
+    currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
     assistTurnKey: () => `${epoch}:${turn}:${wakeup}`,
     currentPrompts(cwd: string, params?: Record<string, unknown>) {
@@ -173,11 +193,8 @@ export default function railsExtension(pi: any): void {
   const canWriteCache = new Map<string, boolean>();
   const canWriteInDir = (cwd: string): boolean => {
     const abs = path.resolve(cwd);
-    const hit = canWriteCache.get(abs);
-    if (hit !== undefined) return hit;
-    const ok = probeWorkspace(abs).canWrite;
-    canWriteCache.set(abs, ok);
-    return ok;
+    if (!canWriteCache.has(abs)) canWriteCache.set(abs, probeWorkspace(abs).canWrite);
+    return canWriteCache.get(abs)!;
   };
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -202,19 +219,18 @@ export default function railsExtension(pi: any): void {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
     if (resetHint) {
       shownMaintenanceHints.delete(repoKey);
-      toolSurface.resetBaseline();
       turns.reset();
     }
     const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
-    await toolSurface.apply(settings.mode, runNeedsDeliveryTools(run));
+    await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx);
     return { cwd, repoKey, settings, run };
   };
 
   registerHarnessTools({
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust, loadSettings,
-    getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts,
+    getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
   });
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
 
@@ -228,9 +244,14 @@ export default function railsExtension(pi: any): void {
     if (settings.mode === "off") return undefined;
     const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
     if (waitBlock) return waitBlock;
-    if (settings.mode !== "assist") return undefined;
-    const sensBlock = guardAssistSensitiveWrite(pi, ev, cwd, resolveRepoKey(cwd), trusted);
-    if (sensBlock) return sensBlock;
+    const name = ev?.toolName;
+    const readOnly = !name || name === "wait" || HARNESS_TOOL_SET.has(name) || isHostReadOnlyTool(pi, name);
+    if (!readOnly) {
+      const blocked = guardDirectWrite(ev, cwd, resolveRepoKey(cwd), trusted);
+      if (blocked) return blocked;
+      if (settings.mode === "strict_coordinator") return { block: true, reason: "严格总控模式下主会话只读，请将写入或外部操作交由 dag_run 执行。" };
+    }
+    if (settings.mode !== "assist") return;
     return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
@@ -242,8 +263,8 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    turns.beforeAgentStart(ev, ctx);
     const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
+    turns.beforeAgentStart(ev, ctx, run);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;

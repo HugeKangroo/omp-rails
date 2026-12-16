@@ -1812,13 +1812,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces Batch 2 invariants: N08 first_pass failure propagation, N09 conflict resume/partial/branch1, N10 verify rules, N11 ignored/strict-empty/net-zero, N12 content/verdict/excerpt, P2-1/P2-2", async () => {
-    const repo = initTempGitRepo("rails-v2-batch2-");
-    const nonGitDir = mkdtempSync(path.join(tmpdir(), "rails-v2-b2-ng-"));
+  test("enforces Batch 2 invariants: N08 first_pass failure propagation, N09 conflict resume/partial/branch1", async () => {
+    const repo = initTempGitRepo("rails-v2-batch2-branches-");
     try {
-      const { mkdirSync } = await import("node:fs");
-      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
-
       // N08: first_pass winner does NOT mask failure of shared slow branch required by another mandatory node:
       const sN08 = new DagScheduler();
       sN08.startRun({
@@ -1896,6 +1892,16 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN09.applyChanges(undefined, approveCurrent(sN09)).ok).toBe(true);
       expect(readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("branch-a\n");
       expect(sN09.undoLastApply(repo).ok).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("enforces Batch 2 invariants: N10 verify rules, N11 ignored/strict-empty/net-zero, N12 content/verdict/excerpt, P2-1/P2-2", async () => {
+    const repo = initTempGitRepo("rails-v2-batch2-verify-");
+    try {
+      const { mkdirSync } = await import("node:fs");
+      const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // N10: Project fastVerifyCommands > 5 fails explicitly (no silent slice), while 2 branches x 3 valid commands (6 combined) pass integration:
       mkdirSync(path.join(repo, ".omp"), { recursive: true });
@@ -2051,7 +2057,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(strictErr).not.toContain("直接在主会话用原生工具修改");
     } finally {
       rmSync(repo, { recursive: true, force: true });
-      rmSync(nonGitDir, { recursive: true, force: true });
     }
   });
 

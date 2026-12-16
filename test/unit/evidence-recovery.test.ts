@@ -310,6 +310,7 @@ for (const toolName of ["read", "bash", "mcp_query"]) {
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(3);
+    expect(r.steps[0]!.basis?.files).toEqual([]);
     const log = readFileSync(r.steps[0]!.receiptPath!, "utf8");
     for (const evidence of [reviewPrompt, log]) {
       expect(evidence).not.toMatch(/privateFirst|privateLast|privateApiKey|secretPwd|privateAuth|privateCookie|privateClient/);

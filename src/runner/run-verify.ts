@@ -1,9 +1,11 @@
-import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
-import { classifyDeliverableArtifacts, collectUpstreamDeliverables } from "../core/deliverable.ts";
+import { collectTerminalWriteSteps, stepCommands } from "../core/dag-graph.ts";
+import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { upstreamEvidence } from "./step-evidence.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
-import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
-import { computeVerifyConfigHash, formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, offloadMarkdownReport } from "./run-store.ts";
+import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview } from "./blind-review.ts";
+import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isBudgetExceeded, offloadMarkdownReport } from "./run-store.ts";
+import { executeVerification, remainingReviewAttempts, runScopeOptions, type SchedulerRuntime } from "./step-verify.ts";
 import {
   buildWorkspacePreview, cleanupRunWorkspaces, createInternalWorkspace, isWorkspaceClean,
   listWorkspaceChangedFiles, removeWorkspaceHandle, toProjectRelPaths,
@@ -13,20 +15,18 @@ export interface IntegratedVerifyResult {
   ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult;
   configHash?: string; reviewAttemptsUsed?: number; verifyRuns?: FastVerifyOutcome["ran"];
 }
-export interface IntegratedVerifyOptions {
-  pi?: any; hostCtx?: any; settings?: RailsSettings; isProjectTrusted: boolean; signal?: AbortSignal;
-  verifyStep?: (input: { cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal }) => Promise<FastVerifyOutcome>;
-  reviewStep?: ReviewStepCallback;
+export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
+  settings?: RailsSettings; signal?: AbortSignal;
 }
-export const runScopeOptions = (run: RunState): { repoRoot: string; scopeDir: string } | undefined =>
-  run.scopeDir ? { repoRoot: run.cwd, scopeDir: run.scopeDir } : undefined;
 export const passedWriteSteps = (run: RunState) => run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
-export function integratedCommands(run: RunState, writes: readonly StepState[] = passedWriteSteps(run)): string[] {
+export function integratedVerifyPlan(run: RunState, writes: readonly StepState[] = passedWriteSteps(run)) {
   const plan = run.verify ?? [];
-  return [...plan, ...writes.flatMap((s) => (s.verify ?? []).filter((cmd) => !plan.includes(cmd)))];
+  const commands = writes.flatMap(s => (writes.length === 1 ? stepCommands(s) : s.verify) ?? []);
+  const extraCommands = [...plan, ...commands.filter(cmd => !plan.includes(cmd))];
+  return { extraCommands, maxExtraRules: Math.max(25, writes.length * 5) };
 }
 export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: boolean): string {
-  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedCommands(run), runScopeOptions(run));
+  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedVerifyPlan(run).extraCommands, runScopeOptions(run));
 }
 function coversPlan(run: RunState, step: StepState, hash: string): boolean {
   if (run.verify?.length && (step.verifiedConfigHash !== hash || !run.verify.every((v, i) => step.verify?.[i] === v))) return false;
@@ -56,11 +56,9 @@ function shouldTriggerIntegratedReview(
   if (!allOptedOut && run.acceptance?.length) return true;
   if (changedFiles.length === 0) return false;
   if (!allOptedOut && run.rigor === "balanced") return true;
-  const reviewedFiles = new Set(passedWrites.filter((s) => s.reviewResult?.passed).flatMap((s) => s.changedFiles));
   const unreviewedFiles = changedFiles.filter((f) => {
-    if (!reviewedFiles.has(f)) return true;
     const touchers = passedWrites.filter((s) => s.changedFiles.includes(f));
-    return touchers.length > 1 || touchers.some((s) => !s.reviewResult?.passed);
+    return touchers.length !== 1 || !touchers[0]?.reviewResult?.passed;
   });
   const projectUnreviewed = toProjectRelPaths(run, unreviewedFiles);
   return projectUnreviewed.length > 0 && shouldTriggerBlindReview({
@@ -88,24 +86,24 @@ async function maybeReviewIntegratedCandidate(
   };
   if (!shouldTriggerIntegratedReview(run, passedWrites, verifyDir, changedFiles, effectiveSettings, synthStep, allOptedOut)) return { ok: true };
   if (run.budgetStopped) return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
-  if (run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: 0 };
+  if (isBudgetExceeded(run)) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: 0 };
   const workerOutput = passedWrites
     .filter((s) => s.summary?.trim())
     .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`).join("\n\n");
-  const offloaded = offloadMarkdownReport(run.cwd, run.runId, "_integrate", workerOutput, 8_000);
+  const offloaded = offloadMarkdownReport(run.cwd, run.runId, "_integrate", workerOutput, MAX_INLINE_WORKER_OUTPUT_CHARS);
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
   const diff = changedFiles.length > 0 ? buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
-  const upstreamDeliverables = collectUpstreamDeliverables(run, synthStep);
+  const upstreamDeliverables = upstreamEvidence(run, synthStep, verifyDir);
   const rev = await invokeBlindReviewWithBilling({
     step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
-    truncated: diff.truncated, ...(workerOutput ? { workerOutput } : {}), ...offloaded, upstreamDeliverables,
-    ...(run.context ? { runContext: run.context } : {}), ...(artifacts ? { artifacts } : {}),
-    ...(run.userBrief ? { userBrief: run.userBrief } : {}), ...(run.userBriefPath ? { userBriefPath: run.userBriefPath } : {}),
-    signal: options.signal, reviewStep: options.reviewStep, pi: options.pi, hostCtx: options.hostCtx,
+    truncated: diff.truncated, workerOutput: workerOutput || undefined, ...offloaded, upstreamDeliverables, artifacts,
+    runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, signal: options.signal,
+  }, {
+    reviewStep: options.reviewStep, pi: options.pi, hostCtx: options.hostCtx,
     settings: effectiveSettings, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
-    verifyRuns, maxReviewAttempts, isBudgetExhausted: () => run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd,
-    billUsage: (u) => { run.spentUsd += u.costUsd; },
+    verifyRuns, maxReviewAttempts, isBudgetExhausted: () => isBudgetExceeded(run),
+    onUsage: (u) => { run.spentUsd += u.costUsd; },
   });
   if (rev.budgetPaused) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: rev.attemptsUsed ?? 1 };
   return rev.result.passed
@@ -119,25 +117,20 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   }
   const passedWrites = passedWriteSteps(run);
   const changedFiles = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = toProjectRelPaths(run, changedFiles);
-  const extraCommands = integratedCommands(run, passedWrites);
-  const maxExtraRules = Math.max(25, passedWrites.length * 5), configCwd = run.launchCwd ?? run.cwd;
+  const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
+  const configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands, runScopeOptions(run));
   const pending = run.pendingIntegratedReview;
   const reuseVerify = Boolean(pending?.verified && pending.commitSha === run.candidateCommit && pending.verifiedConfigHash === verifySnap.hash);
-  const maxReviewAttempts = reuseVerify ? Math.max(1, 2 - (pending?.retriesUsed ?? 0)) : 2;
+  const maxReviewAttempts = remainingReviewAttempts(reuseVerify ? pending?.retriesUsed : 0);
   const tempWt = createInternalWorkspace(run, "verify", run.candidateCommit, undefined, verifySnap.scopedInputs?.files);
   const verifyDir = tempWt.worktreePath;
   try {
     let verifyRuns: FastVerifyOutcome["ran"] = reuseVerify ? (pending?.verifyRuns ?? []) : [];
     if (!reuseVerify) {
-      const res = options.verifyStep
-        ? await options.verifyStep({ cwd: verifyDir, configCwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal })
-        : await runFastVerifyChecks({
-            cwd: verifyDir, ...(tempWt.stageRoot ? { projectCwd: tempWt.stageRoot } : {}), configCwd,
-            isProjectTrusted: options.isProjectTrusted, changedFiles: projectChangedFiles, extraCommands, maxExtraRules,
-            rules: verifySnap.rules, configError: verifySnap.error,
-            scopedIncompleteReason: verifySnap.scopedInputs?.incompleteReason, signal: options.signal,
-          });
+      const res = await executeVerification(options, {
+        cwd: verifyDir, configCwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
+      }, verifySnap, tempWt.stageRoot, maxExtraRules);
       verifyRuns = res.ran;
       const dirtyAfterVerify = res.ok && !isWorkspaceClean(run, verifyDir, run.candidateCommit);
       if (!res.ok || dirtyAfterVerify) {

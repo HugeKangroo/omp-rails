@@ -14,6 +14,8 @@ import {
 } from "../../src/core/dag-graph.ts";
 import { classifyDeliverableArtifacts, extractMarkdownToc, formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
 import { expandTemplateSteps } from "../../src/core/templates.ts";
+import { buildStepUserPrompt } from "../../src/runner/step-prompt.ts";
+import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 
 describe("core/templates & dag-graph", () => {
   test("expands all 5 built-in templates into valid acyclic DAGs", () => {
@@ -297,7 +299,10 @@ describe("core/templates & dag-graph", () => {
     });
     expect(refactorSteps[0]!.id).toBe("analyze");
     expect(refactorSteps[0]!.acceptance).toBeUndefined();
-    expect(refactorSteps[0]!.goal).toContain("Export refreshToken()");
+    const analysis = { step: buildDagSteps(refactorSteps)[0]!, runAcceptance: ["Export refreshToken()"] };
+    expect(analysis.step.goal).not.toContain("Export refreshToken()");
+    expect(buildStepUserPrompt({ ...analysis, upstreamSummaries: [] })).toContain("Export refreshToken()");
+    expect(buildBlindReviewGoal({ ...analysis, verifyRuns: [] })).toContain("Export refreshToken()");
     expect(refactorSteps[1]!.id).toBe("refactor");
     expect(refactorSteps[1]!.acceptance).toEqual(["Export refreshToken()"]);
 

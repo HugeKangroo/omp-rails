@@ -1,7 +1,7 @@
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
-import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, MAX_BUDGET_CAP_USD } from "../runner/run-store.ts";
+import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, validateBudgetCap } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput extends SensitiveScope {
@@ -94,28 +94,18 @@ export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCa
   return kept(`当前宿主不支持预算确认交互，已保持暂停（上限维持 $${run.maxCostUsd.toFixed(2)}）。`);
 }
 export async function resolveVerifiedBudgetAnswer(input: {
-  ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime;
+  ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime; humanPrompts?: readonly string[];
 }): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
-  const { ctx, scheduler, run, answer, rawNewCap, runtime } = input, guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0 };
-  if (isStopAnswer(answer)) {
-    const stopped = await scheduler.answerDecision("", answer, runtime, { budgetDecision: "stop", ...guard });
-    return { run: stopped, heading: "已停止继续消耗预算并保留已完成结果。" };
-  }
+  const { ctx, scheduler, run, answer, rawNewCap, runtime, humanPrompts } = input;
+  const guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0, humanPrompts };
   const targetCap = rawNewCap !== undefined ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
-  if (!Number.isFinite(targetCap) || targetCap <= run.spentUsd || targetCap > MAX_BUDGET_CAP_USD) {
-    throw new Error(`新的总预算上限无效（须大于当前已用 $${run.spentUsd.toFixed(3)} 且不超过 $${MAX_BUDGET_CAP_USD}）。`);
-  }
-  const approval = await verifyHostBudgetApproval(ctx, run, targetCap);
-  if (approval.decision === "keep_paused") return { run, heading: approval.reason ?? "已保持预算暂停。", blocked: true };
-  const latest = scheduler.hydrate(run.cwd);
-  if (!latest || latest.runId !== guard.expectedRunId || !latest.budgetPaused || (latest.revision ?? 0) !== guard.expectedRevision) {
-    throw new Error("确认期间任务状态或修订已变更，请先查看最新状态。");
-  }
+  const stop = isStopAnswer(answer);
+  if (!stop) validateBudgetCap(run, targetCap);
+  const approval: HostBudgetApprovalResult = stop ? { decision: "stop" } : await verifyHostBudgetApproval(ctx, run, targetCap);
   const updated = await scheduler.answerDecision("", answer, runtime, { budgetDecision: approval.decision, newMaxCostUsd: approval.newMaxCostUsd, ...guard });
-  const heading = updated.status === "running"
-    ? `已将本次总预算上限提高至 $${updated.maxCostUsd.toFixed(2)} 并继续执行（请结束本轮等待自动唤醒，切勿轮询）。`
-    : "已按用户决定停止预算续批并更新当前计划状态。";
-  return { run: updated, heading };
+  if (approval.decision === "keep_paused") return { run: updated, heading: approval.reason ?? "已保持预算暂停。", blocked: true };
+  if (approval.decision === "stop") return { run: updated, heading: "已停止继续消耗预算。请按可取回的成果汇报，勿将未审核草稿计入交付。" };
+  return { run: updated, heading: `已将本次总预算上限提高至 $${updated.maxCostUsd.toFixed(2)}。` };
 }
 export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {
   ctx: any; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;

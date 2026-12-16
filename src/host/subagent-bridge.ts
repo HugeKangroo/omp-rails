@@ -12,12 +12,9 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
   return {
     async launch(opts, work) {
       if (typeof hostCtx?.startAgent === "function") {
-        let settled = false, startedRunFn = false, cancelledBeforeStart = false;
-        let resolveDone!: () => void, rejectDone!: (err: unknown) => void;
-        const done = new Promise<void>((resolve, reject) => { resolveDone = resolve; rejectDone = reject; });
+        let startedRunFn = false, cancelledBeforeStart = false;
+        const { promise: done, resolve: settleOk, reject: settleErr } = Promise.withResolvers<void>();
         done.catch(() => undefined);
-        const settleOk = () => { if (!settled) { settled = true; resolveDone(); } };
-        const settleErr = (err: unknown) => { if (!settled) { settled = true; rejectDone(err); } };
         const fallbackCtrl = new AbortController();
         const handle = await hostCtx.startAgent(
           { agent: opts.agent, name: opts.label, description: opts.label, task: opts.assignment },

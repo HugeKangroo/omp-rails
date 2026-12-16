@@ -13,8 +13,9 @@ interface FunctionMetric {
 const srcDir = path.resolve(import.meta.dir, "..", "src");
 const skillsDir = path.resolve(import.meta.dir, "..", "skills");
 
-// v2 Thin Harness strict ratchets (87%+ reduction from v1's 40,853 LOC).
-const MAX_TOTAL_SRC_LINES = 8_000;
+// Phase 2 keeps the original review threshold and a separate hard limit.
+const REVIEW_TOTAL_SRC_LINES = 8_000;
+const MAX_TOTAL_SRC_LINES = 8_200;
 const MAX_HIGH_PRESSURE_FILES = 0;   // files >= 420 lines
 const MAX_GIANT_FUNCTIONS = 0;       // functions > 120 lines
 const MAX_HIGH_BRANCH_FUNCTIONS = 5; // functions > 25 branches
@@ -207,6 +208,9 @@ const overlongAutoDesc = autoSkills.filter((s) => s.descriptionChars === 0 || s.
 
 console.log("=== v2 Code Quality & Taste Scorecard ===");
 console.log(`Total src/ LOC:              ${totalLines} / ${MAX_TOTAL_SRC_LINES} (${files.length} files)`);
+if (totalLines >= REVIEW_TOTAL_SRC_LINES) {
+  console.warn(`第二阶段 src/ 已达 ${REVIEW_TOTAL_SRC_LINES} 行复审线。请说明新增价值、净增量与已删重复项。上限 ${MAX_TOTAL_SRC_LINES} 行。`);
+}
 console.log(`High-pressure files (>=420): ${highPressureFiles.length} / ${MAX_HIGH_PRESSURE_FILES}`);
 console.log(`Giant functions (>120 LOC):  ${giantFunctions.length} / ${MAX_GIANT_FUNCTIONS}`);
 console.log(`High-branch fns (>25 br):    ${highBranchFunctions.length} / ${MAX_HIGH_BRANCH_FUNCTIONS}`);

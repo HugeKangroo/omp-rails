@@ -1,10 +1,13 @@
 import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
+import { stepCommands } from "../core/dag-graph.ts";
 import { normalizeModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
+  filePath?: string; skills?: string[]; autoloadSkills?: string[]; mcp?: string[]; spawns?: string[] | "*";
+  structured?: boolean; output?: unknown; readSummarize?: boolean;
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
 export interface ExternalSideEffectEvent {
@@ -13,12 +16,16 @@ export interface ExternalSideEffectEvent {
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
-  isProjectTrusted: boolean; noContextFiles?: boolean; projectAgentOnly?: boolean;
+  isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null; persist?: () => void;
 }
-export interface StepTurnRequest {
-  step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
-  upstreamSummaries: readonly UpstreamDeliverable[]; runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
+export interface PlanContext {
+  changes?: readonly string[];
+  runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
   runAcceptance?: readonly string[]; runVerify?: readonly string[];
+}
+export interface StepTurnRequest extends PlanContext {
+  step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+  upstreamSummaries: readonly UpstreamDeliverable[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
@@ -37,7 +44,12 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
   const decisionRule = input.noContextFiles === true
     ? ""
-    : " Run unattended without interrupting the user mid-task: for reversible choices or minor ambiguities, pick the best reasonable default consistent with the goal and list your assumptions in the final report. Call `need_decision` ONLY on a hard unresolvable blocker (missing credentials/access, direct contradiction in user requirements, or an unplanned irreversible external action) — your branch will be parked for the final consolidated handoff while other runnable work finishes.";
+    : " Check local examples and available methods first. For changing facts consult primary sources when allowed. Separate requests from background information."
+      + " Respect mandatory steps. Test a small baseline and a counterexample. If needed, combine tools or devise a temporary check, then test a fresh case."
+      + " Hand off the decisive observation, how to reproduce it and what would change your conclusion. Skip unnecessary work."
+      + " Make reversible choices within scope and report assumptions. Only the main session talks to the user."
+      + " Call `need_decision` for missing access, incompatible requirements, a human checkpoint or an unapproved irreversible action."
+      + " Explain the impact. Use timing=now for critical blockers, required checkpoints or costly rework, otherwise batch. Independent work can continue.";
   const modeGuidance = input.readOnlyRepair
     ? (input.step.mode === "write"
       ? "You are in EXTERNAL-LOCKED repair mode because non-local external tools ALREADY ran in an earlier attempt. "
@@ -60,6 +72,7 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
   if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
+  if (agentSpec?.output !== undefined) blocks.push(`Return only JSON matching this OMP output schema (JTD or JSON Schema):\n${JSON.stringify(agentSpec.output)}`);
   return blocks.join("\n\n");
 }
 function formatReceiptPrompt(step: StepState): string | null {
@@ -73,45 +86,55 @@ function formatReceiptPrompt(step: StepState): string | null {
   const body = step.priorReceipt?.trim() ? `~~~~\n${step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
   return `${head}${logHint}\n${body}`;
 }
-export function buildStepUserPrompt(
-  input: Pick<ExecuteStepTurnInput, "step" | "upstreamSummaries" | "runGoal" | "runContext" | "userBrief" | "userBriefPath" | "runAcceptance" | "runVerify" | "repairFeedback" | "readOnlyRepair">,
-): string {
+export function assignmentSections(
+  input: PlanContext & { step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer"> },
+  upstream?: readonly UpstreamDeliverable[],
+): string[] {
+  const { step, runGoal, runContext, runAcceptance, runVerify } = input;
+  const parts = [`Task goal:\n${step.goal}`];
+  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
+  if (brief) parts.push(brief);
+  if (input.changes?.length) parts.push(`Recheck affected work against current inputs before relying on earlier evidence:\n- ${input.changes.join("\n- ")}`);
+  const local = step.handoff?.acceptance?.filter(item => !step.acceptance?.includes(item));
+  if (local?.length) parts.push(`Required at this handoff only:\n- ${local.join("\n- ")}`);
+  const [assignment = "", legacyCriteria] = step.goal.split(/\n\n最终(?:综合|验收)标准参考（[^\n]+）：\n- /);
+  const [goal, context] = assignment.split("\n\n背景与约束：\n");
+  if (runGoal && goal !== runGoal && !goal?.endsWith(`\n\n目标：${runGoal}`)) parts.push(`Overall plan goal:\n${runGoal}`);
+  if (runContext && context !== runContext) parts.push(`Background & constraints:\n${runContext}`);
+  const criteria = runAcceptance?.filter(a => !step.acceptance?.includes(a)).join("\n- ");
+  if (criteria && criteria !== legacyCriteria) parts.push(`Overall plan acceptance criteria (reference for this step, required at final delivery):\n- ${criteria}`);
+  const checks = runVerify?.filter(v => !step.verify?.includes(v));
+  if (checks?.length) parts.push(`Overall plan automated checks (reference only for this step):\n- ${checks.join("\n- ")}`);
+  if (step.decisionHistory?.length) {
+    const qa = step.decisionHistory.map((d, i) => {
+      const opts = d.options?.length ? ` [Options: ${d.options.join(" | ")}]` : "";
+      return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
+    }).join("\n");
+    parts.push(`Confirmed human decisions for this step (later corrections supersede earlier choices):\n${qa}`);
+  } else if (step.answer) parts.push(`Human user decision for your earlier question:\n${step.answer}`);
+  if (upstream?.length) {
+    parts.push("Upstream completed deliverables (progressively `read` cited full reports/sections or visual artifacts to check claims and preserve open gaps under UNVERIFIED):\n"
+      + upstream.map(formatUpstreamDeliverable).join("\n\n"));
+  }
+  return parts;
+}
+export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair">): string {
   const parts: string[] = [];
   if (input.readOnlyRepair) {
     parts.push(input.step.mode === "write"
       ? "[EXTERNAL-LOCKED REPAIR MODE: Listed external operations ALREADY happened in an earlier attempt and must NOT be re-submitted. Only fix local files or add explanation.]"
       : "[READ-ONLY REPAIR MODE: External tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
-  parts.push(`Task goal:\n${input.step.goal}`);
-  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
-  if (brief) parts.push(brief);
-  if (input.runGoal?.trim() && !input.step.goal.includes(input.runGoal.trim())) parts.push(`Overall plan goal:\n${input.runGoal.trim()}`);
-  if (input.runContext?.trim() && !input.step.goal.includes(input.runContext.trim())) parts.push(`Background & constraints:\n${input.runContext.trim()}`);
+  parts.push(...assignmentSections(input, input.upstreamSummaries));
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
-  const extraPlanAcc = (input.runAcceptance ?? []).filter((a) => !input.step.acceptance?.includes(a));
-  if (extraPlanAcc.length > 0) parts.push(`Overall plan acceptance criteria (final integrated deliverable must satisfy these; your step covers its assigned part):\n- ${extraPlanAcc.join("\n- ")}`);
-  if (input.step.verify?.length) parts.push(`Automated checks that will run after this step:\n- ${input.step.verify.join("\n- ")}`);
-  const extraPlanVerify = (input.runVerify ?? []).filter((v) => !input.step.verify?.includes(v));
-  if (extraPlanVerify.length > 0) parts.push(`Overall plan automated checks (will run after all branches integrate):\n- ${extraPlanVerify.join("\n- ")}`);
-  if (input.upstreamSummaries.length > 0) {
-    const hasProgressiveReport = input.upstreamSummaries.some((u) => Boolean(u.reportPath || u.receiptPath || u.artifacts?.visual?.length));
-    const header = hasProgressiveReport
-      ? "Upstream completed deliverables (L1 index below — progressively `read` cited full reports/sections or visual artifacts before synthesizing or relying on exact details):"
-      : "Upstream completed steps:";
-    parts.push(`${header}\n${input.upstreamSummaries.map(formatUpstreamDeliverable).join("\n\n")}`);
-  }
+  const commands = stepCommands(input.step);
+  if (commands?.length) parts.push(`Automated checks that will run after this step:\n- ${commands.join("\n- ")}`);
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
-  if (input.step.decisionHistory?.length) {
-    const qa = input.step.decisionHistory.map((d, i) => {
-      const opts = d.options?.length ? ` [Options: ${d.options.join(" | ")}]` : "";
-      return `${i + 1}. Q: ${d.question}${opts}\n   Human answer: ${d.answer}`;
-    }).join("\n");
-    parts.push(`Human user decisions for this step (satisfy all confirmed choices; later corrections supersede earlier ones):\n${qa}`);
-  } else if (input.step.answer) parts.push(`Human user decision for your earlier question:\n${input.step.answer}`);
   const rec = formatReceiptPrompt(input.step); if (rec) parts.push(rec);
   if (input.repairFeedback) {
+    if (input.step.repair?.draft) parts.push(`Previous draft (rejected, verify against original sources):\n${input.step.repair.draft}`);
     const header = input.step.attempt >= 3
       ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
       : "Previous check failed — fix the root cause and re-verify:";

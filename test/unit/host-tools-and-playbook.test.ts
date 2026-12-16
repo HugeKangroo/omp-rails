@@ -18,6 +18,7 @@ import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.t
 import { computeVerifyConfigHash } from "../../src/runner/fast-verify.ts";
 import { executeRunApply } from "../../src/runner/run-delivery.ts";
 import { RUN_SCHEMA_VERSION } from "../../src/runner/run-lock.ts";
+import { formatStepLaneDelivery } from "../../src/runner/run-store.ts";
 
 const GIT_ENV = {
   ...process.env,
@@ -99,6 +100,30 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(multiBlock).toContain("Q1?");
     expect(multiBlock).toContain("Q2?");
     expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中（2 项待收口汇总）");
+
+    const [first, second, slow] = multiWaitRun.steps;
+    const prerequisite = { ...slow, id: "ready" };
+    const consumer = { ...slow, id: "out", status: "pending", dependsOn: [first.id, prerequisite.id] };
+    multiWaitRun.steps.push(prerequisite, consumer);
+    expect(formatStepLaneDelivery(multiWaitRun, first)).not.toContain("Q1?");
+    prerequisite.status = "passed";
+    const wake = formatStepLaneDelivery(multiWaitRun, prerequisite);
+    expect(wake).toContain("Q1?");
+    expect(wake).not.toContain("Q2?");
+    expect(formatStatusLine("assist", multiWaitRun)).toContain("请在对话中回复");
+    expect(buildPlaybookBlock("assist", multiWaitRun)).not.toContain("Q2?");
+    consumer.join = "first_pass";
+    expect(formatStepLaneDelivery(multiWaitRun, prerequisite)).not.toContain("Q1?");
+    second.decision.timing = "now";
+    expect(formatStepLaneDelivery(multiWaitRun, second)).toContain("Q2?");
+    expect(formatStepLaneDelivery(multiWaitRun, second)).not.toContain("Q1?");
+    slow.status = "passed";
+    expect(formatStepLaneDelivery(multiWaitRun, slow)).toContain("Q1?");
+    expect(formatStepLaneDelivery(multiWaitRun, slow)).toContain("Q2?");
+    const mixed = buildPlaybookBlock("assist", { ...multiWaitRun, budgetPaused: true });
+    expect(mixed).toContain("费用上限暂停");
+    expect(mixed).toContain("Q1?");
+    expect(mixed).toContain("Q2?");
   });
 
   test("bridges ctx.startAgent cleanly, forwards only valid messages, and formats status lines", async () => {
@@ -312,7 +337,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const res = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
-      expect(res.systemPrompt.join("\n")).toContain("事前唯一交互窗口");
+      expect(res.systemPrompt.join("\n")).toContain("主会话是唯一交互窗口");
       expect(res.systemPrompt.join("\n")).toContain("独立核查代码与日志");
       expect(res.systemPrompt.join("\n")).toContain("验收标准");
       expect(res.systemPrompt.join("\n")).toContain("applyMode");
@@ -490,14 +515,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 101,
       }));
       const bgtTools = new Map<string, any>();
-      railsExtension({ registerTool: (t: any) => bgtTools.set(t.name, t), registerCommand: () => undefined, on: () => undefined });
+      const budgetHooks = new Map<string, (...args: any[]) => any>();
+      railsExtension({ registerTool: (t: any) => bgtTools.set(t.name, t), registerCommand: () => undefined, on: (k: string, fn: any) => budgetHooks.set(k, fn) });
+      const budgetPrompt = (prompt: string) => budgetHooks.get("before_agent_start")!({ reason: "prompt", prompt }, { cwd: ordDir, isProjectTrusted: true });
       const bgtCtrl = bgtTools.get("dag_control")!;
+      await budgetPrompt("继续");
       const bgtNoUi = await bgtCtrl.execute("8a", { action: "answer", answer: "继续" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
       expect(bgtNoUi.content[0].text).toContain("预算续批已拦截");
+      await budgetPrompt("继续");
       const bgtKeep = await bgtCtrl.execute("8b", { action: "answer", answer: "继续" }, undefined, undefined, {
         cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { select: async (_t: string, opts: string[]) => opts[1] },
       });
       expect(bgtKeep.content[0].text).toContain("已保持预算暂停");
+      await budgetPrompt("不要加钱");
       const bgtStop = await bgtCtrl.execute("8c", { action: "answer", answer: "不要加钱" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
       expect(bgtStop.content[0].text).toContain("已停止继续消耗预算");
       expect(dagCtrl).toBeTruthy();
@@ -594,6 +624,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       };
       const runB = { ...runA, runId: "run-B", revision: 1, goal: "Run B", steps: [{ ...runA.steps[0], id: "b1", title: "B1" }] };
       writeFileSync(runStateFilePath(dir), JSON.stringify(runA));
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "继续" }, { cwd: dir, isProjectTrusted: true });
       const budgetRes = await tools.get("dag_control")!.execute("c1", { action: "answer", answer: "继续" }, undefined, undefined, {
         cwd: dir, isProjectTrusted: true, hasUI: true,
         ui: {
@@ -938,7 +969,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         await tools.get("dag_control")!.execute("c-sw-retry", { action: "cancel" }, undefined, undefined, ctx);
 
         // 3. Same-turn waiting_decision -> answer is blocked until a new human turn arrives:
-        inputHook({ source: "user" }, ctx);
+        inputHook({ source: "user", text: "Allow" }, ctx);
         const futureAsk = Date.now() + 50;
         mkdirSync(path.join(dir, ".omp-rails"), { recursive: true });
         writeFileSync(runStateFilePath(dir), JSON.stringify({
@@ -950,13 +981,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             hadExternalSideEffect: true, decision: { question: "Allow retry?", askedAt: futureAsk },
           }],
         }));
+        await beforeStartHook({ reason: "prompt", prompt: "Allow" }, ctx);
         const sameTurnAns = await tools.get("dag_control")!.execute(
           "c-ans-blocked", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
         );
         expect(sameTurnAns.details?.blocked).toBe(true);
         expect(sameTurnAns.content[0].text).toContain("拍板回复已拦截");
         await new Promise((r) => setTimeout(r, 70));
-        inputHook({ source: "user" }, ctx);
+        inputHook({ source: "user", text: "Allow" }, ctx);
+        await beforeStartHook({ reason: "prompt", prompt: "Allow" }, ctx);
         // GPT R4: allowActionRetry=true blocked without host UI confirm, allowed only when host confirm returns true:
         const headlessRetry = await tools.get("dag_control")!.execute(
           "c-ans-headless", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
@@ -988,12 +1021,16 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             decision: { kind: "unconfirmed_action", question: "Verify external?", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 10 },
           }],
         }));
+        inputHook({ source: "user", text: "Retry" }, ctx);
+        await beforeStartHook({ reason: "prompt", prompt: "Retry" }, ctx);
         const unconfNoUi = await tools.get("dag_control")!.execute(
           "c-p23-noui", { action: "answer", stepId: "act", answer: "Retry", allowActionRetry: true }, undefined, undefined, ctx,
         );
         expect(unconfNoUi.details?.blocked).toBe(true);
         expect(unconfNoUi.content[0].text).toContain("重新开放外部操作已拦截");
 
+        inputHook({ source: "user", text: "仍然无法核实" }, ctx);
+        await beforeStartHook({ reason: "prompt", prompt: "仍然无法核实" }, ctx);
         const stillRes = await tools.get("dag_control")!.execute(
           "c-p25-still", { action: "answer", stepId: "act", answer: "仍然无法核实" }, undefined, undefined, ctx,
         );
