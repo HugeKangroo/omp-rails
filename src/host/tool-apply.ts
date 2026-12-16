@@ -1,7 +1,7 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
-import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, isCandidateVerified, persistSensitivePreviewSig, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
@@ -29,7 +29,8 @@ function handleApplyPreview(
   previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-  recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
+  const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
+  if (previewSig && run.sessionId && governance.sensitiveFiles.length > 0 && run.sensitivePreviewSig !== previewSig) persistSensitivePreviewSig(run, previewSig);
   const lines = [deps.formatCompactStatus(run)];
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
   if (governance.sensitiveFiles.length > 0) {

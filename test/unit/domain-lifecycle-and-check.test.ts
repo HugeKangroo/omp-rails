@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createAssistDelegationGuard } from "../../src/core/assist-guard.ts";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { checkEvidence } from "../../src/core/deliverable.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
@@ -13,8 +14,10 @@ import {
 } from "../../src/core/tool-observation.ts";
 import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/types.ts";
 import railsExtension from "../../src/entry.ts";
+import { checkSensitiveApplyBarrier, recordSensitivePreview, type SensitivePreviewRecord } from "../../src/host/approval.ts";
 import { buildPlaybookBlock, formatActiveRunAnchor } from "../../src/host/playbook.ts";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
+import { registerHarnessTools } from "../../src/host/tools.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
 import {
@@ -840,6 +843,196 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       rmSync(dir, { recursive: true, force: true });
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+    }
+  });
+
+  test("P0-1: untracked non-ignored files in Git repo trigger native_cow so isolated workers see newly applied SPEC/.omp files while ignored files stay on git worktree", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-untracked-cow-"));
+    const cacheDir = path.join(dir, "cache");
+    const rawRepo = path.join(dir, "repo");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheDir;
+    mkdirSync(rawRepo, { recursive: true });
+    const repo = realpathSync(rawRepo);
+    const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+    writeFileSync(path.join(repo, ".gitignore"), "ignored.log\n");
+    writeFileSync(path.join(repo, "README.md"), "# base\n");
+    git("init", "-b", "main");
+    git("add", "-A");
+    git("commit", "-m", "init");
+
+    try {
+      // Negative: ignored-only file keeps fast git worktree driver
+      writeFileSync(path.join(repo, "ignored.log"), "noise\n");
+      const sGit = new DagScheduler("sess-git-ignored");
+      sGit.startRun({
+        cwd: repo, goal: "Check git driver with ignored file",
+        steps: [{ id: "c", title: "Check", goal: "Inspect", mode: "check", review: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+          executeTurn: async () => ({ outcome: "done", assistantText: "ok", usage: USAGE }),
+        },
+      });
+      await sGit.waitForIdle();
+      expect(sGit.getRun()?.workspaceDriver).toBe("git");
+
+      // Positive: untracked SPEC.md & .omp/plugin-overrides.json switch to native_cow so worker sees both AND non-overlapping ordinary file still auto-applies
+      writeFileSync(path.join(repo, "SPEC.md"), "# Spec v1\n");
+      mkdirSync(path.join(repo, ".omp"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: {
+          "omp-rails": {
+            fastVerifyCommands: [{ id: "spec-check", when: ["src/**"], command: "test -s SPEC.md && test -s .omp/plugin-overrides.json" }],
+          },
+        },
+      }));
+      let sawSpec = false;
+      let sawOverrides = false;
+      const sCow = new DagScheduler("sess-cow-untracked");
+      sCow.startRun({
+        cwd: repo, goal: "Implement src using untracked SPEC", applyMode: "auto",
+        steps: [{ id: "w", title: "Write", goal: "Create src/app.txt", mode: "write", review: true }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+          executeTurn: async ({ workDir }) => {
+            sawSpec = existsSync(path.join(workDir, "SPEC.md"));
+            sawOverrides = existsSync(path.join(workDir, ".omp", "plugin-overrides.json"));
+            mkdirSync(path.join(workDir, "src"), { recursive: true });
+            writeFileSync(path.join(workDir, "src", "app.txt"), "built\n");
+            return { outcome: "done", assistantText: "Built src/app.txt", usage: USAGE };
+          },
+          reviewStep: async () => ({ result: PASS_REVIEW, usage: USAGE }),
+        },
+      });
+      await sCow.waitForIdle();
+      expect(sawSpec).toBe(true);
+      expect(sawOverrides).toBe(true);
+      expect(sCow.getRun()?.workspaceDriver).toBe("native_cow");
+      expect(sCow.getRun()?.status).toBe("applied");
+      expect(readFileSync(path.join(repo, "src", "app.txt"), "utf8")).toBe("built\n");
+      expect(readFileSync(path.join(repo, "SPEC.md"), "utf8")).toBe("# Spec v1\n");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+    }
+  });
+
+  test("P0-2 & P2-4: assistGuard permits standalone quoted-heredoc dag_run CLI after hard cut, blocks unsafe heredocs/chaining, and recommends mode='check'", () => {
+    const guard = createAssistDelegationGuard({}, () => false);
+    const cwd = "/tmp/demo";
+    const key = "1:1:0";
+    // Spend 5 non-readonly bash calls to hit ROUTE_A_HARD_CALLS boundary
+    for (let i = 0; i < 5; i += 1) {
+      const ev = { toolCallId: `c${i}`, toolName: "bash", input: { command: `python3 -c "print(${i})"` } };
+      expect(guard.beforeToolCall(key, ev, cwd, () => true)).toBeUndefined();
+      guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true);
+    }
+
+    // 6th normal bash call is hard-blocked AND cites mode="check" for local recomputation
+    const blockedNormal = guard.beforeToolCall(key, { toolCallId: "c5", toolName: "bash", input: { command: "python3 -c 'print(5)'" } }, cwd, () => true);
+    expect(blockedNormal?.block).toBe(true);
+    expect(blockedNormal?.reason).toContain('mode="check"');
+
+    // Positive: standalone quoted heredoc dag_run / dag_control / dag_apply MUST NOT be blocked!
+    const validHeredoc = `dag_run -j - <<'JSON'\n{\n  "goal": "Build MVP",\n  "steps": [{"id":"a","title":"A","goal":"G","mode":"write"}]\n}\nJSON`;
+    expect(guard.beforeToolCall(key, { toolCallId: "h1", toolName: "bash", input: { command: validHeredoc } }, cwd, () => true)).toBeUndefined();
+    const validTabbed = `dag_control extend -j - <<-"EOF"\n{"steps":[]}\n\tEOF\n`;
+    expect(guard.beforeToolCall(key, { toolCallId: "h2", toolName: "bash", input: { command: validTabbed } }, cwd, () => true)).toBeUndefined();
+
+    // Negatives: unquoted heredoc, trailing command, chained header, or redirect MUST stay blocked!
+    for (const bad of [
+      `dag_run -j - <<JSON\n$(rm -rf /)\nJSON`,
+      `dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON\necho pwn > a.txt`,
+      `rm -rf x && dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON`,
+      `dag_run -j - <<'JSON' > leak.txt\n{"goal":"x"}\nJSON`,
+      `dag_run -j - <<'JSON'\n{"goal":"x"}`,
+    ]) {
+      const res = guard.beforeToolCall(key, { toolCallId: `bad-${bad.length}`, toolName: "bash", input: { command: bad } }, cwd, () => true);
+      expect(res?.block).toBe(true);
+    }
+  });
+
+  test("P1-3: sensitive preview signature persists across --resume/F5 without bumping revision, while still blocking same-turn, wakeup, and post-extend apply", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-preview-persist-"));
+    const rawRepo = path.join(dir, "repo");
+    mkdirSync(rawRepo, { recursive: true });
+    const repo = realpathSync(rawRepo);
+    const git = (...args: string[]) => Bun.spawnSync(["git", ...args], { cwd: repo, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" } });
+    writeFileSync(path.join(repo, "README.md"), "# base\n");
+    git("init", "-b", "main");
+    git("add", "-A");
+    git("commit", "-m", "init");
+
+    try {
+      const sid = "sess-preview-resume";
+      const scheduler = new DagScheduler(sid);
+      scheduler.startRun({
+        cwd: repo, goal: "Create SPEC.md", applyMode: "confirm",
+        steps: [{ id: "spec", title: "Spec", goal: "Write SPEC.md", mode: "write", review: true }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "SPEC.md"), "# Telemetry Service Spec\n");
+            return { outcome: "done", assistantText: "Wrote SPEC.md", usage: USAGE };
+          },
+          reviewStep: async () => ({ result: PASS_REVIEW, usage: USAGE }),
+        },
+      });
+      await scheduler.waitForIdle();
+      const revBeforePreview = scheduler.getRun()!.revision;
+
+      // Register dag_apply and execute preview in Process 1 / Turn 1
+      let turnState: { epoch: number; turn: number; lastPromptAt?: number } = { epoch: 1, turn: 1, lastPromptAt: 1000 };
+      const tools1 = new Map<string, any>();
+      registerHarnessTools({
+        pi: { registerTool: (t: any) => tools1.set(t.name, t) },
+        getScheduler: () => scheduler,
+        resolveRepoRoot: () => repo,
+        resolveSessionId: () => sid,
+        resolveTrust: () => true,
+        loadSettings: () => DEFAULT_SETTINGS,
+        getTurnState: () => turnState,
+      });
+      const ctx = { cwd: repo, hasUI: true, ui: { confirm: async () => true } };
+      await tools1.get("dag_apply").execute("p1", { action: "preview" }, undefined, undefined, ctx);
+
+      // Revision is preserved on disk while sensitivePreviewSig is persisted
+      const onDisk = loadActiveRun(repo, sid)!;
+      expect(onDisk.revision).toBe(revBeforePreview);
+      expect(typeof onDisk.sensitivePreviewSig).toBe("string");
+
+      // Negative 1: same-turn apply in Process 1 is STILL blocked!
+      const sameTurnRes = await tools1.get("dag_apply").execute("a1", { action: "apply" }, undefined, undefined, ctx);
+      expect(sameTurnRes.details?.blocked).toBe(true);
+      expect(sameTurnRes.content[0].text).toContain("同一轮");
+
+      // Simulate process restart (--resume) or F5 switch back: fresh DagScheduler + empty previewTurns map + new epoch
+      const resumed = new DagScheduler(sid);
+      resumed.hydrate(repo);
+      const { governance, preview } = resumed.previewApply(true);
+      const emptyRecords = new Map<string, SensitivePreviewRecord>();
+
+      // Negative 2: background wakeup (lastPromptAt === 0) after restart is STILL blocked!
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 1, lastPromptAt: 0 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("preview");
+
+      // Positive: real human turn (lastPromptAt > 0) after --resume/F5 passes barrier straight to ui.confirm!
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 1, lastPromptAt: 2000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toBeNull();
+
+      // Negative 3: after extendRun, sensitivePreviewSig is invalidated -> requires fresh preview again!
+      resumed.extendRun([{ id: "check2", title: "Check", goal: "Recheck", mode: "read", dependsOn: ["spec"] }], {
+        settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        executeTurn: async () => ({ outcome: "done", assistantText: "Rechecked", usage: USAGE }),
+        reviewStep: async () => ({ result: PASS_REVIEW, usage: USAGE }),
+      });
+      await resumed.waitForIdle();
+      expect(resumed.getRun()!.sensitivePreviewSig).toBeUndefined();
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2, lastPromptAt: 3000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("preview");
+      // Silence unused import lint check if needed
+      recordSensitivePreview(emptyRecords, { epoch: 2, turn: 2 }, repo, resumed.getRun()!, governance, preview!.changedFiles);
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2, lastPromptAt: 3000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("同一轮");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

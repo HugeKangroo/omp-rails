@@ -9,10 +9,25 @@ const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 const ROUTE_A_SOFT_CALLS = 4;
 const ROUTE_A_HARD_CALLS = 6;
 
+const QUOTED_HEREDOC_RE = /^(.*?)\s*(<<-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))\s*\r?\n([\s\S]*)$/;
+function standaloneHarnessCommandName(command: string): string | undefined {
+  const direct = standaloneCommandName(command);
+  if (direct) return direct;
+  const match = QUOTED_HEREDOC_RE.exec(command.trim());
+  if (!match) return undefined;
+  const headerCmd = standaloneCommandName(match[1]!);
+  if (!headerCmd) return undefined;
+  const stripTabs = match[2] === "<<-";
+  const delim = match[3] ?? match[4] ?? match[5]!;
+  const lines = match[6]!.split(/\r?\n/);
+  const endIdx = lines.findIndex((line) => (stripTabs ? line.replace(/^\t+/, "") : line) === delim);
+  if (endIdx < 0 || lines.slice(endIdx + 1).some((line) => line.trim() !== "")) return undefined;
+  return headerCmd;
+}
 function harnessCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
   const command = ev?.input?.command;
-  return typeof command === "string" && HARNESS_TOOL_SET.has(standaloneCommandName(command) ?? "");
+  return typeof command === "string" && HARNESS_TOOL_SET.has(standaloneHarnessCommandName(command) ?? "");
 }
 
 const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
@@ -24,7 +39,7 @@ function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: numb
   const prior = editedCount ? `先核对已有编辑。主会话此前直接修改了 ${editedCount} 个文件，后台撤回不会还原这些编辑。` : "";
   const next = hasPlan
     ? "当前项目已有待处理的后台计划，请按计划状态继续，勿并行直改。"
-    : '当前没有待处理的后台计划。请用 dag_run 派发后续操作并附 acceptance，改文件用 template="implement"，外部操作或复算用 template="action"。';
+    : '当前没有待处理的后台计划。请用 dag_run 派发后续操作并附 acceptance，改文件用 template="implement"，本地核验或复算用 steps 的 mode="check"，外部操作用 template="action"。';
   return `${COORD_NUDGE_TAG} 本次操作已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}`;
 }
 

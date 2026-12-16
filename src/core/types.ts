@@ -69,4 +69,5 @@ export interface RunState {
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; autoApplyFiles?: string[]; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
+  sensitivePreviewSig?: string;
 }

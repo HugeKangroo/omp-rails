@@ -155,6 +155,18 @@ export function saveActiveRun(run: RunState, options?: { replaceExisting?: boole
     writeFileAtomic(file, JSON.stringify(run, null, 2));
   }, sid);
 }
+export function persistSensitivePreviewSig(run: RunState, sig: string): void {
+  const sid = normalizeSessionId(run.sessionId);
+  withRunLock(run.cwd, () => {
+    const file = runStateFilePath(run.cwd, sid);
+    const disk = readJsonRecord(file) as RunState | null;
+    if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
+    run.sensitivePreviewSig = sig;
+    if (disk.sensitivePreviewSig === sig) return;
+    disk.sensitivePreviewSig = sig;
+    writeFileAtomic(file, JSON.stringify(disk, null, 2));
+  }, sid);
+}
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
 export function pruneStaleSessionRuns(
   repoRoot: string, currentSessionId?: string, onRemove?: (run: RunState) => void,

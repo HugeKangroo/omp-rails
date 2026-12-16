@@ -20,7 +20,7 @@ import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedF
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
-  pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
+  persistSensitivePreviewSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
 export const MAX_BUDGET_CAP_USD = 1_000;
 export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
@@ -214,6 +214,7 @@ function invalidateCandidateVerification(run: RunState): void {
   run.verifiedCandidateCommit = undefined;
   run.verifiedConfigHash = undefined;
   run.autoApplyHoldReason = undefined;
+  run.sensitivePreviewSig = undefined;
 }
 export function clearRunCandidate(run: RunState): void {
   invalidateCandidateVerification(run);

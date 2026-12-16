@@ -204,10 +204,10 @@ function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<str
 
 export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeRel?: string) {
   const tracked = listDirtyWorkspacePaths(target, true);
-  if (canUseWorktree && !tracked.size) return;
+  const others = listGitPaths(target, "ls-files", "--others", "--exclude-standard");
+  if (canUseWorktree && !tracked.size && !others.length) return;
   const prefix = scopeRel ? scopeRel + "/" : "";
   const edits = [...tracked].filter(file => file.startsWith(prefix)).map(file => file.slice(prefix.length));
-  const others = listGitPaths(target, "ls-files", "--others", "--exclude-standard");
   const gitFiles = [...listGitPaths(target, "ls-files", "--cached"), ...others];
   return { gitFiles, edits: [...edits, ...others] };
 }

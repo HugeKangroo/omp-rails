@@ -18,16 +18,17 @@ export const candidateApprovalSig = (run: RunState, scope: SensitiveScope, chang
 export function recordSensitivePreview(
   previewTurns: Map<string, SensitivePreviewRecord>, turnState: { epoch: number; turn: number } | undefined,
   repoKey: string, run: RunState, scope: SensitiveScope, changed: readonly string[],
-): void {
-  if (run.status !== "ready_to_apply" || changed.length === 0) return;
+): string | undefined {
+  if (run.status !== "ready_to_apply" || changed.length === 0) return undefined;
   const epoch = turnState?.epoch ?? 0, turn = turnState?.turn ?? 0;
   const sig = candidateApprovalSig(run, scope, changed), prev = previewTurns.get(repoKey);
   if (!prev || prev.epoch !== epoch || prev.runId !== run.runId || prev.sig !== sig) {
     previewTurns.set(repoKey, { epoch, runId: run.runId, sig, turn });
   }
+  return sig;
 }
 export function checkSensitiveApplyBarrier(
-  turnState: { epoch: number; turn: number } | undefined, repoKey: string, run: RunState,
+  turnState: { epoch: number; turn: number; lastPromptAt?: number } | undefined, repoKey: string, run: RunState,
   scope: SensitiveScope, changed: readonly string[], previewTurns: Map<string, SensitivePreviewRecord>,
 ): string | null {
   const epoch = turnState?.epoch ?? 0, sig = candidateApprovalSig(run, scope, changed), rec = previewTurns.get(repoKey);
@@ -35,8 +36,13 @@ export function checkSensitiveApplyBarrier(
   if (scope.sensitiveFiles.length > 0) {
     if (!turnState) return "写回已拦截：无法核实受保护文件的跨轮确认，请在交互会话中重新 preview。";
     const files = scope.sensitiveFiles.join(", ");
-    if (!sameRun || rec!.sig !== sig) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
-    if (turnState.turn <= rec!.turn) return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`;
+    if (sameRun && rec!.sig === sig) {
+      return turnState.turn <= rec!.turn
+        ? `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，不可与 preview 在同一轮连续写回。请先向用户展示预览与敏感文件清单并结束本轮，待用户下一轮明确同意后再执行 apply。`
+        : null;
+    }
+    if (run.sessionId && run.sensitivePreviewSig === sig && Boolean(turnState.lastPromptAt)) return null;
+    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 preview 并向用户逐项说明后结束本轮，等待用户下一轮明确同意再 apply。`;
   } else if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
 }
