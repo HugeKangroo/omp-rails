@@ -13,7 +13,7 @@ import {
 } from "../../src/core/tool-observation.ts";
 import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/types.ts";
 import railsExtension from "../../src/entry.ts";
-import { formatActiveRunAnchor } from "../../src/host/playbook.ts";
+import { buildPlaybookBlock, formatActiveRunAnchor } from "../../src/host/playbook.ts";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
@@ -548,7 +548,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await handlers.get("session_start")?.({}, ctx);
       expect(notices).toEqual([]);
       expect(statuses.at(-1)).toContain("上次未完");
-      expect(statuses.at(-1)).toContain("/dag 查看或取消");
+      expect(statuses.at(-1)).toContain("/dag 查看或 /dag clear 清理");
       expect(statuses.at(-1)).not.toContain("请在对话中回复");
 
       // Passive sync (without liveTransition) also never fires top toast, while liveTransition=true still notifies once:
@@ -611,7 +611,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("blind-review prompt prevents command-ref redaction deadlock and excludes internal omp-rails/* snapshot commits from UNVERIFIED", () => {
+  test("blind-review prompt prevents command-ref redaction deadlock, excludes internal omp-rails/* snapshot commits, and checks test falsification", () => {
     const goal = buildBlindReviewGoal({
       step: { goal: "Read-only SSH check without committing" },
       verifyRuns: [],
@@ -619,5 +619,123 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     expect(goal).toContain("Do NOT FAIL solely because the harness redacted a bash command into command-ref");
     expect(goal).toContain("fail to prove the original target after an earlier failure");
     expect(goal).toContain("NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED");
+    expect(goal).toContain("falsify a degenerate implementation");
+
+    const pb = buildPlaybookBlock("assist", null)!;
+    expect(pb).toContain("交付步已内置零历史盲审");
+    expect(pb).toContain("只读外部查询");
+  });
+
+  test("/dag clear removes stalled non-deliverable runs at zero LLM cost and refuses to discard unapplied write commits or active runs", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-dag-clear-"));
+    try {
+      const commands = new Map<string, any>();
+      railsExtension({
+        registerTool: () => undefined,
+        registerCommand: (name: string, def: any) => commands.set(name, def),
+        on: () => undefined,
+        getActiveTools: () => ["read", "bash"],
+        setActiveTools: async () => undefined,
+      });
+      const dagCmd = commands.get("dag");
+      expect(dagCmd).toBeDefined();
+
+      const runFile = runStateFilePath(dir);
+      mkdirSync(path.dirname(runFile), { recursive: true });
+      const invoke = async (args: string) => {
+        const statuses: Array<string | undefined> = [];
+        const notes: string[] = [];
+        await dagCmd.handler(args, {
+          cwd: dir,
+          isProjectTrusted: true,
+          ui: {
+            setStatus: (_k: string, line?: string) => statuses.push(line),
+            notify: (msg: string) => notes.push(msg),
+          },
+        });
+        return { text: notes.at(-1) ?? "", status: statuses.at(-1) };
+      };
+
+      const makeStale = (extra: Partial<RunState> = {}): RunState => ({
+        schemaVersion: 4,
+        runId: "run-stale-clear",
+        cwd: dir,
+        goal: "Stalled read-only probe",
+        isGitRepo: false,
+        status: "waiting_decision",
+        steps: [{
+          id: "probe", title: "Probe", goal: "Probe", mode: "action", dependsOn: [], join: "all",
+          status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify?", askedAt: 1000 },
+          attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+        }],
+        spentUsd: 0.1, maxCostUsd: 0, rigor: "balanced", createdAt: 1000, updatedAt: 1000,
+        ...extra,
+      });
+
+      // Negative 1: refuses when sealed write commit exists even if status is failed/waiting_decision
+      writeFileSync(runFile, JSON.stringify(makeStale({
+        steps: [{
+          id: "w1", title: "Write", goal: "Edit", mode: "write", dependsOn: [], join: "all",
+          status: "passed", commitSha: "abc123", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0,
+        }],
+      })));
+      const blockedWrite = await invoke("clear");
+      expect(blockedWrite.text).toContain("尚未写回的隔离文件改动");
+      expect(JSON.parse(readFileSync(runFile, "utf8")).status).toBe("waiting_decision");
+
+      // Negative 2: refuses on apply_failed and running owned by another live process
+      writeFileSync(runFile, JSON.stringify(makeStale({ status: "apply_failed" })));
+      expect((await invoke("clear")).text).toContain("写回工作区曾中断");
+      writeFileSync(runFile, JSON.stringify(makeStale({ status: "running", ownerPid: process.ppid })));
+      expect((await invoke("clear")).text).toContain("仍在运行");
+
+      // Positive: /dag shows clear hint and /dag clear cancels stalled read/action run & clears status bar
+      writeFileSync(runFile, JSON.stringify(makeStale()));
+      expect((await invoke("")).text).toContain("/dag clear");
+      const cleared = await invoke("clear");
+      expect(cleared.text).toContain("已清理停滞的遗留任务");
+      expect(cleared.status).toBeUndefined();
+      expect(JSON.parse(readFileSync(runFile, "utf8")).status).toBe("cancelled");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("write and check steps persist attempt=1 and worktreePath before worker turn finishes", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-attempt-persist-"));
+    const cacheDir = path.join(dir, "cache");
+    const repo = path.join(dir, "project");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheDir;
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(path.join(repo, "a.txt"), "v1\n");
+    try {
+      let diskAttemptDuringTurn = 0;
+      let diskWorktreeDuringTurn: string | undefined;
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Check live attempt persistence",
+        steps: [{ id: "chk", title: "Check", goal: "Verify locally", mode: "check", review: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          isProjectTrusted: true,
+          executeTurn: async () => {
+            const disk = JSON.parse(readFileSync(runStateFilePath(repo), "utf8"));
+            diskAttemptDuringTurn = disk.steps[0]?.attempt ?? 0;
+            diskWorktreeDuringTurn = disk.steps[0]?.worktreePath;
+            return { outcome: "done", assistantText: "Checked.", usage: USAGE };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(diskAttemptDuringTurn).toBe(1);
+      expect(typeof diskWorktreeDuringTurn).toBe("string");
+      expect(diskWorktreeDuringTurn!.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+    }
   });
 });

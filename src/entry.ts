@@ -12,9 +12,10 @@ import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import { extractDirectWritePaths } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
+import { budgetKey, formatReadOnlyDagSummary, isStaleRunClearable, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
+import { isActivelyOwnedElsewhere } from "./runner/run-store.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { probeWorkspace } from "./runner/workspace-driver.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
@@ -76,19 +77,40 @@ function createToolSurfaceManager(pi: any) {
   };
 }
 
-function registerDiagnosticCommands({ pi, getScheduler, resolveRepoRoot }: ToolBindingDeps): void {
-  const register = (name: string, description: string, report: (cwd: string) => string) => pi.registerCommand(name, {
+async function handleDagClearCommand(deps: ToolBindingDeps, ctx: any, cwd: string): Promise<string> {
+  const scheduler = deps.getScheduler(cwd);
+  const run = scheduler.hydrate(cwd);
+  if (!run) return "当前项目没有可清理的任务计划记录。";
+  if (["cancelled", "completed", "applied"].includes(run.status)) return "当前任务计划已结束，无需清理。";
+  if (scheduler.hasOwnedActiveRun() || isActivelyOwnedElsewhere(run) || ["running", "verifying", "applying"].includes(run.status)) {
+    return "当前任务仍在运行或写回中，无法直接清理；请先在对话中暂停或取消。";
+  }
+  if (run.status === "apply_failed") return "上次写回工作区曾中断，请先核对磁盘改动状态或撤回，不可直接清理。";
+  if (!isStaleRunClearable(run)) {
+    return "当前任务包含尚未写回的隔离文件改动，为防误丢成果已拒绝直接清理；请在对话中预览写回或明确说“放弃候选”。";
+  }
+  await scheduler.cancelRun();
+  const mode = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode;
+  syncHostStatusUi(ctx, mode, scheduler.getRun());
+  return `已清理停滞的遗留任务（${run.runId}），并清空状态提示。`;
+}
+
+function registerDiagnosticCommands(deps: ToolBindingDeps): void {
+  const { pi, getScheduler, resolveRepoRoot } = deps;
+  const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
     description,
-    handler: async (_args: string, ctx: any) => {
-      const text = report(ctx?.cwd ?? process.cwd());
+    handler: async (args: string, ctx: any) => {
+      const text = await runCmd(String(args ?? ""), ctx, ctx?.cwd ?? process.cwd());
       if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
       else console.log(text);
     },
   });
-  register("dag", "查看当前项目后台任务计划的只读进度摘要（日常直接自然语言对话即可）",
-    cwd => formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd)));
+  register("dag", "查看后台任务进度摘要，或运行 /dag clear 零费用清理无待写回改动的停滞遗留任务",
+    (args, ctx, cwd) => (args.trim().toLowerCase() === "clear"
+      ? handleDagClearCommand(deps, ctx, cwd)
+      : formatReadOnlyDagSummary(getScheduler(cwd).hydrate(cwd))));
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
-    cwd => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
+    (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
 
 function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true; reason: string } | undefined {

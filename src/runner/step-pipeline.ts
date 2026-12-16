@@ -227,7 +227,7 @@ export async function runStepPipeline(input: {
         step.verifiedCommitSha = undefined;
         for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
       }
-      if (step.mode === "action") persist();
+      persist();
       const turn = await invokeWorkerTurn(
         run, runtime, effectiveSettings, step, workDir,
         readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,

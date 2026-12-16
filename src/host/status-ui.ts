@@ -12,9 +12,14 @@ export const budgetKey = (run: RunState) => run.budgetPaused ? formatBudgetPause
 
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
 interface SyncStatusUiOptions { liveTransition?: boolean; coldStart?: boolean; }
-function formatColdStartLine(line: string): string {
+export function isStaleRunClearable(run: RunState | null): boolean {
+  if (!run || !["waiting_decision", "paused", "failed"].includes(run.status)) return false;
+  return !run.candidateCommit && !run.steps.some(s => s.mode === "write" && Boolean(s.commitSha));
+}
+function formatColdStartLine(run: RunState, line: string): string {
   const trimmed = line.replace(/\s*·\s*请在对话中回复$/, "");
-  return `上次未完 · ${trimmed} · /dag 查看或取消`;
+  const suffix = isStaleRunClearable(run) ? "/dag 查看或 /dag clear 清理" : "/dag 查看或取消";
+  return `上次未完 · ${trimmed} · ${suffix}`;
 }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
   if (mode === "off") return {};
@@ -26,7 +31,7 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   }
   const { summary, waiting, due } = runProgress(run);
   const finalize = (status: HostStatus): HostStatus =>
-    opts?.coldStart && status.line ? { ...status, line: formatColdStartLine(status.line) } : status;
+    opts?.coldStart && status.line ? { ...status, line: formatColdStartLine(run, status.line) } : status;
   if (run.status === "apply_failed") return finalize({ sig: ["apply_failed"], level: "error", line: `写回中断 · ${summary} · 请核对工作区或回复撤回` });
   if (run.status === "failed" && !due.length) return finalize({ sig: ["failed"], level: "error", line: `后台任务失败 · 步骤 ${summary} · 可询问原因或要求重试` });
   if (run.budgetPaused || run.status === "waiting_decision" || due.length) {
@@ -105,5 +110,6 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
 }
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前项目没有任务计划记录。直接用自然语言描述任务即可开始。";
-  return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
+  const clearHint = isStaleRunClearable(run) ? "\n如不再需要该停滞记录，可直接运行 `/dag clear` 零费用清理。" : "";
+  return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。${clearHint}`;
 }
