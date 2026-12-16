@@ -60,20 +60,18 @@ for (const narrow of [false, true]) {
   });
 }
 
-test("no pending input permits omission but does not permit selecting one turn", async () => {
-  expect(await call("dag_run", { ...plan, briefTurns: 1 })).toContain("briefTurns");
-  expect(existsSync(runStateFilePath(cwd))).toBe(false);
-  await call("dag_run", plan);
-  expect(state().goal).toBe(plan.goal);
+test("a positive count with no pending input starts without a brief", async () => {
+  expect(await call("dag_run", { ...plan, briefTurns: 1 })).toContain("已启动");
+  expect(state().userBrief).toBeUndefined();
 });
 
 test("invalid explicit selections retain all pending turns up to the six-turn limit", async () => {
   for (let i = 1; i <= 7; i++) await prompt("turn " + i);
-  for (const briefTurns of [null, 0, 1.5, -2, 7, "2"]) {
+  for (const briefTurns of [null, 0, 1.5, -2, NaN, Infinity, true, "2"]) {
     expect(await call("dag_run", { ...plan, briefTurns })).toContain("briefTurns");
     expect(existsSync(runStateFilePath(cwd))).toBe(false);
   }
-  await call("dag_run", plan);
+  await call("dag_run", { ...plan, briefTurns: 7 });
   expect(state().userBrief).toBe([2, 3, 4, 5, 6, 7].map((n) => `[${n - 1}] turn ${n}`).join("\n\n"));
 });
 
@@ -87,9 +85,9 @@ test("failed start and extension preserve pending input until accepted, then a f
   const ext = { action: "extend", steps: [{ ...step, id: "verify", dependsOn: ["check"] }] };
   await prompt("核对配送费");
   await prompt("按每单算");
-  expect(await call("dag_control", { ...ext, briefTurns: 3 })).toContain("briefTurns");
+  expect(await call("dag_control", { ...ext, briefTurns: 0 })).toContain("briefTurns");
   expect(state().userBrief).toBe("fresh task");
-  await call("dag_control", ext);
+  await call("dag_control", { ...ext, briefTurns: 3 });
   expect(state().userBrief).toEndWith("[1] 核对配送费\n\n[2] 按每单算");
   await prompt("cancel");
   await call("dag_control", { action: "cancel" });
@@ -97,6 +95,78 @@ test("failed start and extension preserve pending input until accepted, then a f
   await call("dag_run", plan);
   expect(state().userBrief).toBe("unrelated");
 });
+
+test("same-turn retries keep only the selected originals and rebuild long briefs under the new run", async () => {
+  const request = "核对这份报价：" + "甲".repeat(1300);
+  const restriction = "只在本地检查，禁止发送";
+  await prompt("不要交接之前的话题");
+  await prompt(request);
+  await prompt(restriction);
+  await call("dag_run", { ...plan, briefTurns: 2 });
+  const original = state();
+  await control("cancel");
+  expect(await call("dag_run", { ...plan, briefTurns: -1 })).toContain("briefTurns");
+  expect(await call("dag_run", { ...plan, briefTurns: 6 })).toContain("已启动");
+  const retry = state();
+  expect(retry.runId).not.toBe(original.runId);
+  expect(retry.userBriefPath).toContain(retry.runId);
+  expect(existsSync(original.userBriefPath)).toBeFalse();
+  expect(readFileSync(retry.userBriefPath, "utf8")).toBe(`[1] ${request}\n\n[2] ${restriction}`);
+  await control("cancel");
+  await call("dag_run", { ...plan, briefTurns: 1 });
+  expect(state().userBrief).toBe(restriction);
+  await control("cancel");
+  await call("dag_run", plan);
+  expect(state().userBrief).toBe(restriction);
+});
+
+test("a failed launch in the background preserves the request across wake-up without granting reply authority", async () => {
+  const request = "核对报价，不要提交";
+  await prompt(request);
+  const brokenHost = { ...ctx(), startAgent() { throw new Error("background unavailable"); } };
+  await call("dag_run", { ...plan, briefTurns: 2 }, brokenHost);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(state().status).toBe("failed");
+  await hooks.get("agent_end")!({}, ctx());
+  await hooks.get("before_agent_start")!({ reason: "async", prompt: "synthetic" }, ctx());
+  expect(await call("dag_run", plan)).toContain("已启动");
+  const retry = state();
+  expect(retry.userBrief).toBe(request);
+  await control("cancel");
+  retry.status = retry.steps[0].status = "waiting_decision";
+  retry.steps[0].decision = { question: "是否提交？", askedAt: 1 };
+  writeFileSync(runStateFilePath(cwd), JSON.stringify(retry));
+  expect(await answer("check", request)).toContain("已拦截");
+  expect(await control("resume")).toContain("已拦截");
+  expect(state().status).toBe("waiting_decision");
+});
+
+for (const boundary of ["session_start", "session_switch", "session_branch", "cwd", "input", "discard", "completed", "applied", "undone", "replacement"]) {
+  test("a consumed brief cannot cross " + boundary, async () => {
+    await prompt("prior task");
+    await call("dag_run", plan);
+    if (boundary === "discard") {
+      expect(await call("dag_apply", { action: "discard" })).toContain("已放弃");
+    } else {
+      await control("cancel");
+      if (boundary.startsWith("session_")) await hooks.get(boundary)!({}, ctx());
+      else if (boundary === "cwd") {
+        const other = join(cwd, "other");
+        mkdirSync(other);
+        await hooks.get("before_agent_start")!({ reason: "async" }, { ...ctx(), cwd: other });
+      } else if (boundary === "input") await prompt("new task");
+      else {
+        const previous = state();
+        if (boundary === "replacement") previous.runId = "other-run";
+        else if (boundary === "undone") Object.assign(previous, { status: "completed", undone: true });
+        else previous.status = boundary;
+        writeFileSync(runStateFilePath(cwd), JSON.stringify(previous));
+      }
+    }
+    expect(await call("dag_run", plan)).toContain("已启动");
+    expect(state().userBrief).toBe(boundary === "input" ? "new task" : undefined);
+  });
+}
 
 test("answer appends all pending originals by default and an invalid selection cannot resume a step", async () => {
   await prompt("先询价");
@@ -112,7 +182,7 @@ test("answer appends all pending originals by default and an invalid selection c
   expect(await call("dag_control", { ...answer, answer: "USD 31" })).toContain("已拦截");
   expect(await call("dag_control", { ...answer, briefTurns: 0 })).toContain("briefTurns");
   expect(state().status).toBe("waiting_decision");
-  await call("dag_control", answer);
+  await call("dag_control", { ...answer, briefTurns: 6 });
   expect(state().userBrief).toEndWith("[1] USD 31\n\n[2] 含税，只发给我");
 });
 

@@ -1,15 +1,11 @@
 import { collectTerminalWriteSteps, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
-import { upstreamEvidence } from "./step-evidence.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isBudgetExceeded, offloadMarkdownReport } from "./run-store.ts";
 import { executeVerification, remainingReviewAttempts, runScopeOptions, type SchedulerRuntime } from "./step-verify.ts";
-import {
-  buildWorkspacePreview, cleanupRunWorkspaces, createInternalWorkspace, isWorkspaceClean,
-  listWorkspaceChangedFiles, removeWorkspaceHandle, toProjectRelPaths,
-} from "./workspace-driver.ts";
+import * as workspace from "./workspace-driver.ts";
 
 export interface IntegratedVerifyResult {
   ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult;
@@ -59,7 +55,7 @@ function shouldTriggerIntegratedReview(
     const touchers = passedWrites.filter((s) => s.changedFiles.includes(f));
     return touchers.length !== 1 || !touchers[0]?.reviewResult?.passed;
   });
-  const projectUnreviewed = toProjectRelPaths(run, unreviewedFiles);
+  const projectUnreviewed = workspace.toProjectRelPaths(run, unreviewedFiles);
   return projectUnreviewed.length > 0 && shouldTriggerBlindReview({
     settings: effectiveSettings, step: synthStep, changedFiles: projectUnreviewed,
     workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted,
@@ -92,19 +88,13 @@ async function maybeReviewIntegratedCandidate(
   const offloaded = offloadMarkdownReport(run.cwd, run.runId, "_integrate", workerOutput, MAX_INLINE_WORKER_OUTPUT_CHARS);
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
-  const diff = changedFiles.length > 0 ? buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
-  const upstreamDeliverables = upstreamEvidence(run, synthStep, verifyDir);
-  const rev = await invokeBlindReviewWithBilling({
-    step: synthStep, workDir: verifyDir, repoRoot: run.cwd, diffStat: diff.diffStat, diffPatch: diff.diffPatch,
-    truncated: diff.truncated, workerOutput: workerOutput || undefined, ...offloaded, upstreamDeliverables, artifacts,
-    runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, signal: options.signal,
-  }, {
-    reviewStep: options.reviewStep, pi: options.pi, hostCtx: options.hostCtx,
-    settings: effectiveSettings, launchCwd: run.launchCwd, isProjectTrusted: options.isProjectTrusted,
-    verifyRuns, maxReviewAttempts, isBudgetExhausted: () => isBudgetExceeded(run),
-    onUsage: (u) => { run.spentUsd += u.costUsd; },
+  const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
+  const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {
+    step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
+    workerOutput: workerOutput || undefined, ...offloaded, artifacts, signal: options.signal,
   });
   if (rev.budgetPaused) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: rev.attemptsUsed ?? 1 };
+  if (rev.infraError) return { ok: false, reason: `候选合并后的独立复核未完成：${rev.result.issues.join("\n")}` };
   return rev.result.passed
     ? { ok: true, reviewResult: rev.result }
     : { ok: false, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
@@ -115,14 +105,14 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     return { ok: false, reason: "候选快照缺少集成校验所需的基线或快照信息。" };
   }
   const passedWrites = passedWriteSteps(run);
-  const changedFiles = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = toProjectRelPaths(run, changedFiles);
+  const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands, runScopeOptions(run));
   const pending = run.pendingIntegratedReview;
   const reuseVerify = Boolean(pending?.verified && pending.commitSha === run.candidateCommit && pending.verifiedConfigHash === verifySnap.hash);
   const maxReviewAttempts = remainingReviewAttempts(reuseVerify ? pending?.retriesUsed : 0);
-  const tempWt = createInternalWorkspace(run, "verify", run.candidateCommit, undefined, verifySnap.scopedInputs?.files);
+  const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit, undefined, verifySnap.scopedInputs?.files);
   const verifyDir = tempWt.worktreePath;
   try {
     let verifyRuns: FastVerifyOutcome["ran"] = reuseVerify ? (pending?.verifyRuns ?? []) : [];
@@ -131,7 +121,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
         cwd: verifyDir, configCwd, repoRoot: run.cwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
       }, verifySnap, tempWt.stageRoot, maxExtraRules);
       verifyRuns = res.ran;
-      const dirtyAfterVerify = res.ok && !isWorkspaceClean(run, verifyDir, run.candidateCommit);
+      const dirtyAfterVerify = res.ok && !workspace.isWorkspaceClean(run, verifyDir, run.candidateCommit);
       if (!res.ok || dirtyAfterVerify) {
         const reason = dirtyAfterVerify ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
           : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
@@ -140,7 +130,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     }
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, verifyRuns, verifySnap.hash, maxReviewAttempts, options);
     return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash, verifyRuns } : { ...reviewOut, verifyRuns };
-  } finally { removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
+  } finally { workspace.removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
 }
 export function applyIntegratedVerifyOutcome(
   run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false,
@@ -154,9 +144,9 @@ export function applyIntegratedVerifyOutcome(
       run.error = "集成校验或复核期间项目校验规则或校验输入已变更，已阻止按旧结果放行，请执行 resume 按最新规则复验。";
     } else {
       run.pendingIntegratedReview = undefined;
-      const finalChanged = run.baseCommit ? listWorkspaceChangedFiles(run, run.baseCommit, expectedCandidate) : [];
+      const finalChanged = run.baseCommit ? workspace.listWorkspaceChangedFiles(run, run.baseCommit, expectedCandidate) : [];
       if (finalChanged.length === 0) {
-        cleanupRunWorkspaces(run, collectRunBranches(run));
+        workspace.cleanupRunWorkspaces(run, collectRunBranches(run));
         clearRunCandidate(run);
         run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "completed"; run.error = undefined;
       } else {
@@ -176,7 +166,7 @@ export function applyIntegratedVerifyOutcome(
     };
     run.integratedVerifyRuns = undefined; run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined;
   } else {
-    if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+    if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
     clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
   }
   run.summary = formatDeliveryReport(run);

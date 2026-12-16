@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
+import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./native-cow.ts";
@@ -110,9 +111,8 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
 
 export function loadActiveRun(cwd: string): RunState | null {
   const repo = inspectGitRepo(cwd), file = runStateFilePath(repo.root);
-  if (!existsSync(file)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as RunState;
+    const parsed = readJsonRecord(file) as RunState | null;
     if (!parsed || typeof parsed.runId !== "string" || !SAFE_RUN_ID_RE.test(parsed.runId) || !Array.isArray(parsed.steps)) return null;
     if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repo.root) || !hasValidPersistedWorkspace(parsed)) return null;
     parsed.cwd = repo.root;
@@ -122,19 +122,15 @@ export function loadActiveRun(cwd: string): RunState | null {
 export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
   withRunLock(run.cwd, () => {
     const file = runStateFilePath(run.cwd);
-    if (existsSync(file)) {
-      let disk: Partial<RunState> | null = null;
-      try { disk = JSON.parse(readFileSync(file, "utf8")) as Partial<RunState> | null; } catch { disk = null; }
-      if (disk && typeof disk.runId === "string") {
-        if (disk.runId === run.runId && (disk.revision ?? 0) > (run.revision ?? 0)) {
-          throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${disk.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
-        }
-        if (disk.runId !== run.runId) {
-          if (!options?.replaceExisting) throw new StaleRunStateError(`当前项目已切换为任务 ${disk.runId}，已阻止旧会话覆盖磁盘记录。`);
-          const diskRun = disk as RunState;
-          if ((isRunActive(diskRun) && isRunOwnerAlive(diskRun)) || diskRun.status === "ready_to_apply" || diskRun.status === "applying" || diskRun.status === "apply_failed") {
-            throw new StaleRunStateError(`当前项目已由另一会话启动任务 ${disk.runId} (${diskRun.status})，已阻止并发覆盖。`);
-          }
+    const disk = readJsonRecord(file) as RunState | null;
+    if (disk && typeof disk.runId === "string") {
+      if (disk.runId === run.runId && (disk.revision ?? 0) > (run.revision ?? 0)) {
+        throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${disk.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
+      }
+      if (disk.runId !== run.runId) {
+        if (!options?.replaceExisting) throw new StaleRunStateError(`当前项目已切换为任务 ${disk.runId}，已阻止旧会话覆盖磁盘记录。`);
+        if ((isRunActive(disk) && isRunOwnerAlive(disk)) || ["ready_to_apply", "applying", "apply_failed"].includes(disk.status)) {
+          throw new StaleRunStateError(`当前项目已由另一会话启动任务 ${disk.runId} (${disk.status})，已阻止并发覆盖。`);
         }
       }
     }

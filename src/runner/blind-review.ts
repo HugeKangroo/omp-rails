@@ -1,13 +1,17 @@
 import path from "node:path";
+import { isBudgetExceeded } from "./run-store.ts";
+import { planContext, upstreamEvidence } from "./step-evidence.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
-import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 export const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
-const UNVERIFIED_NONE_RE = /^(?:none|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\.?$/i;
+const UNVERIFIED_NONE_RE = /^(?:none(?: required)?|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\s*(?:[(（](.+)[)）]|[;；—–-]\s*(.+))?[.。]?$/i;
+const ZERO_FAILURES_RE = /\b(?:0|no|zero)\s+fail\b/gi;
+const INLINE_FAILURE_RE = /(?:结论|判定|裁决)\s*[:：]\s*(?:未通过|不通过|失败|驳回)|\bfail\b(?!-\w)|\b[1-9]\d*\s+fail(?:ed|ures?|s)\b/i;
 const SECTION_RESET_RE = /^(?:VERDICT|ISSUES?|DEFECTS?|FINDINGS?|SUMMARY|NOTES?|PASS|FAIL)\s*[:：]/i;
 export function shouldTriggerBlindReview(input: {
   settings: RailsSettings; step: StepState; changedFiles: readonly string[];
@@ -32,36 +36,43 @@ export function shouldTriggerBlindReview(input: {
 function stripMarkdownDecorators(line: string): string {
   return line.trim().replace(/^(?:[#>*\s`-]+|\d+[.)]\s+)+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
 }
+function explicitlyNoChecksLeft(item: string): boolean {
+  const match = UNVERIFIED_NONE_RE.exec(item);
+  if (!match) return false;
+  const note = match[1] ?? match[2];
+  return !note
+    || /^all (?:[1-9]\d* )?(?:checks?|items?|tests?|requirements?|criteria) (?:were |are )?(?:verified|covered|checked|passed|satisfied)\.?$/i.test(note)
+    || /^(?:所有|全部|各项)?(?:检查项?|测试|要求|需求)?(?:均|都|全部)?已(?:被|经)?(?:完全|全部)?(?:覆盖|验证|核验|检查|通过|追踪)[。.]?$/.test(note);
+}
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const text = rawText.trim();
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const cleanedLines = lines.map(stripMarkdownDecorators);
   const verdicts = cleanedLines.map(line => line
-    .replace(/^(?:审核|评审|复核)?(?:结论|判定)\s*[:：]\s*通过[。.]?$/, "VERDICT: PASS")
-    .replace(/^(?:审核|评审|复核)?(?:结论|判定)\s*[:：]\s*(?:未通过|不通过|失败|驳回).*/, "VERDICT: FAIL"));
-  const rejected = verdicts.find(line => /^(?:VERDICT\s*[:：]\s*FAIL\b|FAIL(?:$|[:：—–]|-\s|\s+[:：—–-]))/i.test(line));
+    .replace(/^(?:审核|评审|复核)?(?:结论|判定|裁决)\s*[:：]\s*通过[。.]?$/, "VERDICT: PASS")
+    .replace(/^(?:审核|评审|复核)?(?:结论|判定|裁决)\s*[:：]\s*(?:未通过|不通过|失败|驳回).*/, "VERDICT: FAIL"));
+  const rejected = verdicts.find(line => /^(?:VERDICT\s*[:：]\s*FAIL\b|FAIL(?:$|[.。!！:：—–]|-\s|\s+[:：—–-]))/i.test(line));
   const accepted = verdicts.filter(line => /^(?:VERDICT\s*[:：]\s*PASS\b|PASS$)/i.test(line));
   const decision = rejected ?? accepted.at(-1);
-  const verdictLine = rejected && accepted.length ? "盲审结论存在矛盾 (PASS/FAIL)" : decision ?? "盲审未输出明确结论";
-  const isExactPass = !rejected && accepted.length > 0 && accepted.every(line =>
-    /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(line) && !/\bFAIL\b/i.test(line));
+  const verdict = rejected && accepted.length ? "盲审结论存在矛盾 (PASS/FAIL)" : decision ?? "盲审未输出明确结论";
+  const passed = !rejected && accepted.length > 0 && accepted.every(line =>
+    /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(line)
+    && !INLINE_FAILURE_RE.test(line.replace(ZERO_FAILURES_RE, "")));
   const issues: string[] = [];
   const unverified: string[] = [];
   let inUnverified = false;
-  const pushUnv = (raw: string): void => { const v = raw.trim(); if (v && !UNVERIFIED_NONE_RE.test(v)) unverified.push(v); };
   for (const [i, rawLine] of lines.entries()) {
     const cleaned = cleanedLines[i]!;
-    const unvMatch = /^(?:UNVERIFIED|未核验项?|未验证项?|待核实)\s*[:：]\s*(.*)$/i.exec(cleaned);
-    if (unvMatch) { inUnverified = true; pushUnv(unvMatch[1] ?? ""); continue; }
-    if (/^#{1,4}\s+/.test(rawLine) || SECTION_RESET_RE.test(cleaned)) { inUnverified = false; continue; }
-    if (/^[-*•]\s+/.test(rawLine) || /^\d+\.\s+/.test(rawLine)) {
-      const item = rawLine.replace(/^(?:[-*•]|\d+\.)\s+/, "").trim();
-      if (item) { if (inUnverified) pushUnv(item); else issues.push(item); }
-    } else if (inUnverified) pushUnv(cleaned);
+    const field = /^(?:UNVERIFIED|未(?:核验|验证|核实)项?|待核实)\s*[:：]\s*(.*)$/i.exec(cleaned)?.[1];
+    const bullet = /^(?:[-*+•]|\d+[.)])\s+(.+)$/.exec(rawLine)?.[1];
+    if (field !== undefined) inUnverified = true;
+    else if (/^#{1,4}\s+/.test(rawLine) || (!bullet && SECTION_RESET_RE.test(cleaned))) inUnverified = false;
+    else if (!passed && !inUnverified && bullet) issues.push(bullet);
+    const item = field ?? bullet ?? cleaned;
+    if (inUnverified && item && !explicitlyNoChecksLeft(item)) unverified.push(item);
   }
-  const unvField = unverified.length > 0 ? { unverified } : {};
-  if (isExactPass) return { passed: true, verdict: verdictLine, issues: [], ...unvField };
-  return { passed: false, verdict: verdictLine, issues: issues.length > 0 ? issues : [text.slice(0, 400) || "Empty blind review output"], ...unvField };
+  if (!passed && !issues.length) issues.push(text.slice(0, 400) || "Empty blind review output");
+  return { passed, verdict, issues, ...(unverified.length ? { unverified } : {}) };
 }
 export function selectBlindReviewModelSpec(input: {
   hasVisualArtifacts: boolean;
@@ -95,21 +106,32 @@ interface ReviewRequest extends ReviewMaterials {
   step: StepState; workDir: string; repoRoot: string;
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
-interface ReviewOptions {
+export interface RunBlindReviewInput extends ReviewRequest {
   pi: any; hostCtx: any; settings: RailsSettings; launchCwd?: string; isProjectTrusted: boolean;
   verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
-}
-export interface RunBlindReviewInput extends ReviewRequest, ReviewOptions {
   onUsage?: (usage: UsageSummary) => void;
 }
 type ReviewWithDiff = ReviewRequest & { diffStat: string; diffPatch: string };
 export type ReviewStepCallback = (req: ReviewWithDiff) => Promise<BlindReviewExecutorResult>;
+interface ReviewHost { pi?: any; hostCtx?: any; reviewStep?: ReviewStepCallback; isProjectTrusted: boolean; }
 export async function invokeBlindReviewWithBilling(
-  request: ReviewWithDiff, options: ReviewOptions & { reviewStep?: ReviewStepCallback; onUsage: (usage: UsageSummary) => void },
+  run: RunState, host: ReviewHost, settings: RailsSettings, maxReviewAttempts: number, input: Omit<ReviewWithDiff, "repoRoot">,
 ): Promise<BlindReviewExecutorResult> {
-  if (!options.reviewStep) return runBlindReview({ ...request, ...options });
-  const review = await options.reviewStep(request);
-  options.onUsage(review.usage);
+  const { step, workDir } = input;
+  const request = {
+    ...planContext(run), ...input, repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
+    upstreamDeliverables: upstreamEvidence(run, step, workDir),
+  };
+  const onUsage = (usage: UsageSummary) => {
+    run.spentUsd += usage.costUsd;
+    step.spentUsd += usage.costUsd;
+  };
+  if (!host.reviewStep) return runBlindReview({
+    ...request, pi: host.pi, hostCtx: host.hostCtx, isProjectTrusted: host.isProjectTrusted, settings, launchCwd: run.launchCwd,
+    verifyRuns: step.verifyRuns, maxReviewAttempts, isBudgetExhausted: () => isBudgetExceeded(run), onUsage,
+  });
+  const review = await host.reviewStep(request);
+  onUsage(review.usage);
   return review;
 }
 function appendDeliverableReviewSections(
@@ -129,18 +151,16 @@ function appendDeliverableReviewSections(
       `3D/Media/Game binary artifacts: ${input.artifacts.media3d.join(", ")} — inspect scripts, metadata, and any rendered previews above; list unrendered binary or interactive playback qualities you cannot directly observe under UNVERIFIED: (or FAIL if acceptance explicitly required rendered visual proof).`,
     );
   }
-  if (input.workerOutput?.trim()) {
-    const trimmed = input.workerOutput.trim();
+  const trimmed = input.workerOutput?.trim();
+  if (trimmed) {
     const cut = trimmed.length > MAX_INLINE_WORKER_OUTPUT_CHARS;
     const body = cut ? `${trimmed.slice(0, MAX_INLINE_WORKER_OUTPUT_CHARS)}\n…(truncated)` : trimmed;
     const tocHint = cut && input.reportToc?.length ? `\nOutline (TOC): ${input.reportToc.join(" | ")}` : "";
     const pathHint = cut && input.reportPath ? `\nNOTE: Full worker report saved at ${input.reportPath}; use \`read\` with Outline line ranges to inspect omitted sections.${tocHint}` : "";
     sections.push(`Worker deliverable / report:${pathHint}\n~~~~\n${body}\n~~~~`);
   }
-  const verifySummary = input.verifyRuns.length > 0
-    ? input.verifyRuns.map(v => `- ${checkEvidence(v)}`).join("\n")
-    : "- (no automated fastVerify commands configured)";
-  if (input.verifyRuns.length > 0 || input.hasDiff) sections.push(`Automated checks:\n${verifySummary}`);
+  const checks = input.verifyRuns.map(v => `- ${checkEvidence(v)}`).join("\n");
+  if (checks || input.hasDiff) sections.push(`Automated checks:\n${checks || "- (no automated fastVerify commands configured)"}`);
   if (input.hasDiff) {
     const truncNote = input.truncated ? "\nNOTE: The inline diff patch was truncated. Use `read` to inspect any omitted changed files listed in Diff summary." : "";
     sections.push(`Diff summary:\n${input.diffStat || "(no stat)"}${truncNote}`, `Diff patch:\n~~~~diff\n${input.diffPatch ?? ""}\n~~~~`);
@@ -170,20 +190,18 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   } else if (!input.step.handoff?.acceptance?.length) {
     sections.push('Autonomous rubric derivation (with Pre-Mortem lens): This step has no local checklist. Derive 3–5 concrete criteria from its goal and modality. Ask "what hidden flaw could cause a serious mistake for the user?" and audit every criterion against primary evidence.');
   }
-  if (input.step.priorReceipt?.trim() || input.step.receiptPath || input.step.actionLedger) {
-    const ledger = input.step.actionLedger;
-    const failedDetail = ledger?.failedCalls.length ? ` (${ledger.failedCalls.join(", ")})` : "";
-    const ledgerLine = ledger
-      ? `\nStructured call ledger: succeeded=${ledger.succeededCalls}, failed=${ledger.failedCalls.length}${failedDetail}, inFlight=${ledger.inFlight.length}`
-      : "";
-    const logHint = input.step.receiptPath
-      ? `\nReceipt log (may be truncated): ${input.step.receiptPath} (use \`read\` for earlier tool calls omitted below before concluding evidence is missing).`
-      : "";
-    const body = input.step.priorReceipt?.trim() ? `\n~~~~\n${input.step.priorReceipt.trim().slice(0, 5_800)}\n~~~~` : "";
-    sections.push(
-      "Captured external execution receipt & prior output ([assistant-summary] is worker prose, NOT raw tool evidence; FAIL if claims lack real tool receipts):"
-        + `${ledgerLine}${logHint}${body}`,
-    );
+  const { receiptPath, actionLedger } = input.step;
+  const receipt = input.step.priorReceipt?.trim();
+  if (receipt || receiptPath || actionLedger) {
+    const lines = ["Captured external execution receipt & prior output ([assistant-summary] is worker prose, NOT raw tool evidence; FAIL if claims lack real tool receipts):"];
+    if (actionLedger) {
+      const { failedCalls, succeededCalls, inFlight } = actionLedger;
+      const detail = failedCalls.length ? ` (${failedCalls.join(", ")})` : "";
+      lines.push(`Structured call ledger: succeeded=${succeededCalls}, failed=${failedCalls.length}${detail}, inFlight=${inFlight.length}`);
+    }
+    if (receiptPath) lines.push(`Receipt log (may be truncated): ${receiptPath} (use \`read\` for earlier tool calls omitted below before concluding evidence is missing).`);
+    if (receipt) lines.push(`~~~~\n${receipt.slice(0, 5_800)}\n~~~~`);
+    sections.push(lines.join("\n"));
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff });
   sections.push(
@@ -192,7 +210,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     "Use UNVERIFIED only for optional human or media checks, never for required facts. Report missing mandatory inputs as blockers, not completed deliverables.",
     "Treat harness snapshots of isolated steps separately from changes to the user branch. For no-commit requests, check for actual user-branch or worker commits.",
     "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
-    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
   return sections.join("\n\n");
@@ -208,19 +226,15 @@ function appendUninspectedArtifactNotes(
   result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined,
 ): void {
   const merged = [...(result.unverified ?? [])];
-  if (artifacts?.visual?.length) {
-    const readSet = readPaths !== undefined ? new Set(readPaths) : null;
-    for (const p of artifacts.visual) {
-      if (merged.some((item) => hasExactPathMention(item, p))) continue;
-      if (visionCapable === false) merged.push(`视觉产物 ${p} 未经多模态视觉模型目检，需人工核验`);
-      else if (readSet && !readSet.has(p)) merged.push(`视觉产物 ${p} 盲审未实际 read 完整当前版本目检，需人工核验`);
-    }
+  const mentioned = (file: string) => merged.some(item => hasExactPathMention(item, file));
+  const readSet = readPaths && new Set(readPaths);
+  for (const file of artifacts?.visual ?? []) {
+    if (mentioned(file)) continue;
+    if (visionCapable === false) merged.push(`视觉产物 ${file} 未经多模态视觉模型目检，需人工核验`);
+    else if (readSet && !readSet.has(file)) merged.push(`视觉产物 ${file} 盲审未实际 read 完整当前版本目检，需人工核验`);
   }
-  if (artifacts?.media3d?.length) {
-    for (const p of artifacts.media3d) {
-      if (merged.some((item) => hasExactPathMention(item, p))) continue;
-      merged.push(`3D/音视频资产 ${p} 无法在文本盲审中直接播放或渲染核验，需人工查验`);
-    }
+  for (const file of artifacts?.media3d ?? []) {
+    if (!mentioned(file)) merged.push(`3D/音视频资产 ${file} 无法在文本盲审中直接播放或渲染核验，需人工查验`);
   }
   if (merged.length > 0) result.unverified = merged;
 }

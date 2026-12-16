@@ -13,7 +13,7 @@ import { extractDirectWritePaths } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
-import { registerHarnessTools, type ReplyScope } from "./host/tools.ts";
+import { registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { probeWorkspace } from "./runner/workspace-driver.ts";
@@ -47,11 +47,10 @@ function guardDirectWrite(ev: any, cwd: string, repoRoot: string, trusted: boole
   if (!files.length) return;
   const rules = loadProjectDocSyncRules(cwd, trusted);
   const { sensitive } = collectSensitiveGovernance(base, root, files, path.relative(root, base), rules);
-  const blocked = [...sensitive];
-  if (blocked.length === 0) return undefined;
+  if (!sensitive.size) return;
   return {
     block: true,
-    reason: `本次修改已拦截，未执行。受保护文件（${blocked.join(", ")}）须用 dag_run 隔离修改，预览并经用户确认后写回。若工具折叠到 bash，可用 dag_run -j '{"goal":"...","template":"implement"}'，勿直接覆写。`,
+    reason: `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须用 dag_run 隔离修改，预览并经用户确认后写回。若工具折叠到 bash，可用 dag_run -j '{"goal":"...","template":"implement"}'，勿直接覆写。`,
   };
 }
 
@@ -61,12 +60,11 @@ function createToolSurfaceManager(pi: any) {
     if (typeof pi?.setActiveTools !== "function" || typeof pi?.getActiveTools !== "function") return false;
     try {
       const active: string[] = pi.getActiveTools();
-      const native = active.filter(t => !HARNESS_TOOL_SET.has(t));
       const strict = mode === "strict_coordinator";
       const cwd = ctx?.cwd ?? process.cwd();
       const retained = prior && prior.cwd === cwd && sameToolSet(active, prior.applied) ? prior : undefined;
       if (strict && retained) return;
-      const baseline = retained?.baseline ?? native;
+      const baseline = retained?.baseline ?? active.filter(t => !HARNESS_TOOL_SET.has(t));
       const visible = strict ? baseline.filter(t => t !== "wait" && isHostReadOnlyTool(pi, t)) : baseline;
       const whenOff = keepDeliveryTools ? DELIVERY_ONLY_TOOL_NAMES : [];
       const next = [...new Set([...visible, ...(mode === "off" ? whenOff : HARNESS_TOOL_NAMES)])];
@@ -78,11 +76,7 @@ function createToolSurfaceManager(pi: any) {
   };
 }
 
-function registerDiagnosticCommands(
-  pi: any,
-  getScheduler: (cwd: string) => DagScheduler,
-  resolveRepoRoot: (cwd: string) => string,
-): void {
+function registerDiagnosticCommands({ pi, getScheduler, resolveRepoRoot }: ToolBindingDeps): void {
   const register = (name: string, description: string, report: (cwd: string) => string) => pi.registerCommand(name, {
     description,
     handler: async (_args: string, ctx: any) => {
@@ -125,9 +119,11 @@ function createTurnTracker(pi: any) {
   let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
   let reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined;
+  let handoff: { cwd: string; runId: string; texts: string[] } | undefined;
   const markHumanTurn = (text: unknown, cwd = process.cwd()) => {
     turn++;
     lastPromptAt = 0;
+    handoff = undefined;
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
     lastPromptAt = Date.now();
@@ -151,8 +147,10 @@ function createTurnTracker(pi: any) {
       epoch++;
       endAgent();
       prompt = undefined;
+      handoff = undefined;
     },
     beforeAgentStart(ev: any, ctx: any, run: RunState | null) {
+      if (handoff && (handoff.cwd !== ctx?.cwd || handoff.runId !== run?.runId || run.status === "completed" || run.status === "applied")) handoff = undefined;
       if (ev?.reason !== "prompt") {
         wakeup++;
         lastPromptAt = 0;
@@ -170,14 +168,22 @@ function createTurnTracker(pi: any) {
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
     assistTurnKey: () => `${epoch}:${turn}:${wakeup}`,
-    currentPrompts(cwd: string, params?: Record<string, unknown>) {
-      const texts = prompt?.cwd === cwd ? prompt.texts : [];
-      const count = texts.length;
+    currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | null) {
+      const pending = prompt?.cwd === cwd ? prompt.texts : [];
+      const count = pending.length;
       const turns = params?.briefTurns;
-      if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1 || turns > count)) {
-        throw new Error(`当前有 ${count} 条待用用户原话。briefTurns 必须为不超过该数量的正整数，省略时使用全部。`);
+      if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1)) {
+        throw new Error("briefTurns 必须为正整数，省略或超出条数时使用全部待交接原话。");
       }
-      return { humanPrompts: turns === undefined ? texts.slice() : texts.slice(-turns), consume: () => texts.splice(0, count) };
+      const restart = previous && (previous.status === "failed" || previous.status === "cancelled");
+      const texts = restart && handoff?.cwd === cwd && handoff.runId === previous.runId ? handoff.texts : pending;
+      const humanPrompts = texts.slice(turns === undefined ? 0 : -turns);
+      const consume = (runId?: string) => {
+        pending.splice(0, count);
+        if (!runId) handoff = undefined;
+        else if (previous !== undefined) handoff = { cwd, runId, texts: humanPrompts };
+      };
+      return { humanPrompts, consume };
     },
   };
 }
@@ -212,8 +218,7 @@ export default function railsExtension(pi: any): void {
     return inst;
   };
 
-  const loadSettings = (_ctx: any, cwd: string, isTrusted: boolean): RailsSettings =>
-    loadRailsSettings({ cwd, isProjectTrusted: isTrusted });
+  const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
   const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
@@ -221,7 +226,7 @@ export default function railsExtension(pi: any): void {
       shownMaintenanceHints.delete(repoKey);
       turns.reset();
     }
-    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
+    const settings = loadSettings(ctx, cwd);
     const run = getScheduler(cwd).hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
     await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx);
@@ -229,20 +234,25 @@ export default function railsExtension(pi: any): void {
   };
 
   const assistGuard = createAssistDelegationGuard(pi, cwd => runNeedsDeliveryTools(getScheduler(cwd).getRun()));
-  registerHarnessTools({
+  const bindings = {
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust, loadSettings,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
-  });
-  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey);
+  };
+  registerHarnessTools(bindings);
+  registerDiagnosticCommands(bindings);
 
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
   }
-  pi.on("tool_call", (ev: any, ctx: any) => {
+  for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd();
     const trusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
+    if (event === "tool_result") {
+      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
+      return;
+    }
     const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd));
     if (waitBlock) return waitBlock;
     const name = ev?.toolName;
@@ -254,13 +264,6 @@ export default function railsExtension(pi: any): void {
     }
     if (settings.mode !== "assist") return;
     return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
-  });
-
-  pi.on("tool_result", (ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd();
-    const settings = loadSettings(ctx, cwd, resolveProjectTrust(ctx, cwd));
-    if (settings.mode !== "assist") return undefined;
-    return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd));
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

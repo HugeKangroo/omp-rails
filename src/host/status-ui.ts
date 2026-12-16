@@ -1,10 +1,11 @@
-import { formatDecision, runProgress } from "../core/deliverable.ts";
+import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import type { RailsMode, RunState, StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList } from "./approval.ts";
 import { externalIssue, formatBudgetPauseQuestion, requiresReconciliation } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
+const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
 const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
 export const budgetKey = (run: RunState) => run.budgetPaused ? formatBudgetPauseQuestion(run) : undefined;
@@ -13,7 +14,7 @@ interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning"
 function hostStatus(mode: RailsMode, run: RunState | null, liveTransition = false): HostStatus {
   if (mode === "off") return {};
   const line = mode === "strict_coordinator" ? "总控模式" : undefined;
-  if (!run || run.status === "cancelled" || run.status === "completed") return { line };
+  if (!run || ["cancelled", "completed"].includes(run.status)) return { line };
   if (run.status === "applied") {
     if (!run.autoApplied || !liveTransition) return { line };
     return { line, sig: ["auto_applied"], notice: `后台任务已完成并安全写回 ${run.appliedFiles?.length ?? 0} 个文件，可说「撤回刚才的改动」尝试还原。` };
@@ -30,8 +31,8 @@ function hostStatus(mode: RailsMode, run: RunState | null, liveTransition = fals
   }
   if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 请在对话中回复确认写回或放弃` };
   if (run.status === "paused") return { line: `后台任务已暂停 · ${summary} · 可随时继续` };
-  if (run.status === "verifying") return { line: `集成校验中 · ${summary}` };
-  if (run.status === "applying") return { line: `写回中 · ${summary}` };
+  const activity = ACTIVITY[run.status];
+  if (activity) return { line: `${activity} · ${summary}` };
   return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
 export const formatStatusLine = (mode: RailsMode, run: RunState | null) => hostStatus(mode, run).line;
@@ -51,9 +52,8 @@ export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | 
 export function needsRetryApproval(step: StepState): boolean {
   return !step.supersededByFirstPass && (step.decision?.kind === "unconfirmed_action" || requiresReconciliation(step) || externalIssue(step) === "retry");
 }
-function formatReview(result: NonNullable<StepState["reviewResult"]>) {
-  const unverified = result.unverified?.length;
-  return (result.passed ? "PASS" : "FAIL") + (unverified ? `(+${unverified} unverified)` : "");
+function formatReview(status: string, unverified = 0) {
+  return status + (unverified ? `(+${unverified} unverified)` : "");
 }
 export function formatPrerequisites(step: StepState): string {
   const condition = step.join === "first_pass" ? "任一通过" : "需全部通过";
@@ -69,8 +69,8 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
   if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
   else if (s.status === "passed" && stepCommands(s)?.length) bits.push("verify=no_receipts");
-  if (s.reviewResult) bits.push(`review=${formatReview(s.reviewResult)}`);
-  else if (s.status === "passed" && s.mode === "write") bits.push(s.review === false ? "review=skipped" : "review=not_run");
+  const review = stepReviewStatus(s);
+  if (review) bits.push(`review=${formatReview(review, s.status === "passed" ? deliveryGaps(s).length : s.reviewResult?.unverified?.length)}`);
   if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
   if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
   if (s.decision) {
@@ -87,7 +87,8 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
   const { summary } = runProgress(run);
   const lines = [`runId=${run.runId} status=${run.status} progress=${summary} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
   if (run.integratedVerifyRuns?.length) lines.push("integratedVerify=" + run.integratedVerifyRuns.map((v) => v.id + ":" + v.exitCode).join(","));
-  if (run.integratedReview) lines.push(`integratedReview=${formatReview(run.integratedReview)}`);
+  const integrated = run.integratedReview;
+  if (integrated) lines.push(`integratedReview=${formatReview(integrated.passed ? "PASS" : "FAIL", integrated.unverified?.length)}`);
   if (run.undone) lines.push("undone=true 已撤回");
   if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
   if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);

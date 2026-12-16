@@ -1,29 +1,25 @@
 import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds, isStepRetired } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
-const mergeLists = (a?: readonly string[], b?: readonly string[]): string[] | undefined => {
-  const out = [...new Set([...(a ?? []), ...(b ?? [])])];
-  return out.length > 0 ? out : undefined;
-};
-
 const EXEC_MODES = new Set(["action", "write"]);
 const WRITE_MODES = new Set(["write"]);
 
 export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
-  if (verify?.length && !steps.some((s) => s.mode !== "read")) {
-    throw new Error('顶层 verify 命令无法挂到纯只读 (mode="read") 计划；如需命令校验请至少包含 mode="action" 或 "write" 步骤。');
+  if (verify?.length && !steps.some(s => EXEC_MODES.has(s.mode))) {
+    throw new Error("顶层 verify 用于实际执行命令，需要 write 或 action 步骤。纯只读补查请省略 verify。");
   }
   const referenced = new Set(steps.flatMap((s) => s.dependsOn ?? []));
   const terminalExec = findTerminalModeIds(steps, EXEC_MODES);
   const terminalWrites = findTerminalModeIds(steps, WRITE_MODES);
-  const parallelWrites = terminalWrites.size >= 2;
   return steps.map((s) => {
-    const attachVerify = terminalExec.has(s.id) && !(parallelWrites && terminalWrites.has(s.id));
-    const attachAcc = (!referenced.has(s.id) || terminalWrites.has(s.id)) && !(parallelWrites && terminalWrites.has(s.id));
-    const local = cleanStringList(s.verify);
-    const mergedVerify = attachVerify && verify?.length ? [...verify, ...(local ?? []).filter((v) => !verify.includes(v))] : local;
-    const mergedAcc = attachAcc ? mergeLists(acceptance, cleanStringList(s.acceptance)) : cleanStringList(s.acceptance);
-    return { ...s, ...(mergedVerify ? { verify: mergedVerify } : {}), ...(mergedAcc ? { acceptance: mergedAcc } : {}) };
+    const step = { ...s, verify: cleanStringList(s.verify), acceptance: cleanStringList(s.acceptance) };
+    if (terminalWrites.size >= 2 && terminalWrites.has(s.id)) return step;
+    if (terminalExec.has(s.id) && verify?.length) step.verify = [...verify, ...(step.verify ?? []).filter(v => !verify.includes(v))];
+    if (!referenced.has(s.id) || terminalWrites.has(s.id)) {
+      const criteria = new Set([...(acceptance ?? []), ...(step.acceptance ?? [])]);
+      if (criteria.size) step.acceptance = [...criteria];
+    }
+    return step;
   });
 }
 

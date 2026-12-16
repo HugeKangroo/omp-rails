@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { collectUpstreamWriteSteps, findCommonWriteAncestorRef, resolveCommonWriteAncestor } from "../../src/core/dag-graph.ts";
+import { collectUpstreamWriteSteps, resolveCommonWriteAncestor } from "../../src/core/dag-graph.ts";
 import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
@@ -18,7 +18,7 @@ import {
 import { buildRunApplyPreview, executeRunApply } from "../../src/runner/run-delivery.ts";
 import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
 import { resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
-import { mergeStepsIntoWorkDir, probeWorkspace, resolveSealedArtifactPath } from "../../src/runner/workspace-driver.ts";
+import { mergeStepsIntoWorkDir, probeWorkspace, resolveSealedArtifactDetail } from "../../src/runner/workspace-driver.ts";
 
 function approveCurrent(scheduler: DagScheduler, isTrusted?: boolean): ApprovedApplyTarget {
   const cur = scheduler.getRun()!;
@@ -945,7 +945,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         mkStep("s5", ["s2"], { commitSha: "cow-00000005" }),
       ];
       expect(collectUpstreamWriteSteps(fpSteps[3]!, fpSteps).map((s) => s.id).sort()).toEqual(["s2", "s3"]);
-      expect(findCommonWriteAncestorRef(fpSteps, [fpSteps[2]!], fpSteps[4]!)).toBeUndefined();
+      expect(resolveCommonWriteAncestor(fpSteps, [fpSteps[2]!], fpSteps[4]!).ref).toBeUndefined();
       const ccSteps = [
         mkStep("a", [], { commitSha: "cow-aaaa0001" }),
         mkStep("b", [], { commitSha: "cow-bbbb0002" }),
@@ -1209,8 +1209,8 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
             mkStep("x", ["a", "b"], "cow-cccccccc"), mkStep("y", ["a", "b"], "cow-dddddddd"),
           ],
         };
-        expect(resolveSealedArtifactPath(fakeRun, fakeRun.steps[0], "evil.png")).toBeNull();
-        expect(resolveSealedArtifactPath(fakeRun, fakeRun.steps[0], "ok.png")).toContain(sealed.commitSha!);
+        expect(resolveSealedArtifactDetail(fakeRun, fakeRun.steps[0], "evil.png")).toBeNull();
+        expect(resolveSealedArtifactDetail(fakeRun, fakeRun.steps[0], "ok.png")?.path).toContain(sealed.commitSha!);
         const shown = resolveDisplayArtifactPaths(fakeRun, fakeRun.steps[0], ["evil.png", "ok.png"]);
         expect(shown[0]).toBe("evil.png");
         expect(shown[1]).toContain(sealed.commitSha!);

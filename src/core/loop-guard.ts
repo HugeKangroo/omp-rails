@@ -114,12 +114,8 @@ function extractResultText(content: unknown, details?: Record<string, unknown>):
 
 function extractTargetPath(input: unknown): string {
   const rec = asRecord(input);
-  if (!rec) return "";
-  for (const key of ["path", "file_path", "filePath", "target", "filename"] as const) {
-    const val = rec[key];
-    if (typeof val === "string" && val.trim()) return val.trim();
-  }
-  return "";
+  const paths = [rec?.path, rec?.file_path, rec?.filePath, rec?.target, rec?.filename];
+  return paths.find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim() ?? "";
 }
 
 function editTarget(ev: ToolResultObservationInput): string {

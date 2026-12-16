@@ -45,6 +45,10 @@ export function runProgress({ steps }: RunState) {
   const details = Object.entries(groups).filter(([, n]) => n).map(([label, n]) => `${n} ${label}`);
   return { progress, summary: [`${progress} 已通过`, ...details].join(" · "), running, waiting, due };
 }
+export function stepReviewStatus(step: StepState) {
+  if (step.reviewResult) return step.reviewResult.passed ? "PASS" : "FAIL";
+  if (step.status === "passed") return step.review === false ? "skipped" : "not_run";
+}
 export function formatDecision(step: StepState): string {
   const { question, options } = step.decision!;
   return `步骤 ${step.id}「${step.title}」：${question}${options?.length ? `（选项：${options.join(" / ")}）` : ""}`;
@@ -84,47 +88,28 @@ function cleanCandidatePath(raw: string, decodePercent = false): string {
   return normalizeRelPath(target);
 }
 
-function extractMentionedPaths(text: string): string[] {
-  const out = new Set<string>();
-  for (const m of text.matchAll(BACKTICK_PATH_RE)) { const p = cleanCandidatePath(m[1]!); if (p && p.includes(".")) out.add(p); }
-  for (const m of text.matchAll(MD_LINK_PATH_RE)) {
-    const raw = m[1]!.trim();
-    const linkTarget = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
-    const p = cleanCandidatePath(linkTarget, true);
-    if (p && p.includes(".")) out.add(p);
+export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText = ""): StepArtifacts | undefined {
+  const candidates = new Set(changedFiles);
+  for (const pattern of [BACKTICK_PATH_RE, BARE_MEDIA_PATH_RE]) {
+    for (const match of reportText.matchAll(pattern)) candidates.add(match[1]!);
   }
-  for (const m of text.matchAll(BARE_MEDIA_PATH_RE)) { const p = cleanCandidatePath(m[1]!); if (p) out.add(p); }
-  return [...out];
-}
-
-function classifyByExt(relPath: string): "visual" | "media3d" | null {
-  const ext = path.posix.extname(relPath).toLowerCase();
-  if (VISUAL_EXTS.has(ext)) return "visual";
-  if (MEDIA_3D_EXTS.has(ext)) return "media3d";
-  return null;
-}
-
-export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText?: string): StepArtifacts | undefined {
+  for (const match of reportText.matchAll(MD_LINK_PATH_RE)) {
+    const raw = match[1]!.trim();
+    const target = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
+    candidates.add(cleanCandidatePath(target, true));
+  }
   const visual = new Set<string>(), media3d = new Set<string>();
-  const add = (raw: string): void => {
-    const norm = cleanCandidatePath(raw), kind = norm ? classifyByExt(norm) : null;
-    if (!norm || !kind) return;
-    const abs = path.isAbsolute(norm) ? norm : path.resolve(cwd, norm), safe = resolveSafeTargetRealpath(cwd, abs);
-    if (safe.escapesWorkspace || !safe.relPath || !existsSync(abs)) return;
-    (kind === "visual" ? visual : media3d).add(safe.relPath);
-  };
-  for (const f of changedFiles) add(f);
-  if (reportText) for (const f of extractMentionedPaths(reportText)) add(f);
-  if (visual.size === 0 && media3d.size === 0) return undefined;
-  return { ...(visual.size > 0 ? { visual: [...visual].sort() } : {}), ...(media3d.size > 0 ? { media3d: [...media3d].sort() } : {}) };
-}
-
-export function formatArtifactManifestLines(artifacts?: StepArtifacts): string[] {
-  if (!artifacts) return [];
-  const lines: string[] = [];
-  if (artifacts.visual?.length) lines.push(`Visual artifacts (inspect directly via \`read\`): ${artifacts.visual.join(", ")}`);
-  if (artifacts.media3d?.length) lines.push(`3D/Media/Game binary artifacts: ${artifacts.media3d.join(", ")}`);
-  return lines;
+  for (const raw of candidates) {
+    const file = cleanCandidatePath(raw);
+    const ext = path.posix.extname(file).toLowerCase();
+    if (!VISUAL_EXTS.has(ext) && !MEDIA_3D_EXTS.has(ext)) continue;
+    const abs = path.resolve(cwd, file);
+    const safe = resolveSafeTargetRealpath(cwd, abs);
+    if (safe.escapesWorkspace || !safe.relPath || !existsSync(abs)) continue;
+    (VISUAL_EXTS.has(ext) ? visual : media3d).add(safe.relPath);
+  }
+  if (!visual.size && !media3d.size) return;
+  return { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) };
 }
 
 export function checkEvidence(v: StepVerifyEntry): string {
@@ -138,7 +123,9 @@ export function formatUpstreamDeliverable(u: UpstreamDeliverable): string {
   if (u.changes?.length) lines.push(`  Recheck affected claims before use: ${u.changes.join("; ")}`);
   if (u.checks?.length) lines.push(`  Earlier checks (historical evidence only):\n  ${u.checks.join("\n  ")}`);
   if (u.reportToc?.length) lines.push(`  Outline (TOC): ${u.reportToc.join(" | ")}`);
-  for (const artLine of formatArtifactManifestLines(u.artifacts)) lines.push(`  ${artLine}`);
+  const { visual, media3d } = u.artifacts ?? {};
+  if (visual?.length) lines.push(`  Visual artifacts (inspect directly via \`read\`): ${visual.join(", ")}`);
+  if (media3d?.length) lines.push(`  3D/Media/Game binary artifacts: ${media3d.join(", ")}`);
   if (u.decisionHistory?.length) {
     const qa = u.decisionHistory.map((d) => `${d.question} -> ${d.answer}`).join("; ");
     lines.push(`  Confirmed human decisions: ${qa}`);
@@ -161,33 +148,27 @@ export function deliveryGaps(step: StepState): string[] {
   return [...notes];
 }
 
-const toUpstreamDeliverable = (s: StepState, indirect: boolean): UpstreamDeliverable => ({
-  id: s.id, title: indirect ? `${s.title} (ancestor)` : s.title, summary: s.summary ?? "",
-  reportPath: s.reportPath, reportToc: s.reportToc, receiptPath: s.receiptPath, artifacts: s.artifacts,
-  decisionHistory: s.decisionHistory, checks: indirect ? undefined : s.verifyRuns?.filter(v => v.outputTail?.trim()).map(checkEvidence),
-  reviewed: s.reviewResult?.passed === true, unverified: deliveryGaps(s),
-});
-
 export function collectUpstreamDeliverables(run: RunState, step: StepState, changes?: (source: StepState) => string[]): UpstreamDeliverable[] {
-  const byId = new Map(run.steps.map((s) => [s.id, s]));
-  const directIds = effectiveDepsOf(step);
-  const directSet = new Set(directIds);
-  const hasEvidence = (s: StepState) => deliveryGaps(s).length || s.decisionHistory?.length || s.reportPath || s.receiptPath;
-  const isDeliverable = (s: StepState | undefined): s is StepState =>
-    Boolean(s && s.status === "passed" && !s.supersededByFirstPass && (s.summary || s.verifyRuns?.length || hasEvidence(s)));
-  const project = (s: StepState) => ({ ...toUpstreamDeliverable(s, !directSet.has(s.id)), changes: changes?.(s) });
-  const direct = directIds.map((id) => byId.get(id)).filter(isDeliverable).map(project);
-  const distMap = collectEffectiveAncestorIds(directIds, byId);
-  const eligible = run.steps
-    .filter((s) => distMap.has(s.id) && !directSet.has(s.id) && s.id !== step.id && isDeliverable(s))
-    .sort((a, b) => (distMap.get(a.id)! - distMap.get(b.id)!) || a.id.localeCompare(b.id));
-  const ancestors: UpstreamDeliverable[] = [];
+  const byId = new Map(run.steps.map(s => [s.id, s]));
+  const distance = collectEffectiveAncestorIds(effectiveDepsOf(step), byId);
+  const nearestFirst = [...distance].sort(([a, da], [b, db]) => da - db || (da ? a.localeCompare(b) : 0));
+  const direct: UpstreamDeliverable[] = [], ancestors: UpstreamDeliverable[] = [];
   let summaries = 0;
-  for (const source of eligible) {
-    const item = project(source);
-    const keep = hasEvidence(source) || item.changes?.length;
-    if (keep || summaries < 4) ancestors.push(item);
-    if (!keep) summaries++;
+  for (const [id, depth] of nearestFirst) {
+    const source = byId.get(id);
+    if (!source || id === step.id || source.status !== "passed" || source.supersededByFirstPass) continue;
+    const { title, summary, reportPath, reportToc, receiptPath, artifacts, decisionHistory } = source;
+    const unverified = deliveryGaps(source);
+    const evidence = unverified.length || decisionHistory?.length || reportPath || receiptPath;
+    if (!summary && !source.verifyRuns?.length && !evidence) continue;
+    const updates = changes?.(source);
+    const optionalSummary = depth > 0 && !evidence && !updates?.length;
+    if (optionalSummary && summaries >= 4) continue;
+    if (optionalSummary) summaries++;
+    (depth ? ancestors : direct).push({
+      id, title: depth ? `${title} (ancestor)` : title, summary: summary ?? "", reportPath, reportToc, receiptPath, artifacts, decisionHistory,
+      checks: depth ? undefined : source.verifyRuns?.map(checkEvidence), changes: updates, unverified, reviewed: stepReviewStatus(source) === "PASS",
+    });
   }
   return [...ancestors.reverse(), ...direct];
 }

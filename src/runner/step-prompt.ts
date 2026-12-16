@@ -19,6 +19,7 @@ export interface ExecuteStepTurnInput extends StepTurnRequest {
   isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null; persist?: () => void;
 }
 export interface PlanContext {
+  reportPaths?: readonly string[];
   changes?: readonly string[];
   runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
   runAcceptance?: readonly string[]; runVerify?: readonly string[];
@@ -95,6 +96,7 @@ export function assignmentSections(
   const parts = [`Task goal:\n${step.goal}`];
   const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
   if (brief) parts.push(brief);
+  if (input.reportPaths?.length) parts.push(`Cited reports (read-only evidence):\n${input.reportPaths.join("\n")}`);
   if (input.changes?.length) parts.push(`Recheck affected work against current inputs before relying on earlier evidence:\n- ${input.changes.join("\n- ")}`);
   const local = step.handoff?.acceptance?.filter(item => !step.acceptance?.includes(item));
   if (local?.length) parts.push(`Required at this handoff only:\n- ${local.join("\n- ")}`);
@@ -129,7 +131,10 @@ export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "
   parts.push(...assignmentSections(input, input.upstreamSummaries));
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const commands = stepCommands(input.step);
-  if (commands?.length) parts.push(`Automated checks that will run after this step:\n- ${commands.join("\n- ")}`);
+  if (commands?.length) {
+    const heading = input.step.mode === "read" ? "Upstream verification receipts to check (no rerun)" : "Automated checks that will run after this step";
+    parts.push(`${heading}:\n- ${commands.join("\n- ")}`);
+  }
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }

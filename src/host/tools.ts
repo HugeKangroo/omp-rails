@@ -1,4 +1,4 @@
-import { checkEvidence, formatDecision, runProgress } from "../core/deliverable.ts";
+import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { interpretDecision } from "../core/decisions.ts";
 import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
@@ -17,7 +17,7 @@ export interface ReplyScope {
   budget?: string; answering?: boolean; restrictionFailed?: boolean;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
-const BRIEF_TURNS = "Omit by default, especially after automatic wake-up. Includes pending messages (up to 6). Set a positive integer N to keep only the last N when earlier messages are unrelated.";
+const BRIEF_TURNS = "Omit for all available messages (up to 6). A positive integer N keeps at most the last N.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -44,7 +44,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     goal: kit.str("Clear concrete goal for this step."),
     mode: kit.en(
       ["read", "action", "write"],
-      "'read' for static read-only analysis (no bash/eval; supports need_decision); "
+      "'read' for evidence gathering via available read-only tools, including search when available (no bash/eval, supports need_decision). "
       + "'action' for full OMP native tools (browser/eval, MCP, LSP, bash, skills) without local file edits (non-Git ok & need_decision); "
       + "'write' for isolated local file edits (Git worktree in Git repos, OS-native CoW isolation in non-Git directories).",
     ),
@@ -57,23 +57,20 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
     handoff: kit.obj({
       acceptance: kit.arr(kit.str(), "Requirements only for this handoff, e.g. a temporary draft. Write acceptance outside handoff also applies to the finished product."),
-      verify: kit.arr(kit.str(), "Temporary checks at this step only. No shell on read steps. At most five commands total per step."),
+      verify: kit.arr(kit.str(), "Handoff only. Same receipt lookup on read as verify, never executes there. At most five commands total per step."),
     }, []),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-    verify: kit.arr(kit.str(), "Checks after write/action. Write checks also run on the final merged result. Not allowed on read steps."),
+    verify: kit.arr(kit.str(), "Run after write/action. Write checks also apply to the merged result. Read: only match receipts from one direct write dependency. No rerun."),
     review: kit.bool("True requests blind review. False may skip fast or intermediate balanced review. Protected changes, balanced deliverables and all strict steps require review."),
-    retryable: kit.bool("Actions inherit actionRetry. Writes default to false. Set false for one-time submissions."),
+    retryable: kit.bool("Retry policy only. Actions inherit actionRetry. Writes default to false. Set false for one-time submissions. Use read to investigate unresolved inputs."),
   }, ["id", "title", "goal", "mode"]);
 }
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
-function toolSettings(deps: ToolBindingDeps, ctx: any) {
+function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
   const isTrusted = deps.resolveTrust(ctx, cwd);
-  return { cwd, isTrusted, settings: deps.loadSettings(ctx, cwd, isTrusted) };
-}
-function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean): SchedulerRuntime {
-  const cwd = ctx?.cwd ?? process.cwd();
-  return {
+  const settings = deps.loadSettings(ctx, cwd, isTrusted);
+  const runtime: SchedulerRuntime = {
     pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
     canAutoApply: run => run.autoApplySession === currentSession(deps) && ctx?.hasUI === true
       && ctx.cwd === run.launchCwd && deps.resolveTrust(ctx, ctx.cwd),
@@ -82,6 +79,7 @@ function buildRuntime(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, 
       syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run, { liveTransition: true });
     },
   };
+  return { cwd, settings, runtime };
 }
 function parseEnumParam<T extends string>(raw: unknown, allowed: readonly T[], label: string): T | undefined {
   if (raw == null || (typeof raw === "string" && !raw.trim())) return;
@@ -106,11 +104,11 @@ function formatStepDetail(run: RunState, step: StepState): string {
   if (step.handoff?.acceptance?.length) lines.push(`handoff only:\n- ${step.handoff.acceptance.join("\n- ")}`);
   if (step.changedFiles.length > 0) lines.push(`changedFiles (${step.changedFiles.length}): ${formatFileList(step.changedFiles, 25)}`);
   if (step.verifyRuns.length) lines.push("verifyRuns:", ...step.verifyRuns.map(checkEvidence));
-  if (step.reviewResult) {
-    lines.push(`review: ${step.reviewResult.passed ? "PASS" : "FAIL"} — ${step.reviewResult.verdict}`);
-    if (step.reviewResult.issues.length > 0) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
-    if (step.reviewResult.unverified?.length) lines.push(`reviewUnverified: ${step.reviewResult.unverified.join("; ")}`);
-  }
+  const review = stepReviewStatus(step);
+  if (review) lines.push(`review: ${review}` + (step.reviewResult ? ` — ${step.reviewResult.verdict}` : ""));
+  if (step.reviewResult?.issues.length) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
+  const gaps = step.status === "passed" ? deliveryGaps(step) : step.reviewResult?.unverified;
+  if (gaps?.length) lines.push(`reviewUnverified: ${gaps.join("; ")}`);
   if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.visual), 12)}`);
   if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.media3d), 12)}`);
   if (step.decision) lines.push(`decision: ${formatDecision(step)}`);
@@ -164,7 +162,7 @@ function buildDagRunTool(
       applyMode: option(["auto", "confirm"], "For preview use confirm. Default auto requires trusted UI and verified ordinary files."),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const { cwd, isTrusted, settings } = toolSettings(deps, ctx);
+      const { cwd, settings, runtime } = buildRuntime(deps, ctx);
       try {
         const opt = parseDagRunOptions(params);
         if (settings.mode === "off") return textResult("后台模式已关闭，无法启动新任务。", { blocked: true });
@@ -172,15 +170,15 @@ function buildDagRunTool(
         const steps = opt.customSteps
           ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
           : expandTemplateSteps({ ...opt, template, rigor: settings.rigor });
-        const runtime = buildRuntime(deps, ctx, settings, isTrusted);
-        const brief = deps.currentPrompts?.(cwd, params);
-        const auto = opt.applyMode !== "confirm" && isTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
+        const scheduler = deps.getScheduler(cwd);
+        const brief = deps.currentPrompts?.(cwd, params, scheduler.hydrate(cwd));
+        const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
         const autoApplySession = auto ? currentSession(deps) : undefined;
-        const run = deps.getScheduler(cwd).startRun({
+        const run = scheduler.startRun({
           ...opt, cwd, template: opt.customSteps ? undefined : template, steps, runtime, humanPrompts: brief?.humanPrompts,
           applyMode: autoApplySession ? "auto" : "confirm", autoApplySession,
         });
-        brief?.consume();
+        brief?.consume(run.runId);
         return textResult(
           `已启动后台计划（共 ${run.steps.length} 步）。${nextActionHint(run)}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
@@ -212,22 +210,21 @@ function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading
   } else heading += nextActionHint(run);
   return textResult(`${heading}\n${formatCompactStatus(run)}`, blocked ? { blocked: true } : undefined);
 }
-async function handleControlAnswer(
-  deps: ToolBindingDeps, ctx: any, settings: RailsSettings, isTrusted: boolean,
-  scheduler: DagScheduler, stepId: string | undefined, params: Record<string, unknown>,
-) {
+interface PlanControl {
+  scheduler: DagScheduler; runtime: SchedulerRuntime; params: Record<string, unknown>; stepId?: string;
+  scope?: ReplyScope; brief?: ReturnType<NonNullable<HostBindings["currentPrompts"]>>;
+}
+async function handleControlAnswer(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
+  const ctx = runtime.hostCtx;
   const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
   const curRun = scheduler.getRun();
   if (!curRun) return textResult("当前项目没有任务计划。");
-  const brief = deps.currentPrompts?.(ctx?.cwd ?? process.cwd(), params);
   const budget = curRun.budgetPaused && !stepId;
-  const scope = deps.currentReply?.();
   if (deps.currentReply && !scope) return textResult("拍板回复已拦截：需要主会话中新的用户答复。", { blocked: true });
   const waitTarget = budget ? undefined : resolveWaitingDecisionStep(curRun, stepId ?? "");
   const blocked = checkReply(scope, curRun, waitTarget, ans, deps.getTurnState?.().lastPromptAt);
   if (blocked) return textResult("拍板回复已拦截：" + blocked, { blocked: true });
-  const runtime = buildRuntime(deps, ctx, settings, isTrusted);
   if (params.applyMode === "confirm") runtime.canAutoApply = undefined;
   const humanPrompts = brief?.humanPrompts;
   let result: { run: RunState; heading: string; blocked?: boolean };
@@ -256,8 +253,8 @@ async function handleControlAnswer(
     else scope.clauses.splice(scope.clauses.indexOf(ans), 1);
     scope.original = "";
   }
-  brief?.consume();
-  return controlResult(ctx, settings, result.run, result.heading, scope, result.blocked);
+  brief?.consume(result.run.runId);
+  return controlResult(ctx, runtime.settings, result.run, result.heading, scope, result.blocked);
 }
 function controlStatus(run: RunState | null, stepId?: string) {
   if (!run) return textResult("当前项目没有任务计划。");
@@ -266,11 +263,7 @@ function controlStatus(run: RunState | null, stepId?: string) {
   return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run)].filter(Boolean).join("\n"));
 }
 
-async function continuePlan(
-  deps: ToolBindingDeps, ctx: any, scheduler: DagScheduler, runtime: SchedulerRuntime, stepId: string | undefined, params: Record<string, unknown>,
-) {
-  const scope = deps.currentReply?.();
-  const brief = deps.currentPrompts?.(ctx?.cwd ?? process.cwd(), params);
+async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
   let run: RunState, heading: string;
   if (params.action === "resume") {
     if (deps.currentReply && (!scope || scope.runId !== scheduler.getRun()?.runId)) {
@@ -287,8 +280,8 @@ async function continuePlan(
     run = scheduler.extendRun(steps, runtime, params.applyMode, brief?.humanPrompts);
     heading = `已追加 ${steps.length} 个下游步骤。`;
   }
-  brief?.consume();
-  return controlResult(ctx, runtime.settings, run, heading, scope);
+  brief?.consume(run.runId);
+  return controlResult(runtime.hostCtx, runtime.settings, run, heading, scope);
 }
 
 function buildDagControlTool(
@@ -309,7 +302,7 @@ function buildDagControlTool(
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
-      const { cwd, isTrusted, settings } = toolSettings(deps, ctx);
+      const { cwd, settings, runtime } = buildRuntime(deps, ctx);
       const scheduler = deps.getScheduler(cwd);
       scheduler.hydrate(cwd);
       const action = params.action;
@@ -322,22 +315,18 @@ function buildDagControlTool(
           const pending = deps.currentPrompts?.(cwd);
           const run = action === "pause" ? scheduler.pauseRun(stepId) : await scheduler.cancelRun(stepId);
           if (action === "pause") scope?.paused.add(stepId);
-          if (!isRunActive(run)) pending?.consume();
+          if (!isRunActive(run)) pending?.consume(run.runId);
           const verb = action === "pause" ? "暂停" : "取消";
           return controlResult(ctx, settings, run, `已${verb}${stepId ? `步骤 ${stepId}` : "当前计划"}。`, scope);
         }
         if (scope?.restrictionFailed) return textResult("本轮限制未落实，请先核对涉及的步骤，待用户确认后再继续。", { blocked: true });
-        if (action === "resume" || action === "extend") {
-          const runtime = buildRuntime(deps, ctx, settings, isTrusted);
-          return await continuePlan(deps, ctx, scheduler, runtime, stepId, params);
-        }
-        if (action === "answer") {
-          if (scope?.answering) return textResult("请等待上一条答复处理完成后，再分别转交其余答复。", { blocked: true });
-          if (scope) scope.answering = true;
-          try { return await handleControlAnswer(deps, ctx, settings, isTrusted, scheduler, stepId, params); }
-          finally { if (scope) scope.answering = false; }
-        }
-        return textResult(`未知 action "${action}"。`);
+        if (action !== "resume" && action !== "extend" && action !== "answer") return textResult(`未知 action "${action}"。`);
+        const request = { scheduler, runtime, params, stepId, scope, brief: deps.currentPrompts?.(cwd, params) };
+        if (action !== "answer") return await continuePlan(deps, request);
+        if (scope?.answering) return textResult("请等待上一条答复处理完成后，再分别转交其余答复。", { blocked: true });
+        if (scope) scope.answering = true;
+        try { return await handleControlAnswer(deps, request); }
+        finally { if (scope) scope.answering = false; }
       } catch (err) {
         if (scope && (action === "pause" || action === "cancel")) scope.restrictionFailed = true;
         return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);

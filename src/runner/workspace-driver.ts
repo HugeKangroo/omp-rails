@@ -6,27 +6,15 @@ import {
   SAFE_RUN_ID_RE, safeLstat, safeRealpath,
 } from "../core/paths.ts";
 import type { ConflictSources, RunState, StepState, WorkspaceDriverKind } from "../core/types.ts";
-import {
-  cowApplyPrepared, cowBuildPreview, cowCaptureBaseline, cowCheckBaselineDrift, cowCleanupRun,
-  cowCreateWorkspace, cowFindUnresolvedConflicts, cowIsWorkspaceCleanAt, cowListChangedFilesBetween,
-  cowListIgnoredInWorkspace, cowListPendingConflictMarkers, cowMergeSnapshots, cowPrepareApply,
-  cowRemoveWorkspace, cowSealStepChanges, cowSnapshotExists, cowSnapshotTreePath, probeCowWorkspace,
-  type CowPreparedApply,
-} from "./native-cow.ts";
-import {
-  applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, commitExists, commitStepChanges,
-  createInternalWorktree, createStepWorktree, ensureWorktreeExcluded, findUnresolvedConflictFiles,
-  inspectGitRepo, isWorktreeCleanAt, listChangedFilesBetween, listIgnoredUntrackedFiles,
-  listUnmergedConflictPaths, mergeCommitsIntoWorktree, pendingGitInputs, prepareApplyCandidate, readGitBlobAtCommit,
-  removeStepWorktree, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle,
-} from "./worktree.ts";
+import * as snapshots from "./native-cow.ts";
+import * as worktrees from "./worktree.ts";
 
 export interface WorkspaceProbeResult {
   canWrite: boolean; driver: WorkspaceDriverKind | "none"; root: string;
   scopeRel?: string; isGitRepo: boolean; gitBaseline?: string; headSha?: string; isCowVolume?: boolean; blockReason?: string;
 }
 export interface PreparedWorkspaceApply {
-  ok: boolean; appliedFiles: string[]; patch?: Buffer; cowApply?: CowPreparedApply; error?: string;
+  ok: boolean; appliedFiles: string[]; patch?: Buffer; cowApply?: snapshots.CowPreparedApply; error?: string;
 }
 export const isCowRun = (run: Pick<RunState, "workspaceDriver" | "isGitRepo" | "workspaceCacheDir">): boolean =>
   (run.workspaceDriver ?? (run.isGitRepo ? "git" : "native_cow")) === "native_cow" && Boolean(run.workspaceCacheDir);
@@ -35,15 +23,17 @@ export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): st
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>
   run.scopeDir ? files.map((f) => `${run.scopeDir}/${f}`) : [...files];
 export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeResult {
-  const hasScope = Boolean(typeof scopeDir === "string" && scopeDir.trim());
-  const git = inspectGitRepo(cwd, true);
+  const git = worktrees.inspectGitRepo(cwd, true);
+  const scope = scopeDir?.trim();
+  const self = scope && !scope.split(path.sep).includes("..") && [path.resolve(cwd), safeRealpath(cwd)].includes(path.resolve(cwd, scope));
+  const hasScope = scope && !(self && safeRealpath(git.root) === safeRealpath(cwd));
   if (!hasScope && git.isGit && git.headSha) return { canWrite: true, driver: "git", ...git, isGitRepo: true };
-  const cow = probeCowWorkspace(hasScope ? cwd : git.root, scopeDir);
+  const cow = snapshots.probeCowWorkspace(hasScope ? cwd : git.root, self ? undefined : scope);
   if (!cow.ok) return { canWrite: false, driver: "none", root: git.root, isGitRepo: false, blockReason: cow.error };
   let scopeRel: string | undefined;
   if (hasScope) {
     const rel = normalizeRelPath(path.relative(safeRealpath(git.root), cow.root));
-    if (!rel || rel === "." || isProtectedRepoRelPath(rel)) {
+    if (isProtectedRepoRelPath(rel) || /(^|\/)\.omp(\/|$)/i.test(rel)) {
       return { canWrite: false, driver: "none", root: git.root, isGitRepo: false, blockReason: `scopeDir "${scopeDir}" 越界或指向受保护目录。` };
     }
     scopeRel = rel;
@@ -53,19 +43,19 @@ export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeRe
 export function initializeRunWorkspace(
   probe: WorkspaceProbeResult, runId: string, needsWorkspace: boolean,
 ): Partial<Pick<RunState, "isGitRepo" | "baseCommit" | "gitBaseline" | "workspaceDriver" | "workspaceCacheDir" | "isCowVolume">> {
-  if (probe.gitBaseline) ensureWorktreeExcluded(probe.root);
+  if (probe.gitBaseline) worktrees.ensureWorktreeExcluded(probe.root);
   if (!needsWorkspace || !probe.canWrite) return {};
   const target = probe.scopeRel ? path.join(probe.root, probe.scopeRel) : probe.root;
-  const inputs = probe.gitBaseline ? pendingGitInputs(target, probe.isGitRepo, probe.scopeRel) : undefined;
+  const inputs = probe.gitBaseline ? worktrees.pendingGitInputs(target, probe.isGitRepo, probe.scopeRel) : undefined;
   if (probe.isGitRepo && !inputs) {
     return { isGitRepo: true, gitBaseline: probe.gitBaseline, baseCommit: probe.headSha, workspaceDriver: "git" };
   }
-  const snap = cowCaptureBaseline(target, runId, inputs);
+  const snap = snapshots.cowCaptureBaseline(target, runId, inputs);
   return { isGitRepo: false, gitBaseline: probe.gitBaseline, baseCommit: snap.baseCommit, workspaceDriver: "native_cow", workspaceCacheDir: snap.cacheDir, isCowVolume: snap.isCowVolume };
 }
 export function ensureRunWorkspaceBaseline(run: RunState): void {
   if (run.isGitRepo && run.baseCommit) return;
-  if (run.workspaceCacheDir && run.baseCommit && cowSnapshotExists(run.workspaceCacheDir, run.baseCommit)) return;
+  if (run.workspaceCacheDir && run.baseCommit && snapshots.cowSnapshotExists(run.workspaceCacheDir, run.baseCommit)) return;
   if (run.steps.some((s) => s.commitSha && !workspaceSnapshotExists(run, s.commitSha))) {
     throw new Error("已完成计划的历史隔离快照已回收，无法基于已清理写步骤继续追加，请启动新计划。");
   }
@@ -74,23 +64,23 @@ export function ensureRunWorkspaceBaseline(run: RunState): void {
   Object.assign(run, initializeRunWorkspace(probe, run.runId, true));
   for (const s of run.steps) if (s.worktreePath && !existsSync(s.worktreePath)) s.worktreePath = undefined;
 }
-export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): WorktreeHandle =>
-  isCowRun(run) ? cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
-    : createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId, baseCommit: baseRef });
+export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): worktrees.WorktreeHandle =>
+  isCowRun(run) ? snapshots.cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
+    : worktrees.createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId, baseCommit: baseRef });
 export const createInternalWorkspace = (
   run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string, stageFiles?: readonly string[],
-): WorktreeHandle =>
+): worktrees.WorktreeHandle =>
   isCowRun(run)
-    ? cowCreateWorkspace({
+    ? snapshots.cowCreateWorkspace({
         cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef,
         ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd, ...(stageFiles ? { stageFiles } : {}) } : {}),
       })
-    : createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
-export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): MergeResult =>
-  isCowRun(run) ? cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : mergeCommitsIntoWorktree(workDir, parentRefs, options);
+    : worktrees.createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
+export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): worktrees.MergeResult =>
+  isCowRun(run) ? snapshots.cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : worktrees.mergeCommitsIntoWorktree(workDir, parentRefs, options);
 export function mergeStepsIntoWorkDir(
   run: RunState, workDir: string, branchSteps: readonly StepState[], keepConflicts = false,
-): MergeResult & { conflictSources?: ConflictSources } {
+): worktrees.MergeResult & { conflictSources?: ConflictSources } {
   const mergedSteps: StepState[] = [branchSteps[0]!];
   let headSha = branchSteps[0]!.commitSha;
   for (const nextStep of branchSteps.slice(1)) {
@@ -110,27 +100,27 @@ export function mergeStepsIntoWorkDir(
   }
   return { ok: true, headSha, conflictFiles: [] };
 }
-export const sealWorkspaceStep = (run: RunState, workDir: string, stepId: string, title: string, baseRef?: string, isMerge = false): CommitStepResult =>
-  isCowRun(run) ? cowSealStepChanges(run.workspaceCacheDir!, workDir, baseRef ?? run.baseCommit ?? "cow-base", isMerge) : commitStepChanges(workDir, stepId, title, baseRef);
+export const sealWorkspaceStep = (run: RunState, workDir: string, stepId: string, title: string, baseRef?: string, isMerge = false): worktrees.CommitStepResult =>
+  isCowRun(run) ? snapshots.cowSealStepChanges(run.workspaceCacheDir!, workDir, baseRef ?? run.baseCommit ?? "cow-base", isMerge) : worktrees.commitStepChanges(workDir, stepId, title, baseRef);
 export const findWorkspaceConflicts = (run: RunState, workDir: string, files: readonly string[], baseRef?: string): string[] =>
-  isCowRun(run) ? cowFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef) : findUnresolvedConflictFiles(workDir, files, baseRef);
+  isCowRun(run) ? snapshots.cowFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef) : worktrees.findUnresolvedConflictFiles(workDir, files, baseRef);
 export const listWorkspaceUnmergedPaths = (run: RunState, workDir: string): string[] =>
-  isCowRun(run) ? cowListPendingConflictMarkers(workDir) : listUnmergedConflictPaths(workDir);
+  isCowRun(run) ? snapshots.cowListPendingConflictMarkers(workDir) : worktrees.listUnmergedConflictPaths(workDir);
 export const listWorkspaceIgnoredFiles = (run: RunState, workDir: string): string[] =>
-  isCowRun(run) ? cowListIgnoredInWorkspace(run.workspaceCacheDir!, workDir) : listIgnoredUntrackedFiles(workDir);
+  isCowRun(run) ? snapshots.cowListIgnoredInWorkspace(run.workspaceCacheDir!, workDir) : worktrees.listIgnoredUntrackedFiles(workDir);
 export const isWorkspaceClean = (run: RunState, verifyDir: string, expectedRef?: string): boolean =>
-  isCowRun(run) ? cowIsWorkspaceCleanAt(run.workspaceCacheDir!, verifyDir, expectedRef) : isWorktreeCleanAt(verifyDir, expectedRef);
+  isCowRun(run) ? snapshots.cowIsWorkspaceCleanAt(run.workspaceCacheDir!, verifyDir, expectedRef) : worktrees.isWorktreeCleanAt(verifyDir, expectedRef);
 export const workspaceSnapshotExists = (run: RunState, ref?: string): boolean =>
-  Boolean(ref) && (isCowRun(run) ? cowSnapshotExists(run.workspaceCacheDir!, ref!) : commitExists(run.cwd, ref!));
+  Boolean(ref) && (isCowRun(run) ? snapshots.cowSnapshotExists(run.workspaceCacheDir!, ref!) : worktrees.commitExists(run.cwd, ref!));
 export const listWorkspaceChangedFiles = (run: RunState, baseRef: string, headRef: string): string[] =>
-  isCowRun(run) ? cowListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef) : listChangedFilesBetween(run.cwd, baseRef, headRef);
-export const buildWorkspacePreview = (run: RunState, baseRef: string, candidateRef: string): CandidatePreview =>
-  isCowRun(run) ? cowBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef) : buildCandidatePreview(run.cwd, baseRef, candidateRef);
+  isCowRun(run) ? snapshots.cowListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef) : worktrees.listChangedFilesBetween(run.cwd, baseRef, headRef);
+export const buildWorkspacePreview = (run: RunState, baseRef: string, candidateRef: string): worktrees.CandidatePreview =>
+  isCowRun(run) ? snapshots.cowBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef) : worktrees.buildCandidatePreview(run.cwd, baseRef, candidateRef);
 export const prepareWorkspaceApply = (run: RunState, baseRef: string, candidateRef: string): PreparedWorkspaceApply =>
-  isCowRun(run) ? cowPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef) : prepareApplyCandidate(run.cwd, baseRef, candidateRef);
+  isCowRun(run) ? snapshots.cowPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef) : worktrees.prepareApplyCandidate(run.cwd, baseRef, candidateRef);
 export function gitBaselineDrift(run: RunState): string | undefined {
   if (!run.gitBaseline && !run.isGitRepo) return;
-  const git = inspectGitRepo(run.cwd, true);
+  const git = worktrees.inspectGitRepo(run.cwd, true);
   if (run.gitBaseline ? run.gitBaseline !== git.gitBaseline : git.headSha !== run.baseCommit) {
     return "当前分支基线已相对任务启动时前进或切换，候选改动尚未基于最新基线复验，请基于最新代码重新验证后再写回。";
   }
@@ -145,7 +135,7 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
     }
     const pfx = run.scopeDir ? `${run.scopeDir}/` : "";
     const targetRel = pfx ? changedFiles.map((f) => (f.startsWith(pfx) ? f.slice(pfx.length) : f)) : changedFiles;
-    const drifted = cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
+    const drifted = snapshots.cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
     return drifted.length > 0 ? `任务输入或原件已变化（${toProjectRelPaths(run, drifted).join(", ")}），请重新验证后再写回。` : null;
   }
   return null;
@@ -153,8 +143,8 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
 export function applyPreparedWorkspace(
   run: RunState, prepared: PreparedWorkspaceApply, beforeWrite: (rel: string) => void,
 ): { ok: boolean; touched?: Set<string>; error?: string } {
-  if (prepared.cowApply) return cowApplyPrepared(resolveRunTargetDir(run), prepared.cowApply, beforeWrite);
-  const res = applyPreparedPatch(run.cwd, prepared.patch ?? Buffer.alloc(0));
+  if (prepared.cowApply) return snapshots.cowApplyPrepared(resolveRunTargetDir(run), prepared.cowApply, beforeWrite);
+  const res = worktrees.applyPreparedPatch(run.cwd, prepared.patch ?? Buffer.alloc(0));
   return res.ok ? { ok: true, touched: new Set(prepared.appliedFiles) } : res;
 }
 export interface SealedArtifactResolution { path?: string; unavailableReason?: string; }
@@ -166,15 +156,15 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   if (hasSymlinkAncestor(run.cwd, path.relative(run.cwd, out))) return null;
   let source: string | Buffer;
   if (isCowRun(run)) {
-    if (!cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
-    const snapTree = cowSnapshotTreePath(run.workspaceCacheDir!, ref);
+    if (!snapshots.cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
+    const snapTree = snapshots.cowSnapshotTreePath(run.workspaceCacheDir!, ref);
     if (hasSymlinkAncestor(snapTree, rel)) return null;
     const abs = path.join(snapTree, rel), st = safeLstat(abs);
     if (!st || !st.isFile()) return null;
     if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
     source = abs;
   } else {
-    const blob = run.isGitRepo && readGitBlobAtCommit(run.cwd, ref, rel);
+    const blob = run.isGitRepo && worktrees.readGitBlobAtCommit(run.cwd, ref, rel);
     if (!blob) return null;
     source = blob;
   }
@@ -186,13 +176,11 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
     return { path: out };
   } catch { return { unavailableReason: "预览导出失败" }; }
 }
-export const resolveSealedArtifactPath = (run: RunState, step: StepState, rel: string): string | null =>
-  resolveSealedArtifactDetail(run, step, rel)?.path ?? null;
 export function removeWorkspaceHandle(run: RunState, workDir?: string, branchName?: string): void {
-  if (isCowRun(run)) cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
-  else if (run.isGitRepo) removeStepWorktree(run.cwd, workDir, branchName);
+  if (isCowRun(run)) snapshots.cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
+  else if (run.isGitRepo) worktrees.removeStepWorktree(run.cwd, workDir, branchName);
 }
 export function cleanupRunWorkspaces(run: RunState, branches: readonly string[]): void {
-  if (isCowRun(run)) cowCleanupRun(run.workspaceCacheDir);
-  else if (run.isGitRepo) cleanupRunWorktrees(run.cwd, run.runId, branches);
+  if (isCowRun(run)) snapshots.cowCleanupRun(run.workspaceCacheDir);
+  else if (run.isGitRepo) worktrees.cleanupRunWorktrees(run.cwd, run.runId, branches);
 }

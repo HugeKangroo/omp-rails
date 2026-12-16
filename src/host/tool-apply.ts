@@ -1,7 +1,7 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
-import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
@@ -10,7 +10,7 @@ export interface HostBindings {
   getScheduler: (cwd: string) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
-  currentPrompts?: (cwd: string, params?: Record<string, unknown>) => { humanPrompts: string[]; consume: () => void };
+  currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | null) => { humanPrompts: string[]; consume: (runId?: string) => void };
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
@@ -30,10 +30,10 @@ function handleApplyPreview(
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
   recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
   const lines = [deps.formatCompactStatus(run)];
-  if (run.status === "verifying") lines.push("提示：候选改动正在执行集成校验，当前为草稿预览，校验完成前不可写回工作区。");
+  if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，请向用户逐项说明后立即结束本轮，待用户下一轮明确同意后再 apply。`);
+    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，就绪后须向用户逐项说明并结束本轮，待用户下一轮明确同意后再 apply。`);
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);

@@ -163,12 +163,7 @@ export function snapshotVerifyConfig(
   const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
   return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}), ...(scopedInputs ? { scopedInputs } : {}) };
 }
-export function computeVerifyConfigHash(
-  configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
-  scopeOptions?: { repoRoot?: string; scopeDir?: string },
-): string {
-  return snapshotVerifyConfig(configCwd, isProjectTrusted, rigor, extraCommands, scopeOptions).hash;
-}
+export const computeVerifyConfigHash = (...args: Parameters<typeof snapshotVerifyConfig>) => snapshotVerifyConfig(...args).hash;
 export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: Array<{ rule: FastVerifyRule; cwd: string }>; failed?: FastVerifyFailure } {
   const baselineCwd = input.configCwd ?? input.cwd, maxExtra = input.maxExtraRules ?? MAX_EXTRA_RULES;
   const rawExtra = orderedCommands(input.extraCommands);
@@ -196,6 +191,10 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
   return { entries };
 }
 
+export function hasVerifiedCommands(input: RunFastVerifyInput, checks: readonly StepVerifyEntry[]): boolean {
+  const { entries } = resolveDueVerifyEntries(input);
+  return entries?.length === checks.length && entries.every(({ rule }, i) => checks[i]?.command === rule.command && checks[i]!.exitCode === 0);
+}
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {
   const resolved = resolveDueVerifyEntries(input);
   if (resolved.failed) return { ok: false, ran: [], failed: resolved.failed };

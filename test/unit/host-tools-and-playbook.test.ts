@@ -51,6 +51,32 @@ function initGitCandidate(dir: string, files: Record<string, string>): { repoRoo
 }
 
 describe("host/playbook, status-ui, subagent-bridge & entry", () => {
+  for (const mode of ["read", "action", "write"] as const) {
+    test(`${mode} reports actual review outcomes separately from task status`, () => {
+      const steps = buildDagSteps([{ id: "one", title: "One", goal: "Check", mode }]);
+      const run: RunState = {
+        runId: "proof", cwd: "/tmp", goal: "Check", status: "completed", steps, isGitRepo: false,
+        spentUsd: 0, maxCostUsd: 1, rigor: "fast", createdAt: 1, updatedAt: 1,
+      };
+      const step = steps[0]!;
+      expect(formatReadOnlyDagSummary(run)).not.toContain("review=");
+      step.status = "passed";
+      expect(formatReadOnlyDagSummary(run)).toContain("review=not_run");
+      expect(formatDeliveryReport(run)).toContain("独立复核：无复核记录");
+      step.review = false;
+      expect(formatReadOnlyDagSummary(run)).toContain("review=skipped");
+      expect(formatDeliveryReport(run)).toContain("独立复核：已跳过");
+      run.rigor = "strict";
+      step.reviewResult = { passed: true, verdict: "Checks complete", issues: [], unverified: ["visual check"] };
+      expect(formatReadOnlyDagSummary(run)).toContain("review=PASS(+1 unverified)");
+      expect(formatDeliveryReport(run)).toContain("独立复核：PASS");
+      expect(formatDeliveryReport(run)).toContain("visual check");
+      step.status = "failed";
+      step.reviewResult = { passed: false, verdict: "Missing work", issues: [] };
+      expect(formatReadOnlyDagSummary(run)).toContain("review=FAIL");
+      expect(formatDeliveryReport(run)).toContain("独立复核：FAIL");
+    });
+  }
   test("all four steps are accounted for in the status bar, tools, coordinator and delivery", () => {
     const steps = buildDagSteps(["a", "b", "c", "out"].map(id => ({
       id, title: id, goal: id, mode: "read", dependsOn: id === "out" ? ["a", "c"] : [],
@@ -110,8 +136,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
+    expect(strictBlock).toContain("Git 与非 Git");
+    expect(block).toContain("第 2 个文件");
     expect(strictBlock).not.toContain("伴随模式说明");
     for (const guide of [block, strictBlock]) {
+      for (const cue of ["低风险", "实测与目检", "单步只读", "不重做原件", "分工与做法", "instructions", "scopeDir", "最多 6 条", "只读补证"]) {
+        expect(guide).toContain(cue);
+      }
       expect(guide).toContain("briefTurns");
       expect(guide).toContain("完整备份后自动写回");
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
@@ -293,6 +324,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const dagCtrl = registeredTools.get("dag_control")!;
       const detail = await dagCtrl.execute("3", { action: "status", stepId: "s1" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
       expect(detail.content[0].text).toContain("step=s1 (S1)");
+      expect(detail.content[0].text).toContain("review: not_run");
       expect(detail.content[0].text).toContain("No breaking API change");
 
       // 5b. dag_apply(preview) surfaces specHint when docs/SPEC.md exists and code changed without updating it:

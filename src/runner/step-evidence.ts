@@ -2,6 +2,7 @@ import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { shortHash } from "../core/loop-guard.ts";
 import { isProtectedRepoRelPath } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
+import { citedReportPaths } from "./reports.ts";
 import { SMALL_EAGER_HASH_BYTES } from "./cow-manifest.ts";
 import { captureWorkspaceFingerprint } from "./fs-diff.ts";
 
@@ -30,6 +31,12 @@ export function changesSince(run: RunState, step: StepState, dir: string): strin
   const changes = sourceChanges(step, dir);
   if (step.basis && step.basis.brief !== briefVersion(run)) changes.unshift("New user input since this attempt. Compare with the original request and keep unaffected work.");
   return changes;
+}
+export function planContext(run: RunState) {
+  return {
+    reportPaths: citedReportPaths(run), runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify,
+    userBrief: run.userBrief, userBriefPath: run.userBriefPath,
+  };
 }
 export function upstreamEvidence(run: RunState, step: StepState, dir: string) {
   return collectUpstreamDeliverables(run, step, source => changesSince(run, source, dir));

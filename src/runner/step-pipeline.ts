@@ -2,7 +2,7 @@ import { appendFileSync, constants, copyFileSync, existsSync, mkdirSync } from "
 import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
-import { briefVersion, changesSince, upstreamEvidence } from "./step-evidence.ts";
+import { briefVersion, changesSince, planContext, upstreamEvidence } from "./step-evidence.ts";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { getRigorPolicy } from "../core/settings.ts";
@@ -14,22 +14,26 @@ import {
   isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
 } from "./step-verify.ts";
-import {
-  createStepWorkspace, ensureRunWorkspaceBaseline, listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths,
-  mergeStepsIntoWorkDir, removeWorkspaceHandle, resolveRunTargetDir,
-} from "./workspace-driver.ts";
+import * as workspace from "./workspace-driver.ts";
 
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
+function assertActionPrerequisites(run: RunState, step: StepState): void {
+  step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
+  if (step.blockedByReceipt) throw new Error(`外部操作未启动。请先核对上游 ${step.blockedByReceipt} 的外部回执，勿重复提交。`);
+  const source = collectUpstreamDeliverables(run, step).find(item => item.unverified?.length);
+  if (source) throw new Error(`外部操作未启动。上游 ${source.id} 仍有未核验项。可用 read 只读补查资料，或直接依赖原写步骤用 verify 核对已有回执。补查不会自动放行外部操作。`);
+}
 export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
+  if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
-  if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: resolveRunTargetDir(run) };
-  ensureRunWorkspaceBaseline(run);
+  if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
+  workspace.ensureRunWorkspaceBaseline(run);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
-    const workDir = step.worktreePath, source = resolveRunTargetDir(run);
+    const workDir = step.worktreePath, source = workspace.resolveRunTargetDir(run);
     if (step.mode === "action" && !upstreamWrites.length && step.pendingReview) {
       for (const { path: file } of step.basis?.files ?? []) {
         if (isProtectedRepoRelPath(file) || [source, workDir].some(dir => hasSymlinkAncestor(dir, file) || !safeLstat(path.join(dir, file))?.isFile())) {
@@ -44,14 +48,14 @@ export function prepareStepWorkDir(
   if (allowConflicts && upstreamWrites.length > 2) {
     return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
   }
-  const wt = createStepWorkspace(run, step.id, upstreamWrites[0]?.commitSha ?? run.baseCommit);
+  const wt = workspace.createStepWorkspace(run, step.id, upstreamWrites[0]?.commitSha ?? run.baseCommit);
   let base = wt.baseCommit;
   if (upstreamWrites.length > 1) {
-    const merged = mergeStepsIntoWorkDir(run, wt.worktreePath, upstreamWrites, allowConflicts);
+    const merged = workspace.mergeStepsIntoWorkDir(run, wt.worktreePath, upstreamWrites, allowConflicts);
     if (merged.ok) base = merged.headSha ?? base;
     else if (allowConflicts && merged.conflictFiles.length) step.conflictFiles = merged.conflictFiles;
     else {
-      removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
+      workspace.removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
       step.conflictSources = merged.conflictSources;
       return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles };
     }
@@ -142,7 +146,7 @@ async function invokeWorkerTurn(
   if (!readOnlyRepair || !step.basis) step.basis = { brief: briefVersion(run), files: [] };
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step, workDir), changes,
-    runGoal: run.goal, runContext: run.context, userBrief: run.userBrief, userBriefPath: run.userBriefPath, runAcceptance: run.acceptance, runVerify: run.verify,
+    ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onExternalSideEffect,
   };
@@ -195,15 +199,8 @@ export async function runStepPipeline(input: {
   const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
   const maxAttempts = policy.maxRepairRounds + 1;
-  step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
-  if (step.mode === "action" && (step.blockedByReceipt || collectUpstreamDeliverables(run, step).some(u => u.unverified?.length))) {
-    step.status = "failed";
-    step.error = "依赖的上游结果仍有未核验项，已阻止执行外部操作。请先补齐证据。";
-    step.finishedAt = Date.now();
-    persist(); return;
-  }
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
-    step.baselineIgnoredFiles = listWorkspaceIgnoredFiles(run, workDir);
+    step.baselineIgnoredFiles = workspace.listWorkspaceIgnoredFiles(run, workDir);
     step.omittedFiles ??= [];
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
@@ -220,7 +217,7 @@ export async function runStepPipeline(input: {
       step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined; step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
       if (step.mode === "write") {
         step.verifiedCommitSha = undefined;
-        for (const rel of listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+        for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
       }
       if (step.mode === "action") persist();
       const turn = await invokeWorkerTurn(

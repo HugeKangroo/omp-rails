@@ -70,21 +70,24 @@ export class DagScheduler {
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
     const needsWorkspace = steps.some(s => s.mode !== "read");
     const probe = probeWorkspace(input.cwd, input.scopeDir);
-    if (needsWorkspace && !probe.canWrite) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
-    if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
+    if (!probe.canWrite && (needsWorkspace || input.scopeDir?.trim())) {
+      throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
+    }
     let prior: RunState | null = null;
     const nextRun = store.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
       const created = store.createInitialRunState({
         ...input, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
         scopeDir: probe.scopeRel, settings: input.runtime.settings,
-      });
+      }, prior);
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
     });
-    store.cleanupPriorRunArtifacts(prior); this.kickSchedule(); return nextRun;
+    store.cleanupPriorRunArtifacts(prior, nextRun);
+    this.kickSchedule();
+    return nextRun;
   }
 
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
@@ -215,15 +218,14 @@ export class DagScheduler {
     for (const step of changed) this.controllers.get(step.id)?.abort();
     if (!stepId) {
       runRef.budgetPaused = false; runRef.status = "cancelled";
-      this.verifyAbort?.abort(); this.closeLaneHandles(); await this.waitForIdle();
-      if (this.run !== runRef) return runRef;
-      store.markUnsatisfiableRunSteps(runRef); runRef.status = "cancelled";
-      await this.settleAfterStepCancel(runRef, changed);
-      return runRef;
+      this.verifyAbort?.abort();
     }
-    this.closeLaneHandles(stepId); await this.waitForStepIdle(stepId);
+    this.closeLaneHandles(stepId);
+    if (stepId) await this.waitForStepIdle(stepId);
+    else await this.waitForIdle();
     if (this.run !== runRef) return runRef;
-    store.markUnsatisfiableRunSteps(runRef); runRef.status = store.projectSafeRunStatus(runRef);
+    store.markUnsatisfiableRunSteps(runRef);
+    runRef.status = stepId ? store.projectSafeRunStatus(runRef) : "cancelled";
     await this.settleAfterStepCancel(runRef, changed);
     return runRef;
   }

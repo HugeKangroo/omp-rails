@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { collectUpstreamDeliverables } from "../../src/core/deliverable.ts";
+import { collectUpstreamDeliverables, deliveryGaps } from "../../src/core/deliverable.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { expandTemplateSteps } from "../../src/core/templates.ts";
 import railsExtension from "../../src/entry.ts";
@@ -91,7 +91,7 @@ describe("F6-F11 delivery & review regressions", () => {
       expect(reviewSawSales.every(([, ok]) => ok === false)).toBe(true);
       expect(ignoredRun.status).toBe("failed");
       const writeStep = ignoredRun.steps.find((s) => s.id === "w")!;
-      expect(writeStep.reviewResult?.unverified?.some((u) => u.includes("sales.csv"))).toBe(true);
+      expect(deliveryGaps(writeStep).some((u) => u.includes("sales.csv"))).toBe(true);
       expect(formatDeliveryReport(ignoredRun)).toContain("sales.csv");
       await sIgnored.discardRun();
 
@@ -446,7 +446,7 @@ describe("F6-F11 delivery & review regressions", () => {
       expect(okReviews).toBe(1);
       expect(sOk.getRun()!.status).toBe("completed");
 
-      // 3. Fast rigor (no blind review), zero-change with no verify -> NOT silent success: surfaced in reviewResult.unverified & delivery report:
+      // 3. Fast rigor (no blind review), zero-change with no verify -> NOT silent success: surfaced in delivery gaps & delivery report without inventing a review:
       const fastDir = path.join(root, "miss-fast");
       mkdirSync(fastDir, { recursive: true });
       const sFast = new DagScheduler();
@@ -462,7 +462,9 @@ describe("F6-F11 delivery & review regressions", () => {
       });
       await sFast.waitForIdle();
       const fastRun = sFast.getRun()!;
-      expect(fastRun.steps[0]!.reviewResult?.unverified?.length).toBeGreaterThan(0);
+      expect(fastRun.steps[0]!.reviewResult).toBeUndefined();
+      expect(deliveryGaps(fastRun.steps[0]!).length).toBeGreaterThan(0);
+      expect(formatDeliveryReport(fastRun)).toContain("独立复核：无复核记录");
       expect(collectRunUnverifiedNotes(fastRun).length).toBeGreaterThan(0);
       expect(formatDeliveryReport(fastRun)).toContain("待人工目检/未核验项");
     } finally {

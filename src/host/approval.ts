@@ -14,7 +14,7 @@ export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 export interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
 export const candidateApprovalSig = (run: RunState, scope: SensitiveScope, changed: readonly string[]): string =>
-  JSON.stringify([run.cwd, run.runId, run.baseCommit, run.candidateCommit, sensitiveKey(scope), changed]);
+  JSON.stringify([run.cwd, run.runId, run.revision ?? 0, run.baseCommit, run.candidateCommit, sensitiveKey(scope), changed]);
 export function recordSensitivePreview(
   previewTurns: Map<string, SensitivePreviewRecord>, turnState: { epoch: number; turn: number } | undefined,
   repoKey: string, run: RunState, scope: SensitiveScope, changed: readonly string[],

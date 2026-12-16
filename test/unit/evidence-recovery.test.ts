@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { DEFAULT_SETTINGS as settings } from "../../src/core/settings.ts";
 import type { StepInput } from "../../src/core/types.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
@@ -208,6 +209,58 @@ function actionHost(prompt: (turn: HostTurn) => void | Promise<void>) {
   } };
   return { pi, calls };
 }
+
+for (const retryable of [true, false, undefined]) {
+  test("a read-only extension can gather evidence without authorizing a later action, retryable=" + retryable, async () => {
+    const { pi, calls } = actionHost(({ call, attempt }) => {
+      if (attempt === 1) return call("read", { path: "source.txt" });
+      call("web_search", { query: "original publication" });
+      call("bash", { command: "echo unexpected" });
+      call("submit", { id: "must not run" });
+    });
+    const observedGaps: string[] = [];
+    const runtime: SchedulerRuntime = {
+      settings, isProjectTrusted: true, pi, hostCtx: {},
+      async reviewStep({ step, upstreamDeliverables }) {
+        if (step.id === "source") return { result: { ...pass, unverified: ["source unresolved"] }, usage };
+        observedGaps.push(...(upstreamDeliverables?.[0]?.unverified ?? []));
+        return { result: pass, usage };
+      },
+    };
+    const scheduler = new DagScheduler();
+    scheduler.startRun({ cwd, goal: "Check publication", runtime, steps: [step("source", "read", [], { review: true })] });
+    await scheduler.waitForIdle();
+    scheduler.extendRun([
+      step("lookup", "read", ["source"], { review: true, requiredTools: ["web_search"] }),
+      step("notify", "action", ["lookup"], { retryable }),
+    ], runtime);
+    await scheduler.waitForIdle();
+    const result = scheduler.getRun()!;
+    expect(calls).toEqual(["read", "web_search"]);
+    expect(observedGaps).toEqual(["source unresolved"]);
+    expect(result.steps[1]!.status).toBe("passed");
+    expect(result.steps[2]).toMatchObject({ status: "failed", attempt: 0 });
+    expect(result.steps[2]!.worktreePath).toBeUndefined();
+    expect(result.steps[2]!.error).toContain("source");
+    expect(result.steps[2]!.error).toContain("只读");
+    expect(result.steps[2]!.blockedByReceipt).toBeUndefined();
+    expect(result.summary).toContain("source unresolved");
+  });
+}
+
+test("a read-only follow-up cannot open a required external tool", async () => {
+  const { pi, calls } = actionHost(({ call }) => call("submit", { id: "unchecked" }));
+  const result = await run([
+    step("source", "read", [], { review: true }),
+    step("lookup", "read", ["source"], { requiredTools: ["submit"] }),
+  ], {
+    pi, hostCtx: {},
+    reviewStep: async () => ({ result: { ...pass, unverified: ["source unresolved"] }, usage }),
+  });
+  expect(result.steps[1]!.status).toBe("failed");
+  expect(result.steps[1]!.error).toContain("submit");
+  expect(calls).toEqual([]);
+});
 
 for (const toolName of ["read", "web_search", "bash", "memory_edit"]) {
   test("host start and result events bind query evidence and reject unrelated success for " + toolName, async () => {
@@ -479,3 +532,122 @@ for (const policy of ["auto", "hold", "override"] as const) {
     expect(result.status).toBe(policy === "hold" ? "waiting_decision" : "completed");
   });
 }
+
+const check = "echo verified";
+const verifySource = step("make", "write", [], { verify: [check], review: true });
+const inspect = step("inspect", "read", ["make"], { verify: [check], review: true });
+const note = "只读复核未亲自重跑";
+function receiptRuntime(): Partial<SchedulerRuntime> {
+  return {
+    async executeTurn({ step, workDir }) {
+      if (step.mode === "write") writeFileSync(join(workDir, "asset.txt"), "candidate");
+      return done;
+    },
+    async reviewStep({ step }) {
+      return { result: step.id === "make" ? { ...pass, unverified: [note] } : pass, usage };
+    },
+  };
+}
+test("read verifier checks the sealed upstream receipt without rerunning it or erasing the review caveat", async () => {
+  const calls: string[] = [];
+  const runtime = receiptRuntime();
+  const result = await run([verifySource, inspect], {
+    ...runtime,
+    async verifyStep({ extraCommands }) {
+      calls.push(...(extraCommands ?? []));
+      return { ok: true, ran: [{ id: "v", command: check, exitCode: 0 }] };
+    },
+    async executeTurn(input) {
+      if (input.step.id === "inspect") {
+        expect(input.step.mode).toBe("read");
+        expect(input.upstreamSummaries[0]?.checks?.join(" ")).toContain("exit 0");
+      }
+      return runtime.executeTurn!(input);
+    },
+  });
+  expect(calls).toEqual([check]);
+  expect(result.status).toBe("ready_to_apply");
+  expect(result.steps[0]!.reviewResult?.unverified).toEqual([note]);
+  expect(result.steps[1]!.reviewResult?.passed).toBe(true);
+});
+
+test("handoff receipt evidence cannot silently release an otherwise automatic delivery", async () => {
+  const scheduler = new DagScheduler();
+  scheduler.startRun({
+    cwd, goal: "prepare and check", applyMode: "auto",
+    steps: [verifySource, { ...inspect, verify: undefined, handoff: { verify: [check] } }],
+    runtime: { settings, isProjectTrusted: true, canAutoApply: () => true, ...receiptRuntime() },
+  });
+  await scheduler.waitForIdle();
+  const result = scheduler.getRun()!;
+  expect(result.steps[1]?.verifyRuns).toMatchObject([{ id: "upstream:make:verify-1", command: check, exitCode: 0 }]);
+  expect(result.steps[1]?.reviewResult?.passed).toBe(true);
+  expect(result.status).toBe("ready_to_apply");
+  expect(result.autoApplyHoldReason).toContain("未核验");
+});
+
+test("read verification requires a complete seal even for a successful upstream command", async () => {
+  const runtime = receiptRuntime();
+  const result = await run([verifySource, inspect], {
+    ...runtime,
+    onStateChange(run) {
+      const source = run.steps[0]!;
+      if (source.status === "passed") source.omittedFiles = undefined;
+    },
+  });
+  expect(result.steps[0]?.verifyRuns[0]?.exitCode).toBe(0);
+  expect(result.steps[1]?.status).toBe("failed");
+  expect(result.steps[1]?.error).toContain("封存");
+  expect(result.steps[1]?.verifyRuns).toEqual([]);
+});
+
+for (const change of ["command", "missing", "failed", "modified", "config-change", "wrong-order"]) {
+  test("read verification refuses incompatible evidence: " + change, async () => {
+    const runtime = receiptRuntime();
+    const requested = change === "command" ? ["echo other"] : [check];
+    const result = await run([verifySource, { ...inspect, verify: requested }], {
+      ...runtime,
+      async executeTurn(input) {
+        if (input.step.id === "inspect" && change === "config-change") {
+          mkdirSync(join(cwd, ".omp"));
+          const settings = { "omp-rails": { fastVerifyCommands: ["echo changed"] } };
+          writeFileSync(join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings }));
+        }
+        if (input.step.id === "inspect" && change === "modified") writeFileSync(join(input.workDir, "asset.txt"), "edited");
+        return runtime.executeTurn!(input);
+      },
+      async verifyStep() {
+        const ran = change === "missing" ? [] : [{ id: "v", command: check, exitCode: change === "failed" ? 1 : 0 }];
+        if (change === "wrong-order") ran.unshift({ id: "x", command: "echo other", exitCode: 0 });
+        return { ok: true, ran };
+      },
+    });
+    expect(result.steps[1]?.status).toBe("failed");
+    expect(result.steps[1]?.verifyRuns).toEqual([]);
+  });
+}
+for (const retryable of [false, true]) {
+  test("a matching command cannot authorize external execution, retryable=" + retryable, async () => {
+    const result = await run([verifySource, { ...inspect, mode: "action", retryable }], receiptRuntime());
+    expect(result.steps[1]?.attempt).toBe(0);
+    expect(result.steps[1]?.status).toBe("failed");
+  });
+}
+
+test("the project and the write step can require the same command without making a receipt ambiguous", async () => {
+  mkdirSync(join(cwd, ".omp"));
+  const config = { settings: { "omp-rails": { fastVerifyCommands: [check] } } };
+  writeFileSync(join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify(config));
+  const result = await run([verifySource, inspect], receiptRuntime());
+  expect(result.steps[0]?.verifyRuns.map(v => v.command)).toEqual([check, check]);
+  expect(result.steps[1]?.verifyRuns.map(v => v.command)).toEqual([check]);
+  expect(result.status).toBe("ready_to_apply");
+});
+
+
+test("invalid receipt sources are rejected before launching the worker", () => {
+  const other = step("reference", "read");
+  for (const dependsOn of [[], [other.id], [verifySource.id, other.id]]) {
+    expect(() => buildDagSteps([other, verifySource, { ...inspect, dependsOn }])).toThrow(/one direct write/);
+  }
+});

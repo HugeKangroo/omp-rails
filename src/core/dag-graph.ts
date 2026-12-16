@@ -35,7 +35,11 @@ export function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"
   };
 }
 
-function validateStepFields(step: StepState): void {
+export function receiptSource(step: StepState, steps: readonly StepState[]) {
+  if (step.dependsOn.length === 1) return steps.find(s => s.id === step.dependsOn[0] && s.mode === "write");
+}
+
+function validateStepFields(step: StepState, steps: readonly StepState[]): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
   if (step.mode !== "read" && step.mode !== "action" && step.mode !== "write") throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "action", or "write".`);
@@ -43,7 +47,10 @@ function validateStepFields(step: StepState): void {
   if (step.dependsOn.includes(step.id)) throw new Error(`Step "${step.id}" cannot depend on itself.`);
   const count = stepCommands(step)?.length ?? 0;
   if (count > 5) throw new Error(`Step "${step.id}" has ${count} verify commands (max 5).`);
-  if (step.mode === "read" && count) throw new Error(`Read-only step "${step.id}" cannot run shell verify commands; use mode="action" or "write" instead.`);
+  for (const dep of step.dependsOn) if (!steps.some(s => s.id === dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
+  if (step.mode === "read" && count && !receiptSource(step, steps)) {
+    throw new Error(`Read-only step "${step.id}" can only match verification receipts from one direct write dependency. No commands will run.`);
+  }
 }
 
 function assertBoundedWaves(steps: readonly StepState[], limit = MAX_FANOUT_PER_WAVE): void {
@@ -70,14 +77,13 @@ export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): bo
 export function assertAcyclicAndBounded(steps: readonly StepState[], checkActiveFanoutOnly = false): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
-  const byId = new Map<string, StepState>(), byLower = new Set<string>();
+  const byLower = new Set<string>();
   for (const step of steps) {
-    validateStepFields(step);
     const lower = step.id.toLowerCase();
-    if (byId.has(step.id) || byLower.has(lower)) throw new Error(`Duplicate or case-colliding step id "${step.id}".`);
-    byId.set(step.id, step); byLower.add(lower);
+    if (byLower.has(lower)) throw new Error(`Duplicate or case-colliding step id "${step.id}".`);
+    byLower.add(lower);
+    validateStepFields(step, steps);
   }
-  for (const step of steps) for (const dep of step.dependsOn) if (!byId.has(dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
   assertBoundedWaves(steps, checkActiveFanoutOnly ? Infinity : MAX_FANOUT_PER_WAVE);
   if (checkActiveFanoutOnly) assertBoundedWaves(steps.filter(isStepActive));
 }
@@ -245,12 +251,6 @@ export function resolveCommonWriteAncestor(
   const top = pruneDominatedSteps(common, byId);
   if (top.length > 1) return { ambiguous: true };
   return { ref: top[0]?.commitSha };
-}
-
-export function findCommonWriteAncestorRef(
-  steps: readonly StepState[], leftSteps: StepState | readonly StepState[], rightStep: StepState,
-): string | undefined {
-  return resolveCommonWriteAncestor(steps, leftSteps, rightStep).ref;
 }
 
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {

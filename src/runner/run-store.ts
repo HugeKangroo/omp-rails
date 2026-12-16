@@ -3,11 +3,12 @@ export { isStopAnswer, STOP_ANSWER_RE } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt, syncReceiptQuestions } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
-import { shortHash } from "../core/loop-guard.ts";
+import { applyUserBrief, cleanupReports, retainReportInputs } from "./reports.ts";
+export { applyUserBrief, offloadMarkdownReport, offloadStepSummary, trimSummary } from "./reports.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { deliveryGaps, extractMarkdownToc, formatDecision, runProgress } from "../core/deliverable.ts";
+import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, safeLstat } from "../core/paths.ts";
 import {
   collectTerminalWriteSteps, findSupersededSiblings, stepCommands,
@@ -21,9 +22,7 @@ export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun,
   RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
-const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200;
 export const MAX_BUDGET_CAP_USD = 1_000;
-export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
 export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
   run.schemaVersion === RUN_SCHEMA_VERSION && !hasUnfinishedWork(run) && Boolean(run.candidateCommit)
@@ -38,44 +37,10 @@ export function projectSafeRunStatus(run: RunState, phase: "status" | "integrate
   if (phase === "status" && projected === "ready_to_apply" && !isCandidateVerified(run)) return "paused";
   return projected;
 }
-export function offloadMarkdownReport(
-  cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,
-): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
-  if (text.length <= threshold) return {};
-  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入完整报告。` };
-  const dir = path.join(cwd, ".omp-rails", "reports", runId);
-  let abs = path.join(dir, `${fileBase}.md`);
-  try {
-    mkdirSync(dir, { recursive: true });
-    if (existsSync(abs) && readFileSync(abs, "utf8") !== text) abs = path.join(dir, `${fileBase}.${shortHash(text)}.md`);
-    writeFileSync(abs, text, "utf8");
-    const toc = extractMarkdownToc(text);
-    return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
-  } catch (err) { return { offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` }; }
-}
-export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]): void {
-  const fresh = (humanPrompts ?? []).map((p) => p.trim()).filter(Boolean);
-  if (fresh.length === 0) return;
-  const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
-  const prev = run.userBriefPath ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
-  const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
-  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_CHARS);
-  if (off.offloadError) throw new Error(off.offloadError);
-  if (off.reportPath) {
-    run.userBriefPath = off.reportPath;
-    run.userBrief = `${combined.slice(0, 600)}\n…(omitted ${combined.length - MAX_USER_BRIEF_CHARS} chars; read full verbatim file above)…\n${combined.slice(-600)}`;
-  } else { run.userBriefPath = undefined; run.userBrief = combined.slice(0, MAX_USER_BRIEF_CHARS); }
-}
-export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
-  step.reportPath = undefined; step.reportToc = undefined;
-  const off = offloadMarkdownReport(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), text, MAX_SUMMARY_CHARS);
-  if (off.reportPath) { step.reportPath = off.reportPath; step.reportToc = off.reportToc; return { summary: `${text.slice(0, MAX_SUMMARY_CHARS)}…\n[完整报告: ${off.reportPath}]` }; }
-  return { summary: trimSummary(text), ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
-}
-export function cleanupPriorRunArtifacts(prior: RunState | null): void {
+export function cleanupPriorRunArtifacts(prior: RunState | null, next?: RunState): void {
   if (!prior || !SAFE_RUN_ID_RE.test(prior.runId) || !prior.cwd) return;
   cleanupRunWorkspaces(prior, collectRunBranches(prior));
-  rmSync(path.join(prior.cwd, ".omp-rails", "reports", prior.runId), { recursive: true, force: true });
+  cleanupReports(prior, next);
 }
 export function collectRunBranches(run: RunState): string[] {
   const set = new Set<string>([`omp-rails/${run.runId}/_integrate`, `omp-rails/${run.runId}/_verify`]);
@@ -136,7 +101,7 @@ export function createInitialRunState(params: {
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
   steps: StepState[]; settings: RailsSettings;
-}): RunState {
+}, prior: RunState | null = null): RunState {
   const now = Date.now(), planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   const run: RunState = {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid,
@@ -149,6 +114,7 @@ export function createInitialRunState(params: {
     status: "running", steps: params.steps, spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
+  if (prior) retainReportInputs(prior, run, params.humanPrompts);
   applyUserBrief(run, params.humanPrompts);
   return run;
 }
@@ -208,9 +174,11 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   const writes = additions.filter(s => s.mode === "write");
   if (writes.length) restrictExtendedWrites(run, writes);
   applyUserBrief(run, extraHumanPrompts);
-  run.steps = steps;
-  if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
-  clearRunCandidate(run); run.error = undefined; run.ownerPid = process.pid; run.status = "running";
+  if (writes.length) {
+    if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+    clearRunCandidate(run);
+  } else invalidateCandidateVerification(run);
+  Object.assign(run, { steps, error: undefined, ownerPid: process.pid, status: "running" });
 }
 function targetSteps(run: RunState, stepId?: string): StepState[] {
   if (!stepId) return run.steps;
@@ -237,10 +205,14 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   for (const step of changed) Object.assign(step, { status: "cancelled", decision: undefined, pausedByBudget: undefined, finishedAt });
   return changed;
 }
+function invalidateCandidateVerification(run: RunState): void {
+  run.verifiedCandidateCommit = undefined;
+  run.verifiedConfigHash = undefined;
+  run.autoApplyHoldReason = undefined;
+}
 export function clearRunCandidate(run: RunState): void {
-  run.conflictSources = undefined;
-  run.candidateCommit = undefined; run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined;
-  run.candidateBranch = undefined; run.candidateWorktree = undefined; run.pendingIntegratedReview = undefined; run.autoApplyHoldReason = undefined;
+  invalidateCandidateVerification(run);
+  Object.assign(run, { conflictSources: undefined, candidateCommit: undefined, candidateBranch: undefined, candidateWorktree: undefined, pendingIntegratedReview: undefined });
   if (run.status !== "applying") { run.integratedReview = undefined; run.integratedVerifyRuns = undefined; }
 }
 export function assertCanStartNewRun(existing: RunState | null): void {
@@ -347,8 +319,9 @@ export function formatBudgetPauseQuestion(run: RunState): string {
   const nextCap = computeSuggestedBudgetCap(run);
   return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
 }
+export const SEALED_PREVIEW_NOTICE = "整单尚未通过验收，已封存的改动仅供预览，不可写回。请在就绪后重新预览确认。";
 export function formatDeliveryOutcome(run: RunState): string | null {
-  if (run.status === "verifying") return "正在执行集成校验，请等自动唤醒，校验通过后才能预览或写回。";
+  if (run.status === "verifying") return "正在执行集成校验。" + SEALED_PREVIEW_NOTICE;
   if (run.status === "applying") return "正在写回工作区，请等待结果，勿重复写回。";
   if (run.status === "apply_failed") return "写回中断，部分文件可能已变更。请说明影响，先核对磁盘状态或撤回备份，勿重复写回。";
   if (run.undone) return "本次写回已撤回，文件已恢复。";
@@ -362,14 +335,10 @@ export function formatDeliveryOutcome(run: RunState): string | null {
     return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 展示差异，再按用户确认写回或放弃。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
-  return null;
+  return run.candidateCommit ? SEALED_PREVIEW_NOTICE : null;
 }
 const formatExitCodes = (runs: StepState["verifyRuns"]) => runs.map((v) => `${v.id}=${v.exitCode}`).join(", ");
-function formatWriteEvidence(run: RunState, s: StepState): string {
-  const checks = s.verifyRuns?.length ? formatExitCodes(s.verifyRuns) : stepCommands(s)?.length ? "无执行记录" : "未声明命令";
-  const missing = s.review === false || run.rigor === "fast" ? "已跳过" : "无复核记录";
-  return `  命令校验：${checks}，独立复核：${s.reviewResult?.verdict ?? missing}`;
-}
+const REVIEW_LABELS = { PASS: "PASS", FAIL: "FAIL", skipped: "已跳过", not_run: "无复核记录" };
 export function formatDeliveryReport(run: RunState): string {
   const lines = [`后台步骤 ${runProgress(run).summary}（计划状态 ${run.status}）`];
   for (const s of run.steps) {
@@ -377,11 +346,14 @@ export function formatDeliveryReport(run: RunState): string {
     const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
     const note = s.decision ? ` — 待拍板：${formatDecision(s)}` : (s.error ? ` — 失败：${s.error}` : "");
     lines.push(`- ${s.title} [${s.status}${files}${rep}]${note}`);
+    const review = stepReviewStatus(s);
+    if (review) lines.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
     if (s.receiptResolution) lines.push(s.receiptResolution === "completed" ? "  已人工核实完成，未重放。" : "  已确认未成功，未重放。");
     const notes = stepUnverifiedNotes(s);
     if (notes.length) lines.push(`  待人工目检/未核验项：${notes.join("；")}`);
     if (s.status !== "passed" || s.supersededByFirstPass) continue;
-    if (s.mode === "write") lines.push(formatWriteEvidence(run, s));
+    if (s.verifyRuns?.length) lines.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
+    else if (s.mode === "write") lines.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
     const clean = s.summary?.trim() ?? "";
     const excerpt = clean && s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
     if (excerpt) lines.push(`  结论摘要：${excerpt}`);

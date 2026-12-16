@@ -42,7 +42,7 @@ export interface StepState extends StepInput {
   repair?: { feedback: string; round: number; draft?: string };
   worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
-  summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
+  summary?: string; reportPath?: string; reportSha256?: string; reportToc?: string[]; artifacts?: StepArtifacts;
   conflictSources?: ConflictSources; originalDependsOn?: string[];
   error?: string; conflictFiles?: string[]; baselineIgnoredFiles?: string[];
   omittedFiles?: string[]; incompleteSeal?: boolean;
@@ -58,6 +58,7 @@ export interface StepState extends StepInput {
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
+  reportInputs?: Record<string, string>;
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;

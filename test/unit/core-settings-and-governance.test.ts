@@ -21,6 +21,62 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     expect(listHostModels({ models, modelRegistry: { getAvailable() { throw new Error("unavailable"); } } })).toEqual([first]);
   });
 
+  test("document audit checks roots and living docs first, then two breadth-first link levels from roots", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-order-"));
+    try {
+      mkdirSync(path.join(dir, "docs"));
+      mkdirSync(path.join(dir, "chapters"));
+      const documents = {
+        "AGENTS.md": "[first](chapters/one.md) [living](docs/a.md)",
+        "README.md": "[second](chapters/other.md) [again](chapters/one.md#top)",
+        "docs/a.md": "[not followed](../chapters/extra.md)",
+        "chapters/one.md": "[nested](two.md)",
+        "chapters/other.md": "[same](two.md) [back](../README.md)",
+        "chapters/two.md": "[too deep](three.md)",
+        "chapters/three.md": "",
+        "chapters/extra.md": "",
+      };
+      for (const [rel, links] of Object.entries(documents)) {
+        writeFileSync(path.join(dir, rel), `${links}\n[missing](broken.md)`);
+      }
+      const report = auditProjectKnowledge(dir, { maxDocLines: 1 });
+      expect(report.checkedDocs).toBe(6);
+      expect(report.findings.map(f => [f.code, f.path])).toEqual([
+        ["broken_doc_link", "AGENTS.md"],
+        ["broken_doc_link", "README.md"],
+        ["doc_oversized", "docs/a.md"],
+        ["broken_doc_link", "docs/a.md"],
+        ["broken_doc_link", "chapters/one.md"],
+        ["broken_doc_link", "chapters/other.md"],
+        ["broken_doc_link", "chapters/two.md"],
+      ]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("the shared broken-link limit does not stop document discovery and the document cap does not stop link checks", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-limits-"));
+    try {
+      mkdirSync(path.join(dir, "chapters"));
+      const skill = path.join(dir, ".omp", "skills", "demo");
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(path.join(skill, "SKILL.md"), "---\nname: demo\ndescription: Demo\n---\n[bad](missing.md)");
+      const valid = Array.from({ length: 65 }, (_, i) => {
+        writeFileSync(path.join(dir, "chapters", `${i}.md`), "");
+        return `[chapter](chapters/${i}.md)`;
+      });
+      const broken = Array.from({ length: 45 }, (_, i) => `[broken](missing-${i}.md)`);
+      for (const links of [[...valid, ...broken], [...broken, ...valid]]) {
+        writeFileSync(path.join(dir, "README.md"), links.join("\n"));
+        const report = auditProjectKnowledge(dir);
+        const errors = report.findings.filter(f => f.code === "broken_doc_link");
+        expect(report.checkedDocs).toBe(60);
+        expect(report.checkedSkills).toBe(1);
+        expect(errors).toHaveLength(40);
+        expect(errors[39]?.message).toContain("missing-39.md");
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
   test("frontmatter parsing keeps quoted fields, YAML blocks, matching scores and distinct broken links", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-definitions-"));
     try {
