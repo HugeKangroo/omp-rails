@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { createAssistDelegationGuard, extractDirectWritePaths } from "./core/assist-guard.ts";
+import { createAssistDelegationGuard } from "./core/assist-guard.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
 import {
@@ -9,6 +9,7 @@ import {
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
+import { extractDirectWritePaths } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
@@ -189,7 +190,6 @@ export default function railsExtension(pi: any): void {
   const gitRootCache = new Map<string, string>();
   const toolSurface = createToolSurfaceManager(pi);
   const turns = createTurnTracker(pi);
-  const assistGuard = createAssistDelegationGuard(pi);
   const canWriteCache = new Map<string, boolean>();
   const canWriteInDir = (cwd: string): boolean => {
     const abs = path.resolve(cwd);
@@ -228,6 +228,7 @@ export default function railsExtension(pi: any): void {
     return { cwd, repoKey, settings, run };
   };
 
+  const assistGuard = createAssistDelegationGuard(pi, cwd => runNeedsDeliveryTools(getScheduler(cwd).getRun()));
   registerHarnessTools({
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveTrust: resolveProjectTrust, loadSettings,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,

@@ -527,3 +527,64 @@ test("a stale tool surface does not permit new runs in off mode and respects a f
   expect(await call("dag_run", plan)).toContain("关闭");
   expect(existsSync(runStateFilePath(cwd))).toBe(false);
 });
+
+test("unavailable isolation rejects actions at launch and extension without consuming the brief", async () => {
+  const cache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+  const file = join(cwd, "cache-is-a-file");
+  writeFileSync(file, "");
+  process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = file;
+  try {
+    await prompt("保留这条原话");
+    const action = { ...step, id: "run", mode: "action" };
+    for (const opts of [{}, { template: "action" }, { steps: [step, action] }]) {
+      const error = await call("dag_run", { goal: "核算", ...opts });
+      expect(error).toContain("启动失败");
+      expect(error).toContain("隔离缓存目录不可写");
+      expect(existsSync(runStateFilePath(cwd))).toBeFalse();
+    }
+    expect(await call("dag_run", plan)).toContain("已启动");
+    expect(state().userBrief).toContain("保留这条原话");
+    const extend = { action: "extend", steps: [action] };
+    expect(await call("dag_control", extend)).toContain("隔离缓存目录不可写");
+    expect(state().steps).toHaveLength(1);
+    delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    expect(await call("dag_control", extend)).toContain("已追加");
+    expect(state().workspaceDriver).toBe("native_cow");
+  } finally {
+    if (cache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cache;
+  }
+});
+
+for (const empty of [null, "", "  "]) {
+  test("empty optional launch values use defaults: " + JSON.stringify(empty), async () => {
+    await call("dag_run", { goal: "核对", template: empty, branchMode: empty, applyMode: empty });
+    expect(state().template).toBe("implement");
+    expect(state().applyMode).toBe("auto");
+  });
+}
+
+test("one layer of quoted launch options tolerates case and whitespace without loosening approval", async () => {
+  for (const applyMode of ["preview", '"confirm" now', JSON.stringify('"auto"'), false, ["confirm"], '"auto']) {
+    expect(await call("dag_run", {goal:"修改说明", applyMode})).toContain("applyMode");
+    expect(existsSync(runStateFilePath(cwd))).toBeFalse();
+  }
+  await call("dag_run", {goal:"修改说明", template: ' "IMPLEMENT" ', applyMode: ' " Confirm " ', branchMode: " ReAd "});
+  expect(state().applyMode).toBe("confirm");
+  expect(state().steps[0].mode).toBe("write");
+});
+
+test("strict coordinator keeps a direct clarification and hands off the original brief only on request", async () => {
+  mkdirSync(join(cwd, ".omp"));
+  const settings = { "omp-rails": { mode: "strict_coordinator", rigor: "strict" } };
+  writeFileSync(join(cwd, ".omp/plugin-overrides.json"), JSON.stringify({ settings }));
+  const request = "先读材料，问我需要比较哪个版本";
+  await prompt(request);
+  hooks.get("tool_result")!({ toolName: "read", input: { path: "report.md" } }, ctx());
+  expect(hooks.has("assistant_message")).toBeFalse();
+  expect(existsSync(runStateFilePath(cwd))).toBeFalse();
+  await prompt("比较最新两版，交给后台核查");
+  await call("dag_run", { goal: "比较最新两版", template: "investigate" });
+  expect(state().userBrief).toBe(`[1] ${request}\n\n[2] 比较最新两版，交给后台核查`);
+  expect(state().rigor).toBe("strict");
+});

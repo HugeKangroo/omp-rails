@@ -237,7 +237,7 @@ for (const checkpoint of ["legacy", "omitted", "complete"] as const) {
     cold.hydrate(cwd);
     const result = await continueBudget(cold, runtime, 2);
     expect(submitted).toEqual(complete ? [["31", "sales.csv"]] : []);
-    expect(calls).toEqual(complete ? ["write", "review", "action"] : ["write", "review"]);
+    expect(calls).toEqual(complete ? ["write", "review", "action", "review"] : ["write", "review"]);
     expect(result.status).toBe(complete ? "ready_to_apply" : "failed");
     const notes = collectRunUnverifiedNotes(result);
     if (complete) expect(notes).toEqual([]);
@@ -261,7 +261,7 @@ test("a missing legacy seal holds auto-apply without blocking unrelated reads or
   const cold = new DagScheduler();
   cold.hydrate(cwd);
   const result = await continueBudget(cold, runtime, 2);
-  expect(calls.slice(before)).toEqual(["local"]);
+  expect(calls.slice(before)).toEqual(["local", "review"]);
   expect(result.steps[3]!.status).toBe("passed");
   expect(result.status).toBe("ready_to_apply");
   expect(result.autoApplied).toBeFalsy();
@@ -307,10 +307,10 @@ test("repairing an omission and passing a new review releases the dependent acti
   });
   rmSync(join(loadActiveRun(cwd)!.steps[0]!.worktreePath!, "sales.csv"));
   const result = await resume(scheduler, runtime);
-  expect(reviewed.map(r => r.hasCsv)).toEqual([false, true]);
+  expect(reviewed.map(r => r.hasCsv)).toEqual([false, true, true]);
   expect(reviewed[1]!.commit).not.toBe(reviewed[0]!.commit);
   expect(submitted).toEqual([["31", "sales.csv"]]);
-  expect(calls).toEqual(["write", "review", "write", "review", "action"]);
+  expect(calls).toEqual(["write", "review", "write", "review", "action", "review"]);
   expect(collectRunUnverifiedNotes(result)).toEqual([]);
   expect(result.status).toBe("applied");
   expect(readFileSync(join(cwd, "sales.csv"), "utf8")).toBe("31");
@@ -321,7 +321,7 @@ test("a complete pair can still resume, pass review, run its dependent action an
   initGit(false);
   const { scheduler, runtime, calls } = await start([write, action], 0.05);
   const result = await resume(scheduler, runtime);
-  expect(calls).toEqual(["write", "review", "action"]);
+  expect(calls).toEqual(["write", "review", "action", "review"]);
   expect(collectRunUnverifiedNotes(result)).toEqual([]);
   expect(result.status).toBe("applied");
   expect(readFileSync(join(cwd, "sales.csv"), "utf8")).toBe("31");

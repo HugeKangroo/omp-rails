@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
+import { registerHarnessTools } from "../../src/host/tools.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { StaleRunStateError, withRunLock } from "../../src/runner/run-lock.ts";
@@ -41,6 +42,205 @@ function initTempGitRepo(prefix: string): string {
 }
 
 describe("runner/dag-scheduler & real git worktrees", () => {
+  test("pins dirty Git inputs including untracked dependencies and force-added files throughout execution and review", async () => {
+    const repo = initTempGitRepo("rails-inputs-");
+    const scheduler = new DagScheduler();
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    try {
+      const head = git("rev-parse", "HEAD");
+      const source = path.join(repo, "shared.txt");
+      const helper = path.join(repo, "src/nested/helper.ts");
+      mkdirSync(path.join(repo, "src", "nested"), { recursive: true });
+      mkdirSync(path.join(repo, "build"));
+      writeFileSync(path.join(repo, ".gitignore"), "*.env\nbuild/\n");
+      writeFileSync(path.join(repo, ".ompignore"), "private.txt\n");
+      writeFileSync(path.join(repo, "build/forced.ts"), "export const n = 42;");
+      writeFileSync(path.join(repo, "build/other.ts"), "throw Error();");
+      writeFileSync(path.join(repo, "private.txt"), "private");
+      git("add", "-f", "build/forced.ts");
+      writeFileSync(helper, 'export { n } from "../../build/forced";');
+      writeFileSync(path.join(repo, "src/nested/new.txt"), "staged addition");
+      writeFileSync(source, "staged version");
+      git("add", "shared.txt", "src/nested/new.txt");
+      writeFileSync(source, "actual working version");
+      writeFileSync(path.join(repo, "src/nested/local.env"), "private");
+      rmSync(path.join(repo, "README.md"));
+      const index = git("diff", "--cached");
+      const inspect = (dir: string) => {
+        expect(readFileSync(path.join(dir, "shared.txt"), "utf8")).toBe("actual working version");
+        expect(readFileSync(path.join(dir, "src/nested/new.txt"), "utf8")).toBe("staged addition");
+        expect(readFileSync(path.join(dir, "src/nested/helper.ts"), "utf8")).toContain("forced");
+        expect(readFileSync(path.join(dir, "build/forced.ts"), "utf8")).toContain("42");
+        expect(existsSync(path.join(dir, "build/other.ts"))).toBeFalse();
+        expect(existsSync(path.join(dir, "private.txt"))).toBeFalse();
+        expect(existsSync(path.join(dir, ".git"))).toBeFalse();
+        expect(existsSync(path.join(dir, ".omp-rails"))).toBeFalse();
+        expect(existsSync(path.join(dir, "src/nested/local.env"))).toBeFalse();
+        expect(existsSync(path.join(dir, "README.md"))).toBeFalse();
+      };
+      scheduler.startRun({
+        cwd: repo, goal: "Add tests for the local implementation",
+        steps: [{ id: "tests", title: "Tests", goal: "Write test.txt only", mode: "write", review: true,
+          verify: [`bun -e 'import { n } from "./src/nested/helper"; if (n !== 42) process.exit(1)'`] }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => {
+            inspect(workDir);
+            writeFileSync(path.join(workDir, "test.txt"), "tested");
+            return { outcome: "done", assistantText: "Added tests", usage };
+          },
+          reviewStep: async ({ workDir, diffPatch }) => {
+            inspect(workDir);
+            expect(diffPatch).not.toContain("actual working version");
+            return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(loadActiveRun(repo)?.status).toBe("ready_to_apply");
+      expect(scheduler.previewApply().preview?.changedFiles).toEqual(["test.txt"]);
+      expect(existsSync(path.join(repo, "test.txt"))).toBeFalse();
+      writeFileSync(helper, "new helper");
+      expect(scheduler.applyChanges(undefined, approveCurrent(scheduler)).error).toContain("src/nested/helper.ts");
+      writeFileSync(helper, 'export { n } from "../../build/forced";');
+      writeFileSync(source, "further local edit");
+      expect(scheduler.applyChanges(undefined, approveCurrent(scheduler)).ok).toBeFalse();
+      expect(existsSync(path.join(repo, "test.txt"))).toBeFalse();
+      writeFileSync(source, "actual working version");
+      git("switch", "-qc", "other");
+      expect(scheduler.applyChanges(undefined, approveCurrent(scheduler)).ok).toBeFalse();
+      git("switch", "-q", "main");
+      expect(scheduler.applyChanges(undefined, approveCurrent(scheduler)).ok).toBeTrue();
+      expect(readFileSync(path.join(repo, "test.txt"), "utf8")).toBe("tested");
+      expect(scheduler.undoLastApply(repo).ok).toBeTrue();
+      expect(existsSync(path.join(repo, "test.txt"))).toBeFalse();
+      expect(git("rev-parse", "HEAD")).toBe(head);
+      expect(git("diff", "--cached")).toBe(index);
+      expect(readFileSync(source, "utf8")).toBe("actual working version");
+      expect(existsSync(path.join(repo, "README.md"))).toBeFalse();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("dag_apply confirms overlays on dirty Git inputs and undo restores the worktree without touching the index", async () => {
+    const repo = initTempGitRepo("rails-input-overlap-");
+    const scheduler = new DagScheduler();
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const source = path.join(repo, "shared.txt");
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    try {
+      writeFileSync(source, "staged");
+      git("add", "shared.txt");
+      writeFileSync(source, "user version");
+      writeFileSync(path.join(repo, "local.txt"), "untracked");
+      git("rm", "README.md");
+      const index = git("diff", "--cached");
+      const names = ["README.md", "local.txt", "shared.txt"];
+      scheduler.startRun({
+        cwd: repo, goal: "Build on existing edits", applyMode: "auto",
+        steps: [{ id: "w", title: "Write", goal: "Write outputs", mode: "write", review: true }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+          executeTurn: async ({ workDir }) => {
+            for (const name of names) writeFileSync(path.join(workDir, name), "replacement");
+            return { outcome: "done", assistantText: "changed", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(scheduler.getRun()?.status).toBe("ready_to_apply");
+      expect(scheduler.getRun()?.applyMode).toBe("confirm");
+      expect(scheduler.previewApply(true).preview?.inputEdits).toEqual(names);
+      const tools = new Map<string, any>();
+      registerHarnessTools({
+        pi: { registerTool: (tool: any) => tools.set(tool.name, tool) }, getScheduler: () => scheduler,
+        resolveRepoRoot: () => repo, resolveTrust: () => true, loadSettings: () => DEFAULT_SETTINGS,
+      });
+      const invoke = async (action: string, confirm = () => true) => {
+        const ctx = { cwd: repo, hasUI: true, ui: { confirm } };
+        const result = await tools.get("dag_apply").execute("id", { action }, undefined, undefined, ctx);
+        return result.content[0].text;
+      };
+      const preview = await invoke("preview");
+      expect(preview).toContain("未提交");
+      expect(preview).toContain("-user version");
+      expect(preview).toContain("+replacement");
+      expect(await invoke("apply", () => false)).toContain("用户未确认");
+      expect(readFileSync(source, "utf8")).toBe("user version");
+      expect(await invoke("apply", () => {
+        writeFileSync(source, "next version");
+        return true;
+      })).toContain("确认期间");
+      expect(readFileSync(source, "utf8")).toBe("next version");
+      expect(readFileSync(path.join(repo, "local.txt"), "utf8")).toBe("untracked");
+      expect(existsSync(path.join(repo, "README.md"))).toBeFalse();
+      writeFileSync(source, "user version");
+      expect(await invoke("apply")).toContain("已成功写回");
+      for (const name of names) expect(readFileSync(path.join(repo, name), "utf8")).toBe("replacement");
+      expect(git("diff", "--cached")).toBe(index);
+      expect(await invoke("undo")).toContain("已撤回");
+      expect(readFileSync(source, "utf8")).toBe("user version");
+      expect(readFileSync(path.join(repo, "local.txt"), "utf8")).toBe("untracked");
+      expect(existsSync(path.join(repo, "README.md"))).toBeFalse();
+      expect(git("diff", "--cached")).toBe(index);
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("dirty Git preserves force-tracked files through a merge and allows independent reviewed changes to auto-apply", async () => {
+    const repo = initTempGitRepo("rails-input-distinct-");
+    const scheduler = new DagScheduler();
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    const read = (dir: string, file: string) => readFileSync(path.join(dir, file), "utf8");
+    try {
+      mkdirSync(path.join(repo, "dist"));
+      writeFileSync(path.join(repo, ".gitignore"), "dist/\n");
+      writeFileSync(path.join(repo, "dist/input.txt"), "tracked");
+      execFileSync("git", ["add", "-f", "dist/input.txt"], { cwd: repo });
+      execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@local", "-c", "commit.gpgsign=false", "commit", "-qm", "tracked"], { cwd: repo });
+      writeFileSync(path.join(repo, "shared.txt"), "user edit");
+      scheduler.startRun({
+        cwd: repo, goal: "Review both files", applyMode: "auto",
+        steps: ["dist/input.txt", "other.txt"].map((title, i) => ({ id: "task" + i, title, mode: "write", goal: "update file", review: true })),
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+          async executeTurn({ workDir, step }) {
+            expect(read(workDir, "shared.txt")).toBe("user edit");
+            expect(read(workDir, "dist/input.txt")).toBe("tracked");
+            writeFileSync(path.join(workDir, step.title), "candidate");
+            return { outcome: "done", assistantText: "changed", usage };
+          },
+          async reviewStep({ workDir, step }) {
+            if (step.id === "_integrate") {
+              expect(read(workDir, "dist/input.txt")).toBe("candidate");
+              expect(read(workDir, "other.txt")).toBe("candidate");
+            }
+            return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(scheduler.getRun()?.status).toBe("applied");
+      expect(scheduler.getRun()?.autoApplied).toBeTrue();
+      expect(read(repo, "dist/input.txt")).toBe("candidate");
+      expect(read(repo, "other.txt")).toBe("candidate");
+      expect(scheduler.undoLastApply(repo).ok).toBeTrue();
+      expect(read(repo, "shared.txt")).toBe("user edit");
+      expect(read(repo, "dist/input.txt")).toBe("tracked");
+      expect(existsSync(path.join(repo, "other.txt"))).toBeFalse();
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   test("runs parallel DAG write branches in isolated worktrees, merges cleanly, highlights AGENTS.md, and applies", async () => {
     const repo = initTempGitRepo("rails-v2-par-");
     try {
@@ -1220,7 +1420,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sV06.getRun()!.steps[0]!.error).toContain("secret.env");
       await sV06.cancelRun();
 
-      // V07: Repair reverting all changes in balanced auto-review clears stale FAIL reviewResult and completes cleanly when verify passes:
+      // V07: A balanced terminal repair reverting all changes must replace the stale failure with a fresh review.
       let v07Attempt = 0;
       const sV07 = new DagScheduler();
       sV07.startRun({
@@ -1239,12 +1439,16 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             }
             return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
-          reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: FAIL\n- bad change"), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+          reviewStep: async ({ step }) => ({
+            result: parseBlindReviewVerdict(step.changedFiles.length ? "VERDICT: FAIL\n- bad change" : "VERDICT: PASS"),
+            usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+          }),
         },
       });
       await sV07.waitForIdle();
       expect(sV07.getRun()!.status).toBe("completed");
-      expect(sV07.getRun()!.steps[0]!.reviewResult).toBeUndefined();
+      expect(v07Attempt).toBe(2);
+      expect(sV07.getRun()!.steps[0]!.reviewResult?.passed).toBe(true);
       expect(sV07.getRun()!.candidateCommit).toBeUndefined();
 
       // V10: Strict run resumed after global rigor changed to "fast" still enforces pinned strict blind review:
@@ -3540,7 +3744,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
         reviewStep: async ({ step, workDir }: any) => {
           reviewedIds.push(step.id);
-          const passed = step.id !== "qa" && readFileSync(path.join(workDir, "a.txt"), "utf8").trim() === "old";
+          const passed = step.id === "edit" || (step.id !== "qa" && readFileSync(path.join(workDir, "a.txt"), "utf8").trim() === "old");
           return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["changed old"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
@@ -3569,6 +3773,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sN3.extendRun([{ id: "edit", title: "Edit", goal: "Overwrite a", mode: "write", dependsOn: ["a"], review: false }], n3Rt);
       await sN3.waitForIdle();
       expect(sN3.getRun()!.status).toBe("failed");
+      expect(reviewedIds).toContain("edit");
       expect(reviewedIds).toContain("_integrate");
       await sN3.discardRun();
     } finally {
@@ -4687,24 +4892,26 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sT15.getRun()!.status).toBe("failed");
 
       // T16 verify (no replay of action.verify) & changed (write workdir drift detected):
-      const countFile = path.join(dir, "v-count.txt");
+      const observedCounts: string[] = [];
       let t16v = 0;
       const sT16v = new DagScheduler();
       const t16vRt = {
         isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "FIRST", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }),
-        reviewStep: async () => {
+        reviewStep: async ({ workDir }: { workDir: string }) => {
+          observedCounts.push(readFileSync(path.join(workDir, "v-count.txt"), "utf8"));
           t16v += 1;
           return { result: { passed: t16v > 1, verdict: t16v === 1 ? "invalid" : "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: t16v === 1 };
         },
       };
-      sT16v.startRun({ cwd: dir, goal: "T16 verify", steps: [{ id: "a", title: "A", goal: "A", mode: "action", verify: [`printf v >> ${JSON.stringify(countFile)}`], review: true }], runtime: t16vRt });
+      sT16v.startRun({ cwd: dir, goal: "T16 verify", steps: [{ id: "a", title: "A", goal: "A", mode: "action", verify: ["printf v >> v-count.txt"], review: true }], runtime: t16vRt });
       await sT16v.waitForIdle();
-      expect(readFileSync(countFile, "utf8")).toBe("v");
+      expect(observedCounts).toEqual(["v"]);
       await sT16v.answerDecision("", "继续", t16vRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
       await sT16v.waitForIdle();
       expect(sT16v.getRun()!.status).toBe("completed");
-      expect(readFileSync(countFile, "utf8")).toBe("v");
+      expect(observedCounts).toEqual(["v", "v"]);
+      expect(existsSync(path.join(dir, "v-count.txt"))).toBe(false);
 
       const driftDir = path.join(dir, "t16-drift");
       mkdirSync(driftDir, { recursive: true });
@@ -6017,3 +6224,48 @@ if (mode === "crash") {
     }
   });
 });
+
+for (const [scopeDir, unborn, overlap] of [
+  ["sub", false, true], [undefined, true, true], ["sub", true, true], ["sub", false, false],
+] as const) {
+  test(`Git overlays respect scope and the initial index (scope=${scopeDir}, unborn=${unborn}, overlap=${overlap})`, async () => {
+    const repo = unborn ? mkdtempSync(path.join(tmpdir(), "rails-unborn-")) : initTempGitRepo("rails-scoped-");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const source = path.join(repo, "sub/note");
+    const scheduler = new DagScheduler();
+    const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    try {
+      if (unborn) git("init", "-q", "-b", "main");
+      mkdirSync(path.dirname(source));
+      writeFileSync(source, "staged");
+      git("add", "sub/note");
+      writeFileSync(source, "working");
+      writeFileSync(path.join(repo, "other"), "outside scope");
+      scheduler.startRun({
+        cwd: repo, scopeDir, goal: "build on existing edits", applyMode: "auto",
+        steps: [{ id: "w", title: "write", goal: "write", mode: "write" }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+          async executeTurn({ workDir }) {
+            const dir = scopeDir ? workDir : path.join(workDir, "sub");
+            expect(readFileSync(path.join(dir, "note"), "utf8")).toBe("working");
+            writeFileSync(path.join(dir, overlap ? "note" : "other"), "candidate");
+            return { outcome: "done", assistantText: "done", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(scheduler.getRun()?.status).toBe(overlap ? "ready_to_apply" : "applied");
+      expect(scheduler.getRun()?.applyMode).toBe(overlap ? "confirm" : "auto");
+      if (overlap) expect(scheduler.previewApply(true).preview?.inputEdits).toEqual(["sub/note"]);
+      else expect(readFileSync(path.join(repo, "sub/other"), "utf8")).toBe("candidate");
+      expect(readFileSync(source, "utf8")).toBe("working");
+      expect(git("show", ":sub/note")).toBe("staged");
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+}

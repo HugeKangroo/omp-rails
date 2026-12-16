@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
-import { extractDirectWritePaths } from "../../src/core/assist-guard.ts";
+import { extractDirectWritePaths } from "../../src/core/tool-observation.ts";
 import { invalidateKnowledgeAuditCache } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash } from "../../src/core/loop-guard.ts";
 import railsExtension from "../../src/entry.ts";
@@ -81,7 +81,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("skill://interrogate");
     expect(specBlock).toContain("协调者定位与分流");
     expect(specBlock).toContain('template="action"');
-    expect(specBlock).toContain("自动切入 `dag_run`");
+    expect(specBlock).toContain("首次直改不随后台撤回");
+    expect(specBlock).not.toContain("自动切入 `dag_run`");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
 
@@ -644,7 +645,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   });
 
-  test("assist mode emits one-shot coordinator nudge on multi-file direct edits or >=6 substantive calls, suppressed by dag_run, and defaults non-Git dag_run to action", async () => {
+  test("assist uses the live plan for nudges, keeps direct edit limits and supports non-Git isolation", async () => {
     const nonGit = mkdtempSync(path.join(tmpdir(), "rails-v2-assist-nudge-"));
     try {
       const tools = new Map<string, any>();
@@ -688,32 +689,32 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(hardBlock6?.block).toBe(true);
       expect(hardBlock6?.reason).toContain("dag_run");
 
-      // Turn 3 (GPT F9 / T14): invoking dag_run suppresses soft nudges, but STILL enforces BOTH the 6-call substantive cap AND multi-file direct-edit block with honest handoff copy:
       inputHook({ source: "user" }, ctx);
-      expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
+      const help = { toolName: "bash", input: { command: "dag_run --help" } };
+      expect(toolResultHook({ ...help, content: "Usage: dag_run" }, ctx)).toBeUndefined();
+      const cli = (command: string) => toolCallHook({ toolName: "bash", input: { command } }, ctx);
+      const project = { ...ctx, startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }) };
+      const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, project);
+      expect(res.content[0].text).toContain("已启动后台计划");
       for (let i = 1; i <= 5; i += 1) {
         expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: "ok" }, ctx)).toBeUndefined();
       }
       const postDelBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
       expect(postDelBlock6?.block).toBe(true);
-      expect(postDelBlock6?.reason).toContain("当前回合已启动后台计划");
+      expect(postDelBlock6?.reason).toContain("已有待处理");
+      expect(cli("dag_run -j '{\"goal\":\"check A & B; then compare cost $10\"}'")).toBeUndefined();
+      expect(cli("dag_run --help && echo more")?.block).toBeTrue();
+      expect(cli("dag_run --help > report.txt")?.block).toBeTrue();
+      await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, project);
 
       inputHook({ source: "user" }, ctx);
-      expect(toolCallHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' } }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "bash", input: { command: 'dag_run -j {"goal":"x"}' }, content: "started" }, ctx)).toBeUndefined();
+      expect(toolResultHook({ ...help, content: "Usage: dag_run" }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md", input: "*** Add File: fake.md" }, content: "ok" }, ctx)).toBeUndefined();
       const postInvestigateBlock = toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx);
       expect(postInvestigateBlock?.block).toBe(true);
-      expect(postInvestigateBlock?.reason).toContain("当前回合已启动后台计划");
-
-      // Non-Git dag_run without template/steps now defaults to template='implement' via NativeCowDriver:
-      const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, ctx);
-      expect(res.content[0].text).toContain("已启动后台计划");
-      expect(res.content[0].text).not.toContain("不是已初始化首个提交的 Git 仓库");
-      await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, ctx);
+      expect(postInvestigateBlock?.reason).toContain("没有待处理");
 
       // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode='action', and UNVERIFIED disclosure guidance:
       const pb = buildPlaybookBlock("assist", null)!;
@@ -869,7 +870,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             session: {
               getActiveToolNames: () => ["read", "mcp_price"],
               setActiveToolsByName: (next: string[]) => scopes.push(next),
-              messages: [{ role: "assistant", content: "USD 99" }], prompt: async () => undefined,
+              messages: [{ role: "assistant", content: scopes.length ? "VERDICT: PASS\nPrice verified." : "USD 99" }], prompt: async () => undefined,
             },
           }) },
         },
@@ -892,7 +893,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(approved.details?.blocked).toBeUndefined();
       expect(prompts).toHaveLength(1);
       expect(prompts[0]).toContain("USD 99");
-      expect(scopes).toEqual([["read", "mcp_price"]]);
+      expect(scopes).toEqual([["read", "mcp_price"], ["read"]]);
+      expect(scheduler.getRun()!.steps[0]?.reviewResult?.passed).toBeTrue();
       expect(scheduler.getRun()!.status).toBe("completed");
     } finally {
       rmSync(cwd, { recursive: true, force: true });

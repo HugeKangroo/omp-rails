@@ -3,9 +3,9 @@ import { prepareMethod } from "./agent-method.ts";
 import { recordSource } from "./step-evidence.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
-import { resolveSafeTargetRealpath } from "../core/paths.ts";
+import { referencesOriginalWorkspace, resolveSafeTargetRealpath } from "../core/paths.ts";
 import { getRigorPolicy, isHostReadOnlyTool, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
-import { appendToolNotice, sanitizeReceiptText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
+import { appendToolNotice, extractDirectWritePaths, sanitizeReceiptText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "../core/tool-observation.ts";
 import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
@@ -195,20 +195,25 @@ function observeChildToolSideEffects(
   }
 }
 function buildLoopGuardExtension(
-  pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, readOnlyRepair: boolean,
+  pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, repoRoot: string, readOnlyRepair: boolean,
   onStop: (reason: string) => void, onReadPath?: (rel: string) => void, onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void,
 ) {
   const policy = getRigorPolicy(rigor);
   const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
-    if (mode === "action" || (mode === "write" && readOnlyRepair)) {
+    if (mode !== "read") {
       childPi.on("tool_call", (ev: any) => {
         const rawName = String(ev?.toolName ?? ""), name = rawName.toLowerCase();
-        if (mode === "action" && LOCAL_FILE_MUTATE_TOOLS.has(name)) {
-          return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write" 或在主会话修改。` };
+        if (name === "need_decision" || isHostReadOnlyTool(pi, rawName)) return;
+        if (LOCAL_FILE_MUTATE_TOOLS.has(name)) {
+          if (mode === "action") return { block: true, reason: `当前步骤为 mode="action"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。` };
+          if (extractDirectWritePaths(ev).some(file => resolveSafeTargetRealpath(workDir, file).escapesWorkspace)) {
+            return { block: true, reason: "请使用当前副本内的文件路径，交付由主会话处理。" };
+          }
+        } else if (referencesOriginalWorkspace(repoRoot, workDir, ev?.input)) {
+          return { block: true, reason: "请在当前副本中用相对路径执行，禁止操作原项目。请将写回交给主会话。" };
         }
-        const blockedExt = mode === "write" ? isWriteExternalTool(pi, rawName) : (name !== "need_decision" && !isHostReadOnlyTool(pi, rawName));
-        if (!readOnlyRepair || !blockedExt) return undefined;
+        if (!readOnlyRepair || (mode === "write" && !isWriteExternalTool(pi, rawName))) return;
         const reason = mode === "write"
           ? `上一轮已执行过外部工具，为防重复提交外部副作用，本返修轮次已锁定外部工具 ${rawName}（仅可修改本地文件、运行 bash 或补充说明）；如需重放请调用 need_decision。`
           : `上一轮已执行过外部工具，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`;
@@ -284,7 +289,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildLoopGuardExtension(
-    input.pi, input.settings.rigor, input.step.mode, input.workDir, repairLock,
+    input.pi, input.settings.rigor, input.step.mode, input.workDir, input.repoRoot, repairLock,
     (reason) => { loopStopReason = reason; safeAbortChild(); },
     (rel) => {
       readPaths.add(rel);

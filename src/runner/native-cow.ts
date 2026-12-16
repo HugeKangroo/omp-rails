@@ -1,8 +1,7 @@
-import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync,
-  readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync,
+  chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync,
+  readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -13,8 +12,8 @@ import {
 import {
   captureCowManifest, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
   cowListIgnoredFiles, cowSnapshotExists, cowSnapshotManifestPath, cowSnapshotTreePath,
-  diffCowManifests, ensureManifestEntryHash, hashFileStreaming, isIgnoredCowPath, loadCowIgnoreGlobs,
-  MAX_SCOPED_ANCESTOR_FILES, MAX_VERIFIED_HASH_BYTES, normalizeInRootSymlink, readCowSnapshotManifest, resolveCowTargetRoot, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES,
+  diffCowManifests, ensureManifestEntryHash, hashFileStreaming, loadCowIgnoreGlobs,
+  MAX_SCOPED_ANCESTOR_FILES, MAX_VERIFIED_HASH_BYTES, readCowSnapshotManifest, resolveCowTargetRoot, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES,
   type CowLimits, type CowManifest, type CowManifestDiff, type CowManifestEntry,
 } from "./cow-manifest.ts";
 import { cowListPendingConflictMarkers, runCowMergeSnapshots, unmergedPath } from "./cow-merge.ts";
@@ -86,31 +85,23 @@ export function probeCowWorkspace(cwd: string, scopeDir?: string): {
   const limits: CowLimits = support.isCowVolume ? { maxFiles: COW_MAX_FILES } : { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES };
   return { ok: true, root: resolved.root, ...(resolved.scopeRel ? { scopeRel: resolved.scopeRel } : {}), cacheBase, isCowVolume: support.isCowVolume, limits };
 }
-function cloneTreeFiltered(srcDir: string, dstDir: string, ignoreGlobs: readonly string[], isCowVolume: boolean, prefiltered: boolean): void {
-  mkdirSync(dstDir, { recursive: true });
-  if (prefiltered && isCowVolume && ignoreGlobs.length === 0 && (process.platform === "darwin" || process.platform === "linux")) {
-    const args = process.platform === "darwin" ? ["-cRp", `${srcDir}/.`, dstDir] : ["-a", "--reflink=auto", `${srcDir}/.`, dstDir];
-    const res = spawnSync("cp", args, { encoding: "utf8" });
-    if (res.status === 0 && !res.error) return;
-  }
-  const walk = (curSrc: string, curDst: string, relDir: string): void => {
-    for (const ent of readdirSync(curSrc, { withFileTypes: true })) {
-      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name);
-      if (!prefiltered && isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs)) continue;
-      const sPath = path.join(curSrc, ent.name), dPath = path.join(curDst, ent.name);
-      if (ent.isDirectory()) { mkdirSync(dPath, { recursive: true }); walk(sPath, dPath, rel); }
-      else if (ent.isSymbolicLink()) {
-        const raw = readlinkSync(sPath);
-        symlinkSync(prefiltered ? raw : normalizeInRootSymlink(srcDir, rel, raw), dPath);
-      } else if (ent.isFile()) {
-        const st = lstatSync(sPath);
-        copyFileSync(sPath, dPath, constants.COPYFILE_FICLONE);
-        try { chmodSync(dPath, st.mode & 0o777); } catch (err) { void err; }
-        try { utimesSync(dPath, st.atime, st.mtime); } catch (err) { void err; }
+const CLONE_TREE = { recursive: true, mode: constants.COPYFILE_FICLONE, preserveTimestamps: true, verbatimSymlinks: true };
+function saveSnapshot(cacheDir: string, ref: string, { directories, ...manifest }: ReturnType<typeof captureCowManifest>): void {
+  const root = cowSnapshotTreePath(cacheDir, ref);
+  cpSync(manifest.root, root, {
+    ...CLONE_TREE,
+    filter: (src, dst) => {
+      if (src === manifest.root) return true;
+      const rel = normalizeRelPath(path.relative(manifest.root, src)), entry = manifest.entries[rel];
+      if (entry?.kind === "symlink") {
+        symlinkSync(entry.symlinkTarget!, dst);
+        return false;
       }
-    }
-  };
-  if (existsSync(srcDir)) walk(srcDir, dstDir, "");
+      const st = lstatSync(src);
+      return st.isDirectory() ? directories.has(rel) : st.isFile() && entry?.kind === "file";
+    },
+  });
+  writeJsonAtomic(cowSnapshotManifestPath(cacheDir, ref), { ...manifest, root });
 }
 function readRunMeta(cacheDir: string): CowRunMeta {
   try { return JSON.parse(readFileSync(metaPath(cacheDir), "utf8")) as CowRunMeta; }
@@ -118,21 +109,21 @@ function readRunMeta(cacheDir: string): CowRunMeta {
 }
 const writeJsonAtomic = (dest: string, data: unknown): void => writeFileAtomic(dest, JSON.stringify(data));
 export function cowCaptureBaseline(
-  targetRoot: string, runId: string, options?: { limits?: CowLimits },
+  targetRoot: string, runId: string, options?: { limits?: CowLimits; gitFiles?: string[]; edits?: string[] },
 ): { baseCommit: string; cacheDir: string; isCowVolume: boolean } {
   if (!SAFE_RUN_ID_RE.test(runId)) throw new Error(`非法的任务标识 "${runId}"，无法建立本地隔离快照。`);
-  const cacheBase = resolveCowProjectCacheBase(targetRoot);
-  const support = detectCowSupport(targetRoot, cacheBase);
-  if (!support.writable) throw new Error(`隔离缓存目录不可写（${cacheBase}），无法建立本地隔离快照。`);
-  const limits = options?.limits ?? (support.isCowVolume ? { maxFiles: COW_MAX_FILES } : { maxFiles: COPY_MAX_FILES, maxBytes: COPY_MAX_BYTES });
+  const support = probeCowWorkspace(targetRoot);
+  if (!support.ok) throw new Error(support.error);
   const ignoreGlobs = loadCowIgnoreGlobs(targetRoot);
-  const manifest = captureCowManifest(targetRoot, { limits, ignoreGlobs });
-  const cacheDir = path.join(cacheBase, runId);
+  const manifest = captureCowManifest(targetRoot, {
+    limits: options?.limits ?? support.limits, gitFiles: options?.gitFiles,
+    ignoreGlobs: options?.gitFiles ? loadCowIgnoreGlobs(targetRoot, [".ompignore"]) : ignoreGlobs,
+  });
+  const cacheDir = path.join(support.cacheBase, runId);
   assertAllowedCowCacheDir(cacheDir);
   if (existsSync(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
-  const baseTree = cowSnapshotTreePath(cacheDir, "cow-base");
-  cloneTreeFiltered(targetRoot, baseTree, ignoreGlobs, support.isCowVolume, false);
-  writeJsonAtomic(cowSnapshotManifestPath(cacheDir, "cow-base"), { ...manifest, root: baseTree });
+  const inputEdits = options?.edits?.filter(file => manifest.entries[file] || !safeLstat(path.join(targetRoot, file)));
+  saveSnapshot(cacheDir, "cow-base", { ...manifest, inputEdits });
   writeJsonAtomic(metaPath(cacheDir), { targetRoot, ignoreGlobs, isCowVolume: support.isCowVolume } satisfies CowRunMeta);
   return { baseCommit: "cow-base", cacheDir, isCowVolume: support.isCowVolume };
 }
@@ -202,7 +193,7 @@ export function cowCreateWorkspace(input: {
   if (input.kind === "step" && safeLstat(worktreePath)) { rmSync(worktreePath, { recursive: true, force: true }); rmSync(unmergedPath(worktreePath), { force: true }); }
   const meta = readRunMeta(input.cacheDir);
   if (scopedStage && input.repoRoot) stageAncestorRegularFiles(input.repoRoot, rawBase, input.scopeRel!, meta.ignoreGlobs, input.stageFiles);
-  cloneTreeFiltered(srcTree, worktreePath, [], meta.isCowVolume, true);
+  cpSync(srcTree, worktreePath, CLONE_TREE);
   if (input.kind === "step") captureStepBigFileStats(worktreePath, input.baseRef, readCowSnapshotManifest(input.cacheDir, input.baseRef));
   return {
     worktreePath, ...(scopedStage ? { stageRoot: rawBase } : {}),
@@ -217,7 +208,7 @@ export function cowSealStepChanges(cacheDir: string, workDir: string, baseRef: s
   assertAllowedCowCacheDir(cacheDir);
   const meta = readRunMeta(cacheDir);
   const baseManifest = readCowSnapshotManifest(cacheDir, baseRef);
-  const workManifest = captureCowManifest(workDir, { ignoreGlobs: meta.ignoreGlobs });
+  const workManifest = captureCowManifest(workDir, { ignoreGlobs: meta.ignoreGlobs, base: baseManifest });
   const forceHash = collectMutatedBigFiles(workDir, workManifest, baseRef, isMerge);
   const diff = diffCowManifests(cowSnapshotTreePath(cacheDir, baseRef), baseManifest, workDir, workManifest, forceHash);
   if (diff.changedFiles.length === 0 && !isMerge) return { changedFiles: [] };
@@ -229,9 +220,8 @@ export function cowSealStepChanges(cacheDir: string, workDir: string, baseRef: s
     const ent = workManifest.entries[rel];
     if (ent && !ensureManifestEntryHash(workDir, rel, ent, MAX_VERIFIED_HASH_BYTES) && ent.kind === "file") ent.dirty = true;
   }
-  const snapId = `cow-${randomUUID().slice(0, 8)}`, snapTree = cowSnapshotTreePath(cacheDir, snapId);
-  cloneTreeFiltered(workDir, snapTree, meta.ignoreGlobs, meta.isCowVolume, false);
-  writeJsonAtomic(cowSnapshotManifestPath(cacheDir, snapId), { ...workManifest, root: snapTree });
+  const snapId = `cow-${randomUUID().slice(0, 8)}`;
+  saveSnapshot(cacheDir, snapId, workManifest);
   rmSync(unmergedPath(workDir), { force: true });
   return { commitSha: snapId, changedFiles: diff.changedFiles, ...(isMerge ? { isMergeCommit: true } : {}) };
 }
@@ -283,8 +273,9 @@ export function cowMergeSnapshots(
 }
 export function cowIsWorkspaceCleanAt(cacheDir: string, verifyDir: string, expectedRef?: string): boolean {
   if (!expectedRef || !cowSnapshotExists(cacheDir, expectedRef)) return false;
-  const cur = captureCowManifest(verifyDir, { ignoreGlobs: readRunMeta(cacheDir).ignoreGlobs });
-  return diffCowManifests(cowSnapshotTreePath(cacheDir, expectedRef), readCowSnapshotManifest(cacheDir, expectedRef), verifyDir, cur).changedFiles.length === 0;
+  const base = readCowSnapshotManifest(cacheDir, expectedRef);
+  const cur = captureCowManifest(verifyDir, { ignoreGlobs: readRunMeta(cacheDir).ignoreGlobs, base });
+  return diffCowManifests(cowSnapshotTreePath(cacheDir, expectedRef), base, verifyDir, cur).changedFiles.length === 0;
 }
 function findTamperedCandidateFiles(candTree: string, candManifest: CowManifest, rels: readonly string[]): string[] {
   const bad: string[] = [];
@@ -310,7 +301,7 @@ export function cowPrepareApply(
   if (tampered.length > 0) return { ok: false, appliedFiles: [], error: `候选快照内容在校验后发生变化（${tampered.join(", ")}），已阻止写回，请重新复验。` };
   const drifted = cowCheckBaselineDrift(targetRoot, cacheDir, baseRef, diff.changedFiles);
   if (drifted.length > 0) {
-    return { ok: false, appliedFiles: [], error: `目标目录在任务运行期间已有后续改动并与候选结果重叠（${drifted.join(", ")}），已阻止直接写回。请核对或基于最新文件重跑。` };
+    return { ok: false, appliedFiles: [], error: `任务输入或原件已变化（${drifted.join(", ")}），已阻止直接写回。请核对或基于最新文件重跑。` };
   }
   return { ok: true, appliedFiles: diff.changedFiles, cowApply: { cacheDir, candidateRef, diff } };
 }

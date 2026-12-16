@@ -17,7 +17,7 @@ import {
   applyPreparedPatch, buildCandidatePreview, cleanupRunWorktrees, commitExists, commitStepChanges,
   createInternalWorktree, createStepWorktree, ensureWorktreeExcluded, findUnresolvedConflictFiles,
   inspectGitRepo, isWorktreeCleanAt, listChangedFilesBetween, listIgnoredUntrackedFiles,
-  listUnmergedConflictPaths, mergeCommitsIntoWorktree, prepareApplyCandidate, readGitBlobAtCommit,
+  listUnmergedConflictPaths, mergeCommitsIntoWorktree, pendingGitInputs, prepareApplyCandidate, readGitBlobAtCommit,
   removeStepWorktree, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle,
 } from "./worktree.ts";
 
@@ -51,14 +51,17 @@ export function probeWorkspace(cwd: string, scopeDir?: string): WorkspaceProbeRe
   return { canWrite: true, driver: "native_cow", root: git.root, gitBaseline: git.gitBaseline, ...(scopeRel ? { scopeRel } : {}), isGitRepo: false, isCowVolume: cow.isCowVolume };
 }
 export function initializeRunWorkspace(
-  probe: WorkspaceProbeResult, runId: string, needsWrite: boolean,
-): Partial<Pick<RunState, "baseCommit" | "gitBaseline" | "workspaceDriver" | "workspaceCacheDir" | "isCowVolume">> {
-  if (probe.driver === "git" && probe.headSha) { ensureWorktreeExcluded(probe.root); return { gitBaseline: probe.gitBaseline, baseCommit: probe.headSha, workspaceDriver: "git" }; }
-  if (probe.driver === "native_cow" && needsWrite) {
-    const snap = cowCaptureBaseline(probe.scopeRel ? path.join(probe.root, probe.scopeRel) : probe.root, runId);
-    return { gitBaseline: probe.gitBaseline, baseCommit: snap.baseCommit, workspaceDriver: "native_cow", workspaceCacheDir: snap.cacheDir, isCowVolume: snap.isCowVolume };
+  probe: WorkspaceProbeResult, runId: string, needsWorkspace: boolean,
+): Partial<Pick<RunState, "isGitRepo" | "baseCommit" | "gitBaseline" | "workspaceDriver" | "workspaceCacheDir" | "isCowVolume">> {
+  if (probe.gitBaseline) ensureWorktreeExcluded(probe.root);
+  if (!needsWorkspace || !probe.canWrite) return {};
+  const target = probe.scopeRel ? path.join(probe.root, probe.scopeRel) : probe.root;
+  const inputs = probe.gitBaseline ? pendingGitInputs(target, probe.isGitRepo, probe.scopeRel) : undefined;
+  if (probe.isGitRepo && !inputs) {
+    return { isGitRepo: true, gitBaseline: probe.gitBaseline, baseCommit: probe.headSha, workspaceDriver: "git" };
   }
-  return {};
+  const snap = cowCaptureBaseline(target, runId, inputs);
+  return { isGitRepo: false, gitBaseline: probe.gitBaseline, baseCommit: snap.baseCommit, workspaceDriver: "native_cow", workspaceCacheDir: snap.cacheDir, isCowVolume: snap.isCowVolume };
 }
 export function ensureRunWorkspaceBaseline(run: RunState): void {
   if (run.isGitRepo && run.baseCommit) return;
@@ -69,7 +72,6 @@ export function ensureRunWorkspaceBaseline(run: RunState): void {
   const probe = probeWorkspace(run.cwd, run.scopeDir);
   if (!probe.canWrite) throw new Error(probe.blockReason ?? "当前目录无法启用隔离写工作区。");
   Object.assign(run, initializeRunWorkspace(probe, run.runId, true));
-  run.isGitRepo = probe.isGitRepo;
   for (const s of run.steps) if (s.worktreePath && !existsSync(s.worktreePath)) s.worktreePath = undefined;
 }
 export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): WorktreeHandle =>
@@ -144,7 +146,7 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
     const pfx = run.scopeDir ? `${run.scopeDir}/` : "";
     const targetRel = pfx ? changedFiles.map((f) => (f.startsWith(pfx) ? f.slice(pfx.length) : f)) : changedFiles;
     const drifted = cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
-    return drifted.length > 0 ? `目标目录在任务运行期间已有后续改动并与候选结果重叠（${toProjectRelPaths(run, drifted).join(", ")}），请重新验证后再写回。` : null;
+    return drifted.length > 0 ? `任务输入或原件已变化（${toProjectRelPaths(run, drifted).join(", ")}），请重新验证后再写回。` : null;
   }
   return null;
 }

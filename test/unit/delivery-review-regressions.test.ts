@@ -128,7 +128,7 @@ describe("F6-F11 delivery & review regressions", () => {
       });
       await sClean.waitForIdle();
       expect(cleanWorkerSaw).toContainEqual(["r", true]);
-      expect(cleanReviewSaw).toEqual([["r", true]]);
+      expect(cleanReviewSaw).toEqual([["r", true], ["_integrate", true]]);
       expect(sClean.getRun()!.status).toBe("ready_to_apply");
       const applied = sClean.applyChanges(true, approveCurrent(sClean));
       expect(applied.ok).toBe(true);
@@ -657,4 +657,13 @@ describe("F6-F11 delivery & review regressions", () => {
       rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
+});
+
+test("review protocol accepts exact localized fields and rejects conflicting or qualified decisions", () => {
+  const result = parseBlindReviewVerdict("**结论：通过**\n测试与材料一致\n未核验项：\n- 视觉细节");
+  expect(result).toEqual({passed: true, verdict:"VERDICT: PASS", issues:[], unverified:["视觉细节"]});
+  expect(parseBlindReviewVerdict("判定：通过\n已核对两章").passed).toBeTrue();
+  for (const verdict of ["判定：通过，但有误", "判定：失败\nVERDICT: PASS", "结论：通过，但仍有错误", "结论：未通过", "通过", "结论：通过\nVERDICT: FAIL", "VERDICT: PASS\n评审结论：不通过"]) {
+    expect(parseBlindReviewVerdict(verdict).passed).toBeFalse();
+  }
 });

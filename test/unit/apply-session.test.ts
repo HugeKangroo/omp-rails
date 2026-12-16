@@ -110,7 +110,7 @@ for (const change of ["same", "new-file", "new-goal", "confirm", "no-link", "rev
     const scheduler = new DagScheduler();
     let valid = true, reviews = 0;
     const runtime: SchedulerRuntime = {
-      settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => valid,
+      settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true, canAutoApply: () => valid,
       async executeTurn({ step, workDir }) {
         writeFileSync(join(workDir, "note"), step.id);
         if (step.id === "fix" && change === "new-file") writeFileSync(join(workDir, "extra"), "new");
@@ -125,10 +125,11 @@ for (const change of ["same", "new-file", "new-goal", "confirm", "no-link", "rev
     });
     await scheduler.waitForIdle();
     expect(loadActiveRun(cwd)?.status).toBe("ready_to_apply");
+    expect(reviews).toBe(0);
     if (change === "revoked") valid = false;
     scheduler.extendRun([{
       id: "fix", title: "fix", mode: "write", goal: change === "new-goal" ? "replace note" : goal,
-      dependsOn: change === "no-link" ? [] : ["draft"], review: true,
+      dependsOn: change === "no-link" ? [] : ["draft"], review: true, acceptance: ["note contains the fix"],
     }], runtime, change === "confirm" ? "confirm" : undefined);
     await scheduler.waitForIdle();
     const state = loadActiveRun(cwd)!;

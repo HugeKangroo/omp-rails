@@ -67,6 +67,7 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     modeGuidance,
+    ...(input.step.mode === "read" ? [] : ["Use paths relative to this copy. It may have no .git. Never copy or apply changes to the original project. Only a write step can deliver local files."]),
     "Never invent file paths, figures, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];

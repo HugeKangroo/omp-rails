@@ -13,7 +13,7 @@ export interface HostBindings {
   currentPrompts?: (cwd: string, params?: Record<string, unknown>) => { humanPrompts: string[]; consume: () => void };
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
-const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
+export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
 
 function collectPreviewVisualPaths(run: RunState): string[] {
   const out = new Set<string>();
@@ -70,7 +70,7 @@ async function handleApplyCommit(
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
     ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
-    ...governance, unverified: collectRunUnverifiedNotes(cur),
+    ...governance, inputEdits: preview?.inputEdits, unverified: collectRunUnverifiedNotes(cur),
   });
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   const res = scheduler.applyChanges(isTrusted, gate.approved);

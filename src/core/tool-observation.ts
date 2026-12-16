@@ -10,6 +10,27 @@ export const LOCAL_FILE_MUTATE_TOOLS = new Set([
   "write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit",
 ]);
 
+export function extractDirectWritePaths(ev: ToolResultObservationInput): string[] {
+  if (!ev?.input || typeof ev.input !== "object") return [];
+  const inp = ev.input as Record<string, unknown>;
+  const out = new Set<string>();
+  const add = (raw: unknown): void => {
+    if (typeof raw !== "string") return;
+    const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+    if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
+  };
+  add(inp.path); add(inp.file_path);
+  for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
+  const lowTool = String(ev?.toolName ?? "").toLowerCase();
+  if (out.size > 0 && lowTool !== "patch" && lowTool !== "apply_patch") return [...out];
+  for (const blob of [inp.input, inp.patch, inp.diff]) {
+    if (typeof blob !== "string") continue;
+    for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
+    for (const m of blob.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm)) add(m[1]);
+  }
+  return [...out];
+}
+
 export const cleanToolResultText = (text: string): string =>
   text.replace(/\x1b\[[0-9;:?]*[A-Za-z]/g, "").trim();
 

@@ -192,7 +192,6 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   if (!scope) run.error = message;
 }
 function restrictExtendedWrites(run: RunState, writes: readonly StepInput[]): void {
-  ensureRunWorkspaceBaseline(run);
   if (run.applyMode !== "auto") return;
   const prior = collectTerminalWriteSteps(run.steps);
   const sameGoal = writes.every(w => prior.some(p => w.dependsOn?.includes(p.id) && w.goal.trim() === p.goal));
@@ -205,6 +204,7 @@ function restrictExtendedWrites(run: RunState, writes: readonly StepInput[]): vo
 }
 export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry): void {
   const steps = planExtendedSteps(run, additions, retry);
+  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run);
   const writes = additions.filter(s => s.mode === "write");
   if (writes.length) restrictExtendedWrites(run, writes);
   applyUserBrief(run, extraHumanPrompts);
@@ -296,8 +296,7 @@ export function applyStepDecisionAnswer(
 export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean => {
   if (!run.baseCommit || run.steps.some(isStepActive)) return false;
   if (collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash)) return true;
-  const passedWrites = run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
-  return passedWrites.length > 0 && Boolean(run.verify?.length || run.acceptance?.length || run.rigor === "strict") && run.status === "paused";
+  return run.status === "paused" && run.candidateCommit === run.baseCommit;
 };
 function stepUnverifiedNotes(step: StepState): string[] {
   const risk = externalWarning(step);

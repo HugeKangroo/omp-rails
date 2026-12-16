@@ -45,16 +45,20 @@ const isArchivedSnapshotDoc = (lower: string): boolean =>
 const stripMarkdownCode = (md: string): string => md.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").replace(/`[^`\n]+`/g, "code");
 const tryDecodeUriComponent = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
 
-function extractRelativeTargets(md: string): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
+function extractRelativeTargets(md: string): Map<string, string> {
+  const targets = new Map<string, string>();
   for (const m of stripMarkdownCode(md).matchAll(/(?<!!)\[[^\]]+\]\((<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["'][^)]*["'])?\)/g)) {
     const raw = m[1]!.replace(/^<|>$/g, "");
     if (!raw || raw.startsWith("#") || /^(?:https?:|mailto:|data:|file:|tel:|javascript:)/i.test(raw) || /[<>{}]/.test(raw)) continue;
     const clean = tryDecodeUriComponent(raw.split("#")[0]!.split("?")[0]!);
-    if (clean && !seen.has(clean)) { seen.add(clean); out.push(raw); }
+    if (clean && !targets.has(clean)) targets.set(clean, raw);
   }
-  return out;
+  return targets;
+}
+
+function auditEntries(dir: string): Dirent[] {
+  try { return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
+  catch { return []; }
 }
 
 function collectMarkdownFiles(cwd: string) {
@@ -75,10 +79,8 @@ function collectMarkdownFiles(cwd: string) {
   if (existsSync(docsDir) && !resolveSafeTargetRealpath(cwd, docsDir).escapesWorkspace) {
     const walk = (dir: string, depth: number): void => {
       if (depth > 2 || all.size >= MAX_DOCS_SCAN) return;
-      let entries: Dirent[];
-      try { entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
       const subdirs: string[] = [];
-      for (const e of entries) {
+      for (const e of auditEntries(dir)) {
         if (e.isSymbolicLink()) continue;
         const full = path.join(dir, e.name);
         if (e.isFile() && e.name.toLowerCase().endsWith(".md")) addIfNew(full, true);
@@ -95,8 +97,7 @@ function collectMarkdownFiles(cwd: string) {
       const text = readFileCapped(path.join(cwd, relSrc))?.text;
       if (text === undefined) continue;
       const srcDir = path.dirname(path.join(cwd, relSrc));
-      for (const raw of extractRelativeTargets(text)) {
-        const clean = tryDecodeUriComponent(raw.split("#")[0]!.split("?")[0]!);
+      for (const clean of extractRelativeTargets(text).keys()) {
         if (!clean.toLowerCase().endsWith(".md")) continue;
         const abs = path.resolve(srcDir, clean);
         if (existsSync(abs)) addIfNew(abs, true, added);
@@ -109,24 +110,14 @@ function collectMarkdownFiles(cwd: string) {
 }
 
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
-  const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/^\uFEFF/, ""));
+  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   if (!match) return null;
-  let name = "", description = "";
-  const lines = match[1]!.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const rawLine = lines[i]!, kv = /^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine.trim());
-    if (!kv || /^\s/.test(rawLine)) continue;
-    const key = kv[1]!.toLowerCase(), rawVal = kv[2]!.trim();
-    if (key === "description" && (/^[|>][0-9]*[-+]?(?:\s+#.*)?$/.test(rawVal) || rawVal === "")) {
-      const parts: string[] = [];
-      while (i + 1 < lines.length && (/^\s+\S/.test(lines[i + 1]!) || lines[i + 1]!.trim() === "")) { const t = lines[++i]!.trim(); if (t) parts.push(t); }
-      description = parts.join(" ");
-      continue;
-    }
-    const stripped = /^["']/.test(rawVal) ? rawVal.replace(/^["'](.*)["'](?:\s+#.*)?$/, "$1") : rawVal.replace(/\s+#.*$/, "").trim();
-    if (key === "name") name = stripped; else if (key === "description") description = stripped;
-  }
-  return name && description ? { name, description } : null;
+  try {
+    const entries = Object.entries(Bun.YAML.parse(match[1]!) ?? {});
+    const { name, description } = Object.fromEntries(entries.map(([key, value]) => [key.toLowerCase(), value]));
+    if (typeof name !== "string" || typeof description !== "string") return null;
+    return name.trim() && description.trim() ? { name, description } : null;
+  } catch { return null; }
 }
 
 function tokenizeSkill(name: string, description: string): Set<string> {
@@ -136,97 +127,72 @@ function tokenizeSkill(name: string, description: string): Set<string> {
   return tokens;
 }
 
-function jaccardOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): { score: number; shared: number } {
-  if (a.size === 0 || b.size === 0) return { score: 0, shared: 0 };
-  let shared = 0;
-  for (const t of a) if (b.has(t)) shared += 1;
-  const union = a.size + b.size - shared;
-  return { score: union > 0 ? shared / union : 0, shared };
-}
-
 type PushFindingFn = (severity: KnowledgeAuditSeverity, code: KnowledgeAuditCode, relPath: string, message: string, suggestion?: string) => void;
 
 function checkDefOverlap(a: { name: string; tokens: Set<string> }, b: { name: string; tokens: Set<string> }): string | null {
   if (a.name.toLowerCase() === b.name.toLowerCase()) return "duplicate name";
-  const { score, shared } = jaccardOverlap(a.tokens, b.tokens);
-  return shared >= 3 && score >= 0.55 ? `${Math.round(score * 100)}% token overlap` : null;
+  let shared = 0;
+  for (const token of a.tokens) if (b.tokens.has(token)) shared++;
+  if (shared < 3) return null;
+  const score = shared / (a.tokens.size + b.tokens.size - shared);
+  return score >= 0.55 ? `${Math.round(score * 100)}% token overlap` : null;
 }
 
-function auditProjectDefinitions(opts: {
-  cwd: string; rootDir: string; maxLines: number; label: string;
-  missingCode: KnowledgeAuditCode; oversizedCode: KnowledgeAuditCode; overlapCode: KnowledgeAuditCode;
-  missingHint: string; oversizedHint: string; overlapHint: string;
-  resolveFile: (root: string, e: Dirent) => string | null;
-  compareExternal?: readonly ExternalSkillSummary[];
-  onFile?: (rel: string, filePath: string, text: string) => void;
-  push: PushFindingFn;
-}): number {
-  const { cwd, rootDir, maxLines, label, push } = opts;
-  if (!existsSync(rootDir)) return 0;
-  let entries: Dirent[] = [];
-  try { entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return 0; }
+const DEFINITIONS = {
+  skill: {
+    missing: "Add concise name and trigger-focused description, or replace with a deterministic script/doc.",
+    oversized: "Extract repeatable logic into scripts/ and bulky details into REFERENCE.md.",
+    overlap: "Merge overlapping skills or replace deterministic steps with a single script.",
+    file: (e: Dirent) => e.isDirectory() ? path.join(e.name, "SKILL.md") : null,
+  },
+  agent: {
+    missing: "Add concise name and description in frontmatter.",
+    oversized: "Keep custom agent definitions focused on stance and key boundaries.",
+    overlap: "Merge overlapping project agents or use ad-hoc step instructions for one-off tasks.",
+    file: (e: Dirent) => e.isFile() && e.name.toLowerCase().endsWith(".md") ? e.name : null,
+  },
+};
+
+function auditProjectDefinitions(
+  cwd: string, kind: keyof typeof DEFINITIONS, maxLines: number, push: PushFindingFn,
+  compareExternal?: readonly ExternalSkillSummary[], onFile?: (rel: string, filePath: string, text: string) => void,
+): number {
+  const rootDir = path.join(cwd, ".omp", `${kind}s`), label = `Project ${kind}`, spec = DEFINITIONS[kind];
   const parsed: Array<{ relPath: string; name: string; tokens: Set<string> }> = [];
   let scanned = 0;
-  for (const e of entries) {
+  for (const e of auditEntries(rootDir)) {
     if (scanned >= MAX_SKILLS_SCAN) break;
-    const file = opts.resolveFile(rootDir, e);
-    if (!file || !existsSync(file)) continue;
+    const child = spec.file(e);
+    if (!child) continue;
+    const file = path.join(rootDir, child);
     try { if (lstatSync(file).isSymbolicLink()) continue; } catch { continue; }
     const rel = normalizeRelPath(path.relative(cwd, file)), text = readFileCapped(file)?.text;
     if (text === undefined) continue;
     scanned += 1;
-    opts.onFile?.(rel, file, text);
+    onFile?.(rel, file, text);
     const fm = parseSkillFrontmatter(text);
-    if (!fm) push("warn", opts.missingCode, rel, `${label} ${rel} is missing valid YAML frontmatter (name + description).`, opts.missingHint);
+    if (!fm) push("warn", `${kind}_missing_frontmatter`, rel, `${label} ${rel} is missing valid YAML frontmatter (name + description).`, spec.missing);
     else parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
     const lines = text.split(/\r?\n/).length;
-    if (lines > maxLines) push("warn", opts.oversizedCode, rel, `${label} ${rel} has ${lines} lines (limit ${maxLines}).`, opts.oversizedHint);
+    if (lines > maxLines) push("warn", `${kind}_oversized`, rel, `${label} ${rel} has ${lines} lines (limit ${maxLines}).`, spec.oversized);
   }
   for (let i = 0; i < parsed.length; i += 1) {
     for (let j = i + 1; j < parsed.length; j += 1) {
       const hit = checkDefOverlap(parsed[i]!, parsed[j]!);
-      if (hit) push("warn", opts.overlapCode, parsed[j]!.relPath, `${label} "${parsed[j]!.name}" overlaps heavily with "${parsed[i]!.name}" (${hit}).`, opts.overlapHint);
+      if (hit) push("warn", `duplicate_${kind}_overlap`, parsed[j]!.relPath, `${label} "${parsed[j]!.name}" overlaps heavily with "${parsed[i]!.name}" (${hit}).`, spec.overlap);
     }
   }
-  if (opts.compareExternal?.length) {
-    const extParsed = opts.compareExternal.map((s) => ({ ...s, tokens: tokenizeSkill(s.name, s.description) }));
-    for (const proj of parsed) {
-      for (const ext of extParsed) {
-        const hit = checkDefOverlap(proj, ext);
-        if (hit) {
-          push("warn", opts.overlapCode, proj.relPath, `${label} "${proj.name}" overlaps with ${ext.source ?? "external"} skill "${ext.name}" (${hit}).`, "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering.");
-          break;
-        }
-      }
+  const external = compareExternal?.map(s => ({ ...s, tokens: tokenizeSkill(s.name, s.description) })) ?? [];
+  for (const proj of parsed) {
+    for (const ext of external) {
+      const hit = checkDefOverlap(proj, ext);
+      if (!hit) continue;
+      push("warn", `duplicate_${kind}_overlap`, proj.relPath, `${label} "${proj.name}" overlaps with ${ext.source ?? "external"} skill "${ext.name}" (${hit}).`,
+        "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering.");
+      break;
     }
   }
   return scanned;
-}
-
-function auditProjectSkills(cwd: string, maxSkillLines: number, compareSkills: readonly ExternalSkillSummary[] | undefined, push: PushFindingFn, linkCounter: { count: number }, audited: ReadonlySet<string>): number {
-  return auditProjectDefinitions({
-    cwd, rootDir: path.join(cwd, ".omp", "skills"), maxLines: maxSkillLines, label: "Project skill",
-    missingCode: "skill_missing_frontmatter", oversizedCode: "skill_oversized", overlapCode: "duplicate_skill_overlap",
-    missingHint: "Add concise name and trigger-focused description, or replace with a deterministic script/doc.",
-    oversizedHint: "Extract repeatable logic into scripts/ and bulky details into REFERENCE.md.",
-    overlapHint: "Merge overlapping skills or replace deterministic steps with a single script.",
-    resolveFile: (root, e) => (e.isDirectory() ? path.join(root, e.name, "SKILL.md") : null),
-    compareExternal: compareSkills,
-    onFile: (rel, file, text) => { if (!audited.has(rel) && !audited.has(resolveSafeTargetRealpath(cwd, file).relPath)) auditMarkdownLinksInText(cwd, rel, text, push, linkCounter); },
-    push,
-  });
-}
-
-function auditProjectAgents(cwd: string, maxAgentDefLines: number, push: PushFindingFn): number {
-  return auditProjectDefinitions({
-    cwd, rootDir: path.join(cwd, ".omp", "agents"), maxLines: maxAgentDefLines, label: "Project agent",
-    missingCode: "agent_missing_frontmatter", oversizedCode: "agent_oversized", overlapCode: "duplicate_agent_overlap",
-    missingHint: "Add concise name and description in frontmatter.",
-    oversizedHint: "Keep custom agent definitions focused on stance and key boundaries.",
-    overlapHint: "Merge overlapping project agents or use ad-hoc step instructions for one-off tasks.",
-    resolveFile: (root, e) => (e.isFile() && e.name.toLowerCase().endsWith(".md") ? path.join(root, e.name) : null),
-    push,
-  });
 }
 
 function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: number }, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn): void {
@@ -249,9 +215,8 @@ function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: numb
 
 function auditMarkdownLinksInText(cwd: string, relDoc: string, text: string, push: PushFindingFn, counter: { count: number }): void {
   const docDir = path.dirname(path.join(cwd, relDoc));
-  for (const raw of extractRelativeTargets(text)) {
+  for (const [cleanTarget, raw] of extractRelativeTargets(text)) {
     if (counter.count >= MAX_LINK_FINDINGS) break;
-    const cleanTarget = tryDecodeUriComponent(raw.split("#")[0]!.split("?")[0]!);
     const absTarget = path.resolve(docDir, cleanTarget);
     if (resolveSafeTargetRealpath(cwd, absTarget).escapesWorkspace || !existsSync(absTarget)) {
       counter.count += 1;
@@ -290,8 +255,7 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
     push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
   }
 
-  let rootEntries: Dirent[] = [];
-  try { rootEntries = readdirSync(cwd, { withFileTypes: true }); } catch { rootEntries = []; }
+  const rootEntries = auditEntries(cwd);
   const isEngineeringWorkspace = rootEntries.some((e) => ENGINEERING_MARKERS.has(e.name.toLowerCase()));
   const extraRootDocs = rootEntries
     .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
@@ -303,8 +267,11 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const docFiles = collectMarkdownFiles(cwd);
   const linkCounter = { count: 0 };
   auditMarkdownDocs(cwd, docFiles, docLimits, push, linkCounter);
-  const checkedSkills = auditProjectSkills(cwd, maxSkillLines, options.compareSkills, push, linkCounter, docFiles.all);
-  const checkedAgents = auditProjectAgents(cwd, maxAgentDefLines, push);
+  const checkedSkills = auditProjectDefinitions(cwd, "skill", maxSkillLines, push, options.compareSkills, (rel, file, text) => {
+    if (docFiles.all.has(rel) || docFiles.all.has(resolveSafeTargetRealpath(cwd, file).relPath)) return;
+    auditMarkdownLinksInText(cwd, rel, text, push, linkCounter);
+  });
+  const checkedAgents = auditProjectDefinitions(cwd, "agent", maxAgentDefLines, push);
   return { cwd: path.resolve(cwd), checkedDocs: docFiles.all.size, checkedSkills, checkedAgents, findings };
 }
 

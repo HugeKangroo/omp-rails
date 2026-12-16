@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { hasSymlinkAncestor, isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, safeLstat } from "../core/paths.ts";
+import { hasSymlinkAncestor, isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, referencesOriginalWorkspace, safeLstat } from "../core/paths.ts";
 import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
@@ -23,13 +23,8 @@ function normalizeInputPath(item: unknown): string | null {
 function parseRuleList(raw: unknown, normalize: (item: unknown) => string | null, limit = Infinity): string[] | null | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > limit) return null;
-  const out = new Set<string>();
-  for (const item of raw) {
-    const norm = normalize(item);
-    if (!norm) return null;
-    out.add(norm);
-  }
-  return [...out];
+  const normalized = Array.from(raw, normalize);
+  return normalized.every((item): item is string => Boolean(item)) ? [...new Set(normalized)] : null;
 }
 function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | null {
   if (typeof raw === "string") raw = { command: raw };
@@ -45,6 +40,10 @@ function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | n
   const label = typeof rec.label === "string" && rec.label.trim() ? rec.label.trim() : undefined;
   return { id, command, timeoutSec, ...(when ? { when } : {}), ...(inputs ? { inputs } : {}), ...(label ? { label } : {}) };
 }
+function parseRules(raw: readonly unknown[], cwd: string) {
+  const rules = Array.from(raw, (item, index) => parseRule(item, index, cwd));
+  return rules.every(rule => rule !== null) ? { rules } : { rules: [], invalid: rules.indexOf(null) };
+}
 export function loadProjectFastVerifyRulesStrict(
   cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void,
 ): { rules: FastVerifyRule[]; error?: string } {
@@ -56,14 +55,9 @@ export function loadProjectFastVerifyRulesStrict(
     if (raw === undefined) return;
     if (!Array.isArray(raw)) { configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`; rules = []; return; }
     if (raw.length > MAX_PROJECT_RULES) { configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`; rules = []; return; }
-    const parsed: FastVerifyRule[] = [];
-    configError = undefined;
-    for (let idx = 0; idx < raw.length; idx += 1) {
-      const item = parseRule(raw[idx], idx, root);
-      if (!item) { configError = `项目配置 fastVerifyCommands 第 ${idx + 1} 条规则格式无效，已拒绝静默跳过。`; parsed.length = 0; break; }
-      parsed.push(item);
-    }
-    rules = parsed;
+    const parsed = parseRules(raw, root);
+    rules = parsed.rules;
+    configError = parsed.invalid === undefined ? undefined : `项目配置 fastVerifyCommands 第 ${parsed.invalid + 1} 条规则格式无效，已拒绝静默跳过。`;
   });
   return { rules: rules ?? [], ...(configError ? { error: configError } : {}) };
 }
@@ -115,12 +109,12 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
   return `校验命令 "${title}" [${failed.command}] 失败 (exit ${failed.exitCode}${failed.aborted ? ", aborted" : ""}):\n${failed.outputTail}`;
 }
 export interface RunFastVerifyInput {
-  cwd: string; projectCwd?: string; configCwd?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
+  cwd: string; projectCwd?: string; configCwd?: string; repoRoot?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
   extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; configError?: string;
   scopedIncompleteReason?: string; signal?: AbortSignal;
 }
 export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; scopedInputs?: ScopedVerifyInputSummary; }
-const VERIFY_ENGINE_VERSION = 6;
+const VERIFY_ENGINE_VERSION = 7;
 export function collectScopedVerifyInputs(repoRoot: string, scopeDir: string, rules: readonly FastVerifyRule[]): ScopedVerifyInputSummary {
   const scopeNorm = normalizeRelPath(scopeDir), declared = [...new Set(rules.flatMap((r) => r.inputs ?? []))].sort();
   const allDeclared = rules.length > 0 && rules.every((r) => Boolean(r.inputs?.length));
@@ -185,12 +179,8 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
     const tail = `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。`;
     return reject("verify-limit", tail, rawExtra[maxExtra]);
   }
-  const extraRules: FastVerifyRule[] = [];
-  for (let idx = 0; idx < rawExtra.length; idx += 1) {
-    const parsed = parseRule(rawExtra[idx], idx, baselineCwd);
-    if (!parsed) return reject(`verify-${idx + 1}`, "附加校验命令格式无效（包含换行或超出长度上限）。", rawExtra[idx]!.slice(0, 120));
-    extraRules.push(parsed);
-  }
+  const { rules: extraRules, invalid } = parseRules(rawExtra, baselineCwd);
+  if (invalid !== undefined) return reject(`verify-${invalid + 1}`, "附加校验命令格式无效（包含换行或超出长度上限）。", rawExtra[invalid]!.slice(0, 120));
   const loaded = input.rules || input.configError ? { rules: input.rules ?? [], error: input.configError } : loadProjectFastVerifyRulesStrict(baselineCwd, true);
   if (loaded.error) return reject("verify-config", loaded.error);
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean), projCwd = input.projectCwd ?? input.cwd;
@@ -199,7 +189,11 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
     const tail = `缺少项目校验所需完整上下文（${input.scopedIncompleteReason}）；请扩大 scopeDir 范围或在 fastVerifyCommands 规则中通过 inputs 显式声明所需依赖文件。`;
     return reject("verify-scope", tail);
   }
-  return { entries: [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))] };
+  const entries = [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))];
+  for (const { rule, cwd } of entries) {
+    if (referencesOriginalWorkspace(input.repoRoot ?? baselineCwd, cwd, rule.command)) return reject(rule.id, "校验命令指向原项目，请在副本中使用相对路径。", rule.command);
+  }
+  return { entries };
 }
 
 export async function runFastVerifyChecks(input: RunFastVerifyInput): Promise<FastVerifyOutcome> {

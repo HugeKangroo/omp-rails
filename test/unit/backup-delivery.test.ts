@@ -44,7 +44,8 @@ async function stage(files: string[], options: {
       id: `w${index}`, title: file, goal: "write", mode: "write", review: !options.skipReview,
     })),
     runtime: {
-      settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+      settings: options.skipReview ? { ...DEFAULT_SETTINGS, rigor: "fast" } : DEFAULT_SETTINGS,
+      isProjectTrusted: true, canAutoApply: () => true,
       async executeTurn({ workDir, step }) {
         if (options.edit) options.edit(workDir);
         else writeFileSync(join(workDir, step.title), "after");
@@ -211,7 +212,7 @@ describe("delivery evidence and undo", () => {
     });
   }
 
-  test("skipping review leaves the candidate for confirmation", async () => {
+  test("skipping review under fast leaves the candidate for confirmation", async () => {
     const scheduler = await stage(["a.txt"], { skipReview: true });
     expect(scheduler.getRun()?.autoApplyHoldReason).toContain("独立复核");
     expect(scheduler.getRun()?.summary).toContain("已跳过");

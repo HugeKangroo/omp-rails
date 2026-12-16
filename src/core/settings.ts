@@ -161,23 +161,20 @@ export function normalizeModelSpec(spec: string | undefined): string | undefined
 }
 
 export function listHostModels(hostCtx: any): any[] {
-  const fromLegacy: any[] = Array.isArray(hostCtx?.models?.list?.()) ? hostCtx.models.list() : [];
+  const listed = hostCtx?.models?.list?.();
   const reg = hostCtx?.modelRegistry;
-  let fromReg: any[] = [];
-  if (reg) {
-    try {
-      const avail = typeof reg.getAvailable === "function" ? reg.getAvailable() : null;
-      const all = !Array.isArray(avail) || avail.length === 0 ? (typeof reg.getAll === "function" ? reg.getAll() : null) : avail;
-      if (Array.isArray(all)) fromReg = all;
-    } catch { fromReg = []; }
-  }
-  const seen = new Set<string>(), out: any[] = [];
-  for (const m of [...fromLegacy, ...fromReg]) {
+  let registry: unknown;
+  try {
+    const available = reg?.getAvailable?.();
+    registry = Array.isArray(available) && available.length ? available : reg?.getAll?.();
+  } catch { registry = []; }
+  const models = new Map<string, any>();
+  for (const m of [listed, registry].filter(Array.isArray).flat()) {
     if (!m || typeof m !== "object") continue;
     const key = m.provider && m.id ? `${m.provider}/${m.id}` : String(m.id ?? "");
-    if (key && !seen.has(key)) { seen.add(key); out.push(m); }
+    if (key && !models.has(key)) models.set(key, m);
   }
-  return out;
+  return [...models.values()];
 }
 
 const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));

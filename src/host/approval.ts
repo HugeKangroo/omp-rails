@@ -6,7 +6,7 @@ import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[];
-  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
+  docDriftSummary?: string; inputEdits?: readonly string[]; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 export interface HostApplyApprovalResult { approved: boolean; reason?: string; }
 export interface HostBudgetApprovalResult { decision: "continue" | "stop" | "keep_paused"; newMaxCostUsd?: number; reason?: string; }
@@ -48,6 +48,7 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
   const hasSensitive = input.sensitiveFiles.length > 0;
   const title = hasSensitive ? "确认写回改动（含受保护规范/配置文件）" : "确认写回后台任务改动";
   const lines = [`项目：${input.repoKey}`, `任务：${input.run.goal}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 15)}`];
+  if (input.inputEdits?.length) lines.push("将叠加到未提交的文件：" + formatFileList(input.inputEdits));
   if (hasSensitive) {
     const linkNote = input.sensitiveLinks?.length ? `（符号链接映射：${input.sensitiveLinks.join(", ")}）` : "";
     lines.push(`⚠️ 受保护规范/配置文件（全部 ${input.sensitiveFiles.length} 个）：${input.sensitiveFiles.join(", ")}${linkNote}`);

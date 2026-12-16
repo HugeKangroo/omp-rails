@@ -2,13 +2,65 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createAssistDelegationGuard, isReadOnlyAssistCall } from "../../src/core/assist-guard.ts";
 import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
 import { auditProjectKnowledge, summarizeKnowledgeMaintenanceHint } from "../../src/core/knowledge-audit.ts";
 import { isReadOnlyInspectionBash, StageLoopGuard } from "../../src/core/loop-guard.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
-import { DEFAULT_SETTINGS, getRigorPolicy, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
+import { DEFAULT_SETTINGS, getRigorPolicy, listHostModels, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
 
 describe("core/settings, governance, knowledge-audit & loop-guard", () => {
+  test("model discovery snapshots the host once and preserves its precedence over registry fallback", () => {
+    let calls = 0;
+    const first = { provider: "p", id: "model", input: ["image"] };
+    const other = { provider: "q", id: "model" };
+    const models = { list() { calls++; return [first]; } };
+    const modelRegistry = { getAvailable: () => [], getAll: () => [{ provider: "p", id: "model" }, other] };
+    expect(listHostModels({ models, modelRegistry })).toEqual([first, other]);
+    expect(calls).toBe(1);
+    expect(listHostModels({ models, modelRegistry: { getAvailable() { throw new Error("unavailable"); } } })).toEqual([first]);
+  });
+
+  test("frontmatter parsing keeps quoted fields, YAML blocks, matching scores and distinct broken links", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-definitions-"));
+    try {
+      const skill = path.join(dir, ".omp", "skills", "example");
+      const agents = path.join(dir, ".omp", "agents");
+      mkdirSync(skill, { recursive: true });
+      mkdirSync(agents, { recursive: true });
+      writeFileSync(path.join(skill, "SKILL.md"), "\uFEFF---\r\nName: 'deck' # note\r\nDescription: >-\r\n  sample item\r\n  reports here\r\n---\r\n[a](a%20b.md?q#x) [b](a%20b.md#y)");
+      writeFileSync(path.join(agents, "bad.md"), "---\nname: broken\ndescription: [unclosed\n---\n");
+      writeFileSync(path.join(agents, "ok.md"), "---\nname: reviewer\ndescription: 'Reviews: code # syntax'\n---\n");
+      const report = auditProjectKnowledge(dir, { compareSkills: [{ name: "example", description: "sample item reports here" }] });
+      expect(report.checkedAgents).toBe(2);
+      expect(report.checkedSkills).toBe(1);
+      expect(report.findings.filter(f => f.code.endsWith("_missing_frontmatter")).map(f => f.path)).toEqual([".omp/agents/bad.md"]);
+      expect(report.findings.filter(f => f.code === "broken_doc_link")).toHaveLength(1);
+      expect(report.findings.find(f => f.code === "duplicate_skill_overlap")?.message).toContain("67% token overlap");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  test("assist reports scheduler state, never infers a launch from CLI success or help text", () => {
+    const cwd = process.cwd(), writable = () => true;
+    const handoff = (event: object, pending = false) => {
+      const guard = createAssistDelegationGuard({}, () => pending);
+      guard.afterToolResult("t", { toolName: "edit", input: { path: "a" } }, cwd, writable);
+      guard.afterToolResult("t", event, cwd, writable);
+      return guard.beforeToolCall("t", { toolName: "write", input: { path: "b" } }, cwd, writable)?.reason;
+    };
+    const command = (text: string) => ({ toolName: "bash", input: { command: text } });
+    expect(handoff(command("dag_control --action resume"), true)).toContain("已有待处理");
+    expect(handoff(command("dag_run --help"))).toContain("没有待处理");
+    expect(handoff({ ...command("dag_run -j '{}'"), content: "started" })).toContain("没有待处理");
+    expect(handoff({ toolName: "dag_run", details: { blocked: true } })).toContain("没有待处理");
+    expect(handoff(command("dag_run && pwd"))).toContain("没有待处理");
+    expect(handoff(command("dag_control --action status"))).toContain("先核对已有编辑");
+    expect(isReadOnlyAssistCall({}, "bash", command("rg 'foo|bar' foo\\ bar | head"))).toBe(true);
+    expect(isReadOnlyAssistCall({}, "bash", command("ls x\\ || pwd"))).toBe(false);
+    expect(isReadOnlyAssistCall({}, "bash", command("find . -'del'ete"))).toBe(false);
+    expect(isReadOnlyAssistCall({}, "bash", command("uniq '' out.txt"))).toBe(false);
+  });
+
   test("defaults to assist mode + balanced rigor, respects trust boundary & legacy keys", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-set-"));
     try {
@@ -152,6 +204,32 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       rmSync(dir, { recursive: true, force: true });
       rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  test("OMP edits track failures and recovery by the actual file set", () => {
+    const guard = new StageLoopGuard({ strict: true });
+    const edit = (files: string[], isError = true) => guard.observeToolResult({
+      toolName: "edit",
+      input: { input: files.map(file => `@@:open ${file}\n@@:find\nx\n@@:rep\ny\n`).join("") },
+      isError,
+    });
+    for (const file of ["a", "b", "c", "d", "e"]) expect(edit([file]).severity).toBe("none");
+    expect(edit(["a"]).target).toBe("a");
+    edit(["b"], false);
+    expect(edit(["b"]).severity).toBe("none");
+    expect(edit(["a"]).severity).toBe("escalate");
+    edit(["a"], false);
+    expect(edit(["a"]).severity).toBe("none");
+
+    guard.reset();
+    expect(edit(["a", "b"]).severity).toBe("none");
+    expect(edit(["b", "a"]).severity).toBe("nudge");
+    edit(["b", "a"], false);
+    expect(edit(["a", "b"]).severity).toBe("none");
+    expect(edit(["a", "b"]).severity).toBe("nudge");
+    expect(edit(["a", "b"]).severity).toBe("escalate");
+    expect(edit(["a", "b"]).severity).toBe("escalate");
+    expect(edit(["a", "b"]).severity).toBe("stop");
   });
 
   test("StageLoopGuard escalates repeated edit failures, honors repeatThreshold, and blocks chained bash", () => {

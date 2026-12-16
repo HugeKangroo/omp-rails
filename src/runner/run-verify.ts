@@ -29,6 +29,7 @@ export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: bool
   return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedVerifyPlan(run).extraCommands, runScopeOptions(run));
 }
 function coversPlan(run: RunState, step: StepState, hash: string): boolean {
+  if (run.rigor !== "fast" && !step.reviewResult?.passed) return false;
   if (run.verify?.length && (step.verifiedConfigHash !== hash || !run.verify.every((v, i) => step.verify?.[i] === v))) return false;
   return !run.acceptance?.length || Boolean(step.reviewResult?.passed && run.acceptance.every((a) => step.acceptance?.includes(a)));
 }
@@ -44,18 +45,16 @@ export function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit:
 }
 export function hasPendingPlanLevelChecks(run: RunState, passedWrites: readonly StepState[], isProjectTrusted: boolean): boolean {
   if (passedWrites.length === 0) return false;
-  if (!run.verify?.length && !run.acceptance?.length && run.rigor !== "strict") return false;
-  const only = passedWrites[0]!;
-  return passedWrites.length !== 1 || (run.rigor === "strict" && !only.reviewResult?.passed) || !coversPlan(run, only, computeRunVerifyConfigHash(run, isProjectTrusted));
+  if (!run.verify?.length && !run.acceptance?.length && run.rigor === "fast") return false;
+  return passedWrites.length !== 1 || !coversPlan(run, passedWrites[0]!, computeRunVerifyConfigHash(run, isProjectTrusted));
 }
 function shouldTriggerIntegratedReview(
   run: RunState, passedWrites: readonly StepState[], verifyDir: string, changedFiles: readonly string[],
-  effectiveSettings: RailsSettings, synthStep: StepState, allOptedOut: boolean,
+  effectiveSettings: RailsSettings, synthStep: StepState, isProjectTrusted: boolean,
 ): boolean {
-  if (run.rigor === "strict") return true;
-  if (!allOptedOut && run.acceptance?.length) return true;
+  if (run.rigor !== "fast") return true;
+  if (synthStep.review !== false && run.acceptance?.length) return true;
   if (changedFiles.length === 0) return false;
-  if (!allOptedOut && run.rigor === "balanced") return true;
   const unreviewedFiles = changedFiles.filter((f) => {
     const touchers = passedWrites.filter((s) => s.changedFiles.includes(f));
     return touchers.length !== 1 || !touchers[0]?.reviewResult?.passed;
@@ -63,7 +62,7 @@ function shouldTriggerIntegratedReview(
   const projectUnreviewed = toProjectRelPaths(run, unreviewedFiles);
   return projectUnreviewed.length > 0 && shouldTriggerBlindReview({
     settings: effectiveSettings, step: synthStep, changedFiles: projectUnreviewed,
-    workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir,
+    workDir: verifyDir, repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted,
   });
 }
 async function maybeReviewIntegratedCandidate(
@@ -72,7 +71,7 @@ async function maybeReviewIntegratedCandidate(
 ): Promise<IntegratedVerifyResult> {
   const effectiveSettings = options.settings ? { ...options.settings, rigor: run.rigor } : undefined;
   if ((!options.reviewStep && !options.pi) || !effectiveSettings) return { ok: true };
-  const allOptedOut = passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
+  const allOptedOut = run.rigor === "fast" && passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
   const acceptance = [...new Set([...(run.acceptance ?? []), ...passedWrites.flatMap((s) => s.acceptance ?? [])])];
   const termWrites = collectTerminalWriteSteps(run.steps);
   const depIds = (termWrites.length > 0 ? termWrites : passedWrites).map((s) => s.id);
@@ -84,7 +83,7 @@ async function maybeReviewIntegratedCandidate(
     ...(decisionHistory.length > 0 ? { decisionHistory } : {}),
     status: "running", attempt: 1, changedFiles: [...changedFiles], verifyRuns, spentUsd: 0,
   };
-  if (!shouldTriggerIntegratedReview(run, passedWrites, verifyDir, changedFiles, effectiveSettings, synthStep, allOptedOut)) return { ok: true };
+  if (!shouldTriggerIntegratedReview(run, passedWrites, verifyDir, changedFiles, effectiveSettings, synthStep, options.isProjectTrusted)) return { ok: true };
   if (run.budgetStopped) return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
   if (isBudgetExceeded(run)) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: 0 };
   const workerOutput = passedWrites
@@ -129,7 +128,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     let verifyRuns: FastVerifyOutcome["ran"] = reuseVerify ? (pending?.verifyRuns ?? []) : [];
     if (!reuseVerify) {
       const res = await executeVerification(options, {
-        cwd: verifyDir, configCwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
+        cwd: verifyDir, configCwd, repoRoot: run.cwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
       }, verifySnap, tempWt.stageRoot, maxExtraRules);
       verifyRuns = res.ran;
       const dirtyAfterVerify = res.ok && !isWorkspaceClean(run, verifyDir, run.candidateCommit);

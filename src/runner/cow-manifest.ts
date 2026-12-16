@@ -29,7 +29,7 @@ const BINARY_EXT_SET = new Set((
   + "ppt pptx sqlite sqlite3 db wasm exe dll dylib so ttf otf woff woff2"
 ).split(" ").map((e) => `.${e}`));
 export interface CowManifestEntry { kind: "file" | "symlink"; size?: number; mtimeMs?: number; mode?: number; sha256?: string; dirty?: boolean; symlinkTarget?: string; }
-export interface CowManifest { root: string; createdAt: number; fileCount: number; totalBytes: number; entries: Record<string, CowManifestEntry>; }
+export interface CowManifest { root: string; createdAt: number; fileCount: number; totalBytes: number; entries: Record<string, CowManifestEntry>; inputEdits?: string[]; }
 export interface CowLimits { maxFiles: number; maxBytes?: number; }
 export interface CowManifestDiff { added: string[]; modified: string[]; deleted: string[]; changedFiles: string[]; }
 export function resolveCowTargetRoot(cwd: string, scopeDir?: string): { ok: true; root: string; scopeRel?: string } | { ok: false; error: string } {
@@ -54,9 +54,9 @@ export function resolveCowTargetRoot(cwd: string, scopeDir?: string): { ok: true
   }
   return { ok: true, root: realTarget, ...(scopeRel ? { scopeRel } : {}) };
 }
-export function loadCowIgnoreGlobs(rootDir: string): string[] {
+export function loadCowIgnoreGlobs(rootDir: string, files = [".ompignore", ".gitignore"]): string[] {
   const globs: string[] = [];
-  for (const name of [".ompignore", ".gitignore"]) {
+  for (const name of files) {
     const file = path.join(rootDir, name);
     if (!existsSync(file)) continue;
     try {
@@ -73,9 +73,9 @@ export function loadCowIgnoreGlobs(rootDir: string): string[] {
   }
   return [...new Set(globs)];
 }
-export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, ignoreGlobs: readonly string[]): boolean {
+export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, ignoreGlobs: readonly string[], gitSelected = false): boolean {
   const low = name.toLowerCase();
-  if (low === ".git" || low === ".omp-rails" || (isDir && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
+  if (low === ".git" || low === ".omp-rails" || (isDir && !gitSelected && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
   if (!ignoreGlobs.length) return false;
   return matchesGlobList(relPath, ignoreGlobs) || (isDir && matchesGlobList(`${relPath}/`, ignoreGlobs));
 }
@@ -149,14 +149,26 @@ export function normalizeInRootSymlink(rootDir: string, rel: string, rawTarget: 
   if (safe.escapesWorkspace) return rawTarget;
   return normalizeRelPath(path.relative(path.dirname(path.join(realRoot, rel)), safe.resolvedPath)) || ".";
 }
-export function captureCowManifest(rootDir: string, options: { limits?: CowLimits; ignoreGlobs?: readonly string[] } = {}): CowManifest {
+export function captureCowManifest(
+  rootDir: string, options: { limits?: CowLimits; ignoreGlobs?: readonly string[]; gitFiles?: string[]; base?: CowManifest } = {},
+): CowManifest & { directories: Set<string> } {
+  const known = new Set(options.gitFiles ?? Object.keys(options.base?.entries ?? {}));
+  for (const file of known) {
+    const parent = path.posix.dirname(file);
+    if (parent !== ".") known.add(parent + "/");
+  }
+  const directories = new Set<string>();
   const ignoreGlobs = options.ignoreGlobs ?? [], limits = options.limits, entries: Record<string, CowManifestEntry> = {};
   let fileCount = 0, totalBytes = 0;
-  const walk = (absDir: string, relDir: string): void => {
+  const walk = (absDir: string, relDir: string, ignoredParent = false): void => {
+    directories.add(relDir);
     for (const ent of readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
       const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name), abs = path.join(absDir, ent.name);
-      if (isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs)) continue;
-      if (ent.isDirectory()) { walk(abs, rel); continue; }
+      const selected = known.has(ent.isDirectory() ? rel + "/" : rel);
+      if (options.gitFiles && !selected) continue;
+      const ignored = ignoredParent || isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs, !!options.gitFiles);
+      if (ignored && !(options.base && selected)) continue;
+      if (ent.isDirectory()) { walk(abs, rel, ignored); continue; }
       fileCount += 1;
       if (limits && fileCount > limits.maxFiles) {
         throw new Error(`目录受管文件数已超过隔离上限（>${limits.maxFiles} 个文件），请在目标子目录运行或通过 dag_run(scopeDir=...) 缩小隔离范围。`);
@@ -174,7 +186,7 @@ export function captureCowManifest(rootDir: string, options: { limits?: CowLimit
     }
   };
   if (existsSync(rootDir)) walk(rootDir, "");
-  return { root: path.resolve(rootDir), createdAt: Date.now(), fileCount, totalBytes, entries };
+  return { root: path.resolve(rootDir), createdAt: Date.now(), fileCount, totalBytes, entries, directories };
 }
 export function ensureManifestEntryHash(rootDir: string, relPath: string, entry: CowManifestEntry, maxBytes = MAX_STREAM_HASH_BYTES): string | undefined {
   if (entry.kind !== "file") return undefined;
@@ -251,7 +263,10 @@ export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef:
   const baseTree = cowSnapshotTreePath(cacheDir, baseRef), candTree = cowSnapshotTreePath(cacheDir, candidateRef);
   const baseManifest = readCowSnapshotManifest(cacheDir, baseRef), candManifest = readCowSnapshotManifest(cacheDir, candidateRef);
   const diff = diffCowManifests(baseTree, baseManifest, candTree, candManifest);
+  const edits = new Set(baseManifest.inputEdits);
+  const inputEdits = diff.changedFiles.filter(file => edits.has(file));
   const statLines: string[] = [], patchChunks: string[] = [];
+  if (inputEdits.length) statLines.push(`叠加到未提交的文件，需确认：${inputEdits.join(", ")}`);
   let patchLen = 0;
   for (const rel of diff.changedFiles) {
     const bEnt = baseManifest.entries[rel], cEnt = candManifest.entries[rel];
@@ -268,7 +283,8 @@ export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef:
     }
   }
   const rawPatch = patchChunks.join("\n\n"), truncated = rawPatch.length > MAX_DIFF_PREVIEW_CHARS;
-  return { changedFiles: diff.changedFiles, diffStat: statLines.join("\n"), diffPatch: truncated ? `${rawPatch.slice(0, MAX_DIFF_PREVIEW_CHARS)}\n… (diff truncated)` : rawPatch, truncated };
+  const diffPatch = truncated ? `${rawPatch.slice(0, MAX_DIFF_PREVIEW_CHARS)}\n… (diff truncated)` : rawPatch;
+  return { changedFiles: diff.changedFiles, inputEdits, diffStat: statLines.join("\n"), diffPatch, truncated };
 }
 function isBaselineDirSafeToReplace(targetRoot: string, dirRel: string, baseEntries: Record<string, CowManifestEntry>, plannedFiles: ReadonlySet<string>): boolean {
   if (!Object.keys(baseEntries).some((k) => k.startsWith(`${dirRel}/`))) return false;
@@ -298,7 +314,7 @@ export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, base
   if (!cowSnapshotExists(cacheDir, baseRef)) return [...files];
   const baseTree = cowSnapshotTreePath(cacheDir, baseRef), baseManifest = readCowSnapshotManifest(cacheDir, baseRef);
   const planned = new Set(files), drifted: string[] = [];
-  for (const rel of files) {
+  for (const rel of new Set([...planned, ...(baseManifest.inputEdits ?? [])])) {
     if (hasSymlinkAncestor(targetRoot, rel)) { drifted.push(rel); continue; }
     const blocker = findBlockingNonDirAncestor(targetRoot, rel);
     if (blocker && !(baseManifest.entries[blocker] && planned.has(blocker))) { drifted.push(rel); continue; }

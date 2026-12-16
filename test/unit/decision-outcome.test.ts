@@ -179,7 +179,7 @@ test("a generic successful command cannot resolve an external failure without re
         return done;
       },
       async reviewStep({ step }) {
-        const passed = !!step.priorReceipt?.includes("query completed");
+        const passed = step.id === "after" || !!step.priorReceipt?.includes("query completed");
         return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["No evidence for query"] }, usage };
       },
     };

@@ -85,7 +85,7 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
     if (input.verify?.length) throw new Error('template="investigate" 为严格只读模式，不支持 verify 命令；如需命令/外部校验请改用 template="action" 或 "implement"。');
     return [{
       id: "investigate", title: "深度调研与事实核验", mode: "read", acceptance: input.acceptance, review,
-      goal: `围绕目标做只读调研与交叉核验，核对原始文档/源码/数据与关键数值；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），给出清晰结论与建议下一步。\n\n目标：${fullGoal}`,
+      goal: `围绕目标做只读调研与交叉核验，核对原始文档/源码/数据与关键数值；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），直接写给用户，遵守原文格式、语言与篇幅；交付前复查引用位置与步骤可行性，勿追加无关说明。\n\n目标：${fullGoal}`,
     }];
   }
   if (input.template === "action") {

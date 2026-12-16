@@ -146,7 +146,8 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
     const unrestorableFiles = preview?.changedFiles.length
       ? toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, run.isGitRepo ? run.baseCommit : undefined, { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
       : [];
-    const displayPreview = preview && run.scopeDir ? { ...preview, changedFiles: projectRelFiles } : preview;
+    const displayPreview = preview && run.scopeDir
+      ? { ...preview, changedFiles: projectRelFiles, inputEdits: toProjectRelPaths(run, preview.inputEdits ?? []) } : preview;
     return { run, preview: displayPreview, governance, unrestorableFiles };
   });
 }
@@ -305,6 +306,10 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     let previewRes: ApplyPreviewResult;
     try { previewRes = buildRunApplyPreview(run, isProjectTrusted); }
     catch (err) { return hold(err instanceof Error ? err.message : String(err)); }
+    if (previewRes.preview?.inputEdits?.length) {
+      run.applyMode = "confirm";
+      return hold("候选叠加在未提交的改动上，请先预览并确认");
+    }
     const changed = previewRes.preview?.changedFiles ?? [], drift = checkWorkspaceBaselineDrift(run, changed);
     if (drift) return hold(drift);
     if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);

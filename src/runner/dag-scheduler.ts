@@ -67,10 +67,10 @@ export class DagScheduler {
   }
 
   startRun(input: StartRunInput): RunState {
-    const needsWrite = input.steps.some((s) => s.mode === "write");
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
+    const needsWorkspace = steps.some(s => s.mode !== "read");
     const probe = probeWorkspace(input.cwd, input.scopeDir);
-    if (needsWrite && !probe.canWrite) throw new Error(probe.blockReason ?? "当前目录暂不可启用本地隔离写，请切入具体任务子目录或传入 scopeDir。");
+    if (needsWorkspace && !probe.canWrite) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     if (input.scopeDir?.trim() && !probe.scopeRel) throw new Error(probe.blockReason ?? `scopeDir "${input.scopeDir}" 无效。`);
     let prior: RunState | null = null;
     const nextRun = store.withRunLock(probe.root, () => {
@@ -79,7 +79,7 @@ export class DagScheduler {
         ...input, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
         scopeDir: probe.scopeRel, settings: input.runtime.settings,
       });
-      Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWrite));
+      Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
@@ -201,8 +201,9 @@ export class DagScheduler {
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
     run.applyMode = "confirm";
     run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
-    if (!ready.length && !hasReadyPending && needsCandidateRebuild) { run.status = "paused"; await this.finalizeIfSettled(); return run; }
-    run.status = "running"; this.persist(); this.kickSchedule();
+    run.status = "running";
+    if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
+    else { this.persist(); this.kickSchedule(); }
     return run;
   }
 
@@ -380,7 +381,7 @@ export class DagScheduler {
     while (this.finalizing) await this.finalizing;
     const run = this.run;
     if (!run || run.steps.some((s) => s.status === "running")) return;
-    if (["applied", "apply_failed", "cancelled", "completed", "failed"].includes(run.status)) return;
+    if (["paused", "applied", "apply_failed", "cancelled", "completed", "failed"].includes(run.status)) return;
     if (run.steps.some((s) => s.status === "pending")) {
       const next = store.projectSafeRunStatus(run);
       if ((next === "waiting_decision" || next === "paused") && run.status !== next) { run.status = next; this.persist({ background: true }); }

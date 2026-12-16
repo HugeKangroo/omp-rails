@@ -30,7 +30,7 @@
           "strict"
         ],
         "default": "balanced",
-        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, risk- & acceptance-gated deliverable blind review), or strict (3 repairs, always zero-history deliverable blind review, tighter loop-guard)"
+        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, mandatory deliverable blind review), or strict (3 repairs, mandatory step-by-step blind review, tighter loop-guard)"
       },
       "brainModel": {
         "type": "enum",

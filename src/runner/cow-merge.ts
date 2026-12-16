@@ -145,7 +145,7 @@ export function runCowMergeSnapshots(
   const conflictSet = new Set<string>(), nonTextMarkers: Array<{ rel: string; marker: string }> = [];
   for (const theirsRef of parentRefs) {
     const theirsManifest = readCowSnapshotManifest(cacheDir, theirsRef), theirsTree = cowSnapshotTreePath(cacheDir, theirsRef);
-    const oursManifest = captureCowManifest(targetWorkDir, { ignoreGlobs });
+    const oursManifest = captureCowManifest(targetWorkDir, { ignoreGlobs, base: baseManifest });
     const oursForce = new Set(Object.entries(oursManifest.entries).filter(([, e]) => e.kind === "file" && (e.size ?? 0) > SMALL_EAGER_HASH_BYTES).map(([k]) => k));
     const ctx: MergeStepCtx = {
       cacheDir, targetWorkDir, baseTree, theirsTree, keepConflicts: options.keepConflicts === true,

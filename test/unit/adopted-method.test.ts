@@ -105,7 +105,8 @@ test("a new scheduler resumes the same method after the main session answers a q
     await next.answerDecision(sketch.id, "frames", runtime);
     await next.waitForIdle();
     expect(next.getRun()?.status).toBe("completed");
-    expect(f.sessions).toHaveLength(2);
+    expect(f.sessions).toHaveLength(3);
+    expect(next.getRun()?.steps[0]?.reviewResult?.passed).toBe(true);
     expect(f.sessions[1].calls[0]).toBe("test flash using adjacent frames");
     expect(f.sessions[1].calls[1]).toContain("Human answer: frames");
     expect(f.sessions[1].options.systemPrompt("")).toContain("Cutter V1");

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cleanToolResultText, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS, type ToolResultObservationInput } from "./tool-observation.ts";
+import { cleanToolResultText, extractDirectWritePaths, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS, type ToolResultObservationInput } from "./tool-observation.ts";
 
 export const LOOP_GUARD_MARKER = "[omp-rails loop-guard]";
 export type LoopGuardKind = "repeated_edit_failure" | "repeated_error_loop" | "redundant_read_loop" | "high_tool_churn";
@@ -16,47 +16,48 @@ const READONLY_GIT_BRANCH_FLAG_RE = /^(?:-[arvl]+|--(?:all|remotes|list|verbose|
 const FIND_WRITE_FLAG_RE = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?:=|$)/;
 const GENERIC_FOOTER_RE = /^(?:error:\s*script\b.*exited with code|found\s+\d+\s+errors?\b|ran\s+\d+\s+tests?\b|=+\s*\d+\s+failed\b|command failed\b|exit(?:ed)?\s+(?:with\s+)?code\s+\d+)/i;
 
-function splitUnquotedShellSegments(cmd: string): string[] {
-  const segs: string[] = [];
-  let cur = "", quote: "'" | '"' | null = null, esc = false;
+function isShellOperator(ch: string, quote: string): boolean {
+  if (quote === "'") return false;
+  if (ch === "$" || ch === "`") return true;
+  return !quote && /[\n\r;&|<>]/.test(ch);
+}
+
+function tokenizeInspection(cmd: string, singleCommand = false): string[][] {
+  const segments: string[][] = [];
+  let args: string[] = [], token: string | undefined, quote = "";
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i]!;
-    if (esc) { cur += ch; esc = false; continue; }
-    if (quote === "'") { cur += ch; if (ch === "'") quote = null; continue; }
-    if (quote === '"') { cur += ch; if (ch === "\\") esc = true; else if (ch === '"') quote = null; continue; }
-    if (ch === "\\") { cur += ch; esc = true; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    if (ch === "&") { if (cmd[i + 1] !== "&") return []; segs.push(cur.trim()); cur = ""; i += 1; continue; }
-    if (ch === "|" && cmd[i + 1] === "|") { segs.push(cur.trim()); cur = ""; i += 1; continue; }
-    if (ch === "|") { segs.push(cur.trim()); cur = ""; continue; }
-    cur += ch;
+    if (singleCommand && isShellOperator(ch, quote)) return [];
+    if (!quote && /[\s|&]/.test(ch)) {
+      if (token !== undefined) args.push(token);
+      token = undefined;
+      if (ch !== "|" && ch !== "&") continue;
+      if (cmd[i + 1] === ch) i++;
+      else if (ch === "&") return [];
+      if (args.length) segments.push(args);
+      args = [];
+      continue;
+    }
+    token ??= "";
+    if (ch === "\\" && quote !== "'") {
+      i++;
+      if (i === cmd.length || (!quote && /^\s+[|&]/.test(cmd.slice(i)))) return [];
+      token += cmd[i]!;
+    } else if (ch === quote) quote = "";
+    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
+    else token += ch;
   }
-  if (quote || esc) return [];
-  if (cur.trim()) segs.push(cur.trim());
-  return segs.filter(Boolean);
+  if (quote) return [];
+  if (token !== undefined) args.push(token);
+  if (args.length) segments.push(args);
+  return segments;
 }
 
-function unquoteShellTokens(seg: string): string[] | null {
-  const toks: string[] = [];
-  let cur = "", hasTok = false, quote: "'" | '"' | null = null, esc = false;
-  for (let i = 0; i < seg.length; i += 1) {
-    const ch = seg[i]!;
-    if (esc) { cur += ch; hasTok = true; esc = false; continue; }
-    if (quote === "'") { if (ch === "'") quote = null; else cur += ch; hasTok = true; continue; }
-    if (quote === '"') { if (ch === "\\") esc = true; else if (ch === '"') quote = null; else cur += ch; hasTok = true; continue; }
-    if (ch === "\\") { esc = true; hasTok = true; continue; }
-    if (ch === "'" || ch === '"') { quote = ch; hasTok = true; continue; }
-    if (/\s/.test(ch)) { if (hasTok) { toks.push(cur); cur = ""; hasTok = false; } continue; }
-    cur += ch; hasTok = true;
-  }
-  if (quote || esc) return null;
-  if (hasTok) toks.push(cur);
-  return toks;
+export function standaloneCommandName(command: string): string | undefined {
+  return tokenizeInspection(command.trim(), true)[0]?.[0];
 }
 
-function isSafeReadOnlySegment(seg: string): boolean {
-  const toks = unquoteShellTokens(seg);
-  if (!toks || toks.length === 0) return false;
+function isSafeReadOnlySegment(toks: string[]): boolean {
   const [cmd, sub] = toks;
   if (cmd === "git") {
     if (!sub || !READONLY_GIT_SUBCMDS.has(sub)) return false;
@@ -84,7 +85,7 @@ export function isReadOnlyInspectionBash(toolName: string, input: unknown): bool
   if (toolName !== "bash") return false;
   const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
   if (!cmd || /[\n\r><`;]|\$['"({]|(?<!&)&(?!&)/.test(cmd)) return false;
-  const segs = splitUnquotedShellSegments(cmd);
+  const segs = tokenizeInspection(cmd);
   return segs.length > 0 && segs.every(isSafeReadOnlySegment);
 }
 const ERROR_LINE_RE = new RegExp(
@@ -119,6 +120,12 @@ function extractTargetPath(input: unknown): string {
     if (typeof val === "string" && val.trim()) return val.trim();
   }
   return "";
+}
+
+function editTarget(ev: ToolResultObservationInput): string {
+  const paths = extractDirectWritePaths(ev);
+  if (paths.length > 1) return JSON.stringify(paths.sort());
+  return paths[0] ?? extractTargetPath(ev.input);
 }
 
 function normalizeErrorLine(line: string): string {
@@ -197,9 +204,10 @@ export class StageLoopGuard {
     return this.totalNudges >= 3 ? this.escalateOrStop(kind, count, target, reason, notice) : { severity: "nudge", kind, count, target, notice };
   }
 
-  private handleEditFailure(toolName: string, input: unknown): LoopGuardDecision {
+  private handleEditFailure(ev: ToolResultObservationInput): LoopGuardDecision {
     this.lastErrorConsecutive = null;
-    const target = extractTargetPath(input) || "(unknown target)";
+    const { toolName } = ev;
+    const target = editTarget(ev) || "(unknown target)";
     const count = (this.errorHistory.get(`edit:${target}`) ?? 0) + 1;
     this.errorHistory.set(`edit:${target}`, count);
     if (count >= 3) {
@@ -276,7 +284,7 @@ export class StageLoopGuard {
       this.lastReadCall = null;
       this.recentReadKeys = [];
       const res = LOCAL_FILE_MUTATE_TOOLS.has(toolName)
-        ? this.handleEditFailure(toolName, ev.input)
+        ? this.handleEditFailure(ev)
         : this.handleCommandFailure(toolName, details, ev.content, ev.input);
       return res.severity !== "none" ? res : this.checkConvergenceBudget(toolName);
     }
@@ -284,7 +292,7 @@ export class StageLoopGuard {
       this.lastErrorConsecutive = null;
       this.lastReadCall = null;
       this.recentReadKeys = [];
-      const target = extractTargetPath(ev.input);
+      const target = editTarget(ev);
       if (target) this.errorHistory.delete(`edit:${target}`);
       return this.checkConvergenceBudget(toolName);
     }

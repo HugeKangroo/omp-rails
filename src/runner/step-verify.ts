@@ -17,7 +17,7 @@ import {
 const WRITE_MODE_SET = new Set(["write"]);
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
   const active = run.steps.filter((s) => !s.supersededByFirstPass);
-  const isTerminalStep = !active.some((other) => other.id !== step.id && other.dependsOn.includes(step.id));
+  const isTerminalStep = !active.some(other => other.dependsOn.includes(step.id));
   const deferToIntegratedReview = step.mode === "write" && findTerminalModeIds(active, WRITE_MODE_SET).size >= 2;
   return { isTerminalStep, deferToIntegratedReview };
 }
@@ -29,7 +29,7 @@ export interface AgentLaneLauncher {
   ): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
 }
 interface VerifyRequest {
-  cwd: string; configCwd: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal;
+  cwd: string; configCwd: string; repoRoot: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal;
 }
 export interface SchedulerRuntime {
   pi?: any; hostCtx?: any; isProjectTrusted: boolean; settings: RailsSettings;
@@ -130,7 +130,7 @@ async function runStepVerifyPhase(
   }
   lane?.setActivity(`${step.title}: ${project ? "机械校验中" : "校验中"}`);
   const verifyRes = await executeVerification(runtime, {
-    cwd: workDir, configCwd: run.launchCwd ?? run.cwd, changedFiles: project?.changedFiles ?? [], extraCommands: stepCommands(step), signal,
+    cwd: workDir, configCwd: run.launchCwd ?? run.cwd, repoRoot: run.cwd, changedFiles: project?.changedFiles ?? [], extraCommands: stepCommands(step), signal,
   }, project && snapshot, project?.projectCwd);
   step.verifyRuns = verifyRes.ran;
   if (verifyRes.aborted || isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
@@ -179,8 +179,9 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
   step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
   const { isTerminalStep } = getStepReviewTopology(run, step);
   const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
-  if (recovering && (!hasReviewer || step.review === false)) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
-  if (hasReviewer && (recovering || shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], workDir, repoRoot: run.cwd, isTerminalStep }))) {
+  const review = shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], isTerminalStep });
+  if (recovering && (!hasReviewer || (!review && step.review === false))) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
+  if (hasReviewer && (recovering || review)) {
     return runStepBlindReviewGate({ ...input, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash });
   }
   return { passed: true, feedback: "" };
@@ -206,7 +207,7 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
     const { isTerminalStep, deferToIntegratedReview } = getStepReviewTopology(run, step);
     const needReview = Boolean(pending) || (Boolean(runtime.reviewStep || runtime.pi) && shouldTriggerBlindReview({
       settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir,
-      repoRoot: run.cwd, scopeDir: run.scopeDir, isTerminalStep, deferToIntegratedReview,
+      repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, isTerminalStep, deferToIntegratedReview,
     }));
     if (needReview) {
       const reviewDiff = step.baseCommit && step.commitSha ? buildWorkspacePreview(run, step.baseCommit, step.commitSha) : EMPTY_REVIEW_DIFF;

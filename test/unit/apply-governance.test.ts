@@ -4,9 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import rails from "../../src/entry.ts";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, recordSensitivePreview } from "../../src/host/approval.ts";
+import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 import { readUndoRecordRaw } from "../../src/runner/fs-diff.ts";
 import { loadActiveRun } from "../../src/runner/run-store.ts";
@@ -43,8 +45,9 @@ function assist(file: string, trusted: boolean, launch = cwd) {
   return hooks.get("tool_call")({ toolName: "write", input: { path: file, content: "edit" } }, { cwd: launch, hasUI: true, isProjectTrusted: trusted });
 }
 
-test("assist and delivery agree on direct writes, physical targets and reverse custom links, respecting project trust", () => {
+test("assist, blind review and delivery agree on physical targets and reverse custom links, respecting project trust", () => {
   policy("approved.md", "protected/*.md", "rules.md");
+  const step = buildDagSteps([{ id: "w", title: "edit", goal: "edit", mode: "write", review: false }])[0]!;
   symlinkSync("doc.txt", join(cwd, "approved.md"));
   symlinkSync("rules.md", join(cwd, "indirect.md"));
   mkdirSync(join(cwd, "real"));
@@ -55,9 +58,41 @@ test("assist and delivery agree on direct writes, physical targets and reverse c
       const gov = inspectChangedGovernance({ cwd, changedFiles: [file], isProjectTrusted: trusted });
       expect({ file, blocked: gov.sensitiveFiles.includes(file) }).toEqual({ file, blocked });
       expect({ file, blocked: !!assist(file, trusted)?.block }).toEqual({ file, blocked });
+      const reviewed = shouldTriggerBlindReview({
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step, changedFiles: [file], workDir: cwd, isProjectTrusted: trusted,
+      });
+      expect({ file, reviewed }).toEqual({ file, reviewed: blocked });
     }
   }
 });
+
+for (const isProjectTrusted of [true, false]) {
+  test("scoped quick reviews load requireApproval from the original project only when trusted=" + isProjectTrusted, async () => {
+    policy("sub/custom.md");
+    mkdirSync(join(cwd, "sub"));
+    const scheduler = new DagScheduler();
+    const reviews: string[] = [];
+    scheduler.startRun({
+      cwd, goal: "update custom", scopeDir: "sub",
+      steps: [{ id: "w", title: "edit", goal: "edit custom", mode: "write", review: false }],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted,
+        async executeTurn({ workDir }) {
+          writeFileSync(join(workDir, "custom.md"), "proposed");
+          return { outcome: "done", assistantText: "done", usage };
+        },
+        async reviewStep({ step }) {
+          reviews.push(step.id);
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+        },
+      },
+    });
+    await scheduler.waitForIdle();
+    expect(scheduler.getRun()?.status).toBe("ready_to_apply");
+    expect(reviews).toEqual(isProjectTrusted ? ["w"] : []);
+    await scheduler.discardRun();
+  });
+}
 
 test("entering a Git repo through a symlink keeps relative and absolute writes protected", () => {
   const alias = join(root, "alias");

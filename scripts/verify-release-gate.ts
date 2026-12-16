@@ -337,12 +337,12 @@ async function approvePendingWrite({ send, waitForNext, cwd, events }: ScenarioD
 }
 
 // Scenario 1: mode="off" preserves native OMP cleanly.
-async function scenario1OffZeroIntrusion(): Promise<void> {
+async function scenario1OffZeroIntrusion(rigor: "fast" | "balanced" | "strict"): Promise<void> {
   let sawPlaybook = false;
   let sawHarnessTool = false;
   await runOmpScenario({
-    name: "s1-off",
-    mode: "off",
+    name: `s1-off-${rigor}`,
+    mode: "off", rigor,
     onRequest(body) {
       const msgs = body.messages ?? [];
       const allText = msgs.map(msgText).join("\n");
@@ -361,7 +361,7 @@ async function scenario1OffZeroIntrusion(): Promise<void> {
   });
   assert.equal(sawPlaybook, false, "mode=off must not inject playbook");
   assert.equal(sawHarnessTool, false, "mode=off must hide dag_run from active tools & directory");
-  console.log("  ✓ Scenario 1: mode=off preserves native OMP (zero playbook, harness tools hidden)");
+  console.log(`  ✓ Scenario 1: off + ${rigor} preserves native OMP (zero playbook, harness tools hidden)`);
 }
 
 // Scenario 2: Template implement -> ctx.startAgent -> worktree -> fastVerify -> blind review -> preview(AGENTS.md) -> same-turn barrier -> declined confirm (A01) -> approved confirm -> drift-safe undo (D02) -> clean undo.
@@ -598,6 +598,85 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + protected file hold/confirm (A01) + drift-safe undo (D02), including named AGENTS.md");
 }
 
+async function checkDirtyGitDelivery() {
+  const before = "user in progress\n", after = before + "verified addition\n";
+  let preview = "", reviews = 0;
+  await runOmpScenario({
+    name: "s3-overlay", mode: "strict_coordinator", rigor: "balanced", withUI: true,
+    setupProject(cwd) {
+      writeFileSync(path.join(cwd, "shared.txt"), "value in index\n");
+      execFileSync("git", ["add", "shared.txt"], { cwd });
+      writeFileSync(path.join(cwd, "shared.txt"), before);
+      writeFileSync(path.join(cwd, "input.txt"), "untracked input\n");
+      writeFileSync(path.join(cwd, ".gitignore"), "dist/\n");
+      mkdirSync(path.join(cwd, "dist"));
+      writeFileSync(path.join(cwd, "dist/included.txt"), "tracked input\n");
+      execFileSync("git", ["add", "-f", "dist/included.txt"], { cwd });
+    },
+    onUiRequest(ev) {
+      return { confirmed: ev.method === "confirm" && ev.title === "确认写回后台任务改动" && ev.message.includes("未提交的文件：shared.txt") };
+    },
+    onRequest({ messages = [] }) {
+      const last = messages.at(-1);
+      if (isBlindReviewSession(messages)) {
+        reviews++;
+        return sseText("VERDICT: PASS\nThe change preserves the existing line.");
+      }
+      if (isChildSession(messages)) {
+        if (last?.role === "tool") return sseText("Updated shared.txt");
+        return sseToolCall("overlay-write", "bash", { command: "grep -qx 'user in progress' shared.txt && echo 'verified addition' >> shared.txt" });
+      }
+      if (isBgWakeup(last)) return sseText("等待确认。");
+      if (last?.role === "tool") {
+        if (msgText(last).includes("改动文件 (1)")) preview = msgText(last);
+        return sseText("已处理。");
+      }
+      const request = msgText(last ?? {});
+      for (const action of ["preview", "apply", "undo"]) {
+        if (request.includes("overlay-" + action)) return sseToolCall("dirty-" + action, "dag_apply", { action });
+      }
+      return sseToolCall("dirty-run", "dag_run", {
+        goal: "Preserve the uncommitted line and append a line",
+        steps: [{
+          id: "update", title: "Update", mode: "write", goal: "Append to shared.txt", review: false,
+          verify: ["grep -qx 'untracked input' input.txt && grep -qx 'tracked input' dist/included.txt && grep -qx 'verified addition' shared.txt"],
+        }],
+      });
+    },
+    async drive({ send, waitForNext, waitForState, events, cwd }) {
+      const file = () => readFileSync(path.join(cwd, "shared.txt"), "utf8");
+      const index = () => execFileSync("git", ["show", ":shared.txt"], { cwd, encoding: "utf8" });
+      const ask = async (name: string) => {
+        const settled = waitForNext(e => e.type === "session_settled", "overlay " + name);
+        await send({ type: "prompt", id: name, message: "overlay-" + name });
+        await settled;
+      };
+      await ask("start");
+      await waitForState(() => readRun(cwd).status === "ready_to_apply", "dirty candidate awaiting consent");
+      const run = readRun(cwd);
+      assert.equal(run.workspaceDriver, "native_cow");
+      assert.equal(run.applyMode, "confirm");
+      assert.equal(run.steps[0].reviewResult?.passed, true);
+      assert.equal(reviews, 1);
+      assert.equal(file(), before);
+      assert.equal(index(), "value in index\n");
+      await ask("preview");
+      assert.match(preview, /未提交/);
+      assert.match(preview, /verified addition/);
+      assert.equal(file(), before);
+      assert.deepEqual(modalRequests(events), []);
+      await ask("apply");
+      assert.equal(modalRequests(events).length, 1);
+      assert.equal(file(), after);
+      assert.equal(index(), "value in index\n");
+      await ask("undo");
+      assert.equal(file(), before);
+      assert.equal(index(), "value in index\n");
+      assert.equal(readRun(cwd).undone, true);
+    },
+  });
+}
+
 // Scenario 3: Identical parallel edits with default delivery and with an explicit request to see the changes first.
 async function scenario3ParallelMerge(): Promise<void> {
   let manualPreview = "";
@@ -699,7 +778,8 @@ async function scenario3ParallelMerge(): Promise<void> {
       assert.equal(readFileSync(path.join(cwd, "branch_b.txt"), "utf8"), "B\n");
     },
   });
-  console.log("  ✓ Scenario 3: parallel merge + integrated verify/review, silent default apply & undo, explicit preview-first hold and final confirmation");
+  await checkDirtyGitDelivery();
+  console.log("  ✓ Scenario 3: parallel merge, manual/automatic delivery, dirty Git preview, apply and undo");
 }
 
 // Scenario 4: Dynamic append-only extend after read-only investigate step -> explicit confirmation.
@@ -985,7 +1065,109 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   console.log("  ✓ Scenario 7: clean-room bun pm pack (0 broken links) -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
 }
 
+async function checkReviewPolicy(mode: "assist" | "strict_coordinator", rigor: "fast" | "balanced" | "strict", reject = false) {
+  const goal = "Check the release notes";
+  const steps = [
+    { id: "source", title: "Read", goal, mode: "read", review: false },
+    { id: "facts", title: "Compare", goal, mode: "read", dependsOn: ["source"], review: true },
+    { id: "dates", title: "Dates", goal, mode: "read", dependsOn: ["facts"], acceptance: ["Dates match"] },
+    { id: "final", title: "Report", goal, mode: "read", dependsOn: ["dates"], review: false },
+  ];
+  const expected = [rigor === "strict", true, true, rigor !== "fast"];
+  let reviews = 0;
+  await runOmpScenario({
+    name: `s8-${mode}-${rigor}${reject ? "-reject" : ""}`, mode, rigor,
+    onRequest({ messages = [] }) {
+      if (isBlindReviewSession(messages)) {
+        reviews++;
+        if (reject) return sseText("VERDICT: FAIL\n- Required source not provided.");
+        return sseText("VERDICT: PASS\nVerified.");
+      }
+      if (isChildSession(messages)) return sseText("Dates match the source.");
+      const last = messages.at(-1);
+      if (isBgWakeup(last) || last?.role === "tool") return sseText("Received.");
+      return sseToolCall("fixed-plan", "dag_run", { goal, steps });
+    },
+    async drive({ send, waitForState, cwd }) {
+      await send({ type: "prompt", id: "fixed", message: goal });
+      const terminal = reject ? "failed" : "completed";
+      const state = path.join(cwd, ".omp-rails/active-run.json");
+      await waitForState(() => existsSync(state) && readRun(cwd).status === terminal, "fixed plan " + terminal, 18_000);
+      const run = readRun(cwd);
+      assert.equal(run.rigor, rigor);
+      if (reject) {
+        assert.equal(run.steps[0].reviewResult.passed, false);
+        assert.equal(reviews, 4);
+        assert.deepEqual(run.steps.map((step: StepState) => step.attempt), [4, 0, 0, 0]);
+        return;
+      }
+      assert.deepEqual(run.steps.map((s: StepState) => s.reviewResult?.passed ?? false), expected);
+      assert.equal(reviews, expected.filter(Boolean).length);
+    },
+  });
+}
+
 async function scenario8StrictCoordinator(): Promise<void> {
+  for (const mode of ["assist", "strict_coordinator"] as const) {
+    for (const rigor of ["fast", "balanced", "strict"] as const) await checkReviewPolicy(mode, rigor);
+  }
+  await checkReviewPolicy("strict_coordinator", "strict", true);
+  const clarification = "你希望我核对哪个版本？";
+  await runOmpScenario({
+    name: "s8-read-clarify", mode: "strict_coordinator", rigor: "strict",
+    onRequest({ messages = [] }) {
+      if (messages.at(-1)?.role === "tool") return sseText(clarification);
+      return sseToolCall("read-source", "read", { path: "README.md" });
+    },
+    async drive({ send, waitFor, cwd }) {
+      await send({ type: "prompt", id: "clarify", message: "先看 README，只问一个问题，不开启后台任务。" });
+      const end = await waitFor(e => e.type === "message_end" && e.message?.role === "assistant" && e.message?.stopReason === "stop", "clarification");
+      assert.equal(msgText(end.message), clarification);
+      assert.equal(existsSync(path.join(cwd, ".omp-rails/active-run.json")), false);
+    },
+  });
+  const approved = "核对原件后给出的结果。" + Array.from({length: 22}, () => crypto.randomUUID()).join("\n");
+  let checks = 0;
+  await runOmpScenario({
+    name: "s8-read-delivery", mode: "strict_coordinator", rigor: "strict",
+    onRequest({ messages = [] }) {
+      const last = messages.at(-1);
+      if (isBlindReviewSession(messages)) {
+        assert.ok(messages.some(m => msgText(m).includes(approved)));
+        checks++;
+        return sseText("结论：通过\n已对照材料。");
+      }
+      if (isChildSession(messages)) return sseText(approved);
+      if (isBgWakeup(last)) return sseText("主会话保留自己的简要答复");
+      if (last?.role === "tool") return sseText("正在核查。");
+      return sseToolCall("read-only", "dag_run", { template: "investigate", goal: "核对这份 README 的内容" });
+    },
+    async drive({ send, waitFor, events, cwd }) {
+      await send({ type: "prompt", id: "read-only", message: "请核对这份 README 的内容" });
+      await waitFor(e => e.type === "message_end" && e.message?.role === "assistant" && msgText(e.message) === "主会话保留自己的简要答复", "keep native reply", 20_000);
+      const final = events.filter(e => e.type === "message_end" && e.message?.role === "assistant").map(e => msgText(e.message));
+      assert.ok(!final.includes(approved));
+      assert.equal(readRun(cwd).steps[0].reviewResult.passed, true);
+      assert.equal(checks, 1);
+    },
+  });
+  await runOmpScenario({
+    name: "s8-read-rejected", mode: "strict_coordinator", rigor: "balanced",
+    onRequest({ messages = [] }) {
+      const last = messages.at(-1);
+      if (isBlindReviewSession(messages)) return sseText("VERDICT: FAIL\n- 无法从原文复现结论");
+      if (isChildSession(messages)) return sseText("尚无证据的回答");
+      if (isBgWakeup(last)) return sseText("缺少原文依据，无法复现。");
+      if (last?.role === "tool") return sseText("正在核查。");
+      return sseToolCall("check-source", "dag_run", { goal: "核对文案", template: ' "Investigate" ', applyMode: ' "CONFIRM" ' });
+    },
+    async drive({ send, waitFor, events, cwd }) {
+      await send({ type: "prompt", id: "bad-draft", message: "核对文案" });
+      await waitFor(e => e.type === "message_end" && e.message?.role === "assistant" && msgText(e.message) === "缺少原文依据，无法复现。", "report failed review", 20_000);
+      assert.equal(readRun(cwd).status, "failed");
+      assert.equal(readRun(cwd).steps[0].reviewResult.passed, false);
+    },
+  });
   let mainTools: string[] = [];
   let sawStrictPlaybook = false;
   await runOmpScenario({
@@ -1037,7 +1219,7 @@ async function scenario8StrictCoordinator(): Promise<void> {
       await observe("assist", "enable");
     },
   });
-  console.log("  ✓ Scenario 8: strict_coordinator hides edit/write/bash from real OMP main session while keeping dag_run");
+  console.log("  ✓ Scenario 8: review policy across mode and rigor, strict tool surface and live switching");
 }
 
 async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
@@ -1586,11 +1768,16 @@ async function scenario11AssistRouteAHardCutOff(): Promise<void> {
         const txt = msgText(last);
         if (stepN === 1) {
           stepN = 2;
+          return sseToolCall("m-s11-help", "bash", { command: "dag_run --help" });
+        }
+        if (stepN === 2) {
+          assert.ok(txt.includes("dag_run"), "OMP must expose CLI usage");
+          stepN = 3;
           return sseToolCall("m-s11-w2", "write", { path: "b.md", content: "direct-b\n" });
         }
-        if (stepN === 2 && txt.includes("[omp-rails coordinator]") && txt.includes("dag_run")) {
-          secondWriteBlocked = true;
-          stepN = 3;
+        if (stepN === 3 && txt.includes("[omp-rails coordinator]") && txt.includes("dag_run")) {
+          secondWriteBlocked = txt.includes("没有待处理的后台计划");
+          stepN = 4;
           return sseToolCall("m-s11-dag", "dag_run", {
             goal: "Update b.md via isolated pipeline",
             steps: [{ id: "wb", title: "Write b", goal: "Write b.md", mode: "write", review: false }],
@@ -1987,7 +2174,7 @@ async function scenario14MethodReuse(): Promise<void> {
 }
 
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
-await scenario1OffZeroIntrusion();
+for (const rigor of ["fast", "balanced", "strict"] as const) await scenario1OffZeroIntrusion(rigor);
 await scenario2TemplateImplementAndApply();
 await scenario3ParallelMerge();
 await scenario4DynamicExtend();

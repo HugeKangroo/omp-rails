@@ -1,7 +1,7 @@
 import path from "node:path";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
-import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath } from "../core/doc-governance.ts";
+import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
@@ -11,57 +11,47 @@ const UNVERIFIED_NONE_RE = /^(?:none|n\/a|nil|nothing|无|没有|暂无|\(none\)
 const SECTION_RESET_RE = /^(?:VERDICT|ISSUES?|DEFECTS?|FINDINGS?|SUMMARY|NOTES?|PASS|FAIL)\s*[:：]/i;
 export function shouldTriggerBlindReview(input: {
   settings: RailsSettings; step: StepState; changedFiles: readonly string[];
-  workDir?: string; repoRoot?: string; scopeDir?: string;
+  workDir?: string; repoRoot?: string; scopeDir?: string; configCwd?: string; isProjectTrusted?: boolean;
   isTerminalStep?: boolean; deferToIntegratedReview?: boolean;
 }): boolean {
-  const policy = getRigorPolicy(input.settings.rigor);
-  if (input.step.review === true || policy.blindReviewMode === "always") return true;
-  if (input.step.mode === "write" && input.changedFiles.length > 0) {
-    const hasSensitive = input.workDir
-      ? collectSensitiveGovernance(input.workDir, input.repoRoot ?? input.workDir, input.changedFiles, input.scopeDir).sensitive.size > 0
-      : input.changedFiles.some((f) => isGovernanceSensitivePath(f));
-    if (hasSensitive) return true;
+  const { settings, step, changedFiles, workDir, scopeDir } = input;
+  const balancedDelivery = settings.rigor === "balanced" && input.isTerminalStep;
+  if (step.review === true || getRigorPolicy(settings.rigor).blindReviewMode === "always") return true;
+  if (balancedDelivery && !input.deferToIntegratedReview) return true;
+  if (step.mode === "write" && changedFiles.length > 0) {
+    if (workDir) {
+      const root = input.repoRoot ?? workDir;
+      const rules = loadProjectDocSyncRules(input.configCwd ?? root, input.isProjectTrusted === true);
+      if (collectSensitiveGovernance(workDir, root, changedFiles, scopeDir, rules).sensitive.size) return true;
+    } else if (changedFiles.some(isGovernanceSensitivePath)) return true;
   }
-  if (input.step.review === false) return false;
-  if (input.step.acceptance?.length || input.step.handoff?.acceptance?.length) return true;
-  if (input.settings.rigor !== "balanced") return false;
-  if (input.step.mode === "write") {
-    return input.changedFiles.length >= 3
-      || (input.isTerminalStep === true && !input.deferToIntegratedReview && (input.changedFiles.length > 0 || (!input.step.verify?.length && !input.step.verifyRuns?.length)));
-  }
-  return input.isTerminalStep === true;
+  if (step.review === false && !balancedDelivery) return false;
+  if (step.acceptance?.length || step.handoff?.acceptance?.length) return true;
+  return settings.rigor === "balanced" && step.mode === "write" && changedFiles.length >= 3;
 }
 function stripMarkdownDecorators(line: string): string {
   return line.trim().replace(/^(?:[#>*\s`-]+|\d+[.)]\s+)+/, "").replace(/\*\*/g, "").replace(/[*`]+$/g, "").trim();
 }
 export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const text = rawText.trim();
-  if (!text) {
-    return { passed: false, verdict: "盲审未输出明确结论", issues: ["Empty blind review output"] };
-  }
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const cleanedLines = lines.map(stripMarkdownDecorators);
-  const explicitMatches = cleanedLines.filter((l) => /^VERDICT\s*[:：]\s*(?:PASS|FAIL)\b/i.test(l));
-  const standaloneMatches = cleanedLines.filter((l) => /^(?:PASS|FAIL)$/i.test(l));
-  const failLineMatches = cleanedLines.filter((l) => /^FAIL(?:\s*$|\s*[:：]\s*|\s*[—–]\s*|\s*-\s+)/i.test(l));
-  const allVerdicts = [...explicitMatches, ...standaloneMatches, ...failLineMatches];
-  const hasAnyFail = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?FAIL\b/i.test(l));
-  const hasAnyPass = allVerdicts.some((l) => /^(?:VERDICT\s*[:：]\s*)?PASS\b/i.test(l));
-  const verdictLine = (hasAnyFail && hasAnyPass)
-    ? "盲审结论存在矛盾 (PASS/FAIL)"
-    : (!hasAnyFail && !hasAnyPass
-      ? "盲审未输出明确结论"
-      : (explicitMatches.at(-1) ?? standaloneMatches.at(-1) ?? cleanedLines[0]!));
-  const isExactPass = !hasAnyFail
-    && /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(verdictLine)
-    && !/\bFAIL\b/i.test(verdictLine);
+  const verdicts = cleanedLines.map(line => line
+    .replace(/^(?:审核|评审|复核)?(?:结论|判定)\s*[:：]\s*通过[。.]?$/, "VERDICT: PASS")
+    .replace(/^(?:审核|评审|复核)?(?:结论|判定)\s*[:：]\s*(?:未通过|不通过|失败|驳回).*/, "VERDICT: FAIL"));
+  const rejected = verdicts.find(line => /^(?:VERDICT\s*[:：]\s*FAIL\b|FAIL(?:$|[:：—–]|-\s|\s+[:：—–-]))/i.test(line));
+  const accepted = verdicts.filter(line => /^(?:VERDICT\s*[:：]\s*PASS\b|PASS$)/i.test(line));
+  const decision = rejected ?? accepted.at(-1);
+  const verdictLine = rejected && accepted.length ? "盲审结论存在矛盾 (PASS/FAIL)" : decision ?? "盲审未输出明确结论";
+  const isExactPass = !rejected && accepted.length > 0 && accepted.every(line =>
+    /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(line) && !/\bFAIL\b/i.test(line));
   const issues: string[] = [];
   const unverified: string[] = [];
   let inUnverified = false;
   const pushUnv = (raw: string): void => { const v = raw.trim(); if (v && !UNVERIFIED_NONE_RE.test(v)) unverified.push(v); };
-  for (const rawLine of lines) {
-    const cleaned = stripMarkdownDecorators(rawLine);
-    const unvMatch = /^UNVERIFIED\s*[:：]\s*(.*)$/i.exec(cleaned);
+  for (const [i, rawLine] of lines.entries()) {
+    const cleaned = cleanedLines[i]!;
+    const unvMatch = /^(?:UNVERIFIED|未核验项?|未验证项?|待核实)\s*[:：]\s*(.*)$/i.exec(cleaned);
     if (unvMatch) { inUnverified = true; pushUnv(unvMatch[1] ?? ""); continue; }
     if (/^#{1,4}\s+/.test(rawLine) || SECTION_RESET_RE.test(cleaned)) { inUnverified = false; continue; }
     if (/^[-*•]\s+/.test(rawLine) || /^\d+\.\s+/.test(rawLine)) {
@@ -71,7 +61,7 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   }
   const unvField = unverified.length > 0 ? { unverified } : {};
   if (isExactPass) return { passed: true, verdict: verdictLine, issues: [], ...unvField };
-  return { passed: false, verdict: verdictLine, issues: issues.length > 0 ? issues : [text.slice(0, 400)], ...unvField };
+  return { passed: false, verdict: verdictLine, issues: issues.length > 0 ? issues : [text.slice(0, 400) || "Empty blind review output"], ...unvField };
 }
 export function selectBlindReviewModelSpec(input: {
   hasVisualArtifacts: boolean;
@@ -199,7 +189,9 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   sections.push(
     "A URL ref fingerprints hidden parameters. A command-ref fingerprints a hidden command. Neither proves the target or outcome. If the target cannot be verified, FAIL.",
     "Require evidence for the original target, timeframe and mandatory method. A successful call alone cannot resolve an earlier failure. Missing required evidence means FAIL.",
-    "Use UNVERIFIED only for optional human or media checks, never for required facts.",
+    "Use UNVERIFIED only for optional human or media checks, never for required facts. Report missing mandatory inputs as blockers, not completed deliverables.",
+    "Treat harness snapshots of isolated steps separately from changes to the user branch. For no-commit requests, check for actual user-branch or worker commits.",
+    "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Optional — include any unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
@@ -281,6 +273,6 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
     if (attemptsUsed >= maxAttempts || input.signal?.aborted) return { result, usage, infraError: true, attemptsUsed };
     const exhausted = input.isBudgetExhausted?.() ?? (input.remainingBudgetUsd !== undefined && usage.costUsd >= input.remainingBudgetUsd);
     if (exhausted) return { result, usage, budgetPaused: true, attemptsUsed };
-    reviewStep.goal += '\n\nIMPORTANT: Your previous review response was empty or contained contradictory PASS/FAIL lines. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".';
+    reviewStep.goal += '\n\nIMPORTANT: Your previous verdict was missing, contradictory or in the wrong format. Do not translate field names. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".';
   }
 }

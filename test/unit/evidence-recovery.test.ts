@@ -87,6 +87,7 @@ for (const scenario of ["alternative", "same-turn", "wrong-target", "disabled", 
         return done;
       },
       reviewStep: scenario === "unavailable" ? undefined : async ({ step }) => {
+        if (step.id === "next") return { result: pass, usage };
         reviews++;
         const passed = !!step.priorReceipt?.includes("A healthy") && !!step.priorReceipt?.includes("A failed");
         expect(step.actionLedger?.failedCalls).toEqual(["query:1"]);
@@ -96,7 +97,10 @@ for (const scenario of ["alternative", "same-turn", "wrong-target", "disabled", 
     const accepted = ["alternative", "same-turn"].includes(scenario);
     expect(after).toBe(accepted ? 1 : 0);
     expect(r.status === "completed").toBe(accepted);
-    if (accepted) expect(reviews).toBe(1);
+    if (accepted) {
+      expect(reviews).toBe(1);
+      expect(r.steps[1]?.reviewResult?.passed).toBe(true);
+    }
     if (scenario === "same-turn") expect(r.steps[0]!.attempt).toBe(1);
     if (scenario === "unmatched") expect(r.steps[0]!.actionLedger?.succeededCalls).toBe(0);
   });
@@ -132,7 +136,7 @@ for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "cl
       expect(reviews).toBe(0);
       expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
     }
-    if (scenario === "repair") expect(reviews).toBe(2);
+    if (scenario === "repair") expect(reviews).toBe(3);
     if (scenario === "wrong-id") {
       expect(r.steps[0]!.priorReceipt).not.toContain("response");
       expect(r.steps[0]!.actionLedger?.succeededCalls).toBe(0);
@@ -216,8 +220,15 @@ for (const toolName of ["read", "web_search", "bash", "memory_edit"]) {
         call(toolName, args, id === "A" ? "timeout" : "ok", id);
       }
     });
-    const result = await run([step("check", "action", [], { retryable: true })], { pi, hostCtx: {} });
+    const result = await run([step("check", "action", [], { retryable: true })], {
+      pi, hostCtx: {},
+      async reviewStep({ step }) {
+        expect(step.actionLedger?.failedCalls).toEqual([toolName + ":A"]);
+        return { result: { ...pass, unverified: ["A was not verified"] }, usage };
+      },
+    });
     const state = result.steps[0]!;
+    expect(state.reviewResult?.unverified).toEqual(["A was not verified"]);
     expect(attempts).toBe(1);
     expect(result.status).toBe("waiting_decision");
     expect(state.actionLedger?.failedCalls).toEqual([toolName + ":A"]);

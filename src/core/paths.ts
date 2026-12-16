@@ -35,6 +35,37 @@ export function staticPrefixOfGlob(pattern: string): string {
 export const safeRealpath = (target: string): string => {
   try { return realpathSync(target); } catch (err) { void err; return path.resolve(target); }
 };
+const EXECUTION_FIELDS = /^(?:command|code|cells|program|expression|args|(?:file_?)?paths?|files?|destination)$/i;
+const LEADING_CD = /^\s*cd\s+(?:--\s+)?(?:'([^']+)'|"([^"$`]+)"|([^\s;&|'"$`]+))\s*(?:&&|[;\n])/;
+export function referencesOriginalWorkspace(repoRoot: string, workDir: string, input: unknown): boolean {
+  const root = safeRealpath(repoRoot), work = safeRealpath(workDir);
+  const insideOriginal = (cwd: string, file: string) => {
+    const target = resolveSafeTargetRealpath(root, path.resolve(cwd, file), root);
+    if (target.escapesWorkspace || target.resolvedPath === work || target.resolvedPath.startsWith(work + path.sep)) return false;
+    return !/^\.omp-rails\/worktrees(?:\/|$)/.test(target.relPath);
+  };
+  const references = (value: unknown, base: string): boolean => {
+    if (Array.isArray(value)) return value.some(item => references(item, base));
+    if (value && typeof value === "object") {
+      const { cwd, ...args } = value as Record<string, unknown>;
+      if (typeof cwd === "string" && insideOriginal(base, cwd)) return true;
+      const dir = typeof cwd === "string" ? path.resolve(base, cwd) : base;
+      return Object.entries(args).some(([key, arg]) => EXECUTION_FIELDS.test(key) && references(arg, dir));
+    }
+    if (typeof value !== "string") return false;
+    const cd = LEADING_CD.exec(value);
+    const dir = cd ? path.resolve(base, cd[1] ?? cd[2] ?? cd[3]!) : base;
+    if (cd && insideOriginal(base, dir)) return true;
+    const local = value.slice(cd?.[0].length ?? 0).replace(/https?:\/\/[^\s"'`<>]+/gi, "");
+    if (path.isAbsolute(local) && insideOriginal(dir, local)) return true;
+    for (const token of local.matchAll(/(?:^|[\s"'`<>=(,;:])((?:\.{0,2}\/|\.\.)[^\s"'`<>|;,)\]]*)/g)) {
+      if (insideOriginal(dir, token[1]!)) return true;
+    }
+    for (const quoted of local.matchAll(/(["'])((?:\.{0,2}\/|\.\.)[^\r\n]+?)\1/g)) if (insideOriginal(dir, quoted[2]!)) return true;
+    return false;
+  };
+  return root !== work && references(input, work);
+}
 export function safeLstat(absPath: string, follow = false): Stats | undefined {
   try { return (follow ? statSync : lstatSync)(absPath, { throwIfNoEntry: false }); }
   catch (err: any) { if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return undefined; if (follow) return undefined; throw err; }

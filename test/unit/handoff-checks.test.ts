@@ -187,7 +187,7 @@ for (const changed of [false, true]) {
     await next.answerDecision("", "continue", runtime, { budgetDecision: "continue", newMaxCostUsd: 1, humanPrompts: ["Raise the budget to $1"] });
     await next.waitForIdle();
     expect(results).toEqual(changed ? [0, 1] : [0]);
-    expect(calls).toEqual(changed ? ["baseline"] : ["baseline", "review-baseline", "tune"]);
+    expect(calls).toEqual(changed ? ["baseline"] : ["baseline", "review-baseline", "tune", "review-tune"]);
     expect(next.getRun()?.status).toBe(changed ? "failed" : "completed");
   });
 }

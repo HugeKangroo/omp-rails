@@ -1,6 +1,8 @@
 import { formatDecision, runProgress } from "../core/deliverable.ts";
 import type { RailsMode, RunState, StepState } from "../core/types.ts";
-import { formatBudgetPauseQuestion } from "../runner/run-store.ts";
+import { stepCommands } from "../core/dag-graph.ts";
+import { formatFileList } from "./approval.ts";
+import { externalIssue, formatBudgetPauseQuestion, requiresReconciliation } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
@@ -52,22 +54,49 @@ export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | 
   try { ui.notify(notice.msg, notice.level); } catch (err) { void err; }
 }
 
+export function needsRetryApproval(step: StepState): boolean {
+  return !step.supersededByFirstPass && (step.decision?.kind === "unconfirmed_action" || requiresReconciliation(step) || externalIssue(step) === "retry");
+}
+function formatCompactStep(s: StepState, diagnostic: boolean): string {
+  const bits = [`${s.id} (${s.title}): ${s.status}`];
+  if (diagnostic) {
+    bits.push(s.mode, `改动 ${s.changedFiles.length} 个文件`);
+    if (s.dependsOn.length) bits.push("← " + s.dependsOn.join(", "));
+    if (s.agentHubId) bits.push("Agent Hub: " + s.agentHubId);
+  }
+  if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
+  if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
+  else if (s.status === "passed" && stepCommands(s)?.length) bits.push("verify=no_receipts");
+  if (s.reviewResult) bits.push(`review=${s.reviewResult.passed ? "PASS" : "FAIL"}${s.reviewResult.unverified?.length ? `(+${s.reviewResult.unverified.length} unverified)` : ""}`);
+  else if (s.status === "passed" && s.mode === "write") bits.push(s.review === false ? "review=skipped" : "review=not_run");
+  if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
+  if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
+  if (s.decision) {
+    const retryNote = needsRetryApproval(s) ? " (re-run needs user approval + allowActionRetry=true)" : "";
+    bits.push(`question="${formatDecision(s)}"${retryNote}`);
+  }
+  if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
+  if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
+  if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
+  if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
+  return `- ${bits.join(" | ")}`;
+}
+export function formatCompactStatus(run: RunState, diagnostic = false): string {
+  const { progress } = runProgress(run);
+  const lines = [`runId=${run.runId} status=${run.status} progress=${progress} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
+  if (run.integratedVerifyRuns?.length) lines.push("integratedVerify=" + run.integratedVerifyRuns.map((v) => v.id + ":" + v.exitCode).join(","));
+  if (run.integratedReview) {
+    const unv = run.integratedReview.unverified?.length ? `(+${run.integratedReview.unverified.length} unverified)` : "";
+    lines.push(`integratedReview=${run.integratedReview.passed ? "PASS" : "FAIL"}${unv}`);
+  }
+  if (run.undone) lines.push("undone=true 已撤回");
+  if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
+  if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);
+  if (run.budgetPaused) lines.push(`budgetPaused: ${formatBudgetPauseQuestion(run)} [选项: 继续执行 / 停止并保留已完成结果]`);
+  if (run.error) lines.push(`runError: ${run.error}`);
+  return lines.join("\n");
+}
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前项目没有任务计划记录。直接用自然语言描述任务即可开始。";
-  const { progress } = runProgress(run);
-  const lines = [
-    `任务计划 ${run.runId} · 状态: ${run.status} · 进度: ${progress}${run.spentUsd > 0 ? ` · 已用约 $${run.spentUsd.toFixed(3)}` : ""}`,
-    `目标: ${run.goal}`,
-  ];
-  for (const s of run.steps) {
-    const deps = s.dependsOn.length ? ` ← [${s.dependsOn.join(", ")}]` : "", hub = s.agentHubId ? ` (Agent Hub: ${s.agentHubId})` : "";
-    const files = s.changedFiles.length ? ` · 改动 ${s.changedFiles.length} 文件` : "";
-    const extra = s.decision ? ` · 待拍板: ${formatDecision(s)}` : (s.error ? ` · 错误: ${s.error}` : "");
-    lines.push(`  • ${s.id}「${s.title}」[${s.mode}/${s.status}]${deps}${hub}${files}${extra}`);
-  }
-  if (run.undone) lines.push("本次写回已撤回。");
-  if (run.budgetPaused) lines.push(`待拍板（预算上限）: ${formatBudgetPauseQuestion(run)}（继续执行 / 停止并保留已完成结果）`);
-  if (run.error) lines.push(`提示: ${run.error}`);
-  lines.push("查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。");
-  return lines.join("\n");
+  return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
 }

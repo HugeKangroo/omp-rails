@@ -1,9 +1,9 @@
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { briefVersion, changesSince, upstreamEvidence } from "./step-evidence.ts";
-import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
+import { hasSymlinkAncestor, isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
@@ -15,7 +15,7 @@ import {
   type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
 } from "./step-verify.ts";
 import {
-  createStepWorkspace, listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths,
+  createStepWorkspace, ensureRunWorkspaceBaseline, listWorkspaceIgnoredFiles, listWorkspaceUnmergedPaths,
   mergeStepsIntoWorkDir, removeWorkspaceHandle, resolveRunTargetDir,
 } from "./workspace-driver.ts";
 
@@ -24,13 +24,22 @@ export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
-  if (!run.baseCommit || (!run.isGitRepo && !run.workspaceCacheDir)) {
-    if (step.mode !== "write") return { ok: true, workDir: resolveRunTargetDir(run) };
-    return { ok: false, workDir: run.cwd, error: "当前目录未初始化隔离写工作区，隔离写步骤已阻断（mode='read' 与 mode='action' 不受影响）。" };
-  }
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
-  if (step.mode !== "write" && !upstreamWrites.length) return { ok: true, workDir: resolveRunTargetDir(run) };
-  if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) return { ok: true, workDir: step.worktreePath };
+  if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: resolveRunTargetDir(run) };
+  ensureRunWorkspaceBaseline(run);
+  if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
+  if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
+    const workDir = step.worktreePath, source = resolveRunTargetDir(run);
+    if (step.mode === "action" && !upstreamWrites.length && step.pendingReview) {
+      for (const { path: file } of step.basis?.files ?? []) {
+        if (isProtectedRepoRelPath(file) || [source, workDir].some(dir => hasSymlinkAncestor(dir, file) || !safeLstat(path.join(dir, file))?.isFile())) {
+          throw new Error(`续审前无法核对原始材料 ${file}，请检查文件类型或位置。`);
+        }
+        copyFileSync(path.join(source, file), path.join(workDir, file), constants.COPYFILE_FICLONE);
+      }
+    }
+    return { ok: true, workDir };
+  }
   const allowConflicts = step.mode === "write" && step.allowConflictWorktree === true;
   if (allowConflicts && upstreamWrites.length > 2) {
     return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
@@ -52,13 +61,10 @@ export function prepareStepWorkDir(
   step.baseCommit = base;
   return { ok: true, workDir: wt.worktreePath };
 }
-function splitPriorReceipt(raw: string | undefined): { tools: string[]; summaries: string[] } {
-  const tools: string[] = [], summaries: string[] = [];
-  for (const line of (raw ?? "").split("\n").filter(Boolean)) {
-    if (line.startsWith("[assistant-summary] ")) summaries.push(line);
-    else tools.push(line);
-  }
-  return { tools, summaries };
+function splitPriorReceipt(raw: string | undefined) {
+  const lines = (raw ?? "").split("\n").filter(Boolean);
+  const isSummary = (line: string) => line.startsWith("[assistant-summary] ");
+  return { tools: lines.filter(line => !isSummary(line)), summaries: lines.filter(isSummary) };
 }
 function joinStructuredReceipt(tools: string[], summaries: string[]): string {
   while (tools.length > 1 && tools.join("\n").length > 4_400) tools.shift();

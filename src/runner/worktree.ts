@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
@@ -12,9 +12,9 @@ const GIT_ENV = {
 
 const MAX_DIFF_PREVIEW_CHARS = 12_000;
 
-function runGit(cwd: string, args: readonly string[], input?: string): { ok: boolean; stdout: string; stderr: string; code: number } {
-  const res = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, encoding: "utf8", input, maxBuffer: 16 * 1024 * 1024, env: GIT_ENV });
-  return { ok: res.status === 0 && !res.error, stdout: res.stdout ?? "", stderr: res.stderr ?? (res.error?.message ?? ""), code: typeof res.status === "number" ? res.status : 1 };
+function runGit(cwd: string, args: readonly string[]) {
+  const res = runGitBuffer(cwd, args);
+  return { ...res, stdout: res.stdout.toString("utf8") };
 }
 
 function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { ok: boolean; stdout: Buffer; stderr: string; code: number } {
@@ -103,9 +103,10 @@ export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly
 }
 
 export interface CommitStepResult { commitSha?: string; changedFiles: string[]; isMergeCommit?: boolean; }
-function listGitPaths(cwd: string, command: "diff" | "ls-files", ...args: string[]): string[] {
+function listGitPaths(cwd: string, command: "diff" | "ls-files" | "status", ...args: string[]): string[] {
   const result = runGitBuffer(cwd, [command, "-z", ...args]);
-  return result.ok ? result.stdout.toString("utf8").split("\0").filter(Boolean).sort() : [];
+  if (!result.ok) throw new Error(`git ${command} 无法核验文件清单：${result.stderr.trim()}`);
+  return result.stdout.toString("utf8").split("\0").filter(Boolean).sort();
 }
 
 export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
@@ -185,7 +186,7 @@ export function commitExists(repoRoot: string, sha: string): boolean {
 export const listChangedFilesBetween = (cwd: string, baseCommit: string, headCommit: string): string[] =>
   listGitPaths(cwd, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
 
-export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; }
+export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 
 export function buildCandidatePreview(repoRoot: string, baseCommit: string, candidateCommit: string): CandidatePreview {
   const changedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
@@ -196,23 +197,19 @@ export function buildCandidatePreview(repoRoot: string, baseCommit: string, cand
   return { changedFiles, diffStat: stat, diffPatch, truncated };
 }
 
-function listDirtyWorkspacePaths(repoRoot: string): Set<string> {
-  const dirty = runGitBuffer(repoRoot, ["status", "--porcelain=v1", "-z", "-uall"]);
-  const paths = new Set<string>();
-  if (!dirty.ok) return paths;
-  const tokens = dirty.stdout.toString("utf8").split("\0");
-  for (let i = 0; i < tokens.length; i += 1) {
-    const entry = tokens[i]!;
-    if (entry.length < 4) continue;
-    const xy = entry.slice(0, 2);
-    const p1 = entry.slice(3);
-    if (p1) paths.add(p1);
-    if ((xy.includes("R") || xy.includes("C")) && i + 1 < tokens.length) {
-      const p2 = tokens[++i]!;
-      if (p2) paths.add(p2);
-    }
-  }
-  return paths;
+function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {
+  const entries = listGitPaths(repoRoot, "status", "--porcelain=v1", "--no-renames", trackedOnly ? "-uno" : "-uall", "--", ".");
+  return new Set(entries.map(entry => entry.slice(3)));
+}
+
+export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeRel?: string) {
+  const tracked = listDirtyWorkspacePaths(target, true);
+  if (canUseWorktree && !tracked.size) return;
+  const prefix = scopeRel ? scopeRel + "/" : "";
+  const edits = [...tracked].filter(file => file.startsWith(prefix)).map(file => file.slice(prefix.length));
+  const others = listGitPaths(target, "ls-files", "--others", "--exclude-standard");
+  const gitFiles = [...listGitPaths(target, "ls-files", "--cached"), ...others];
+  return { gitFiles, edits: [...edits, ...others] };
 }
 
 export interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
@@ -255,14 +252,14 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {
   const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId), runDirReal = safeRealpath(runDir);
   if (existsSync(runDir)) {
-    try {
-      const list = execFileSync("git", ["-c", "core.quotePath=false", "worktree", "list", "--porcelain"], { cwd: repoRoot, encoding: "utf8" });
-      for (const line of list.split(/\r?\n/)) {
+    const list = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+    if (list.ok) {
+      for (const line of list.stdout.split(/\r?\n/)) {
         if (!line.startsWith("worktree ")) continue;
         const rawWt = line.slice("worktree ".length).trim(), wtReal = safeRealpath(rawWt);
         if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
       }
-    } catch (err) { void err; }
+    }
     rmSync(runDir, { recursive: true, force: true });
   }
   runGit(repoRoot, ["worktree", "prune"]);
