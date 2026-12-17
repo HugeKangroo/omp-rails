@@ -105,7 +105,7 @@ export class DagScheduler {
 
   private async resolveBudgetPause(runRef: RunState, trimmed: string, options?: BudgetAnswerOptions): Promise<RunState> {
     if (options?.budgetDecision === "keep_paused") return runRef;
-    if (options?.budgetDecision === "stop" || (!options?.budgetDecision && store.isStopAnswer(trimmed))) {
+    if (options?.budgetDecision === "stop" || (!options?.budgetDecision && store.interpretBudgetDecision(trimmed) === "stop")) {
       this.skipActiveSteps(runRef.steps);
       this.closeLaneHandles(); await this.waitForIdle();
       if (store.isRunTerminalOrStale(this.run, runRef) || !runRef.budgetPaused) throw new Error("等待期间计划状态已变更，回答已取消。");

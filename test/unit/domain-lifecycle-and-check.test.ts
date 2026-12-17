@@ -1155,6 +1155,300 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
+  test("interpretDecision and dag_control answer resolve lettered/natural options (C, 选C, 方案C, 选项C, stripped body, punctuation variants) without CAPTCHA copy-paste, while rejecting negations, contradictions, and ambiguities", async () => {
+    const { interpretDecision } = await import("../../src/core/decisions.ts");
+    const step = {
+      id: "step_parse", title: "Fetch", goal: "Fetch", mode: "read" as const, dependsOn: [], join: "all" as const,
+      status: "waiting_decision" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      decision: {
+        question: "如何处理边界记录？",
+        options: ["A 跳过异常行", "B 直接重跑", "C 先只读采样核对格式"],
+        askedAt: 1,
+      },
+    };
+    const expected = "C 先只读采样核对格式";
+    for (const ok of [
+      "C", "c", "选C", "选 C", "方案C", "选项C", "我选选项C", "就按C吧", "3", "方案3", "第三个",
+      "「C」", "(C)", "（C）", "【C】", "选「C」", "好，选C", "ok, C",
+      "先只读采样核对格式",
+      "「先只读采样核对格式」",
+      "好的，先只读采样核对格式",
+      "C. 先只读采样核对格式",
+      "C、先只读采样核对格式",
+      "选C，先只读采样核对格式",
+      "方案C：先只读采样核对格式",
+      "C（推荐）：先只读采样核对格式",
+      "C 先只读采样核对格式（推荐）：最稳妥",
+      "C. 先只读采样核对格式（推荐）：最稳妥",
+      "先只读采样核对格式：就按这个办",
+    ]) {
+      const res = interpretDecision(step, ok);
+      expect(res?.action).toBe("accept");
+      expect(res?.text === expected || res?.text === ok).toBe(true);
+    }
+    for (const bad of [
+      "D", "选D", "选项D", "不用C", "不要选C", "好的，不用C", "不要，选C", "别用先只读采样核对格式",
+      "A 或 C", "(A) 或 (C)", "A. 先只读采样核对格式", "先只读采样核对格式？",
+      "C 先只读采样核对格式 还是 B 直接重跑", "C 先只读采样核对格式：还是 B 直接重跑",
+      "先不选", "好的，先暂停", "现在进展如何",
+    ]) {
+      expect(interpretDecision(step, bad)).toBeUndefined();
+    }
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-letter-answer-"));
+    const cwd = realpathSync(dir);
+    try {
+      for (const reply of ["先只读采样核对格式", "C", "选C，先只读采样核对格式"]) {
+        const sid = `sess-letter-${reply.length}`;
+        const runFile = runStateFilePath(cwd, sid);
+        mkdirSync(path.dirname(runFile), { recursive: true });
+        writeFileSync(runFile, JSON.stringify({
+          schemaVersion: 5, runId: `run-${reply.length}`, sessionId: sid, goal: "Boundary check",
+          cwd, launchCwd: cwd, isGit: false, isolationMode: "native_cow", applyMode: "confirm",
+          status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+          steps: [{ ...step, decision: { ...step.decision, askedAt: 1 } }],
+        }));
+        const hooks = new Map<string, (...args: any[]) => any>();
+        const tools = new Map<string, any>();
+        const pi: any = {
+          on: (n: string, fn: any) => hooks.set(n, fn),
+          registerTool: (t: any) => tools.set(t.name, t),
+          registerCommand: () => {},
+          getActiveTools: () => ["read", "dag_run", "dag_control", "dag_apply"],
+          setActiveTools: () => {},
+          getThinkingLevel: () => "medium",
+          pi: {
+            discoverAgents: async () => ({ agents: [] }),
+            createAgentSession: async () => ({
+              session: {
+                subscribe: () => () => {},
+                prompt: async () => {},
+                dispose: async () => {},
+                state: { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+              },
+            }),
+          },
+        };
+        railsExtension(pi);
+        const ctx: any = {
+          cwd, hasUI: true,
+          sessionManager: { getSessionId: () => sid, getSessionFile: () => path.join(cwd, `${sid}.jsonl`) },
+          ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, confirm: async () => true, select: async () => "" },
+        };
+        await hooks.get("session_start")!({}, ctx);
+        await hooks.get("input")!({ text: reply }, ctx);
+        await hooks.get("before_agent_start")!({ reason: "prompt", prompt: reply, systemPrompt: "" }, ctx);
+        const out = await tools.get("dag_control").execute("tc-1", { action: "answer", stepId: "step_parse", answer: reply }, undefined, undefined, ctx);
+        expect(out.details?.blocked).not.toBe(true);
+        expect(out.content[0].text).toContain("已将用户拍板传回");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("unified reply consolidation fixes all 6 sibling Catch-22 traps (unconfirmed_action precheck, ask->resume & Other clauses, A、B & trailing !, budget parsing, allowActionRetry failed retry, off-mode ask)", async () => {
+    const { interpretBudgetDecision, interpretDecision } = await import("../../src/core/decisions.ts");
+
+    // Trap 4 & 5 pure decision checks:
+    for (const stop of ["2", "B", "选2", "选B", "第二个", "不继续了", "算了吧", "停吧", "不要加钱", "停止并保留已完成结果"]) {
+      expect(interpretBudgetDecision(stop)).toBe("stop");
+    }
+    for (const cont of ["1", "A", "选1", "继续", "好，继续", "预算加到 2 美元", "取消导出并把预算加到2美元"]) {
+      expect(interpretBudgetDecision(cont)).toBe("continue");
+    }
+    for (const nonBudget of ["现在花了多少钱？", "先暂停着", "保持暂停", "现在进展如何"]) {
+      expect(interpretBudgetDecision(nonBudget)).toBeUndefined();
+    }
+    const heldStep = {
+      id: "act", title: "Act", goal: "Act", mode: "action" as const, retryable: false, dependsOn: [], join: "all" as const,
+      status: "waiting_decision" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      externalOutcomeUnconfirmed: true,
+      decision: { kind: "unconfirmed_action" as const, question: "核实？", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 1 },
+    };
+    for (const ok of ["没问题，已人工核实完成", "已核实，完成了", "已经核实完成", "确认完成了", "已人工确认完成"]) {
+      expect(interpretDecision(heldStep, ok)?.action).toBe("accept");
+    }
+    expect(interpretDecision(heldStep, "已确认未成功", false)?.action).toBe("cancel_run");
+    expect(interpretDecision(heldStep, "已确认未成功", true)?.action).toBe("accept");
+    expect(interpretDecision(heldStep, "确认未成功", true)?.action).toBe("accept");
+    expect(interpretDecision(heldStep, "已确认未成功，请取消本次任务", true)?.action).toBe("cancel_run");
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-6traps-"));
+    const cwd = realpathSync(dir);
+    const makeHarness = (sid: string, opts?: { confirm?: () => Promise<boolean>; select?: (t: string, o: string[]) => Promise<string> }) => {
+      const hooks = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      const pi: any = {
+        on: (n: string, fn: any) => hooks.set(n, fn),
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => {},
+        getActiveTools: () => ["read", "dag_run", "dag_control", "dag_apply"],
+        setActiveTools: () => {},
+        getThinkingLevel: () => "medium",
+        pi: {
+          discoverAgents: async () => ({ agents: [] }),
+          createAgentSession: async () => ({
+            session: {
+              subscribe: () => () => {},
+              prompt: async () => {},
+              dispose: async () => {},
+              state: { messages: [{ role: "assistant", content: [{ type: "text", text: "ok" }] }] },
+            },
+          }),
+        },
+      };
+      railsExtension(pi);
+      const ctx: any = {
+        cwd, hasUI: true, isProjectTrusted: true,
+        sessionManager: { getSessionId: () => sid, getSessionFile: () => path.join(cwd, `${sid}.jsonl`) },
+        ui: {
+          notify: () => {}, setStatus: () => {}, setWidget: () => {},
+          confirm: opts?.confirm ?? (async () => true),
+          select: opts?.select ?? (async (_t: string, choices: string[]) => choices[0]!),
+        },
+      };
+      return { hooks, tools, ctx };
+    };
+
+    try {
+      // Trap 1: unconfirmed_action mistaken quote / pause+allowActionRetry NEVER pops confirm, bumps askedAt, or wipes scope; same-turn correction succeeds!
+      const sid1 = "sess-trap1";
+      mkdirSync(path.dirname(runStateFilePath(cwd, sid1)), { recursive: true });
+      writeFileSync(runStateFilePath(cwd, sid1), JSON.stringify({
+        schemaVersion: 5, runId: "r-t1", sessionId: sid1, goal: "T1", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [heldStep],
+      }));
+      let confirmCount = 0;
+      const h1 = makeHarness(sid1, { confirm: async () => { confirmCount++; return true; } });
+      await h1.hooks.get("session_start")!({}, h1.ctx);
+      const t1Reply = "现在怎么样了？，别管旧日志了，已确认完成";
+      await h1.hooks.get("input")!({ text: t1Reply }, h1.ctx);
+      await h1.hooks.get("before_agent_start")!({ reason: "prompt", prompt: t1Reply, systemPrompt: "" }, h1.ctx);
+      const retryOnQ = await h1.tools.get("dag_control").execute("t1q", { action: "answer", stepId: "act", answer: "现在怎么样了？", allowActionRetry: true }, undefined, undefined, h1.ctx);
+      expect(retryOnQ.details?.blocked).toBe(true);
+      expect(retryOnQ.content[0].text).toContain("仍处于待核实状态");
+      expect(confirmCount).toBe(0);
+      const badQuote = await h1.tools.get("dag_control").execute("t1a", { action: "answer", stepId: "act", answer: "别管旧日志了" }, undefined, undefined, h1.ctx);
+      expect(badQuote.details?.blocked).toBe(true);
+      expect(badQuote.content[0].text).toContain("仍处于待核实状态");
+      const fixedQuote = await h1.tools.get("dag_control").execute("t1b", { action: "answer", stepId: "act", answer: "已确认完成" }, undefined, undefined, h1.ctx);
+      expect(fixedQuote.details?.blocked).not.toBe(true);
+      expect(fixedQuote.content[0].text).toContain("已将用户拍板传回");
+
+      // Trap 2: ask unlocks resume on failed run AND splits Other multi-clause answers cleanly!
+      const sid2 = "sess-trap2";
+      writeFileSync(runStateFilePath(cwd, sid2), JSON.stringify({
+        schemaVersion: 5, runId: "r-t2", sessionId: sid2, goal: "T2", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "failed", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "failed", error: "boom", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      }));
+      const h2 = makeHarness(sid2);
+      await h2.hooks.get("session_start")!({}, h2.ctx);
+      await h2.hooks.get("before_agent_start")!({ reason: "wakeup", systemPrompt: "" }, h2.ctx);
+      h2.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "r", answer: "重试失败步骤" }] } }, h2.ctx);
+      const resumed = await h2.tools.get("dag_control").execute("t2r", { action: "resume" }, undefined, undefined, h2.ctx);
+      expect(resumed.details?.blocked).not.toBe(true);
+      expect(resumed.content[0].text).toContain("已从保留现场恢复");
+
+      const sid2b = "sess-trap2b";
+      writeFileSync(runStateFilePath(cwd, sid2b), JSON.stringify({
+        schemaVersion: 5, runId: "r-t2b", sessionId: sid2b, goal: "T2b", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [{
+          id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1,
+          changedFiles: [], verifyRuns: [], spentUsd: 0,
+          decision: { question: "选哪个？", options: ["A 跳过", "B 重跑", "C 先只读采样"], askedAt: 1 },
+        }],
+      }));
+      const h2b = makeHarness(sid2b);
+      await h2b.hooks.get("session_start")!({}, h2b.ctx);
+      h2b.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "q", answer: "Other: 选C，顺便把日志留着" }] } }, h2b.ctx);
+      const otherClause = await h2b.tools.get("dag_control").execute("t2o", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h2b.ctx);
+      expect(otherClause.details?.blocked).not.toBe(true);
+      expect(otherClause.content[0].text).toContain("已将用户拍板传回");
+
+      // Trap 3: ordered letter list "C、A" + trailing exclamation "选C！" (while "选C？" still blocks!)
+      const sid3 = "sess-trap3";
+      writeFileSync(runStateFilePath(cwd, sid3), JSON.stringify({
+        schemaVersion: 5, runId: "r-t3", sessionId: sid3, goal: "T3", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [
+          { id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q1", options: ["A 跳过", "B 重跑", "C 取证"], askedAt: 1 } },
+          { id: "s2", title: "S2", goal: "S2", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q2", options: ["A 保留", "B 清理"], askedAt: 1 } },
+        ],
+      }));
+      const h3 = makeHarness(sid3);
+      await h3.hooks.get("session_start")!({}, h3.ctx);
+      await h3.hooks.get("input")!({ text: "C、A" }, h3.ctx);
+      await h3.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "C、A", systemPrompt: "" }, h3.ctx);
+      const wrongOrder = await h3.tools.get("dag_control").execute("t3w", { action: "answer", stepId: "s2", answer: "A" }, undefined, undefined, h3.ctx);
+      expect(wrongOrder.details?.blocked).toBe(true);
+      const ans1 = await h3.tools.get("dag_control").execute("t3a", { action: "answer", stepId: "s1", answer: "C" }, undefined, undefined, h3.ctx);
+      const ans2 = await h3.tools.get("dag_control").execute("t3b", { action: "answer", stepId: "s2", answer: "A" }, undefined, undefined, h3.ctx);
+      expect(ans1.details?.blocked).not.toBe(true);
+      expect(ans2.details?.blocked).not.toBe(true);
+
+      const sid3b = "sess-trap3b";
+      writeFileSync(runStateFilePath(cwd, sid3b), JSON.stringify({
+        schemaVersion: 5, runId: "r-t3b", sessionId: sid3b, goal: "T3b", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q1", options: ["A 跳过", "B 重跑", "C 取证"], askedAt: 1 } }],
+      }));
+      const h3b = makeHarness(sid3b);
+      await h3b.hooks.get("session_start")!({}, h3b.ctx);
+      await h3b.hooks.get("input")!({ text: "选C？" }, h3b.ctx);
+      await h3b.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "选C？", systemPrompt: "" }, h3b.ctx);
+      const strippedQ = await h3b.tools.get("dag_control").execute("t3q", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h3b.ctx);
+      expect(strippedQ.details?.blocked).toBe(true);
+      await h3b.hooks.get("input")!({ text: "选C！" }, h3b.ctx);
+      await h3b.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "选C！", systemPrompt: "" }, h3b.ctx);
+      const strippedBang = await h3b.tools.get("dag_control").execute("t3bang", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h3b.ctx);
+      expect(strippedBang.details?.blocked).not.toBe(true);
+
+      // Trap 4 & 6: budget pause rejects question without popping select, stops on "2" without popping select, hints omitting stepId, and records ask in off mode!
+      const sid4 = "sess-trap4";
+      writeFileSync(runStateFilePath(cwd, sid4), JSON.stringify({
+        schemaVersion: 5, runId: "r-t4", sessionId: sid4, goal: "T4", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", budgetPaused: true, revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0.06, maxCostUsd: 0.05,
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      }));
+      let selectCalls = 0;
+      const h4 = makeHarness(sid4, { select: async (_t, opts) => { selectCalls++; return opts[0]!; } });
+      await h4.hooks.get("session_start")!({}, h4.ctx);
+      await h4.hooks.get("input")!({ text: "现在花了多少？，2" }, h4.ctx);
+      await h4.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "现在花了多少？，2", systemPrompt: "" }, h4.ctx);
+      const wrongStepId = await h4.tools.get("dag_control").execute("t4sid", { action: "answer", stepId: "s1", answer: "2" }, undefined, undefined, h4.ctx);
+      expect(wrongStepId.content[0].text).toContain("预算上限暂停，答复预算请省略 stepId");
+      const qBudget = await h4.tools.get("dag_control").execute("t4q", { action: "answer", answer: "现在花了多少？" }, undefined, undefined, h4.ctx);
+      expect(qBudget.details?.blocked).toBe(true);
+      expect(selectCalls).toBe(0);
+      const stopByNum = await h4.tools.get("dag_control").execute("t4stop", { action: "answer", answer: "2" }, undefined, undefined, h4.ctx);
+      expect(stopByNum.details?.blocked).not.toBe(true);
+      expect(stopByNum.content[0].text).toContain("已停止继续消耗预算");
+      expect(selectCalls).toBe(0);
+
+      // Trap 6b: mode="off" finishing an existing waiting_decision run via native ask still records reply!
+      const sid6 = "sess-trap6";
+      mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+      writeFileSync(path.join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
+      writeFileSync(runStateFilePath(cwd, sid6), JSON.stringify({
+        schemaVersion: 5, runId: "r-t6", sessionId: sid6, goal: "T6", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q", options: ["A 跳过", "B 重跑"], askedAt: 1 } }],
+      }));
+      const h6 = makeHarness(sid6);
+      await h6.hooks.get("session_start")!({}, h6.ctx);
+      h6.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "q", answer: "B" }] } }, h6.ctx);
+      const offAns = await h6.tools.get("dag_control").execute("t6", { action: "answer", stepId: "s1", answer: "B" }, undefined, undefined, h6.ctx);
+      expect(offAns.details?.blocked).not.toBe(true);
+      expect(offAns.content[0].text).toContain("已将用户拍板传回");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("P1-3: sensitive preview signature persists across --resume/F5 without bumping revision, while still blocking same-turn, wakeup, and post-extend apply", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-preview-persist-"));
     const rawRepo = path.join(dir, "repo");

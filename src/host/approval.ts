@@ -1,7 +1,7 @@
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
-import { computeSuggestedBudgetCap, isCandidateVerified, isStopAnswer, validateBudgetCap } from "../runner/run-store.ts";
+import { computeSuggestedBudgetCap, interpretBudgetDecision, isCandidateVerified, validateBudgetCap } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput extends SensitiveScope {
@@ -123,7 +123,7 @@ export async function resolveVerifiedBudgetAnswer(input: {
   const { ctx, scheduler, run, answer, rawNewCap, runtime, humanPrompts } = input;
   const guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0, humanPrompts };
   const targetCap = rawNewCap !== undefined ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
-  const stop = isStopAnswer(answer);
+  const stop = interpretBudgetDecision(answer) === "stop";
   if (!stop) validateBudgetCap(run, targetCap);
   const approval: HostBudgetApprovalResult = stop ? { decision: "stop" } : await verifyHostBudgetApproval(ctx, run, targetCap);
   const updated = await scheduler.answerDecision("", answer, runtime, { budgetDecision: approval.decision, newMaxCostUsd: approval.newMaxCostUsd, ...guard });

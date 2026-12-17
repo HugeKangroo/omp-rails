@@ -173,6 +173,21 @@ function extractAskHumanAnswers(ev: any): string[] {
   return out;
 }
 
+const ORDERED_LIST_RE = /^(?:\d+|[a-z])(?:\s*[,，、;；\n]\s*(?:\d+|[a-z]))+[。.!！]?$/i;
+const splitReplyClauses = (text: string) => text.split(/[,，;；。\n]/).map((part) => part.trim()).filter(Boolean);
+
+function buildReplyScope(run: RunState | null, original: string | undefined, askAnswers?: readonly string[]): ReplyScope | undefined {
+  if (!run || !original) return undefined;
+  const numbered = !askAnswers && ORDERED_LIST_RE.test(original);
+  const clauses = numbered
+    ? original.match(/\d+|[a-z]/gi)!
+    : (askAnswers ? [...new Set(askAnswers.flatMap((a) => [a, ...splitReplyClauses(a)]))] : splitReplyClauses(original));
+  return {
+    runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
+    original, numbered, paused: new Set(), clauses,
+  };
+}
+
 function createTurnTracker(pi: any) {
   let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
   let reply: ReplyScope | undefined;
@@ -216,24 +231,14 @@ function createTurnTracker(pi: any) {
       } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
       const original = prompt?.cwd === ctx.cwd ? prompt?.texts.at(-1) : undefined;
-      const numbered = !!original && /^\d+(?:\s*[,，、;；\n]\s*\d+)+[。.!！]?$/.test(original);
-      reply = run && lastPromptAt && original ? {
-        runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
-        original, numbered, paused: new Set(),
-        clauses: numbered ? original.match(/\d+/g)! : original.split(/[,，;；。\n]/).map(part => part.trim()).filter(Boolean),
-      } : undefined;
+      reply = lastPromptAt ? buildReplyScope(run, original) : undefined;
     },
     recordAskReply(answers: readonly string[], cwd = process.cwd(), run: RunState | null = null) {
       const cleaned = answers.map((a) => a.trim()).filter(Boolean);
       if (!cleaned.length) return;
       const text = cleaned.join("\n");
       markHumanTurn(text, cwd);
-      if (!run) { reply = undefined; return; }
-      const questions = new Set(runProgress(run).waiting.map(questionKey));
-      const budget = budgetKey(run);
-      reply = questions.size || budget
-        ? { runId: run.runId, questions, budget, original: text, numbered: false, paused: new Set(), clauses: cleaned }
-        : undefined;
+      reply = buildReplyScope(run, text, cleaned);
     },
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
@@ -327,13 +332,13 @@ export default function railsExtension(pi: any): void {
     const cwd = ctx?.cwd ?? process.cwd();
     const trusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, trusted);
-    if (settings.mode === "off") return undefined;
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) turns.recordAskReply(askAnswers, cwd, getScheduler(cwd, ctx).getRun());
       if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
       return;
     }
+    if (settings.mode === "off") return undefined;
     const scheduler = getScheduler(cwd, ctx);
     const waitBlock = guardActiveRunWaitPoll(ev, scheduler);
     if (waitBlock) return waitBlock;

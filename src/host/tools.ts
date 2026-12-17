@@ -1,5 +1,5 @@
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
-import { interpretDecision } from "../core/decisions.ts";
+import { interpretBudgetDecision, interpretDecision } from "../core/decisions.ts";
 import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
@@ -195,19 +195,39 @@ function buildDagRunTool(
     },
   };
 }
+const normalizeReplyMatch = (text: string) => {
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  return collapsed.replace(/[。.!！]+$/, "").trim() || collapsed;
+};
+
+function consumeScopeReply(scope: ReplyScope | undefined, answer: string): void {
+  if (!scope) return;
+  const normAns = normalizeReplyMatch(answer);
+  if (normAns === normalizeReplyMatch(scope.original)) scope.clauses.length = 0;
+  else {
+    const idx = scope.clauses.findIndex((part) => normalizeReplyMatch(part) === normAns);
+    if (idx >= 0) scope.clauses.splice(idx, 1);
+  }
+  scope.original = "";
+}
+
 function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState | undefined, answer: string, lastPromptAt?: number) {
   if (target?.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
   if (!scope) return;
   if (scope.runId !== run.runId || (target ? !scope.questions.has(questionKey(target)) : scope.budget !== budgetKey(run))) {
     return "问题已变化，请核对当前仍需用户决定的事项。";
   }
-  if (scope.numbered && answer !== scope.original &&
-    (!target || scope.questions.size !== scope.clauses.length || scope.questions.values().next().value !== questionKey(target) || answer !== scope.clauses[0])) {
-    return "数字列表请按本轮题序逐项转交。题数不符时请先澄清。";
+  const normAns = normalizeReplyMatch(answer);
+  const normOrig = normalizeReplyMatch(scope.original);
+  if (scope.numbered && normAns !== normOrig &&
+    (!target || scope.questions.size !== scope.clauses.length || scope.questions.values().next().value !== questionKey(target) || normAns !== normalizeReplyMatch(scope.clauses[0] ?? ""))) {
+    return "列表回复请按本轮题序逐项转交。题数不符时请先澄清。";
   }
-  if (answer !== scope.original && !scope.clauses.includes(answer)) return "请仅转交用户对本题的原话，不可改写或重复使用同一答复。";
+  if (normAns !== normOrig && !scope.clauses.some((part) => normalizeReplyMatch(part) === normAns)) {
+    return "请仅转交用户对本题的原话，不可改写或重复使用同一答复。";
+  }
   const options = target?.decision?.options;
-  if (!scope.numbered && scope.clauses.some(part => part !== answer && options?.some(option => part.toLowerCase().includes(option.toLowerCase())))) {
+  if (!scope.numbered && normAns !== normOrig && scope.clauses.some(part => normalizeReplyMatch(part) !== normAns && options?.some(option => part.toLowerCase().includes(option.toLowerCase())))) {
     return "同一问题还有其他选项或限制，请先核对完整答复。";
   }
 }
@@ -222,8 +242,30 @@ interface PlanControl {
   scheduler: DagScheduler; runtime: SchedulerRuntime; params: Record<string, unknown>; stepId?: string;
   scope?: ReplyScope; brief?: ReturnType<NonNullable<HostBindings["currentPrompts"]>>;
 }
-async function handleControlAnswer(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
-  const ctx = runtime.hostCtx;
+async function answerWaitingStep(
+  { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
+): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
+  if (waitTarget.supersededByFirstPass && params.allowActionRetry) return { direct: textResult("此操作只能核实结果，不可重做。", { blocked: true }) };
+  const allowActionRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
+  if (!interpretDecision(waitTarget, ans, allowActionRetry)) {
+    const msg = waitTarget.decision?.kind === "unconfirmed_action"
+      ? "拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓、提问或尚未明确时保持等待）。"
+      : "拍板回复已拦截：请核对本题与完整答复，尚未明确时保持等待。";
+    return { direct: textResult(msg, { blocked: true }) };
+  }
+  const expectedRevision = allowActionRetry ? curRun.revision ?? 0 : undefined;
+  if (allowActionRetry) {
+    const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
+    if (!approval.approved) return { direct: textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true }) };
+  }
+  const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, { expectedRunId: curRun.runId, expectedRevision, allowActionRetry, humanPrompts });
+  const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
+  if (!waiting) scope?.questions.delete(questionKey(waitTarget));
+  return { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
+}
+
+async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
+  const { scheduler, runtime, params, stepId, scope, brief } = req, ctx = runtime.hostCtx;
   const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
   const curRun = scheduler.getRun();
@@ -237,30 +279,17 @@ async function handleControlAnswer(deps: ToolBindingDeps, { scheduler, runtime, 
   const humanPrompts = brief?.humanPrompts;
   let result: { run: RunState; heading: string; blocked?: boolean };
   if (waitTarget) {
-    const key = questionKey(waitTarget);
-    if (waitTarget.supersededByFirstPass && params.allowActionRetry) return textResult("此操作只能核实结果，不可重做。", { blocked: true });
-    const allowActionRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
-    if (scope && !waitTarget.decision?.kind && !interpretDecision(waitTarget, ans, allowActionRetry)) {
-      return textResult("拍板回复已拦截：请核对本题与完整答复，尚未明确时保持等待。", { blocked: true });
-    }
-    const expectedRevision = allowActionRetry ? curRun.revision ?? 0 : undefined;
-    if (allowActionRetry) {
-      const approval = await verifyHostActionRetryApproval(ctx, curRun, waitTarget, ans);
-      if (!approval.approved) return textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true });
-    }
-    const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, { expectedRunId: curRun.runId, expectedRevision, allowActionRetry, humanPrompts });
-    scope?.questions.delete(key);
-    const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
-    result = { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
+    const out = await answerWaitingStep(req, curRun, waitTarget, ans, humanPrompts);
+    if ("direct" in out) return out.direct;
+    result = out;
   } else {
+    if (!interpretBudgetDecision(ans)) {
+      return textResult("拍板回复已拦截：预算答复尚未明确（提问、暂缓或无关语句不能充当预算决定），请核对完整答复或保持暂停。", { blocked: true });
+    }
     result = await resolveVerifiedBudgetAnswer({ ctx, scheduler, run: curRun, answer: ans, rawNewCap: params.newMaxCostUsd, runtime, humanPrompts });
     if (scope) scope.budget = undefined;
   }
-  if (scope) {
-    if (ans === scope.original) scope.clauses.length = 0;
-    else scope.clauses.splice(scope.clauses.indexOf(ans), 1);
-    scope.original = "";
-  }
+  if (!waitTarget || !result.blocked) consumeScopeReply(scope, ans);
   brief?.consume(result.run.runId);
   return controlResult(ctx, runtime.settings, result.run, result.heading, scope, result.blocked);
 }

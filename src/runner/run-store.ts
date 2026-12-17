@@ -1,5 +1,5 @@
 import { interpretDecision } from "../core/decisions.ts";
-export { isStopAnswer, STOP_ANSWER_RE } from "../core/decisions.ts";
+export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt, syncReceiptQuestions } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
@@ -230,7 +230,10 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   const { waiting } = runProgress(run);
   if (!stepId && waiting.length > 1) throw new Error(`当前有 ${waiting.length} 个步骤同时等待拍板（${waiting.map((s) => s.id).join(", ")}），请指定 stepId。`);
   const target = stepId ? waiting.find(s => s.id === stepId) : waiting[0];
-  if (!target) throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"。`);
+  if (!target) {
+    const hint = run.budgetPaused && !waiting.length ? "（当前为预算上限暂停，答复预算请省略 stepId）" : "";
+    throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"${hint}。`);
+  }
   return target;
 }
 export function applyStepDecisionAnswer(
