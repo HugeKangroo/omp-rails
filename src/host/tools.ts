@@ -1,9 +1,8 @@
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
-  cancelsRun, interpretBudgetDecision, interpretDecision, isDeferralOrQuestion, isStopAnswer,
-  resolveOptionMeaning, type ReconciliationDecision,
+  cancelsRun, interpretBudgetDecision, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
-import { externalIssue } from "../core/receipts.ts";
+import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
@@ -17,7 +16,7 @@ import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.t
 
 export interface ReplyScope {
   runId: string; questions: Set<string>; original: string; paused: Set<string | undefined>;
-  usedAnswers: Set<string>; budget?: string; answering?: boolean; restrictionFailed?: boolean;
+  budget?: string; answering?: boolean; restrictionFailed?: boolean;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
@@ -61,7 +60,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
-    retryable: kit.bool("Optional (action/write): keep default true for read/idempotent remote ops; set false ONLY for irreversible one-time submissions (send/pay/delete)."),
+    retryable: kit.bool("Optional (action only): omit to follow actionRetry setting (default auto); set false for irreversible one-time submissions (send/pay/delete). Ignored on write steps."),
     join: kit.en(["all", "first_pass"], "Advanced: 'all' (default) or 'first_pass' when dependsOn has multiple steps."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
@@ -198,22 +197,11 @@ function buildDagRunTool(
     },
   };
 }
-const normalizeAnswerKey = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
-
-function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState | undefined, answer: string, lastPromptAt?: number) {
+function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState | undefined, lastPromptAt?: number) {
   if (target?.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
   if (!scope) return;
   if (scope.runId !== run.runId || (target ? !scope.questions.has(questionKey(target)) : scope.budget !== budgetKey(run))) {
     return "问题已变化，请核对当前仍需用户决定的事项。";
-  }
-  if (isDeferralOrQuestion(scope.original) && !cancelsRun(scope.original) && !isStopAnswer(scope.original)) {
-    return target?.decision?.kind === "unconfirmed_action"
-      ? "仍处于待核实状态（用户本轮回复为提问或暂缓，尚未核实确认），请先回应用户并保持等待。"
-      : "用户本轮回复为提问或暂缓，尚未作答，请先回应用户并保持等待。";
-  }
-  if (target) {
-    const key = normalizeAnswerKey(resolveOptionMeaning(answer, target.decision?.options) ?? answer);
-    if (scope.usedAnswers.has(key)) return "同一答复已用于其他步骤，请核对本题后分别作答。";
   }
 }
 function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false) {
@@ -231,15 +219,18 @@ async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
 ): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
   if (waitTarget.supersededByFirstPass && params.allowActionRetry) return { direct: textResult("此操作只能核实结果，不可重做。", { blocked: true }) };
-  const isUnconfirmed = waitTarget.decision?.kind === "unconfirmed_action" || Boolean(externalIssue(waitTarget));
+  const priorKey = questionKey(waitTarget), priorOpts = waitTarget.decision?.options;
+  const isUnconfirmed = requiresExternalConfirmation(waitTarget);
   const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
   let verified: ReconciliationDecision | undefined;
   let allowActionRetry = wantRetry;
   if (isUnconfirmed) {
-    if (isDeferralOrQuestion(ans)) {
+    const resolved = resolveOptionIndex(ans, priorOpts);
+    const meaning = resolved?.meaning ?? ans;
+    if (resolved?.outOfRange || isPauseOrQuestion(ans) || isPauseOrQuestion(meaning)) {
       return { direct: textResult("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。", { blocked: true }) };
     }
-    if (cancelsRun(ans)) verified = "cancel_run";
+    if (cancelsRun(ans) || cancelsRun(meaning)) verified = "cancel_run";
     else {
       const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
       if (hostRes.decision === "keep_paused") {
@@ -257,15 +248,11 @@ async function answerWaitingStep(
       if (!approval.approved) return { direct: textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true }) };
     }
   }
-  const expectedRevision = isUnconfirmed || allowActionRetry ? curRun.revision ?? 0 : undefined;
   const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, {
-    expectedRunId: curRun.runId, expectedRevision, allowActionRetry, reconciliationDecision: verified, humanPrompts,
+    expectedRunId: curRun.runId, expectedQuestionKey: priorKey, allowActionRetry, reconciliationDecision: verified, humanPrompts,
   });
   const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
-  if (!waiting) {
-    scope?.questions.delete(questionKey(waitTarget));
-    scope?.usedAnswers.add(normalizeAnswerKey(resolveOptionMeaning(ans, waitTarget.decision?.options) ?? ans));
-  }
+  if (!waiting) scope?.questions.delete(priorKey);
   return { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
 }
 
@@ -278,7 +265,7 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   const budget = curRun.budgetPaused && !stepId;
   if (deps.currentReply && !scope) return textResult("拍板回复已拦截：需要主会话中新的用户答复。", { blocked: true });
   const waitTarget = budget ? undefined : resolveWaitingDecisionStep(curRun, stepId ?? "");
-  const blocked = checkReply(scope, curRun, waitTarget, ans, deps.getTurnState?.().lastPromptAt);
+  const blocked = checkReply(scope, curRun, waitTarget, deps.getTurnState?.().lastPromptAt);
   if (blocked) return textResult("拍板回复已拦截：" + blocked, { blocked: true });
   if (params.applyMode === "confirm") runtime.canAutoApply = undefined;
   const humanPrompts = brief?.humanPrompts;

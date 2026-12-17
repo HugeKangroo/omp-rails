@@ -32,7 +32,10 @@ export function createSubagentBridge(hostCtx: any): AgentLaneLauncher {
         );
         const handleDone = handle?.done ?? handle?.closed ?? handle?.wait;
         if (handleDone && typeof handleDone.then === "function") {
-          Promise.resolve(handleDone).catch(() => undefined).finally(() => { if (!startedRunFn) settleOk(); });
+          Promise.resolve(handleDone).then(
+            () => { if (!startedRunFn) settleOk(); },
+            (err) => { if (!startedRunFn) (cancelledBeforeStart ? settleOk() : settleErr(err)); },
+          );
         }
         const cancel = async () => {
           cancelledBeforeStart = !startedRunFn; fallbackCtrl.abort();

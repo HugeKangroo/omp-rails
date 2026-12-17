@@ -54,10 +54,14 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     turnKey = k; nudgeCount = 0; substantiveCalls = 0; webSearchCalls = 0;
     editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
   };
-  const releaseEdit = (ev: any, unexecuted: boolean): void => {
+  const releaseEdit = (ev: any, cwd: string, unexecuted: boolean): void => {
     const id = callIdOf(ev);
     if (id) { inFlightEdits.delete(id); return; }
-    if (!unexecuted && anonInFlight.length > 0) anonInFlight.shift();
+    if (!anonInFlight.length) return;
+    const key = extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)).join("\0");
+    const idx = key ? anonInFlight.findIndex((entry) => entry.join("\0") === key) : -1;
+    if (idx >= 0) anonInFlight.splice(idx, 1);
+    else if (!unexecuted) anonInFlight.shift();
   };
 
   const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { block: true; reason: string } | undefined => {
@@ -98,7 +102,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
     const unexecuted = isUnexecutedToolResult(details), failed = ev?.isError === true || unexecuted;
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
-    if (isMut) releaseEdit(ev, unexecuted);
+    if (isMut) releaseEdit(ev, cwd, unexecuted);
     return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite, ctx);
   };
 

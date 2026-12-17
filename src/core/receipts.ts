@@ -18,6 +18,11 @@ function needsConfirmation(step: StepState): boolean {
   const issue = externalIssue(step);
   return issue !== undefined && issue !== "retry";
 }
+export function requiresExternalConfirmation(step: StepState): boolean {
+  if (step.decision?.kind === "unconfirmed_action") return true;
+  const issue = externalIssue(step);
+  return issue === "unknown" || issue === "hold";
+}
 export const externalWarning = (step: StepState) => needsConfirmation(step) ? "外部操作结果尚未核实，请先核对回执，切勿重复执行。" : undefined;
 function receiptSources(steps: readonly StepState[], step: StepState): StepState[] {
   const byId = new Map(steps.map(s => [s.id, s]));

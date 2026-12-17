@@ -1,7 +1,7 @@
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
-import { computeSuggestedBudgetCap, interpretBudgetDecision, isCandidateVerified, validateBudgetCap, type ReconciliationDecision } from "../runner/run-store.ts";
+import { computeSuggestedBudgetCap, interpretBudgetDecision, isCandidateVerified, isConfirmedFailed, validateBudgetCap, type ReconciliationDecision } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput extends SensitiveScope {
@@ -99,6 +99,20 @@ export async function verifyHostActionRetryApproval(ctx: any, run: RunState, ste
         };
   } catch { return { approved: false, reason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。" }; }
 }
+async function confirmExternalFallback(
+  ctx: any, run: RunState, step: StepState, answer: string, allowRetry: boolean, kept: (msg?: string) => HostReconciliationResult,
+): Promise<HostReconciliationResult> {
+  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
+  const pathNote = step.receiptPath ? `\n回执日志：${step.receiptPath}` : "";
+  const confirmFailed = Boolean(step.supersededByFirstPass && isConfirmedFailed(answer));
+  const prompt = allowRetry
+    ? "确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）"
+    : (confirmFailed ? "确认记录该外部操作未成功（不重放）吗？" : "确认该外部操作已人工核实完成，并放行后续步骤吗？（不会重放该操作）");
+  const title = allowRetry ? "确认重新开放外部操作权限" : (confirmFailed ? "确认外部操作未成功" : "确认外部操作已核实完成");
+  const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}${pathNote}\n\n${prompt}`;
+  if ((await ctx.ui.confirm(title, body)) === true) return { decision: allowRetry ? "retry" : (confirmFailed ? "failed" : "confirmed") };
+  return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权；请立即停轮告知用户，严禁重试或绕过。" : undefined);
+}
 export async function verifyHostExternalReconciliation(
   ctx: any, run: RunState, step: StepState, answer: string, allowRetry: boolean, canOfferRetry: boolean,
 ): Promise<HostReconciliationResult> {
@@ -110,35 +124,21 @@ export async function verifyHostExternalReconciliation(
         : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。",
     };
   }
-  const optDone = "已人工核实完成（放行后续，不重放）";
-  const optFailed = "已确认未成功（记录失败，不重放）";
-  const optRetry = "已确认未成功，重新开放工具重跑（可能再次操作外部系统）";
-  const optKeep = "保持暂停（暂不放行）";
-  const optCancel = "取消本次任务";
-  const kept = (msg?: string): HostReconciliationResult => ({
-    decision: "keep_paused",
-    reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。",
-  });
+  const optDone = "已人工核实完成（放行后续，不重放）", optFailed = "已确认未成功（记录失败，不重放）";
+  const optRetry = "已确认未成功，重新开放工具重跑（可能再次操作外部系统）", optKeep = "保持暂停（暂不放行）", optCancel = "取消本次任务";
+  const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
   const title = `请核实外部操作状态：${step.title} (${step.id}) · 任务：${run.goal}（用户答复：${answer.slice(0, 80)}）`;
   try {
-    if (typeof ctx?.ui?.select === "function") {
-      const choices = step.supersededByFirstPass
-        ? [optDone, optFailed, optKeep, optCancel]
-        : (allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]));
-      const picked = await ctx.ui.select(title, choices);
-      if (picked === optDone) return { decision: "confirmed" };
-      if (picked === optFailed) return { decision: "failed" };
-      if (picked === optRetry) return { decision: "retry" };
-      if (picked === optCancel) return { decision: "cancel_run" };
-      return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主界面保持暂停；请立即停轮告知用户，严禁重试或绕过。" : undefined);
-    }
-    const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
-    const pathNote = step.receiptPath ? `\n回执日志：${step.receiptPath}` : "";
-    const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}${pathNote}\n\n`
-      + (allowRetry ? "确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）" : "确认该外部操作已人工核实完成，并放行后续步骤吗？（不会重放该操作）");
-    const ok = (await ctx.ui.confirm(allowRetry ? "确认重新开放外部操作权限" : "确认外部操作已核实完成", body)) === true;
-    if (ok) return { decision: allowRetry ? "retry" : "confirmed" };
-    return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权；请立即停轮告知用户，严禁重试或绕过。" : undefined);
+    if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, run, step, answer, allowRetry, kept);
+    const choices = step.supersededByFirstPass
+      ? [optDone, optFailed, optKeep, optCancel]
+      : (allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]));
+    const picked = await ctx.ui.select(title, choices);
+    if (picked === optDone) return { decision: "confirmed" };
+    if (picked === optFailed) return { decision: "failed" };
+    if (picked === optRetry) return { decision: "retry" };
+    if (picked === optCancel) return { decision: "cancel_run" };
+    return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主界面保持暂停；请立即停轮告知用户，严禁重试或绕过。" : undefined);
   } catch { return kept("外部操作核实交互失败，步骤保持等待拍板状态。"); }
 }
 export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {
@@ -164,8 +164,8 @@ export async function resolveVerifiedBudgetAnswer(input: {
   ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime; humanPrompts?: readonly string[];
 }): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
   const { ctx, scheduler, run, answer, rawNewCap, runtime, humanPrompts } = input;
-  const guard = { expectedRunId: run.runId, expectedRevision: run.revision ?? 0, humanPrompts };
-  const targetCap = rawNewCap !== undefined ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
+  const guard = { expectedRunId: run.runId, humanPrompts };
+  const targetCap = rawNewCap != null && rawNewCap !== "" ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
   const stop = interpretBudgetDecision(answer) === "stop";
   if (!stop) validateBudgetCap(run, targetCap);
   const approval: HostBudgetApprovalResult = stop ? { decision: "stop" } : await verifyHostBudgetApproval(ctx, run, targetCap);

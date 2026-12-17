@@ -1,7 +1,7 @@
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
-export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
+export { interpretBudgetDecision, isConfirmedFailed, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt, syncReceiptQuestions } from "../core/receipts.ts";
-export { externalIssue, externalWarning, requiresReconciliation } from "../core/receipts.ts";
+export { externalIssue, externalWarning, requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports, retainReportInputs } from "./reports.ts";
 export { applyUserBrief, offloadMarkdownReport, offloadStepSummary, trimSummary } from "./reports.ts";
@@ -9,14 +9,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
-import { hasSymlinkAncestor, isProtectedRepoRelPath, safeLstat } from "../core/paths.ts";
 import {
   collectTerminalWriteSteps, findSupersededSiblings, stepCommands,
   isStepActive, isStepRetired, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedFiles, removeWorkspaceHandle, resolveSealedArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedFiles, removeWorkspaceHandle, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
@@ -26,7 +25,12 @@ export const MAX_BUDGET_CAP_USD = 1_000;
 export interface BudgetAnswerOptions {
   humanPrompts?: readonly string[]; budgetDecision?: "stop" | "continue" | "keep_paused";
   reconciliationDecision?: ReconciliationDecision;
-  newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean;
+  newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; expectedQuestionKey?: string; allowActionRetry?: boolean;
+}
+export interface StartRunInputBase {
+  cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
+  acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
+  applyMode?: ApplyMode; autoApplySession?: string; steps: StepInput[];
 }
 export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
@@ -301,13 +305,10 @@ export function resolveDisplayArtifactPaths(run: RunState, step: StepState, path
   const candWt = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
   const fallbackBase = hasSealedRef ? "" : (candWt || (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : ""));
   return paths.map((p, i) => {
-    if (hasSealedRef) {
-      const sealed = resolveSealedArtifactDetail(run, step, p);
-      return sealed?.path ? `${display[i]} (${sealed.path})` : (sealed?.unavailableReason ? `${display[i]}（不可预览：${sealed.unavailableReason}）` : display[i]!);
-    }
-    if (!fallbackBase || isProtectedRepoRelPath(p) || hasSymlinkAncestor(fallbackBase, p)) return display[i]!;
-    const abs = path.join(fallbackBase, p);
-    return safeLstat(abs)?.isFile() ? `${display[i]} (${abs})` : display[i]!;
+    const detail = hasSealedRef
+      ? resolveSealedArtifactDetail(run, step, p)
+      : (fallbackBase ? resolveWorkDirArtifactDetail(run, step, fallbackBase, p) : null);
+    return detail?.path ? `${display[i]} (${detail.path})` : (detail?.unavailableReason ? `${display[i]}（不可预览：${detail.unavailableReason}）` : display[i]!);
   });
 }
 export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
@@ -348,7 +349,7 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 展示差异，再按用户确认写回或放弃。`;
+    return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 核对差异；若含受保护文件须向用户说明并等下一轮同意，若仅普通文件核对无误后可直接 dag_apply(action="apply") 唤起宿主弹窗确认或放弃。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;

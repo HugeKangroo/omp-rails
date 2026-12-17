@@ -148,12 +148,29 @@ export function applyPreparedWorkspace(
   return res.ok ? { ok: true, touched: new Set(prepared.appliedFiles) } : res;
 }
 export interface SealedArtifactResolution { path?: string; unavailableReason?: string; }
+function exportPreviewFile(cwd: string, out: string, source: string | Buffer): SealedArtifactResolution | null {
+  if (hasSymlinkAncestor(cwd, path.relative(cwd, out))) return null;
+  try {
+    mkdirSync(path.dirname(out), { recursive: true });
+    rmSync(out, { force: true });
+    if (typeof source === "string") copyFileSync(source, out, constants.COPYFILE_EXCL);
+    else writeFileSync(out, source, { flag: "wx" });
+    return { path: out };
+  } catch { return { unavailableReason: "预览导出失败" }; }
+}
+export function resolveWorkDirArtifactDetail(run: RunState, step: StepState, baseDir: string, rel: string): SealedArtifactResolution | null {
+  if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId) || hasSymlinkAncestor(baseDir, rel)) return null;
+  const abs = path.join(baseDir, rel), st = safeLstat(abs);
+  if (!st || !st.isFile()) return null;
+  if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
+  const safeId = step.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "step";
+  return exportPreviewFile(run.cwd, path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-step-${safeId}`, rel), abs);
+}
 export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel: string): SealedArtifactResolution | null {
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
   const ref = run.candidateCommit ?? step.commitSha;
   if (!ref) return null;
   const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
-  if (hasSymlinkAncestor(run.cwd, path.relative(run.cwd, out))) return null;
   let source: string | Buffer;
   if (isCowRun(run)) {
     if (!snapshots.cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
@@ -168,13 +185,7 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
     if (!blob) return null;
     source = blob;
   }
-  try {
-    mkdirSync(path.dirname(out), { recursive: true });
-    rmSync(out, { force: true });
-    if (typeof source === "string") copyFileSync(source, out, constants.COPYFILE_EXCL);
-    else writeFileSync(out, source, { flag: "wx" });
-    return { path: out };
-  } catch { return { unavailableReason: "预览导出失败" }; }
+  return exportPreviewFile(run.cwd, out, source);
 }
 export function removeWorkspaceHandle(run: RunState, workDir?: string, branchName?: string): void {
   if (isCowRun(run)) snapshots.cowRemoveWorkspace(run.workspaceCacheDir!, workDir);

@@ -78,7 +78,10 @@ async function handleApplyCommit(
   });
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   const res = scheduler.applyChanges(isTrusted, gate.approved);
-  if (!res.ok) return textResult(`写回失败：${res.error}`);
+  if (!res.ok) {
+    syncHostStatusUi(ctx, deps.loadSettings(ctx, cur.launchCwd ?? cur.cwd, isTrusted).mode, scheduler.getRun());
+    return textResult(`写回失败：${res.error}`);
+  }
   finish();
   const undoHint = res.unrestorableFiles?.length
     ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`

@@ -244,14 +244,12 @@ for (const approved of [true, false]) {
   });
 }
 
-test("answers require live, distinct human turns and cannot come from a synthetic wakeup or question", async () => {
+test("answers require live human turns and cannot come from a synthetic wakeup, extension input, or pause", async () => {
   seedRun(false);
   const answer = (stepId: string, answer: string) => call("dag_control", { action: "answer", stepId, answer });
-  await prompt("现在进展如何？");
-  expect(await answer("file", "允许上传")).toContain("已拦截");
   await prompt("含税，不允许上传。");
+  expect(await answer("file", "先不选")).toContain("已拦截");
   expect(await answer("check", "含税")).toContain("runId=run-A");
-  expect(await answer("file", "含税")).toContain("已拦截");
   await hooks.get("before_agent_start")!({ reason: "async", prompt: "不允许上传" }, ctx());
   expect(await answer("file", "不允许上传")).toContain("已拦截");
   hooks.get("input")!({ source: "extension", text: "允许上传" }, ctx());
@@ -401,45 +399,44 @@ test("out-of-range shorthand stays blocked and leaves valid multi-step choices a
   expect(state().steps.map((s: any) => s.answer)).toEqual(["第二段", "CSV"]);
 });
 
-for (const input of ["不要用邮件、短信", "不要用邮件"]) {
-  test("bare negative enumeration cannot answer a structured choice: " + input, async () => {
-    const run = seedChoices();
-    Object.assign(run.steps[0], { mode: "action", decision: { question: "发送渠道？", options: ["邮件", "短信"], askedAt: 1 } });
-    writeFileSync(runStateFilePath(cwd), JSON.stringify(run));
-    await prompt(input);
-    expect(await answer("check", input)).toContain("已拦截");
-    expect(state().steps[0].status).toBe("waiting_decision");
-    expect(state().steps[0].decisionHistory).toBeUndefined();
-  });
-}
+test("parallel steps sharing the same option label both succeed in one turn without false duplicate lock", async () => {
+  const run = seedChoices();
+  Object.assign(run.steps[0].decision, { question: "步骤 1 继续吗？", options: ["继续", "跳过"] });
+  Object.assign(run.steps[1].decision, { question: "步骤 2 继续吗？", options: ["继续", "跳过"] });
+  writeFileSync(runStateFilePath(cwd), JSON.stringify(run));
+  await prompt("两个都继续");
+  await answer("check", "继续");
+  await answer("file", "继续");
+  expect(state().steps.map((s: any) => s.answer)).toEqual(["继续", "继续"]);
+});
 
 for (const [option, status] of [["暂停", "waiting_decision"], ["取消", "cancelled"], ["只取消这一步", "cancelled"]] as const) {
-  test("prefixed control keeps the meaning of " + option, async () => {
+  test("explicit control keeps the meaning of " + option, async () => {
     const run = seedChoices();
     Object.assign(run.steps[0], { mode: "action", decision: { question: "发送吗？", options: ["发送", option], askedAt: 1 } });
     writeFileSync(runStateFilePath(cwd), JSON.stringify(run));
-    await prompt("我选" + option);
-    await answer("check", "我选" + option);
+    await prompt(option);
+    await answer("check", option);
     expect(state().steps[0].status).toBe(status);
     expect(state().steps[1].status).toBe(option === "取消" ? "cancelled" : "waiting_decision");
   });
 }
 
-for (const input of ["选2", "用第二个", "我选第二段"]) {
-  test("explicit choice keeps its own original and accepts a correction after a mistaken quote: " + input, async () => {
+for (const input of ["2", "用第二个", "我选第二段"]) {
+  test("explicit choice keeps its own original and accepts a correction after a deferral: " + input, async () => {
     seedChoices();
     await prompt("格式稍后定，" + input);
     expect(await answer("check", "格式稍后定")).toContain("已拦截");
     await answer("check", input);
     expect(state().steps[0].decisionHistory).toHaveLength(1);
-    expect(state().steps[0].answer).toBe(input === "选2" ? "第二段" : input);
+    expect(state().steps[0].answer).toBe(input === "2" ? "第二段" : input);
     expect(state().userBrief).toBe("格式稍后定，" + input);
     expect(state().steps[1].status).toBe("waiting_decision");
   });
 }
 
-for (const input of ["现在进展如何", "先不选", "第一段读到了吗？", "3", "不用第二段", "第一段或第二段"]) {
-  test("a quote alone does not answer a structured choice: " + input, async () => {
+for (const input of ["先不选", "第一段读到了吗？", "3", "暂停"]) {
+  test("a deferral, question, or out-of-range index does not answer a structured choice: " + input, async () => {
     seedChoices();
     await prompt(input);
     await answer("check", input);

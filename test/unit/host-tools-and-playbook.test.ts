@@ -262,7 +262,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: false, status: "ready_to_apply",
       steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
-    })).toContain("请在对话中回复确认写回或放弃");
+    })).toContain("待预览或确认写回");
     expect(formatReadOnlyDagSummary(null)).toContain("没有任务计划");
 
     const failingBridge = createSubagentBridge({
@@ -1157,7 +1157,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           "c-p25-flip", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx,
         );
         expect(flipSameTurn.details?.blocked).toBe(true);
-        expect(flipSameTurn.content[0].text).toContain("拍板回复已拦截");
+        expect(flipSameTurn.content[0].text).toContain("已拦截");
         await tools.get("dag_control")!.execute("c-p25-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
         // 4. strict_coordinator removes native 'wait' from active tools, and active owned run blocks wait polling:

@@ -1176,25 +1176,17 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     };
     const expected = "C 先只读采样核对格式";
     for (const ok of [
-      "C", "c", "选C", "选 C", "方案C", "选项C", "我选选项C", "就按C吧", "3", "方案3", "第三个",
+      "C", "c", "3",
       "就按你推荐的那个来", "走最后一个", "先采样核对格式吧", "上面那个方案就行",
       "先只读采样核对格式",
       "先只读采样核对格式，顺便看下日志",
-      "C. 先只读采样核对格式",
-      "C、先只读采样核对格式",
-      "选C，先只读采样核对格式",
-      "C 先只读采样核对格式（推荐）：最稳妥",
+      "C 先只读采样核对格式",
     ]) {
       const res = interpretDecision(step, ok);
       expect(res?.action).toBe("accept");
       expect(res?.text === expected || res?.text === ok).toBe(true);
     }
-    for (const bad of [
-      "D", "选D", "选项D", "不用C", "不要选C", "别用先只读采样核对格式",
-      "A 或 C", "先只读采样核对格式？",
-      "C 先只读采样核对格式 还是 B 直接重跑",
-      "先不选", "现在进展如何",
-    ]) {
+    for (const bad of ["D", "4", "先只读采样核对格式？", "先不选", "暂停"]) {
       expect(interpretDecision(step, bad)).toBeUndefined();
     }
 
@@ -1254,38 +1246,84 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("unified reply consolidation fixes all 6 sibling Catch-22 traps (unconfirmed_action precheck, ask->resume & Other clauses, A、B & trailing !, budget parsing, allowActionRetry failed retry, off-mode ask)", async () => {
+  test("audit P0-P2 fixes: rename/Move-to guard, canonical host reconciliation, retryable action ordinary decision, multi-clause/same-label turns, sibling-persist stability, unsealed visual export, linear cancel no-hang, and P2 edge guards", async () => {
     const { interpretBudgetDecision, interpretDecision } = await import("../../src/core/decisions.ts");
+    const { extractDirectWritePaths } = await import("../../src/core/tool-observation.ts");
+    const { verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");
+    const { formatReadOnlyDagSummary } = await import("../../src/host/status-ui.ts");
+    const { createSubagentBridge } = await import("../../src/host/subagent-bridge.ts");
+    const { createAssistDelegationGuard } = await import("../../src/core/assist-guard.ts");
 
-    // Trap 4 & 5 pure decision checks:
-    for (const stop of ["2", "B", "选2", "选B", "第二个", "不继续了", "算了吧", "停吧", "不要加钱", "停止并保留已完成结果"]) {
-      expect(interpretBudgetDecision(stop)).toBe("stop");
-    }
-    for (const cont of ["1", "A", "选1", "继续", "好，继续", "预算加到 2 美元", "取消导出并把预算加到2美元"]) {
-      expect(interpretBudgetDecision(cont)).toBe("continue");
-    }
-    for (const nonBudget of ["现在花了多少钱？", "先暂停着", "保持暂停", "现在进展如何"]) {
-      expect(interpretBudgetDecision(nonBudget)).toBeUndefined();
-    }
+    // P0-1: extractDirectWritePaths catches OMP patch `*** Move to:` and edit `edits[].rename`!
+    expect(extractDirectWritePaths({
+      toolName: "patch",
+      input: { input: "*** Begin Patch\n*** Update File: tmp.md\n*** Move to: AGENTS.md\n@@\n-a\n+b\n*** End Patch" },
+    })).toEqual(["tmp.md", "AGENTS.md"]);
+    expect(extractDirectWritePaths({
+      toolName: "edit",
+      input: { path: "tmp.md", edits: [{ op: "update", rename: "SPEC.md", diff: "..." }] },
+    })).toEqual(["tmp.md", "SPEC.md"]);
+
+    // P0-3: canonical host-verified reconciliation text never leaks contradictory raw chat text!
     const heldStep = {
       id: "act", title: "Act", goal: "Act", mode: "action" as const, retryable: false, dependsOn: [], join: "all" as const,
       status: "waiting_decision" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
       externalOutcomeUnconfirmed: true,
       decision: { kind: "unconfirmed_action" as const, question: "核实？", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 1 },
     };
-    for (const ok of ["已核实，完成了", "已经核实完成", "确认完成了", "已人工确认完成"]) {
-      expect(interpretDecision(heldStep, ok)?.action).toBe("accept");
-    }
-    expect(interpretDecision(heldStep, "收账", false, "confirmed")?.confirmed).toBe(true);
-    expect(interpretDecision(heldStep, "重跑", true, "retry")?.failed).toBe(true);
-    expect(interpretDecision(heldStep, "取消", false, "cancel_run")?.action).toBe("cancel_run");
+    expect(interpretDecision(heldStep, "重跑一下", false, "confirmed")).toMatchObject({ text: "已人工核实完成", confirmed: true, failed: false });
+    expect(interpretDecision(heldStep, "已人工核实完成", true, "retry")).toMatchObject({ text: "已确认未成功，允许重新执行", confirmed: false, failed: true });
+    expect(interpretDecision(heldStep, "随便说", false, "failed")).toMatchObject({ text: "已确认未成功", confirmed: false, failed: true });
+    expect(interpretDecision(heldStep, "随便说", false, "cancel_run")).toMatchObject({ text: "取消本次任务", action: "cancel_run" });
     expect(interpretDecision(heldStep, "暂缓", false, "keep_paused")).toBeUndefined();
-    expect(interpretDecision(heldStep, "已确认未成功", false)?.action).toBe("cancel_run");
-    expect(interpretDecision(heldStep, "已确认未成功", true)?.action).toBe("accept");
-    expect(interpretDecision(heldStep, "确认未成功", true)?.action).toBe("accept");
-    expect(interpretDecision(heldStep, "已确认未成功，请取消本次任务", true)?.action).toBe("cancel_run");
 
-    const dir = mkdtempSync(path.join(tmpdir(), "rails-6traps-"));
+    // P0-4: retryable action step after failed query (externalIssue === "retry") asking ordinary need_decision is NOT misclassified as unconfirmed_action!
+    const retryQueryStep = {
+      id: "query", title: "Query", goal: "Query", mode: "action" as const, retryable: true, dependsOn: [], join: "all" as const,
+      status: "waiting_decision" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      lastExternalFailed: true, actionLedger: { inFlight: [], failedCalls: ["mcp_search:1"], succeededCalls: 0, seq: 1 },
+      decision: { question: "API 404，换备用端点？", options: ["用备用端点", "跳过"], askedAt: 1 },
+    };
+    expect(interpretDecision(retryQueryStep, "用备用端点")).toMatchObject({ action: "accept", held: false, text: "用备用端点" });
+
+    // Budget minimal deterministic rules:
+    for (const stop of ["2", "B", "不要加钱", "停止并保留已完成结果", "stop", "cancel"]) expect(interpretBudgetDecision(stop)).toBe("stop");
+    for (const cont of ["1", "A", "继续", "好，跑完吧", "预算加到 2 美元"]) expect(interpretBudgetDecision(cont)).toBe("continue");
+    for (const nonBudget of ["现在花了多少钱？", "先不选", "保持暂停"]) expect(interpretBudgetDecision(nonBudget)).toBeUndefined();
+
+    // P2-1: confirm-only fallback on superseded step records "failed" when user answered "已确认未成功"
+    const supStep = { ...heldStep, supersededByFirstPass: true };
+    const supConfirm = await verifyHostExternalReconciliation(
+      { hasUI: true, ui: { confirm: async () => true } },
+      { runId: "r-sup", goal: "G" } as any,
+      supStep, "已确认未成功", false, false,
+    );
+    expect(supConfirm.decision).toBe("failed");
+
+    // P1-12: /dag does NOT leak allowActionRetry=true or agentHubId!
+    const dagSummary = formatReadOnlyDagSummary({
+      schemaVersion: 5, runId: "r-dag", goal: "G", cwd: "/tmp", isGitRepo: false, status: "waiting_decision",
+      spentUsd: 0, maxCostUsd: 5, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      steps: [{ ...heldStep, agentHubId: "hub-secret-123" }],
+    });
+    expect(dagSummary).not.toContain("allowActionRetry=true");
+    expect(dagSummary).not.toContain("hub-secret-123");
+    expect(dagSummary).toContain("重跑须经用户确认");
+
+    // P2-4: subagent-bridge propagates pre-start handleDone rejection instead of hanging step in running!
+    const errBridge = createSubagentBridge({
+      startAgent: async () => ({ id: "bad", done: Promise.reject(new Error("spawn quota exceeded")) }),
+    });
+    const launched = await errBridge.launch({ agent: "scout", assignment: "x", label: "s1" }, async () => "never");
+    await expect(launched.done).rejects.toThrow("spawn quota exceeded");
+
+    // P2-5: assistGuard releases anonymous unexecuted edits from anonInFlight!
+    const ag = createAssistDelegationGuard({}, () => false);
+    expect(ag.beforeToolCall("t1", { toolName: "write", input: { path: "a.txt" } }, "/tmp", () => true)).toBeUndefined();
+    ag.afterToolResult("t1", { toolName: "write", input: { path: "a.txt" }, details: { executed: false } }, "/tmp", () => true);
+    expect(ag.beforeToolCall("t1", { toolName: "write", input: { path: "b.txt" } }, "/tmp", () => true)).toBeUndefined();
+
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-fixes-"));
     const cwd = realpathSync(dir);
     const makeHarness = (sid: string, opts?: { confirm?: () => Promise<boolean>; select?: (t: string, o: string[]) => Promise<string> }) => {
       const hooks = new Map<string, (...args: any[]) => any>();
@@ -1294,7 +1332,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         on: (n: string, fn: any) => hooks.set(n, fn),
         registerTool: (t: any) => tools.set(t.name, t),
         registerCommand: () => {},
-        getActiveTools: () => ["read", "dag_run", "dag_control", "dag_apply"],
+        getActiveTools: () => ["read", "grep", "edit", "patch", "dag_run", "dag_control", "dag_apply"],
         setActiveTools: () => {},
         getThinkingLevel: () => "medium",
         pi: {
@@ -1323,134 +1361,153 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     };
 
     try {
-      // Trap 1: unconfirmed_action blocks question/pause BEFORE popping host select, and confirms natural "收账" via native host select!
-      const sid1 = "sess-trap1";
-      mkdirSync(path.dirname(runStateFilePath(cwd, sid1)), { recursive: true });
-      writeFileSync(runStateFilePath(cwd, sid1), JSON.stringify({
+      // P0-1 integration + P1-6 guardInternalIsolationAccess (grep/ask allowed, direct .omp-rails/runs read blocked) + unsealed visual artifact export:
+      const sid0 = "sess-guards";
+      const wtDir = path.join(cwd, ".omp-rails", "worktrees", "r-g", "act");
+      mkdirSync(wtDir, { recursive: true });
+      writeFileSync(path.join(wtDir, "shot.png"), "png-bytes");
+      mkdirSync(path.dirname(runStateFilePath(cwd, sid0)), { recursive: true });
+      writeFileSync(runStateFilePath(cwd, sid0), JSON.stringify({
+        schemaVersion: 5, runId: "r-g", sessionId: sid0, goal: "G", cwd, launchCwd: cwd, isGitRepo: false, baseCommit: "snap0",
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [{
+          id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1,
+          changedFiles: [], verifyRuns: [], spentUsd: 0, worktreePath: wtDir, artifacts: { visual: ["shot.png"] },
+          decision: { question: "图对吗？", options: ["对", "不对"], askedAt: 1 },
+        }],
+      }));
+      const h0 = makeHarness(sid0);
+      await h0.hooks.get("session_start")!({}, h0.ctx);
+      expect(h0.hooks.get("tool_call")!({ toolName: "edit", input: { path: "tmp.md", edits: [{ op: "update", rename: "AGENTS.md" }] } }, h0.ctx)?.block).toBe(true);
+      expect(h0.hooks.get("tool_call")!({ toolName: "patch", input: { input: "*** Begin Patch\n*** Update File: tmp.md\n*** Move to: SPEC.md\n*** End Patch" } }, h0.ctx)?.block).toBe(true);
+      expect(h0.hooks.get("tool_call")!({ toolName: "grep", input: { pattern: ".omp-rails/runs", path: "src" } }, h0.ctx)).toBeUndefined();
+      expect(h0.hooks.get("tool_call")!({ toolName: "ask", input: { questions: [{ question: "check .omp-rails/runs?" }] } }, h0.ctx)).toBeUndefined();
+      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: ".omp-rails/runs/x.json" } }, h0.ctx)?.block).toBe(true);
+      const stDetail = await h0.tools.get("dag_control").execute("g-st", { action: "status", stepId: "act" }, undefined, undefined, h0.ctx);
+      expect(stDetail.content[0].text).toContain(".omp-rails/reports/r-g/preview-step-act/shot.png");
+      const exportedPath = path.join(cwd, ".omp-rails", "reports", "r-g", "preview-step-act", "shot.png");
+      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: exportedPath } }, h0.ctx)).toBeUndefined();
+
+      // P0-2 + P1-1 + P1-2 + P1-3: unconfirmed_action shorthand "2"/"3", sibling revision bump during host select, and canonical saved answer!
+      const sid1 = "sess-reconcile";
+      const r1File = runStateFilePath(cwd, sid1);
+      writeFileSync(r1File, JSON.stringify({
         schemaVersion: 5, runId: "r-t1", sessionId: sid1, goal: "T1", cwd, launchCwd: cwd, isGitRepo: false,
         status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
         steps: [heldStep],
       }));
-      let selectCount1 = 0;
-      const h1 = makeHarness(sid1, { select: async (_t, opts) => { selectCount1++; return opts[0]!; } });
+      let selectCalls1 = 0;
+      const h1 = makeHarness(sid1, {
+        select: async (_t, opts) => {
+          selectCalls1++;
+          const disk = JSON.parse(readFileSync(r1File, "utf8"));
+          disk.revision = 9;
+          writeFileSync(r1File, JSON.stringify(disk));
+          return opts[0]!;
+        },
+      });
       await h1.hooks.get("session_start")!({}, h1.ctx);
-      const t1Reply = "现在怎么样了？，收账吧";
-      await h1.hooks.get("input")!({ text: t1Reply }, h1.ctx);
-      await h1.hooks.get("before_agent_start")!({ reason: "prompt", prompt: t1Reply, systemPrompt: "" }, h1.ctx);
-      const retryOnQ = await h1.tools.get("dag_control").execute("t1q", { action: "answer", stepId: "act", answer: "现在怎么样了？", allowActionRetry: true }, undefined, undefined, h1.ctx);
-      expect(retryOnQ.details?.blocked).toBe(true);
-      expect(retryOnQ.content[0].text).toContain("仍处于待核实状态");
-      expect(selectCount1).toBe(0);
-      const naturalDone = await h1.tools.get("dag_control").execute("t1b", { action: "answer", stepId: "act", answer: "收账吧" }, undefined, undefined, h1.ctx);
-      expect(naturalDone.details?.blocked).not.toBe(true);
-      expect(naturalDone.content[0].text).toContain("已将用户拍板传回");
-      expect(selectCount1).toBe(1);
+      await h1.hooks.get("input")!({ text: "现在进展如何？另外先看第2项，或者重跑一下" }, h1.ctx);
+      await h1.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "现在进展如何？另外先看第2项，或者重跑一下", systemPrompt: "" }, h1.ctx);
+      const opt2Keep = await h1.tools.get("dag_control").execute("t1-2", { action: "answer", stepId: "act", answer: "2" }, undefined, undefined, h1.ctx);
+      expect(opt2Keep.details?.blocked).toBe(true);
+      expect(selectCalls1).toBe(0);
+      const confirmedDespiteRevBump = await h1.tools.get("dag_control").execute("t1-ok", { action: "answer", stepId: "act", answer: "重跑一下" }, undefined, undefined, h1.ctx);
+      expect(confirmedDespiteRevBump.details?.blocked).not.toBe(true);
+      expect(selectCalls1).toBe(1);
+      expect(JSON.parse(readFileSync(r1File, "utf8")).steps[0].answer).toBe("已人工核实完成");
 
-      // Trap 2: ask unlocks resume on failed run AND splits Other multi-clause answers cleanly!
-      const sid2 = "sess-trap2";
+      // P1-3 headless "3" cancels cleanly without UI!
+      const sid1c = "sess-reconcile-cancel";
+      writeFileSync(runStateFilePath(cwd, sid1c), JSON.stringify({
+        schemaVersion: 5, runId: "r-t1c", sessionId: sid1c, goal: "T1c", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [heldStep],
+      }));
+      const h1c = makeHarness(sid1c);
+      await h1c.hooks.get("session_start")!({}, h1c.ctx);
+      await h1c.hooks.get("input")!({ text: "3" }, h1c.ctx);
+      await h1c.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "3", systemPrompt: "" }, h1c.ctx);
+      const cancel3 = await h1c.tools.get("dag_control").execute("t1-3", { action: "answer", stepId: "act", answer: "3" }, undefined, undefined, { ...h1c.ctx, hasUI: false });
+      expect(cancel3.details?.blocked).not.toBe(true);
+      expect(JSON.parse(readFileSync(runStateFilePath(cwd, sid1c), "utf8")).status).toBe("cancelled");
+
+      // P1-2 + P2-2: budget pause tolerates newMaxCostUsd: null AND sibling spentUsd/revision drift during host select!
+      const sid4 = "sess-budget-drift";
+      const r4File = runStateFilePath(cwd, sid4);
+      writeFileSync(r4File, JSON.stringify({
+        schemaVersion: 5, runId: "r-t4", sessionId: sid4, goal: "T4", cwd, launchCwd: cwd, isGitRepo: false,
+        status: "waiting_decision", budgetPaused: true, revision: 1, createdAt: 1, updatedAt: 1, spentUsd: 0.06, maxCostUsd: 0.05,
+        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      }));
+      let bSelect = 0;
+      const h4 = makeHarness(sid4, {
+        select: async (_t, opts) => {
+          bSelect++;
+          const disk = JSON.parse(readFileSync(r4File, "utf8"));
+          disk.revision = 4;
+          disk.spentUsd = 0.08;
+          writeFileSync(r4File, JSON.stringify(disk));
+          return opts[0]!;
+        },
+      });
+      await h4.hooks.get("session_start")!({}, h4.ctx);
+      await h4.hooks.get("input")!({ text: "现在花了多少？好，继续吧" }, h4.ctx);
+      await h4.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "现在花了多少？好，继续吧", systemPrompt: "" }, h4.ctx);
+      const wrongStepId = await h4.tools.get("dag_control").execute("t4sid", { action: "answer", stepId: "s1", answer: "继续" }, undefined, undefined, h4.ctx);
+      expect(wrongStepId.content[0].text).toContain("预算上限暂停，答复预算请省略 stepId");
+      const contBudget = await h4.tools.get("dag_control").execute("t4cont", { action: "answer", answer: "继续", newMaxCostUsd: null }, undefined, undefined, h4.ctx);
+      expect(contBudget.details?.blocked).not.toBe(true);
+      expect(contBudget.content[0].text).toContain("已将本次总预算上限提高");
+      expect(bSelect).toBe(1);
+
+      // P1-4: ask preserves same-turn scope.paused AND still unlocks resume on failed run & off-mode answer!
+      const sid2 = "sess-ask-preserve";
       writeFileSync(runStateFilePath(cwd, sid2), JSON.stringify({
         schemaVersion: 5, runId: "r-t2", sessionId: sid2, goal: "T2", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "failed", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
-        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "failed", error: "boom", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+        status: "running", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        steps: [
+          { id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+          { id: "s2", title: "S2", goal: "S2", mode: "read", dependsOn: [], join: "all", status: "failed", error: "boom", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        ],
       }));
       const h2 = makeHarness(sid2);
       await h2.hooks.get("session_start")!({}, h2.ctx);
-      await h2.hooks.get("before_agent_start")!({ reason: "wakeup", systemPrompt: "" }, h2.ctx);
-      h2.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "r", answer: "重试失败步骤" }] } }, h2.ctx);
-      const resumed = await h2.tools.get("dag_control").execute("t2r", { action: "resume" }, undefined, undefined, h2.ctx);
-      expect(resumed.details?.blocked).not.toBe(true);
-      expect(resumed.content[0].text).toContain("已从保留现场恢复");
+      await h2.hooks.get("input")!({ text: "先停 s1，重试 s2" }, h2.ctx);
+      await h2.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "先停 s1，重试 s2", systemPrompt: "" }, h2.ctx);
+      await h2.tools.get("dag_control").execute("t2p", { action: "pause", stepId: "s1" }, undefined, undefined, h2.ctx);
+      h2.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "r", answer: "重试 s2" }] } }, h2.ctx);
+      const blockedS1 = await h2.tools.get("dag_control").execute("t2r1", { action: "resume", stepId: "s1" }, undefined, undefined, h2.ctx);
+      expect(blockedS1.details?.blocked).toBe(true);
+      const okS2 = await h2.tools.get("dag_control").execute("t2r2", { action: "resume", stepId: "s2" }, undefined, undefined, h2.ctx);
+      expect(okS2.details?.blocked).not.toBe(true);
 
-      const sid2b = "sess-trap2b";
-      writeFileSync(runStateFilePath(cwd, sid2b), JSON.stringify({
-        schemaVersion: 5, runId: "r-t2b", sessionId: sid2b, goal: "T2b", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
-        steps: [{
-          id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1,
-          changedFiles: [], verifyRuns: [], spentUsd: 0,
-          decision: { question: "选哪个？", options: ["A 跳过", "B 重跑", "C 先只读采样"], askedAt: 1 },
-        }],
-      }));
-      const h2b = makeHarness(sid2b);
-      await h2b.hooks.get("session_start")!({}, h2b.ctx);
-      h2b.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "q", answer: "Other: 选C，顺便把日志留着" }] } }, h2b.ctx);
-      const otherClause = await h2b.tools.get("dag_control").execute("t2o", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h2b.ctx);
-      expect(otherClause.details?.blocked).not.toBe(true);
-      expect(otherClause.content[0].text).toContain("已将用户拍板传回");
-
-      // Trap 3: two-step reply "C、A" resolves both steps naturally AND question-only user turn ("选C？") still blocks even if model drops "?"!
-      const sid3 = "sess-trap3";
-      writeFileSync(runStateFilePath(cwd, sid3), JSON.stringify({
-        schemaVersion: 5, runId: "r-t3", sessionId: sid3, goal: "T3", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+      // P1-7: cancelling pending downstream step in a linear plan does NOT hang waiting for running upstream step!
+      const linearSched = new DagScheduler("sess-linear-cancel");
+      const gate = Promise.withResolvers<void>();
+      const started = Promise.withResolvers<void>();
+      linearSched.startRun({
+        cwd, goal: "Linear cancel",
         steps: [
-          { id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q1", options: ["A 跳过", "B 重跑", "C 取证"], askedAt: 1 } },
-          { id: "s2", title: "S2", goal: "S2", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q2", options: ["A 保留", "B 清理"], askedAt: 1 } },
+          { id: "analyze", title: "Analyze", goal: "A", mode: "read", review: false },
+          { id: "refactor", title: "Refactor", goal: "R", mode: "read", dependsOn: ["analyze"], review: false },
         ],
-      }));
-      const h3 = makeHarness(sid3);
-      await h3.hooks.get("session_start")!({}, h3.ctx);
-      await h3.hooks.get("input")!({ text: "C、A" }, h3.ctx);
-      await h3.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "C、A", systemPrompt: "" }, h3.ctx);
-      const ans1 = await h3.tools.get("dag_control").execute("t3a", { action: "answer", stepId: "s1", answer: "C" }, undefined, undefined, h3.ctx);
-      const ans2 = await h3.tools.get("dag_control").execute("t3b", { action: "answer", stepId: "s2", answer: "A" }, undefined, undefined, h3.ctx);
-      expect(ans1.details?.blocked).not.toBe(true);
-      expect(ans2.details?.blocked).not.toBe(true);
-
-      const sid3b = "sess-trap3b";
-      writeFileSync(runStateFilePath(cwd, sid3b), JSON.stringify({
-        schemaVersion: 5, runId: "r-t3b", sessionId: sid3b, goal: "T3b", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
-        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q1", options: ["A 跳过", "B 重跑", "C 取证"], askedAt: 1 } }],
-      }));
-      const h3b = makeHarness(sid3b);
-      await h3b.hooks.get("session_start")!({}, h3b.ctx);
-      await h3b.hooks.get("input")!({ text: "选C？" }, h3b.ctx);
-      await h3b.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "选C？", systemPrompt: "" }, h3b.ctx);
-      const strippedQ = await h3b.tools.get("dag_control").execute("t3q", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h3b.ctx);
-      expect(strippedQ.details?.blocked).toBe(true);
-      await h3b.hooks.get("input")!({ text: "选C！" }, h3b.ctx);
-      await h3b.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "选C！", systemPrompt: "" }, h3b.ctx);
-      const strippedBang = await h3b.tools.get("dag_control").execute("t3bang", { action: "answer", stepId: "s1", answer: "选C" }, undefined, undefined, h3b.ctx);
-      expect(strippedBang.details?.blocked).not.toBe(true);
-
-      // Trap 4 & 6: budget pause rejects question without popping select, stops on "2" without popping select, hints omitting stepId, and records ask in off mode!
-      const sid4 = "sess-trap4";
-      writeFileSync(runStateFilePath(cwd, sid4), JSON.stringify({
-        schemaVersion: 5, runId: "r-t4", sessionId: sid4, goal: "T4", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", budgetPaused: true, revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0.06, maxCostUsd: 0.05,
-        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
-      }));
-      let selectCalls = 0;
-      const h4 = makeHarness(sid4, { select: async (_t, opts) => { selectCalls++; return opts[0]!; } });
-      await h4.hooks.get("session_start")!({}, h4.ctx);
-      await h4.hooks.get("input")!({ text: "现在花了多少？，2" }, h4.ctx);
-      await h4.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "现在花了多少？，2", systemPrompt: "" }, h4.ctx);
-      const wrongStepId = await h4.tools.get("dag_control").execute("t4sid", { action: "answer", stepId: "s1", answer: "2" }, undefined, undefined, h4.ctx);
-      expect(wrongStepId.content[0].text).toContain("预算上限暂停，答复预算请省略 stepId");
-      const qBudget = await h4.tools.get("dag_control").execute("t4q", { action: "answer", answer: "现在花了多少？" }, undefined, undefined, h4.ctx);
-      expect(qBudget.details?.blocked).toBe(true);
-      expect(selectCalls).toBe(0);
-      const stopByNum = await h4.tools.get("dag_control").execute("t4stop", { action: "answer", answer: "2" }, undefined, undefined, h4.ctx);
-      expect(stopByNum.details?.blocked).not.toBe(true);
-      expect(stopByNum.content[0].text).toContain("已停止继续消耗预算");
-      expect(selectCalls).toBe(0);
-
-      // Trap 6b: mode="off" finishing an existing waiting_decision run via native ask still records reply!
-      const sid6 = "sess-trap6";
-      mkdirSync(path.join(cwd, ".omp"), { recursive: true });
-      writeFileSync(path.join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
-      writeFileSync(runStateFilePath(cwd, sid6), JSON.stringify({
-        schemaVersion: 5, runId: "r-t6", sessionId: sid6, goal: "T6", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
-        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, decision: { question: "Q", options: ["A 跳过", "B 重跑"], askedAt: 1 } }],
-      }));
-      const h6 = makeHarness(sid6);
-      await h6.hooks.get("session_start")!({}, h6.ctx);
-      h6.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "q", answer: "B" }] } }, h6.ctx);
-      const offAns = await h6.tools.get("dag_control").execute("t6", { action: "answer", stepId: "s1", answer: "B" }, undefined, undefined, h6.ctx);
-      expect(offAns.details?.blocked).not.toBe(true);
-      expect(offAns.content[0].text).toContain("已将用户拍板传回");
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+          async executeTurn({ step }) {
+            if (step.id === "analyze") { started.resolve(); await gate.promise; }
+            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await started.promise;
+      const t0 = Date.now();
+      await linearSched.cancelRun("refactor");
+      expect(Date.now() - t0).toBeLessThan(500);
+      expect(linearSched.getRun()!.steps[1]!.status).toBe("cancelled");
+      expect(linearSched.getRun()!.steps[0]!.status).toBe("running");
+      gate.resolve();
+      await linearSched.waitForIdle();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

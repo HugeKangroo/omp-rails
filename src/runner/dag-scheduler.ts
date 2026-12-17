@@ -12,17 +12,13 @@ export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts"
 export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath, type BudgetAnswerOptions } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
-export interface StartRunInput {
-  cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
-  acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
-  applyMode?: ApplyMode; autoApplySession?: string; steps: StepInput[]; runtime: SchedulerRuntime;
-}
+export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
 export class DagScheduler {
   private readonly sessionId?: string;
   private run: RunState | null = null;
   private readonly controllers = new Map<string, AbortController>();
   private readonly laneCancels = new Map<string, () => Promise<void> | void>();
-  private readonly activeTasks = new Map<Promise<void>, readonly string[]>();
+  private readonly activeTasks = new Map<Promise<void>, { runningId?: string; laneKeys: readonly string[] }>();
   private runtime: SchedulerRuntime | null = null;
   private scheduling = false;
   private finalizing: Promise<void> | null = null;
@@ -47,7 +43,7 @@ export class DagScheduler {
   }
   async waitForIdle(): Promise<void> { while (this.activeTasks.size) await Promise.allSettled(this.activeTasks.keys()); }
   private async waitForStepIdle(stepId: string): Promise<void> {
-    for (const [task, ids] of this.activeTasks) if (ids.includes(stepId)) await Promise.allSettled([task]);
+    for (const [task, info] of this.activeTasks) if (info.runningId === stepId) await Promise.allSettled([task]);
     if (this.run && !this.run.steps.some((s) => s.status === "running")) await this.waitForIdle();
   }
   private persist(options?: { replaceExisting?: boolean; background?: boolean }): boolean {
@@ -140,6 +136,9 @@ export class DagScheduler {
       return this.resolveBudgetPause(runRef, trimmed, options);
     }
     const target = store.resolveWaitingDecisionStep(runRef, stepId);
+    if (options?.expectedQuestionKey && JSON.stringify([target.id, target.decision]) !== options.expectedQuestionKey) {
+      throw new Error("确认期间该步骤问题已变更，请先查看最新状态。");
+    }
     const question = target.decision;
     await this.waitForStepIdle(target.id);
     if (store.isRunTerminalOrStale(this.run, runRef) || !question || target.decision !== question) {
@@ -191,7 +190,7 @@ export class DagScheduler {
     const toWait = store.resumeTargets(run, retryFailed, stepId);
     if (run.steps.some((s) => s.status === "running")) { for (const s of toWait) await this.waitForStepIdle(s.id); } else await this.waitForIdle();
     if (store.isRunTerminalOrStale(this.run, run) || run.budgetPaused) throw new Error("等待期间计划状态已变更，无法恢复。");
-    const activeIds = new Set([...this.controllers.keys(), ...[...this.activeTasks.values()].flat()]);
+    const activeIds = new Set([...this.controllers.keys(), ...[...this.activeTasks.values()].flatMap(v => v.runningId ? [v.runningId] : [])]);
     const ready = store.resumeTargets(run, retryFailed, stepId).filter(s => toWait.includes(s) && !activeIds.has(s.id));
     if (stepId && !ready.length) throw new Error(`步骤 "${stepId}" 当前不可恢复。`);
     const hasReadyPending = findReadySteps(run.steps).length > 0;
@@ -354,13 +353,14 @@ export class DagScheduler {
         this.syncLiveOwner();
       }
     })();
-    this.activeTasks.set(task, laneKeys);
+    this.activeTasks.set(task, { runningId: laneKeys[0], laneKeys });
     this.syncLiveOwner();
   }
 
   private async executeStep(step: StepState, lane?: AgentLaneCallbacks): Promise<void> {
     const run = this.run!, runtime = this.runtime!, ctrl = new AbortController();
     this.controllers.set(step.id, ctrl);
+    for (const info of this.activeTasks.values()) if (info.laneKeys.includes(step.id)) info.runningId = step.id;
     const signal = lane ? AbortSignal.any([lane.signal, ctrl.signal]) : ctrl.signal;
     step.status = "running"; step.startedAt = step.startedAt ?? Date.now();
     if (lane?.agentHubId) step.agentHubId = lane.agentHubId;
@@ -375,6 +375,7 @@ export class DagScheduler {
       if (st !== "paused" && st !== "cancelled" && st !== "skipped") { step.status = "failed"; step.error = err instanceof Error ? err.message : String(err); step.finishedAt = Date.now(); this.persist({ background: true }); }
     } finally {
       if (this.controllers.get(step.id) === ctrl) this.controllers.delete(step.id);
+      for (const info of this.activeTasks.values()) if (info.runningId === step.id) info.runningId = undefined;
     }
   }
 
@@ -391,7 +392,7 @@ export class DagScheduler {
     const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
     if (run.status === "ready_to_apply" && store.isCandidateVerified(run, expectedHash)) return;
     const task = this.runIntegrateAndVerify(run);
-    this.finalizing = task; this.activeTasks.set(task, []); this.syncLiveOwner();
+    this.finalizing = task; this.activeTasks.set(task, { laneKeys: [] }); this.syncLiveOwner();
     try { await task; } finally { this.activeTasks.delete(task); if (this.finalizing === task) this.finalizing = null; this.syncLiveOwner(); }
   }
 

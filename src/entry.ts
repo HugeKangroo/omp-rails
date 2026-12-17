@@ -104,7 +104,10 @@ function registerDiagnosticCommands(deps: ToolBindingDeps): void {
     (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
 
-const INTERNAL_STATE_PATH_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/(?:runs|worktrees|active-run\.json)|rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
+const INTERNAL_STATE_PATH_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/(?:runs|worktrees|active-run\.json)|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
+const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
+const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep"]);
+const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
 
 function collectRunIsolationRoots(run: RunState): string[] {
   const roots = new Set<string>();
@@ -114,9 +117,20 @@ function collectRunIsolationRoots(run: RunState): string[] {
   return [...roots];
 }
 
+function extractIsolationProbeText(ev: any): string {
+  const low = String(ev?.toolName ?? "").toLowerCase();
+  if (NON_FS_TOOLS.has(low)) return "";
+  const inp = ev?.input;
+  if (PATH_INSPECT_TOOLS.has(low) && inp && typeof inp === "object" && !Array.isArray(inp)) {
+    const fields = PATH_FIELD_KEYS.map((k) => (inp as Record<string, unknown>)[k]).filter((v) => v !== undefined);
+    return fields.length ? JSON.stringify(fields) : "";
+  }
+  return typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
+}
+
 function guardInternalIsolationAccess(ev: any, run: RunState | null): { block: true; reason: string } | undefined {
   if (!run || !runNeedsDeliveryTools(run)) return undefined;
-  const raw = typeof ev?.input === "string" ? ev.input : JSON.stringify(ev?.input ?? "");
+  const raw = extractIsolationProbeText(ev);
   if (!raw) return undefined;
   if (!INTERNAL_STATE_PATH_RE.test(raw) && !collectRunIsolationRoots(run).some((dir) => raw.includes(dir))) return undefined;
   return {
@@ -173,11 +187,13 @@ function extractAskHumanAnswers(ev: any): string[] {
   return out;
 }
 
-function buildReplyScope(run: RunState | null, original: string | undefined): ReplyScope | undefined {
+function buildReplyScope(run: RunState | null, original: string | undefined, prev?: ReplyScope): ReplyScope | undefined {
   if (!run || !original) return undefined;
+  const keep = prev && prev.runId === run.runId;
   return {
     runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
-    original, paused: new Set(), usedAnswers: new Set(),
+    original, paused: keep ? new Set(prev.paused) : new Set(),
+    ...(keep && prev.restrictionFailed ? { restrictionFailed: true } : {}),
   };
 }
 
@@ -186,8 +202,8 @@ function createTurnTracker(pi: any) {
   let reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined;
   let handoff: { cwd: string; runId: string; texts: string[] } | undefined;
-  const markHumanTurn = (text: unknown, cwd = process.cwd()) => {
-    turn++;
+  const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
+    if (advanceTurn) turn++;
     lastPromptAt = 0;
     handoff = undefined;
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
@@ -230,8 +246,8 @@ function createTurnTracker(pi: any) {
       const cleaned = answers.map((a) => a.trim()).filter(Boolean);
       if (!cleaned.length) return;
       const text = cleaned.join("\n");
-      markHumanTurn(text, cwd);
-      reply = buildReplyScope(run, text);
+      markHumanTurn(text, cwd, false);
+      reply = buildReplyScope(run, text, reply);
     },
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),

@@ -2,13 +2,13 @@ import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../
 import type { RailsMode, RunState, StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList } from "./approval.ts";
-import { externalIssue, formatBudgetPauseQuestion, requiresReconciliation } from "../runner/run-store.ts";
+import { formatBudgetPauseQuestion, requiresExternalConfirmation, requiresReconciliation } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
 const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
-export const budgetKey = (run: RunState) => run.budgetPaused ? formatBudgetPauseQuestion(run) : undefined;
+export const budgetKey = (run: RunState) => run.budgetPaused ? `budget:${run.runId}:${run.maxCostUsd}` : undefined;
 
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
 interface SyncStatusUiOptions { liveTransition?: boolean; }
@@ -30,7 +30,7 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
     const request = due.some(s => s.decision?.kind === "unconfirmed_action") ? "请核实外部操作，勿重复提交" : question;
     return { sig, level: "warning", line: `${request} · ${summary} · 请在对话中回复` };
   }
-  if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 请在对话中回复确认写回或放弃` };
+  if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 待预览或确认写回` };
   if (run.status === "paused") return { line: `后台任务已暂停 · ${summary} · 可随时继续` };
   const activity = ACTIVITY[run.status];
   if (activity) return { line: `${activity} · ${summary}` };
@@ -51,7 +51,7 @@ export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | 
 }
 
 export function needsRetryApproval(step: StepState): boolean {
-  return !step.supersededByFirstPass && (step.decision?.kind === "unconfirmed_action" || requiresReconciliation(step) || externalIssue(step) === "retry");
+  return !step.supersededByFirstPass && (requiresExternalConfirmation(step) || requiresReconciliation(step));
 }
 function formatReview(status: string, unverified = 0) {
   return status + (unverified ? `(+${unverified} unverified)` : "");
@@ -62,10 +62,7 @@ export function formatPrerequisites(step: StepState): string {
 }
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];
-  if (diagnostic) {
-    bits.push(s.mode, `改动 ${s.changedFiles.length} 个文件`);
-    if (s.agentHubId) bits.push("Agent Hub: " + s.agentHubId);
-  }
+  if (diagnostic) bits.push(s.mode, `改动 ${s.changedFiles.length} 个文件`);
   if (s.dependsOn.length && (diagnostic || s.status === "pending")) bits.push(formatPrerequisites(s));
   if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);
   if (s.verifyRuns.length > 0) bits.push(`verify=${s.verifyRuns.map((v) => `${v.id}:${v.exitCode}`).join(",")}`);
@@ -75,7 +72,7 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   if (s.artifacts?.visual?.length) bits.push(`visual=[${formatFileList(s.artifacts.visual, 4)}]`);
   if (s.artifacts?.media3d?.length) bits.push(`media3d=[${formatFileList(s.artifacts.media3d, 4)}]`);
   if (s.decision) {
-    const retryNote = needsRetryApproval(s) ? " (re-run needs user approval + allowActionRetry=true)" : "";
+    const retryNote = needsRetryApproval(s) ? (diagnostic ? "（重跑须经用户确认）" : " (re-run needs user approval + allowActionRetry=true)") : "";
     bits.push(`question="${formatDecision(s)}"${retryNote}`);
     if (s.decision.kind === "unconfirmed_action" && s.receiptPath) bits.push(`receipt="${s.receiptPath}"`);
   }

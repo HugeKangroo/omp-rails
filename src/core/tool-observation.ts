@@ -69,14 +69,21 @@ export function extractDirectWritePaths(ev: ToolResultObservationInput): string[
     const cleaned = raw.trim().replace(/^["']|["']$/g, "");
     if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
   };
-  add(inp.path); add(inp.file_path);
+  add(inp.path); add(inp.file_path); add(inp.rename); add(inp.move);
   for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
+  if (Array.isArray(inp.edits)) {
+    for (const item of inp.edits) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      add(rec.path); add(rec.file_path); add(rec.rename); add(rec.move);
+    }
+  }
   const lowTool = String(ev?.toolName ?? "").toLowerCase();
   if (out.size > 0 && lowTool !== "patch" && lowTool !== "apply_patch") return [...out];
   for (const blob of [inp.input, inp.patch, inp.diff]) {
     if (typeof blob !== "string") continue;
     for (const m of blob.matchAll(/^@@:(?:open|create|delete|move|rename|write)\s+(.+)$/gm)) for (const seg of m[1]!.split(/\s*->\s*/)) add(seg);
-    for (const m of blob.matchAll(/^\*\*\*\s+(?:Update|Add|Delete|Move to)\s+File:\s+(.+)$/gm)) add(m[1]);
+    for (const m of blob.matchAll(/^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move\s+to):\s+(.+)$/gm)) add(m[1]);
   }
   return [...out];
 }

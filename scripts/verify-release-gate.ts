@@ -1922,7 +1922,7 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
         if (last.tool_call_id === "answer-unit") {
           assert.ok(text.includes("转交") && !text.includes("请结束本轮"), "invite remaining answers before ending the turn");
           if (partial) return sseText("单位已交接。");
-          return sseToolCall("reuse-unit", "dag_control", { action: "answer", stepId: "file", answer: "用秒" });
+          return sseToolCall("reuse-unit", "dag_control", { action: "answer", stepId: "file", answer: "先不选" });
         }
         if (last.tool_call_id === "reuse-unit") {
           rejectedReuse = text.includes("拦截");

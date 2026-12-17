@@ -37,8 +37,9 @@ function formatRunPhaseGuide(run: RunState): string | null {
   const { waiting } = runProgress(run);
   if (run.budgetPaused || run.status === "waiting_decision" || waiting.length > 0) {
     return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
-      + "普通步骤拍板支持用户自然语言回复或原生 ask 表单点选（无需逐字照抄选项，但提问/暂缓不能充当决定，唤醒回合不可自答）；"
-      + "外部核实暂停（unconfirmed_action）与预算暂停调用 dag_control(action=\"answer\") 时会由宿主弹窗直接让用户点选确认（先按回执日志向用户说清具体失败操作与核对标准，勿编造「凡外部操作必确认」，也勿先叠一次冗余 ask）；"
+      + "所有待拍板问题（含普通拍板、外部核实与预算暂停）均须等用户回复（或普通拍板经原生 ask 点选）后才可调用 dag_control(action=\"answer\")，唤醒回合不可自答；"
+      + "普通步骤拍板支持用户自然语言回复，取消或暂缓可直接用 dag_control(action=\"cancel\"/\"pause\") 或保持等待；"
+      + "外部核实暂停（unconfirmed_action）与预算暂停先在聊天按回执日志说清具体失败操作与核对标准（勿编造「凡外部操作必确认」，也勿叠一次冗余 ask），等用户回复后调用 dag_control(action=\"answer\") 由宿主弹窗直接确认；"
       + "缺回执、成功后又失败或已人工核实完成的外部操作不自动重放，仅在用户明确要求重跑外部操作时传 allowActionRetry=true；答复扩大范围或用户要求先看时传 applyMode=\"confirm\"；预算暂停省略 stepId。";
   }
   if (run.status === "running" || run.status === "verifying") {
@@ -47,7 +48,7 @@ function formatRunPhaseGuide(run: RunState): string | null {
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
-      + "若含受保护/敏感文件，须向用户逐项说明原因、选项与推荐项并结束本轮，等用户下一轮明确同意（或经 ask 点选同意）后再 dag_apply(action=\"apply\")（绝不同轮偷跑）；"
+      + "若含受保护/敏感文件，须向用户逐项说明原因、选项与推荐项并结束本轮，等用户下一轮明确同意后再 dag_apply(action=\"apply\")（绝不同轮偷跑，也勿先叠 ask 再弹确认框）；"
       + "若仅普通文件，核对差异无误后可直接调用 dag_apply(action=\"apply\") 由宿主弹窗一步确认（不必先在聊天里重复确认两遍）。"
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
