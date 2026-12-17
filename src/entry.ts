@@ -173,18 +173,11 @@ function extractAskHumanAnswers(ev: any): string[] {
   return out;
 }
 
-const ORDERED_LIST_RE = /^(?:\d+|[a-z])(?:\s*[,，、;；\n]\s*(?:\d+|[a-z]))+[。.!！]?$/i;
-const splitReplyClauses = (text: string) => text.split(/[,，;；。\n]/).map((part) => part.trim()).filter(Boolean);
-
-function buildReplyScope(run: RunState | null, original: string | undefined, askAnswers?: readonly string[]): ReplyScope | undefined {
+function buildReplyScope(run: RunState | null, original: string | undefined): ReplyScope | undefined {
   if (!run || !original) return undefined;
-  const numbered = !askAnswers && ORDERED_LIST_RE.test(original);
-  const clauses = numbered
-    ? original.match(/\d+|[a-z]/gi)!
-    : (askAnswers ? [...new Set(askAnswers.flatMap((a) => [a, ...splitReplyClauses(a)]))] : splitReplyClauses(original));
   return {
     runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
-    original, numbered, paused: new Set(), clauses,
+    original, paused: new Set(), usedAnswers: new Set(),
   };
 }
 
@@ -238,7 +231,7 @@ function createTurnTracker(pi: any) {
       if (!cleaned.length) return;
       const text = cleaned.join("\n");
       markHumanTurn(text, cwd);
-      reply = buildReplyScope(run, text, cleaned);
+      reply = buildReplyScope(run, text);
     },
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),

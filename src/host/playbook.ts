@@ -36,11 +36,10 @@ const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取�
 function formatRunPhaseGuide(run: RunState): string | null {
   const { waiting } = runProgress(run);
   if (run.budgetPaused || run.status === "waiting_decision" || waiting.length > 0) {
-    return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），步骤拍板可用聊天回复或 OMP 原生 ask 表单复用原选项词让用户点选（unconfirmed_action 勿预选确认项，超时/取消不可代答；预算暂停直接文字告知已用费用与上限，勿再用 ask 叠加宿主预算选择框），已问过的勿重复打扰。"
-      + "遇到外部核实暂停时，先按回执日志向用户说清具体失败操作与核对标准，勿编造「凡外部操作必确认」。"
-      + "按题转交用户主动提交的原话或选项调用 dag_control(action=\"answer\")（进度询问/暂缓不能充当选择，唤醒回合不可沿用上轮答复）；"
-      + "缺回执、成功后又失败或已人工核实完成的外部操作不自动重放，仅用户明确同意重跑时传 allowActionRetry=true；"
-      + "答复扩大范围或用户要求先看时传 applyMode=\"confirm\"；预算暂停省略 stepId。";
+    return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
+      + "普通步骤拍板支持用户自然语言回复或原生 ask 表单点选（无需逐字照抄选项，但提问/暂缓不能充当决定，唤醒回合不可自答）；"
+      + "外部核实暂停（unconfirmed_action）与预算暂停调用 dag_control(action=\"answer\") 时会由宿主弹窗直接让用户点选确认（先按回执日志向用户说清具体失败操作与核对标准，勿编造「凡外部操作必确认」，也勿先叠一次冗余 ask）；"
+      + "缺回执、成功后又失败或已人工核实完成的外部操作不自动重放，仅在用户明确要求重跑外部操作时传 allowActionRetry=true；答复扩大范围或用户要求先看时传 applyMode=\"confirm\"；预算暂停省略 stepId。";
   }
   if (run.status === "running" || run.status === "verifying") {
     return "当前阶段规程（运行中）：简报进展并结束本轮等待自动唤醒，禁用 wait、dag_control(status) 或 proc:// 轮询。"

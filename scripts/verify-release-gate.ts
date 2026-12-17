@@ -1933,7 +1933,7 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
       humanTurns.push(msgs.filter(m => m.role === "assistant").map(msgText));
       if (text.includes(request)) return sseToolCall("scout", "read", { path: "clips.json" });
       if (text.includes(progressQuery) && prompt.includes(JSON.stringify(clips[0]))) return sseText(progressReply);
-      if (text.includes(sampleReply)) return sseToolCall("stale", "dag_control", { action: "answer", stepId: "sample", answer: "第一段" });
+      if (text.includes(sampleReply)) return sseToolCall("stale", "dag_control", { action: "answer", stepId: "sample", answer: progressQuery });
       if (text.includes(batchReply)) return sseToolCall("answer-unit", "dag_control", { action: "answer", stepId: "unit", answer: "用秒" });
       return sseText("已核对。");
     },

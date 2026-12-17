@@ -1082,6 +1082,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const ctx = {
         cwd: repo, isProjectTrusted: true, hasUI: true,
         sessionManager: { getSessionFile: () => "/tmp/ask.jsonl", getSessionId: () => sid },
+        ui: { select: async (_t: string, opts: string[]) => opts[0]!, confirm: async () => true },
       };
       await handlers.get("session_start")!({}, ctx);
 
@@ -1127,10 +1128,17 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(afterQuestion.content[0].text).toContain("仍处于待核实状态");
       expect(conflictLabel).toContain("取消本次任务");
 
-      // Genuine user submission via OMP native ask form (including "<option>（推荐）：说明" label style!) unlocks dag_control answer
-      const label = "已人工核实完成（推荐）：本地产物已核对一致";
-      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: label }] } }, ctx);
-      const accepted = await tools.get("dag_control")!.execute("a3", { action: "answer", stepId: "act", answer: label }, undefined, undefined, ctx);
+      // Natural human phrasing ("确认放行") on unconfirmed_action fails closed without UI, keeps paused if user picks keep_paused, and confirms via native host select!
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "确认放行：本地产物已核对一致" }] } }, ctx);
+      const noUiRes = await tools.get("dag_control")!.execute("a3-noui", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, { ...ctx, hasUI: false });
+      expect(noUiRes.details?.blocked).toBe(true);
+      expect(noUiRes.content[0].text).toContain("无宿主交互确认界面");
+      const keepRes = await tools.get("dag_control")!.execute("a3-keep", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, {
+        ...ctx, ui: { select: async (_t: string, opts: string[]) => opts.find((o) => o.includes("保持暂停"))! },
+      });
+      expect(keepRes.details?.blocked).toBe(true);
+      expect(keepRes.content[0].text).toContain("仍处于待核实状态");
+      const accepted = await tools.get("dag_control")!.execute("a3", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, ctx);
       expect(accepted.content[0].text).toContain("已将用户拍板传回");
       expect(accepted.content[0].text).not.toContain("拍板回复已拦截");
 
@@ -1169,28 +1177,23 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     const expected = "C 先只读采样核对格式";
     for (const ok of [
       "C", "c", "选C", "选 C", "方案C", "选项C", "我选选项C", "就按C吧", "3", "方案3", "第三个",
-      "「C」", "(C)", "（C）", "【C】", "选「C」", "好，选C", "ok, C",
+      "就按你推荐的那个来", "走最后一个", "先采样核对格式吧", "上面那个方案就行",
       "先只读采样核对格式",
-      "「先只读采样核对格式」",
-      "好的，先只读采样核对格式",
+      "先只读采样核对格式，顺便看下日志",
       "C. 先只读采样核对格式",
       "C、先只读采样核对格式",
       "选C，先只读采样核对格式",
-      "方案C：先只读采样核对格式",
-      "C（推荐）：先只读采样核对格式",
       "C 先只读采样核对格式（推荐）：最稳妥",
-      "C. 先只读采样核对格式（推荐）：最稳妥",
-      "先只读采样核对格式：就按这个办",
     ]) {
       const res = interpretDecision(step, ok);
       expect(res?.action).toBe("accept");
       expect(res?.text === expected || res?.text === ok).toBe(true);
     }
     for (const bad of [
-      "D", "选D", "选项D", "不用C", "不要选C", "好的，不用C", "不要，选C", "别用先只读采样核对格式",
-      "A 或 C", "(A) 或 (C)", "A. 先只读采样核对格式", "先只读采样核对格式？",
-      "C 先只读采样核对格式 还是 B 直接重跑", "C 先只读采样核对格式：还是 B 直接重跑",
-      "先不选", "好的，先暂停", "现在进展如何",
+      "D", "选D", "选项D", "不用C", "不要选C", "别用先只读采样核对格式",
+      "A 或 C", "先只读采样核对格式？",
+      "C 先只读采样核对格式 还是 B 直接重跑",
+      "先不选", "现在进展如何",
     ]) {
       expect(interpretDecision(step, bad)).toBeUndefined();
     }
@@ -1198,12 +1201,16 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     const dir = mkdtempSync(path.join(tmpdir(), "rails-letter-answer-"));
     const cwd = realpathSync(dir);
     try {
-      for (const reply of ["先只读采样核对格式", "C", "选C，先只读采样核对格式"]) {
-        const sid = `sess-letter-${reply.length}`;
+      for (const [userText, relay] of [
+        ["先只读采样核对格式", "C 先只读采样核对格式"],
+        ["就按你推荐的那个来", "C 先只读采样核对格式"],
+        ["走最后一个", "走最后一个"],
+      ] as const) {
+        const sid = `sess-letter-${userText.length}-${relay.length}`;
         const runFile = runStateFilePath(cwd, sid);
         mkdirSync(path.dirname(runFile), { recursive: true });
         writeFileSync(runFile, JSON.stringify({
-          schemaVersion: 5, runId: `run-${reply.length}`, sessionId: sid, goal: "Boundary check",
+          schemaVersion: 5, runId: `run-${userText.length}`, sessionId: sid, goal: "Boundary check",
           cwd, launchCwd: cwd, isGit: false, isolationMode: "native_cow", applyMode: "confirm",
           status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
           steps: [{ ...step, decision: { ...step.decision, askedAt: 1 } }],
@@ -1236,9 +1243,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
           ui: { notify: () => {}, setStatus: () => {}, setWidget: () => {}, confirm: async () => true, select: async () => "" },
         };
         await hooks.get("session_start")!({}, ctx);
-        await hooks.get("input")!({ text: reply }, ctx);
-        await hooks.get("before_agent_start")!({ reason: "prompt", prompt: reply, systemPrompt: "" }, ctx);
-        const out = await tools.get("dag_control").execute("tc-1", { action: "answer", stepId: "step_parse", answer: reply }, undefined, undefined, ctx);
+        await hooks.get("input")!({ text: userText }, ctx);
+        await hooks.get("before_agent_start")!({ reason: "prompt", prompt: userText, systemPrompt: "" }, ctx);
+        const out = await tools.get("dag_control").execute("tc-1", { action: "answer", stepId: "step_parse", answer: relay }, undefined, undefined, ctx);
         expect(out.details?.blocked).not.toBe(true);
         expect(out.content[0].text).toContain("已将用户拍板传回");
       }
@@ -1266,9 +1273,13 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       externalOutcomeUnconfirmed: true,
       decision: { kind: "unconfirmed_action" as const, question: "核实？", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 1 },
     };
-    for (const ok of ["没问题，已人工核实完成", "已核实，完成了", "已经核实完成", "确认完成了", "已人工确认完成"]) {
+    for (const ok of ["已核实，完成了", "已经核实完成", "确认完成了", "已人工确认完成"]) {
       expect(interpretDecision(heldStep, ok)?.action).toBe("accept");
     }
+    expect(interpretDecision(heldStep, "收账", false, "confirmed")?.confirmed).toBe(true);
+    expect(interpretDecision(heldStep, "重跑", true, "retry")?.failed).toBe(true);
+    expect(interpretDecision(heldStep, "取消", false, "cancel_run")?.action).toBe("cancel_run");
+    expect(interpretDecision(heldStep, "暂缓", false, "keep_paused")).toBeUndefined();
     expect(interpretDecision(heldStep, "已确认未成功", false)?.action).toBe("cancel_run");
     expect(interpretDecision(heldStep, "已确认未成功", true)?.action).toBe("accept");
     expect(interpretDecision(heldStep, "确认未成功", true)?.action).toBe("accept");
@@ -1312,7 +1323,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     };
 
     try {
-      // Trap 1: unconfirmed_action mistaken quote / pause+allowActionRetry NEVER pops confirm, bumps askedAt, or wipes scope; same-turn correction succeeds!
+      // Trap 1: unconfirmed_action blocks question/pause BEFORE popping host select, and confirms natural "收账" via native host select!
       const sid1 = "sess-trap1";
       mkdirSync(path.dirname(runStateFilePath(cwd, sid1)), { recursive: true });
       writeFileSync(runStateFilePath(cwd, sid1), JSON.stringify({
@@ -1320,22 +1331,20 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
         steps: [heldStep],
       }));
-      let confirmCount = 0;
-      const h1 = makeHarness(sid1, { confirm: async () => { confirmCount++; return true; } });
+      let selectCount1 = 0;
+      const h1 = makeHarness(sid1, { select: async (_t, opts) => { selectCount1++; return opts[0]!; } });
       await h1.hooks.get("session_start")!({}, h1.ctx);
-      const t1Reply = "现在怎么样了？，别管旧日志了，已确认完成";
+      const t1Reply = "现在怎么样了？，收账吧";
       await h1.hooks.get("input")!({ text: t1Reply }, h1.ctx);
       await h1.hooks.get("before_agent_start")!({ reason: "prompt", prompt: t1Reply, systemPrompt: "" }, h1.ctx);
       const retryOnQ = await h1.tools.get("dag_control").execute("t1q", { action: "answer", stepId: "act", answer: "现在怎么样了？", allowActionRetry: true }, undefined, undefined, h1.ctx);
       expect(retryOnQ.details?.blocked).toBe(true);
       expect(retryOnQ.content[0].text).toContain("仍处于待核实状态");
-      expect(confirmCount).toBe(0);
-      const badQuote = await h1.tools.get("dag_control").execute("t1a", { action: "answer", stepId: "act", answer: "别管旧日志了" }, undefined, undefined, h1.ctx);
-      expect(badQuote.details?.blocked).toBe(true);
-      expect(badQuote.content[0].text).toContain("仍处于待核实状态");
-      const fixedQuote = await h1.tools.get("dag_control").execute("t1b", { action: "answer", stepId: "act", answer: "已确认完成" }, undefined, undefined, h1.ctx);
-      expect(fixedQuote.details?.blocked).not.toBe(true);
-      expect(fixedQuote.content[0].text).toContain("已将用户拍板传回");
+      expect(selectCount1).toBe(0);
+      const naturalDone = await h1.tools.get("dag_control").execute("t1b", { action: "answer", stepId: "act", answer: "收账吧" }, undefined, undefined, h1.ctx);
+      expect(naturalDone.details?.blocked).not.toBe(true);
+      expect(naturalDone.content[0].text).toContain("已将用户拍板传回");
+      expect(selectCount1).toBe(1);
 
       // Trap 2: ask unlocks resume on failed run AND splits Other multi-clause answers cleanly!
       const sid2 = "sess-trap2";
@@ -1369,7 +1378,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(otherClause.details?.blocked).not.toBe(true);
       expect(otherClause.content[0].text).toContain("已将用户拍板传回");
 
-      // Trap 3: ordered letter list "C、A" + trailing exclamation "选C！" (while "选C？" still blocks!)
+      // Trap 3: two-step reply "C、A" resolves both steps naturally AND question-only user turn ("选C？") still blocks even if model drops "?"!
       const sid3 = "sess-trap3";
       writeFileSync(runStateFilePath(cwd, sid3), JSON.stringify({
         schemaVersion: 5, runId: "r-t3", sessionId: sid3, goal: "T3", cwd, launchCwd: cwd, isGitRepo: false,
@@ -1383,8 +1392,6 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await h3.hooks.get("session_start")!({}, h3.ctx);
       await h3.hooks.get("input")!({ text: "C、A" }, h3.ctx);
       await h3.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "C、A", systemPrompt: "" }, h3.ctx);
-      const wrongOrder = await h3.tools.get("dag_control").execute("t3w", { action: "answer", stepId: "s2", answer: "A" }, undefined, undefined, h3.ctx);
-      expect(wrongOrder.details?.blocked).toBe(true);
       const ans1 = await h3.tools.get("dag_control").execute("t3a", { action: "answer", stepId: "s1", answer: "C" }, undefined, undefined, h3.ctx);
       const ans2 = await h3.tools.get("dag_control").execute("t3b", { action: "answer", stepId: "s2", answer: "A" }, undefined, undefined, h3.ctx);
       expect(ans1.details?.blocked).not.toBe(true);

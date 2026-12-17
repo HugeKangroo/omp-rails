@@ -1,20 +1,23 @@
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
-import { interpretBudgetDecision, interpretDecision } from "../core/decisions.ts";
+import {
+  cancelsRun, interpretBudgetDecision, interpretDecision, isDeferralOrQuestion, isStopAnswer,
+  resolveOptionMeaning, type ReconciliationDecision,
+} from "../core/decisions.ts";
+import { externalIssue } from "../core/receipts.ts";
 import { cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { isRunActive, resolveDisplayArtifactPaths, resolveWaitingDecisionStep } from "../runner/run-store.ts";
-import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval } from "./approval.ts";
+import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
 import { budgetKey, formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
-  runId: string; questions: Set<string>; original: string; clauses: string[];
-  numbered: boolean; paused: Set<string | undefined>;
-  budget?: string; answering?: boolean; restrictionFailed?: boolean;
+  runId: string; questions: Set<string>; original: string; paused: Set<string | undefined>;
+  usedAnswers: Set<string>; budget?: string; answering?: boolean; restrictionFailed?: boolean;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
@@ -195,21 +198,7 @@ function buildDagRunTool(
     },
   };
 }
-const normalizeReplyMatch = (text: string) => {
-  const collapsed = text.replace(/\s+/g, " ").trim();
-  return collapsed.replace(/[。.!！]+$/, "").trim() || collapsed;
-};
-
-function consumeScopeReply(scope: ReplyScope | undefined, answer: string): void {
-  if (!scope) return;
-  const normAns = normalizeReplyMatch(answer);
-  if (normAns === normalizeReplyMatch(scope.original)) scope.clauses.length = 0;
-  else {
-    const idx = scope.clauses.findIndex((part) => normalizeReplyMatch(part) === normAns);
-    if (idx >= 0) scope.clauses.splice(idx, 1);
-  }
-  scope.original = "";
-}
+const normalizeAnswerKey = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase();
 
 function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState | undefined, answer: string, lastPromptAt?: number) {
   if (target?.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
@@ -217,23 +206,19 @@ function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepSt
   if (scope.runId !== run.runId || (target ? !scope.questions.has(questionKey(target)) : scope.budget !== budgetKey(run))) {
     return "问题已变化，请核对当前仍需用户决定的事项。";
   }
-  const normAns = normalizeReplyMatch(answer);
-  const normOrig = normalizeReplyMatch(scope.original);
-  if (scope.numbered && normAns !== normOrig &&
-    (!target || scope.questions.size !== scope.clauses.length || scope.questions.values().next().value !== questionKey(target) || normAns !== normalizeReplyMatch(scope.clauses[0] ?? ""))) {
-    return "列表回复请按本轮题序逐项转交。题数不符时请先澄清。";
+  if (isDeferralOrQuestion(scope.original) && !cancelsRun(scope.original) && !isStopAnswer(scope.original)) {
+    return target?.decision?.kind === "unconfirmed_action"
+      ? "仍处于待核实状态（用户本轮回复为提问或暂缓，尚未核实确认），请先回应用户并保持等待。"
+      : "用户本轮回复为提问或暂缓，尚未作答，请先回应用户并保持等待。";
   }
-  if (normAns !== normOrig && !scope.clauses.some((part) => normalizeReplyMatch(part) === normAns)) {
-    return "请仅转交用户对本题的原话，不可改写或重复使用同一答复。";
-  }
-  const options = target?.decision?.options;
-  if (!scope.numbered && normAns !== normOrig && scope.clauses.some(part => normalizeReplyMatch(part) !== normAns && options?.some(option => part.toLowerCase().includes(option.toLowerCase())))) {
-    return "同一问题还有其他选项或限制，请先核对完整答复。";
+  if (target) {
+    const key = normalizeAnswerKey(resolveOptionMeaning(answer, target.decision?.options) ?? answer);
+    if (scope.usedAnswers.has(key)) return "同一答复已用于其他步骤，请核对本题后分别作答。";
   }
 }
 function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false) {
   syncHostStatusUi(ctx, settings.mode, run);
-  if (scope?.clauses.length && (scope.budget || runProgress(run).waiting.some(step => scope.questions.has(questionKey(step))))) {
+  if (scope && (scope.budget || runProgress(run).waiting.some(step => scope.questions.has(questionKey(step))))) {
     heading += "若用户本轮还有明确答复，请逐项转交。未回答的继续等待。";
   } else heading += nextActionHint(run);
   return textResult(`${heading}\n${formatCompactStatus(run)}`, blocked ? { blocked: true } : undefined);
@@ -246,21 +231,41 @@ async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
 ): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
   if (waitTarget.supersededByFirstPass && params.allowActionRetry) return { direct: textResult("此操作只能核实结果，不可重做。", { blocked: true }) };
-  const allowActionRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
-  if (!interpretDecision(waitTarget, ans, allowActionRetry)) {
-    const msg = waitTarget.decision?.kind === "unconfirmed_action"
-      ? "拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓、提问或尚未明确时保持等待）。"
-      : "拍板回复已拦截：请核对本题与完整答复，尚未明确时保持等待。";
-    return { direct: textResult(msg, { blocked: true }) };
+  const isUnconfirmed = waitTarget.decision?.kind === "unconfirmed_action" || Boolean(externalIssue(waitTarget));
+  const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
+  let verified: ReconciliationDecision | undefined;
+  let allowActionRetry = wantRetry;
+  if (isUnconfirmed) {
+    if (isDeferralOrQuestion(ans)) {
+      return { direct: textResult("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。", { blocked: true }) };
+    }
+    if (cancelsRun(ans)) verified = "cancel_run";
+    else {
+      const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
+      if (hostRes.decision === "keep_paused") {
+        return { direct: textResult(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。", { blocked: true }) };
+      }
+      verified = hostRes.decision;
+      allowActionRetry = verified === "retry";
+    }
+  } else {
+    if (!interpretDecision(waitTarget, ans, allowActionRetry)) {
+      return { direct: textResult("拍板回复已拦截：请核对本题与完整答复，尚未明确时保持等待。", { blocked: true }) };
+    }
+    if (allowActionRetry) {
+      const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
+      if (!approval.approved) return { direct: textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true }) };
+    }
   }
-  const expectedRevision = allowActionRetry ? curRun.revision ?? 0 : undefined;
-  if (allowActionRetry) {
-    const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
-    if (!approval.approved) return { direct: textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true }) };
-  }
-  const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, { expectedRunId: curRun.runId, expectedRevision, allowActionRetry, humanPrompts });
+  const expectedRevision = isUnconfirmed || allowActionRetry ? curRun.revision ?? 0 : undefined;
+  const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, {
+    expectedRunId: curRun.runId, expectedRevision, allowActionRetry, reconciliationDecision: verified, humanPrompts,
+  });
   const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
-  if (!waiting) scope?.questions.delete(questionKey(waitTarget));
+  if (!waiting) {
+    scope?.questions.delete(questionKey(waitTarget));
+    scope?.usedAnswers.add(normalizeAnswerKey(resolveOptionMeaning(ans, waitTarget.decision?.options) ?? ans));
+  }
   return { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
 }
 
@@ -284,12 +289,11 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
     result = out;
   } else {
     if (!interpretBudgetDecision(ans)) {
-      return textResult("拍板回复已拦截：预算答复尚未明确（提问、暂缓或无关语句不能充当预算决定），请核对完整答复或保持暂停。", { blocked: true });
+      return textResult("拍板回复已拦截：预算答复尚未明确（提问或暂缓不能充当预算决定），请先回应用户并保持暂停。", { blocked: true });
     }
     result = await resolveVerifiedBudgetAnswer({ ctx, scheduler, run: curRun, answer: ans, rawNewCap: params.newMaxCostUsd, runtime, humanPrompts });
     if (scope) scope.budget = undefined;
   }
-  if (!waitTarget || !result.blocked) consumeScopeReply(scope, ans);
   brief?.consume(result.run.runId);
   return controlResult(ctx, runtime.settings, result.run, result.heading, scope, result.blocked);
 }
@@ -331,7 +335,7 @@ function buildDagControlTool(
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
       stepId: kit.str("Target for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation or a budget decision."),
-      answer: kit.str("Quote the latest user reply or one complete clause verbatim. For multiple answers, use separate clauses and explicit stepId in sequence. Pause conflicting steps first."),
+      answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       newMaxCostUsd: kit.num("Optional new total USD budget cap (> current spentUsd) when approving a budget-paused run."),

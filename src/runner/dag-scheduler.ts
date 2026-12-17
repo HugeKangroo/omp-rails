@@ -9,10 +9,8 @@ import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type Agen
 import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
-export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath } from "./run-store.ts";
+export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath, type BudgetAnswerOptions } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
-
-export interface BudgetAnswerOptions { humanPrompts?: readonly string[]; budgetDecision?: "stop" | "continue" | "keep_paused"; newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean; }
 
 export interface StartRunInput {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
@@ -103,7 +101,7 @@ export class DagScheduler {
     return run;
   }
 
-  private async resolveBudgetPause(runRef: RunState, trimmed: string, options?: BudgetAnswerOptions): Promise<RunState> {
+  private async resolveBudgetPause(runRef: RunState, trimmed: string, options?: store.BudgetAnswerOptions): Promise<RunState> {
     if (options?.budgetDecision === "keep_paused") return runRef;
     if (options?.budgetDecision === "stop" || (!options?.budgetDecision && store.interpretBudgetDecision(trimmed) === "stop")) {
       this.skipActiveSteps(runRef.steps);
@@ -124,7 +122,7 @@ export class DagScheduler {
     return runRef;
   }
 
-  async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: BudgetAnswerOptions): Promise<RunState> {
+  async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: store.BudgetAnswerOptions): Promise<RunState> {
     this.refreshIdleRun();
     const runRef = store.assertRunMutable(this.run, "回答拍板");
     if (options?.expectedRunId && (runRef.runId !== options.expectedRunId || (options.expectedRevision !== undefined && (runRef.revision ?? 0) !== options.expectedRevision))) {
@@ -148,7 +146,7 @@ export class DagScheduler {
       throw new Error("等待期间计划状态已变更，无法应用该拍板。");
     }
     store.applyUserBrief(runRef, options?.humanPrompts);
-    const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry);
+    const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry, options?.reconciliationDecision);
     if (outcome === "cancel_run") { this.persist(); return this.cancelRun(); }
     if (outcome === "cancelled") { await this.settleAfterStepCancel(runRef, [target]); return runRef; }
     this.persist();

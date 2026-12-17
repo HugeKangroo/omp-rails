@@ -1,5 +1,5 @@
-import { interpretDecision } from "../core/decisions.ts";
-export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE } from "../core/decisions.ts";
+import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
+export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt, syncReceiptQuestions } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
@@ -23,6 +23,11 @@ export {
   persistSensitivePreviewSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
 export const MAX_BUDGET_CAP_USD = 1_000;
+export interface BudgetAnswerOptions {
+  humanPrompts?: readonly string[]; budgetDecision?: "stop" | "continue" | "keep_paused";
+  reconciliationDecision?: ReconciliationDecision;
+  newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; allowActionRetry?: boolean;
+}
 export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
   run.schemaVersion === RUN_SCHEMA_VERSION && !hasUnfinishedWork(run) && Boolean(run.candidateCommit)
@@ -237,9 +242,9 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   return target;
 }
 export function applyStepDecisionAnswer(
-  run: RunState, target: StepState, answer: string, allowActionRetry?: boolean,
+  run: RunState, target: StepState, answer: string, allowActionRetry?: boolean, verified?: ReconciliationDecision,
 ): "resumed" | "cancelled" | "cancel_run" | "still_waiting" | "recorded" {
-  const reply = interpretDecision(target, answer, allowActionRetry);
+  const reply = interpretDecision(target, answer, allowActionRetry, verified);
   if (!reply) {
     target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
     return "still_waiting";
