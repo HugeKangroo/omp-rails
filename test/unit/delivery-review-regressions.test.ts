@@ -475,14 +475,23 @@ describe("F6-F11 delivery & review regressions", () => {
     }
   });
 
-  test("F11: playbook guides independent read-only self-check (review:false, 已证实/不符/未核实) and retryable/one-time action split", () => {
+  test("F11: playbook guides independent read-only self-check (已证实/不符/未核实), retryable/one-time action split, and waiting_decision non-replay rules", () => {
     const block = buildPlaybookBlock("assist", null)!;
-    expect(block).toContain("review:false");
     expect(block).toContain("已证实/不符/未核实");
-    expect(block).toContain("重试失败的查询，补证交独立盲审");
-    expect(block).toContain("缺回执、成功后又失败或已人工核实完成时不重放");
+    expect(block).toContain("按 actionRetry 重试失败查询并交独立盲审");
     expect(block).toContain("retryable=false");
-    expect(block).toContain("一次性不可逆提交");
+    expect(block).toContain("一次性不可逆外部提交");
+    const waitingBlock = buildPlaybookBlock("assist", {
+      runId: "r-wait", cwd: "/tmp", goal: "g", isGitRepo: false, status: "waiting_decision",
+      steps: [{
+        id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all",
+        status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify?", askedAt: 1 },
+        attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      }],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    expect(waitingBlock).toContain("缺回执、成功后又失败或已人工核实完成的外部操作不自动重放");
+    expect(waitingBlock).toContain("allowActionRetry=true");
     const reviewPrompt = buildBlindReviewGoal({
       step: { goal: "Check action", mode: "action", receiptPath: "/tmp/r.receipt.log", priorReceipt: "[bash] ok" },
       verifyRuns: [],

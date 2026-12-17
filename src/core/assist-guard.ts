@@ -6,43 +6,37 @@ import { appendToolNotice, extractDirectWritePaths, isUnexecutedToolResult, LOCA
 const COORD_NUDGE_TAG = "[omp-rails coordinator]";
 export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
-const HARNESS_MENTION_RE = /\b(?:dag_run|dag_control|dag_apply|project_audit)\b/;
 const ROUTE_A_SOFT_CALLS = 4;
-const ROUTE_A_HARD_CALLS = 6;
+const UNISOLATED_SOFT_CALLS = 6;
 
 export function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
   const command = ev?.input?.command;
   return typeof command === "string" && Boolean(extractSafeHarnessCommand(command, HARNESS_TOOL_SET));
 }
-function attemptedHarnessWrapper(toolName: string, ev: any): boolean {
-  const low = toolName.toLowerCase();
-  const raw = low === "bash" ? ev?.input?.command : (low === "eval" ? ev?.input?.code : "");
-  return typeof raw === "string" && HARNESS_MENTION_RE.test(raw);
-}
 
 const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
 
-function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number, hasPlan: boolean, wrappedHarness = false): string {
-  const detail = kind === "multi_file"
-    ? `伴随模式每轮只允许直接修改 1 个文件，计入本次将涉及 ${count} 个文件`
-    : `本次调用未识别为只读，计为本轮第 ${count} 次。伴随模式从第 ${ROUTE_A_HARD_CALLS} 次起要求转交后台`;
+function formatMultiFileBlockReason(count: number, editedCount: number, hasPlan: boolean): string {
+  const detail = `伴随模式每轮只允许直接修改 1 个文件，计入本次将涉及 ${count} 个文件`;
   const prior = editedCount ? `先核对已有编辑。主会话此前直接修改了 ${editedCount} 个文件，后台撤回不会还原这些编辑。` : "";
   const next = hasPlan
     ? "当前项目已有待处理的后台计划，请按计划状态继续，勿并行直改。"
-    : '当前没有待处理的后台计划。请用 dag_run 派发后续操作并附 acceptance，改文件用 template="implement"，本地核验或复算用 steps 的 mode="check"，外部操作用 template="action"。';
-  const escape = wrappedHarness ? "调用框架命令请单独执行纯 dag_run / dag_control / dag_apply（可带引号 heredoc、2>&1 或 | head，勿混杂 &&、;、写文件重定向或经 eval 包装）。" : "";
-  return `${COORD_NUDGE_TAG} 本次操作已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}${escape}`;
+    : '当前没有待处理的后台计划。请把剩余工作一次性拆解为完整的 dag_run 计划并附 acceptance'
+      + '（独立模块/查证可并行，用 steps + dependsOn 串联阶段依赖，避免逐个串行派发；单目标可用 template="implement"、本地核验 mode="check" 或 template="action"）。';
+  return `${COORD_NUDGE_TAG} 本次直接修改已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}`;
 }
 
 function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: number, subCalls: number): string | null {
   if (canWrite) {
     return nudgeCount === 0 && subCalls === ROUTE_A_SOFT_CALLS
-      ? `${COORD_NUDGE_TAG} 伴随模式提醒。本轮已有 ${subCalls} 次调用未识别为只读。第 ${ROUTE_A_HARD_CALLS} 次此类调用或直接修改第 2 个文件前会拦截。后续操作请用 dag_run 并附 acceptance，只读核查可继续。`
+      ? `${COORD_NUDGE_TAG} 伴随模式提醒：本轮已有 ${subCalls} 次工具操作（未拦截）。`
+        + "若本次涉及改 ≥2 个文件、并行推进多块独立工作、隔离跑测/复算与零历史盲审、可撤回备份或外部操作留证，"
+        + "建议把剩余工作一次性拆解为完整的 dag_run 计划（steps + dependsOn），比主会话逐步操作更稳更快。"
       : null;
   }
-  const first = nudgeCount === 0 && (editedCount >= 2 || subCalls >= ROUTE_A_HARD_CALLS);
-  const esc = nudgeCount >= 1 && subCalls >= ROUTE_A_HARD_CALLS * 2 && subCalls % ROUTE_A_HARD_CALLS === 0;
+  const first = nudgeCount === 0 && (editedCount >= 2 || subCalls >= UNISOLATED_SOFT_CALLS);
+  const esc = nudgeCount >= 1 && subCalls >= UNISOLATED_SOFT_CALLS * 2 && subCalls % UNISOLATED_SOFT_CALLS === 0;
   if (!first && !esc) return null;
   const reason = editedCount >= 2 && !esc ? `已直接修改 ${editedCount} 个文件` : `已有 ${subCalls} 次调用未识别为只读`;
   const prefix = `${COORD_NUDGE_TAG} ${esc ? "再次提醒" : "伴随模式提醒"}。本轮${reason}，本次未拦截。`;
@@ -53,40 +47,29 @@ export const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolea
   !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(toolName.toLowerCase(), ev?.input));
 
 export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?: any) => boolean) {
-  let turnKey = "", nudgeCount = 0, substantiveCalls = 0, anonInFlightSub = 0, webSearchCalls = 0;
-  const inFlightSubIds = new Set<string>(), editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
+  let turnKey = "", nudgeCount = 0, substantiveCalls = 0, webSearchCalls = 0;
+  const editedPaths = new Set<string>(), inFlightEdits = new Map<string, string[]>(), anonInFlight: string[][] = [];
   const callIdOf = (ev: any): string => (typeof ev?.toolCallId === "string" ? ev.toolCallId : (typeof ev?.id === "string" ? ev.id : ""));
   const reset = (k: string): void => {
     if (turnKey === k) return;
-    turnKey = k; nudgeCount = 0; substantiveCalls = 0; anonInFlightSub = 0; webSearchCalls = 0;
-    inFlightSubIds.clear(); editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
+    turnKey = k; nudgeCount = 0; substantiveCalls = 0; webSearchCalls = 0;
+    editedPaths.clear(); inFlightEdits.clear(); anonInFlight.length = 0;
   };
-  const release = (ev: any, isMut: boolean, unexecuted: boolean): void => {
+  const releaseEdit = (ev: any, unexecuted: boolean): void => {
     const id = callIdOf(ev);
-    if (id) {
-      if (inFlightSubIds.delete(id) && isMut) inFlightEdits.delete(id);
-      return;
-    }
-    if (unexecuted) return;
-    if (anonInFlightSub > 0) anonInFlightSub -= 1;
-    if (isMut && anonInFlight.length > 0) anonInFlight.shift();
+    if (id) { inFlightEdits.delete(id); return; }
+    if (!unexecuted && anonInFlight.length > 0) anonInFlight.shift();
   };
 
   const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { block: true; reason: string } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev) || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
-    const isMut = LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase());
-    const incoming = isMut ? extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)) : [];
-    if (isMut) {
-      const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
-      if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size, editedPaths.size, hasPlan(cwd, ctx)) };
-    }
-    const activeSub = substantiveCalls + inFlightSubIds.size + anonInFlightSub;
-    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size, hasPlan(cwd, ctx), attemptedHarnessWrapper(toolName, ev)) };
+    if (!toolName || isHarnessToolCall(toolName, ev) || !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) || !getCanWrite()) return undefined;
+    const incoming = extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p));
+    const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
+    if (union.size > 1) return { block: true, reason: formatMultiFileBlockReason(union.size, editedPaths.size, hasPlan(cwd, ctx)) };
     const id = callIdOf(ev);
-    if (id) inFlightSubIds.add(id); else anonInFlightSub += 1;
-    if (isMut) { if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
+    if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming);
     return undefined;
   };
 
@@ -96,7 +79,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     if (low === "web_search") {
       if (hasPlan(cwd, ctx) || failed || ++webSearchCalls !== 6 || nudgeCount > 0) return undefined;
       nudgeCount += 1;
-      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 本轮已联网查询 ${webSearchCalls} 次，可继续只读核查。复杂多源核查可用 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
+      const next = appendCoordinatorNotice(ev?.content, `${COORD_NUDGE_TAG} 本轮已联网查询 ${webSearchCalls} 次，可继续只读核查。多源并行调研与交叉核证可用 dag_run(template="investigate" 或 "swarm_explore") 并附 acceptance。`);
       return next ? { content: next } : undefined;
     }
     if (isRo) return undefined;
@@ -112,12 +95,11 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
   const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { content: unknown[] } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName) return undefined;
+    if (!toolName || isHarnessToolCall(toolName, ev)) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
     const unexecuted = isUnexecutedToolResult(details), failed = ev?.isError === true || unexecuted;
-    if (isHarnessToolCall(toolName, ev)) return undefined;
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
-    if (!isRo) release(ev, isMut, unexecuted);
+    if (isMut) releaseEdit(ev, unexecuted);
     return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite, ctx);
   };
 

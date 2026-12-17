@@ -918,12 +918,12 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("P0-2 & P2-4: assistGuard never consumes quota or self-locks on pure/heredoc/2>&1/read-only-piped harness CLI calls, blocks unsafe wrappers with escape guidance, and strict_coordinator shares the same single source", () => {
+  test("Plan A: assistGuard never hard-blocks or self-locks bash/eval/harness calls (only structured 2nd-file edits), while strict_coordinator fallback guards folded bash via single source", () => {
     const guard = createAssistDelegationGuard({}, () => false);
     const cwd = "/tmp/demo";
     const key = "1:1:0";
 
-    // Harness CLI calls with 2>&1 / read-only pipes / quoted heredocs MUST NOT consume the 5-call substantive budget
+    // Harness CLI calls with 2>&1 / read-only pipes / quoted heredocs MUST NOT trigger soft nudges in assist
     for (const pre of [
       "dag_control status 2>&1 | head -80",
       "dag_apply preview 2>&1 | head -120",
@@ -934,57 +934,31 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true)).toBeUndefined();
     }
 
-    // Spend all 5 substantive calls -> all 5 succeed (proving harness calls above spent 0 quota!)
-    for (let i = 0; i < 5; i += 1) {
-      const ev = { toolCallId: `c${i}`, toolName: "bash", input: { command: `python3 -c "print(${i})"` } };
+    // Normal bash scripts, cd && dag_run, and eval NEVER hard-block in assist; only ONE non-blocking soft reminder fires on the 4th call
+    let softNudges = 0;
+    for (let i = 0; i < 8; i += 1) {
+      const ev = { toolCallId: `c${i}`, toolName: "bash", input: { command: `cd /tmp/demo && python3 -c "print(${i})"` } };
       expect(guard.beforeToolCall(key, ev, cwd, () => true)).toBeUndefined();
-      guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true);
+      const res = guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true);
+      if (res) {
+        softNudges += 1;
+        expect((res.content as any[]).at(-1)?.text).toContain("未拦截");
+        expect((res.content as any[]).at(-1)?.text).toContain("steps + dependsOn");
+      }
     }
+    expect(softNudges).toBe(1);
+    expect(guard.beforeToolCall(key, { toolCallId: "cd-dag", toolName: "bash", input: { command: `cd /tmp/demo && dag_run - <<'JSON'\n{"goal":"x"}\nJSON` } }, cwd, () => true)).toBeUndefined();
+    expect(guard.beforeToolCall(key, { toolCallId: "eval-ok", toolName: "eval", input: { code: "1 + 1" } }, cwd, () => true)).toBeUndefined();
 
-    // 6th normal bash call is hard-blocked AND cites mode="check" for local recomputation
-    const blockedNormal = guard.beforeToolCall(key, { toolCallId: "c5", toolName: "bash", input: { command: "python3 -c 'print(5)'" } }, cwd, () => true);
-    expect(blockedNormal?.block).toBe(true);
-    expect(blockedNormal?.reason).toContain('mode="check"');
-    expect(blockedNormal?.reason).not.toContain("勿混杂");
+    // Structured direct file mutations STILL hard-block on the 2nd distinct file and cite mode="check" + steps + dependsOn
+    expect(guard.beforeToolCall(key, { toolCallId: "w1", toolName: "write", input: { path: "a.py" } }, cwd, () => true)).toBeUndefined();
+    guard.afterToolResult(key, { toolCallId: "w1", toolName: "write", input: { path: "a.py" }, isError: false, content: [] }, cwd, () => true);
+    const blocked2nd = guard.beforeToolCall(key, { toolCallId: "w2", toolName: "write", input: { path: "b.py" } }, cwd, () => true);
+    expect(blocked2nd?.block).toBe(true);
+    expect(blocked2nd?.reason).toContain('mode="check"');
+    expect(blocked2nd?.reason).toContain("steps + dependsOn");
 
-    // Positives: pure harness CLI calls (heredoc, 2>&1, 2>/dev/null, read-only pipes, operators inside quotes) MUST NOT self-lock!
-    for (const good of [
-      `dag_run -j - <<'JSON'\n{\n  "goal": "Build MVP",\n  "steps": [{"id":"a","title":"A","goal":"G","mode":"write"}]\n}\nJSON`,
-      `dag_run -j - <<'JSON' 2>&1 | head -40\n{"goal":"Build"}\nJSON`,
-      `dag_control extend -j - <<-"EOF" 2>/dev/null | tail -n 20\n{"steps":[]}\n\tEOF\n`,
-      `dag_apply preview 2>&1 | head -120`,
-      `dag_apply apply 2>&1 | head -60`,
-      `dag_run -j '{"note":"a | b && c > d 2>&1"}' 2>&1 | cat`,
-      `project_audit 2>&1 | wc -l`,
-    ]) {
-      expect(guard.beforeToolCall(key, { toolCallId: `good-${good.length}`, toolName: "bash", input: { command: good } }, cwd, () => true)).toBeUndefined();
-    }
-
-    // Negatives: unquoted heredoc, trailing command, chained header, write redirect, non-readonly pipe, or eval wrapper MUST stay blocked & show clear escape guidance!
-    for (const bad of [
-      `dag_run -j - <<JSON\n$(rm -rf /)\nJSON`,
-      `dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON\necho pwn > a.txt`,
-      `rm -rf x && dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON`,
-      `dag_run -j - <<'JSON' > leak.txt\n{"goal":"x"}\nJSON`,
-      `dag_run -j - <<'JSON'\n{"goal":"x"}`,
-      `dag_run -j '{}' 2>leak.txt`,
-      `dag_run -j '{}' | tee /tmp/x`,
-      `dag_run -j '{}' | sort -o /tmp/x`,
-      `dag_run -j '{}' && echo ok`,
-      `dag_run -j '{}' || true`,
-      `dag_run -j '{}' ; ls`,
-      `echo hi | dag_run -j -`,
-      `dag_run -j "$(id)"`,
-    ]) {
-      const res = guard.beforeToolCall(key, { toolCallId: `bad-${bad.length}`, toolName: "bash", input: { command: bad } }, cwd, () => true);
-      expect(res?.block).toBe(true);
-      expect(res?.reason).toContain("勿混杂");
-    }
-    const evalWrap = guard.beforeToolCall(key, { toolCallId: "eval-dag", toolName: "eval", input: { code: "await tool.dag_run({'goal': 'x'})" } }, cwd, () => true);
-    expect(evalWrap?.block).toBe(true);
-    expect(evalWrap?.reason).toContain("经 eval 包装");
-
-    // strict_coordinator fallback: when bash is still called under strict_coordinator, safe folded harness CLI passes while non-harness/chained bash stays blocked!
+    // strict_coordinator fallback: when a custom host still leaves bash exposed under strict_coordinator, safe folded harness CLI passes while unsafe/non-harness bash stays blocked
     const dir = mkdtempSync(path.join(tmpdir(), "rails-strict-folded-"));
     try {
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
@@ -999,10 +973,27 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       });
       const onToolCall = handlers.get("tool_call")!;
       const strictCtx = { cwd: dir, isProjectTrusted: true };
-      expect(onToolCall({ toolName: "bash", input: { command: `dag_run -j - <<'JSON' 2>&1 | head -40\n{"goal":"x"}\nJSON` } }, strictCtx)).toBeUndefined();
-      expect(onToolCall({ toolName: "bash", input: { command: "dag_apply preview 2>&1 | head -60" } }, strictCtx)).toBeUndefined();
-      expect(onToolCall({ toolName: "bash", input: { command: "dag_run -j '{}' && rm -rf ." } }, strictCtx)?.block).toBe(true);
-      expect(onToolCall({ toolName: "bash", input: { command: "python3 -c 'print(1)'" } }, strictCtx)?.block).toBe(true);
+      for (const good of [
+        `dag_run -j - <<'JSON'\n{"goal":"Build"}\nJSON`,
+        `dag_run -j - <<'JSON' 2>&1 | head -40\n{"goal":"x"}\nJSON`,
+        `dag_control extend -j - <<-"EOF" 2>/dev/null | tail -n 20\n{"steps":[]}\n\tEOF\n`,
+        `dag_apply preview 2>&1 | head -60`,
+        `dag_run -j '{"note":"a | b && c > d 2>&1"}' 2>&1 | cat`,
+        `project_audit 2>&1 | wc -l`,
+      ]) {
+        expect(onToolCall({ toolName: "bash", input: { command: good } }, strictCtx)).toBeUndefined();
+      }
+      for (const bad of [
+        `dag_run -j - <<JSON\n$(rm -rf /)\nJSON`,
+        `dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON\necho pwn > a.txt`,
+        `rm -rf x && dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON`,
+        `dag_run -j '{}' 2>leak.txt`,
+        `dag_run -j '{}' | tee /tmp/x`,
+        `dag_run -j '{}' && rm -rf .`,
+        `python3 -c 'print(1)'`,
+      ]) {
+        expect(onToolCall({ toolName: "bash", input: { command: bad } }, strictCtx)?.block).toBe(true);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

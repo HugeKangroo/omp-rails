@@ -49,7 +49,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
       + "'action' for external OMP tools (browser, MCP, external commands) without local file edits (subject to receipt & unverified gates). "
       + "'write' for isolated local file edits (Git worktree in Git repos, OS-native CoW isolation in non-Git directories).",
     ),
-    dependsOn: kit.arr(kit.str(), "Prerequisite step ids. For mandatory order, split the work and verify prerequisite inputs and results on the producing step before dependent work runs."),
+    dependsOn: kit.arr(kit.str(), "Prerequisite step ids. Omit or share prerequisites to run independent steps in parallel; for mandatory order, verify prerequisite inputs/results on the producing step first."),
     join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
     agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Chosen method for this step. Keep mandatory inputs, order and fallback explicit. Leave open choices to the worker. Stored for this run, never include secrets."),
@@ -149,14 +149,14 @@ function buildDagRunTool(
     deps.pi.arktype?.withJsonSchema?.(kit.str(), { type: "string", enum: [...values], description }) ?? kit.en(values, description);
   return {
     name: "dag_run", label: "Run Background Plan",
-    description: "Start an isolated background plan (Agent Hub) with verification & blind review for research, external/browser/MCP ops, multi-file edits, or protected docs.",
+    description: "Plan & run isolated work with parallel waves, auto-merge, checks, zero-history blind review, and auto-apply + undo. Use one steps/dependsOn plan for >=2 files, parallel independent modules/research, isolated checks/tests, external ops, or protected docs.",
     parameters: kit.obj({
       goal: kit.str("Clear overall task goal."),
       briefTurns: kit.num(BRIEF_TURNS),
-      template: option(TEMPLATE_NAMES, "Optional template: implement, action, investigate, refactor, or swarm_explore."),
+      template: option(TEMPLATE_NAMES, "Optional single-goal template: implement, action, investigate, refactor, or swarm_explore."),
       scopeDir: kit.str("Omit normally. For oversized workspaces only, select a folder containing both task inputs and outputs."),
       context: kit.str("Optional constraints, user preferences, or background context."),
-      steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template when provided)."),
+      steps: kit.arr(stepSchema, "Custom DAG steps (overrides template). Steps without dependsOn (or sharing satisfied prerequisites) run in parallel in isolated workspaces and merge cleanly — prefer one decomposed plan over serial single-step calls."),
       acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Run from isolated cwd with relative paths. Commands only, no prose or expected output. Check/write/action only."),
       branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore'."),

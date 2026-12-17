@@ -137,27 +137,48 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
     expect(strictBlock).toContain("Git 与非 Git");
-    expect(block).toContain("第 2 个文件");
-    expect(strictBlock).not.toContain("伴随模式说明");
+    expect(block).toContain("伴随模式（按客观特征选直做 vs 主动用 dag_run");
+    expect(strictBlock).not.toContain("伴随模式（按客观特征");
+    // Idle playbook stays compact and omits active-run state-machine noise:
+    expect(block.length).toBeLessThan(1_350);
+    expect(block).not.toContain("allowActionRetry=true");
+    expect(block).not.toContain("当前阶段规程");
+    expect(block).toContain("不凭“难不难”拍脑袋");
+    expect(block).toContain("改 ≥2 个文件");
     for (const guide of [block, strictBlock]) {
-      for (const cue of ["低风险", "实测与目检", "单步只读", "不重做原件", "分工与做法", "instructions", "scopeDir", "最多 6 条", "只读补证"]) {
+      for (const cue of ["实测与目检", "单步只读", "不重做原件", "做计划拆解，不做串行传话", "steps + dependsOn", "instructions", "scopeDir", "最多 6 条", "只读补证"]) {
         expect(guide).toContain(cue);
       }
       expect(guide).toContain("briefTurns");
-      expect(guide).toContain("完整备份后自动写回");
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
     }
+    expect(block).toContain("自动写回");
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
-    expect(specBlock).toContain("伴随模式说明");
+    expect(specBlock).toContain("伴随模式");
     expect(specBlock).toContain("dag_run -j");
     expect(specBlock).toContain("skill://interrogate");
-    expect(specBlock).toContain("协调者定位与分流");
-    expect(specBlock).toContain('template="action"');
-    expect(specBlock).toContain("首次直改不随后台撤回");
+    expect(specBlock).toContain("做计划拆解");
+    expect(specBlock).toContain("直接修改不纳入后台撤回");
     expect(specBlock).not.toContain("自动切入 `dag_run`");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
+    // State-gated run phase guides inject ONLY when run is active/waiting/ready/failed:
+    const readyGuide = buildPlaybookBlock("assist", {
+      runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc",
+      steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    expect(readyGuide).toContain("当前阶段规程（待确认写回）");
+    expect(readyGuide).toContain('dag_apply(action="preview")');
+    expect(readyGuide).not.toContain("allowActionRetry=true");
+    const runningGuide = buildPlaybookBlock("assist", {
+      runId: "r-run", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
+      steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    expect(runningGuide).toContain("当前阶段规程（运行中）");
+    expect(runningGuide).toContain("禁用 wait");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -753,7 +774,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(hardBlock2?.reason).toContain("计入本次将涉及 2 个文件");
       expect(hardBlock2?.reason).toContain("后台撤回不会还原这些编辑");
 
-      // Turn 2 (Route A): non-read-only bash calls 1-3 pass, 4th gives soft warning on tool_result, 6th hard-blocks at tool_call:
+      // Turn 2 (Plan A): bash calls never hard-block in assist; 4th gives one non-blocking objective soft reminder, 6th+ and cd && dag_run stay unblocked:
       inputHook({ source: "user" }, ctx);
       for (let i = 1; i <= 3; i += 1) {
         expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
@@ -762,37 +783,34 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(toolCallHook({ toolName: "bash", input: { command: "echo 4" } }, ctx)).toBeUndefined();
       const softWarn4 = toolResultHook({ toolName: "bash", input: { command: "echo 4" }, content: [{ type: "text", text: "ok" }] }, ctx);
       expect(softWarn4?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
+      expect(softWarn4?.content?.at(-1)?.text).toContain("未拦截");
       expect(softWarn4?.content?.at(-1)?.text).not.toContain("scopeDir");
-      expect(toolCallHook({ toolName: "bash", input: { command: "echo 5" } }, ctx)).toBeUndefined();
-      expect(toolResultHook({ toolName: "bash", input: { command: "echo 5" }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
-      const hardBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
-      expect(hardBlock6?.block).toBe(true);
-      expect(hardBlock6?.reason).toContain("dag_run");
+      for (let i = 5; i <= 7; i += 1) {
+        expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
+        expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+      }
+      expect(toolCallHook({ toolName: "bash", input: { command: `cd ${nonGit} && dag_run --help` } }, ctx)).toBeUndefined();
 
       inputHook({ source: "user" }, ctx);
       const help = { toolName: "bash", input: { command: "dag_run --help" } };
       expect(toolResultHook({ ...help, content: "Usage: dag_run" }, ctx)).toBeUndefined();
-      const cli = (command: string) => toolCallHook({ toolName: "bash", input: { command } }, ctx);
       const project = { ...ctx, startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }) };
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, project);
       expect(res.content[0].text).toContain("已启动后台计划");
-      for (let i = 1; i <= 5; i += 1) {
+      // Active plan suppresses bash soft nudges and never blocks bash, while 2nd direct file edit still hard-blocks with active-plan guidance:
+      for (let i = 1; i <= 6; i += 1) {
         expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: "ok" }, ctx)).toBeUndefined();
       }
-      const postDelBlock6 = toolCallHook({ toolName: "bash", input: { command: "echo 6" } }, ctx);
-      expect(postDelBlock6?.block).toBe(true);
-      expect(postDelBlock6?.reason).toContain("已有待处理");
-      for (const block of [hardBlock6, postDelBlock6]) {
-        expect(block?.reason).toContain("已拦截，未执行");
-        expect(block?.reason).toContain("计为本轮第 6 次");
-        expect(block?.reason).toContain("仍可用原生只读工具");
-        expect(block?.reason).not.toContain("主会话只读");
-      }
+      expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
+      expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
+      const postDelEditBlock = toolCallHook({ toolName: "edit", input: { path: "b.md" } }, ctx);
+      expect(postDelEditBlock?.block).toBe(true);
+      expect(postDelEditBlock?.reason).toContain("已有待处理");
+      expect(postDelEditBlock?.reason).toContain("已拦截，未执行");
+      expect(postDelEditBlock?.reason).toContain("仍可用原生只读工具");
+      expect(postDelEditBlock?.reason).not.toContain("主会话只读");
       expect(toolCallHook({ toolName: "read", input: { path: "a.md" } }, ctx)).toBeUndefined();
-      expect(cli("dag_run -j '{\"goal\":\"check A & B; then compare cost $10\"}'")).toBeUndefined();
-      expect(cli("dag_run --help && echo more")?.block).toBeTrue();
-      expect(cli("dag_run --help > report.txt")?.block).toBeTrue();
       await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, project);
 
       inputHook({ source: "user" }, ctx);
@@ -803,12 +821,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(postInvestigateBlock?.block).toBe(true);
       expect(postInvestigateBlock?.reason).toContain("没有待处理");
 
-      // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode='action', and UNVERIFIED disclosure guidance:
+      // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode, and UNVERIFIED disclosure guidance:
       const pb = buildPlaybookBlock("assist", null)!;
       expect(pb).toContain("事前验尸");
       expect(pb).toContain("验收标准");
-      expect(pb).toContain("事前验尸");
-      expect(pb).toContain('branchMode="action"');
+      expect(pb).toContain('branchMode="check" 或 "action"');
       expect(pb).toContain("默认假设与待目检项");
 
       // P0-1 & R6: Custom multi-step DAG merges top-level + local acceptance & verify on terminal/non-read steps instead of dropping top-level:
@@ -1203,12 +1220,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             expect(toolResultHook({ toolCallId: "e2", toolName: "edit", input: { path: "real.ts" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "e3", toolName: "edit", input: { path: "second.ts" } }, roCtx)?.block).toBe(true);
 
-            // Parallel wave of 6 mutating bash calls blocks the 6th BEFORE any tool_result arrives, and blocked pb6 result does NOT leak a slot for pb7 (P1-6):
+            // Parallel wave of bash calls never hard-blocks in assist mode (Plan A: no Bash call-count wall):
             inputHook({ source: "user" }, roCtx);
-            for (let i = 1; i <= 5; i += 1) expect(toolCallHook({ toolCallId: `pb${i}`, toolName: "bash", input: { command: `echo ${i} > f${i}` } }, roCtx)).toBeUndefined();
-            expect(toolCallHook({ toolCallId: "pb6", toolName: "bash", input: { command: "echo 6 > f6" } }, roCtx)?.block).toBe(true);
-            expect(toolResultHook({ toolCallId: "pb6", toolName: "bash", input: { command: "echo 6 > f6" }, isError: true, details: { __synthetic: true }, content: "blocked" }, roCtx)).toBeUndefined();
-            expect(toolCallHook({ toolCallId: "pb7", toolName: "bash", input: { command: "echo 7 > f7" } }, roCtx)?.block).toBe(true);
+            for (let i = 1; i <= 7; i += 1) expect(toolCallHook({ toolCallId: `pb${i}`, toolName: "bash", input: { command: `echo ${i}` } }, roCtx)).toBeUndefined();
 
             // Blocked sensitive write (AGENTS.md) result does NOT free anonymous in-flight edit slot (P1-6):
             inputHook({ source: "user" }, roCtx);
@@ -1217,7 +1231,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             expect(toolResultHook({ toolName: "edit", input: { path: "AGENTS.md" }, isError: true, details: { __synthetic: true }, content: "blocked" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolName: "edit", input: { path: "b.ts" } }, roCtx)?.block).toBe(true);
 
-            // project_audit, dag_control(status), blocked budget answer (P2-2), failed dag_run, and chained bash do NOT lift Route A cut-off:
+            // project_audit, dag_control(status), blocked budget answer (P2-2), failed dag_run, and chained bash do NOT lift multi-file direct-edit cut-off:
             inputHook({ source: "user" }, roCtx);
             expect(toolResultHook({ toolName: "project_audit", input: {}, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolResultHook({ toolName: "dag_control", input: { action: "status" }, content: "ok" }, roCtx)).toBeUndefined();
@@ -1228,15 +1242,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             expect(toolResultHook({ toolCallId: "m1", toolName: "edit", input: { path: "x1.ts" }, content: "ok" }, roCtx)).toBeUndefined();
             expect(toolCallHook({ toolCallId: "m2", toolName: "edit", input: { path: "x2.ts" } }, roCtx)?.block).toBe(true);
 
-            // GPT R5: executed-but-failed non-read-only bash calls DO count toward the 4th soft warning & 6-call hard cap:
+            // Executed-but-failed non-read-only bash calls still trigger the 4th non-blocking soft reminder without hard-blocking the 6th:
             inputHook({ source: "user" }, roCtx);
-            for (let i = 1; i <= 5; i += 1) {
+            for (let i = 1; i <= 6; i += 1) {
               expect(toolCallHook({ toolCallId: `fb${i}`, toolName: "bash", input: { command: `echo ${i} >> log && exit 1` } }, roCtx)).toBeUndefined();
               const fbRes = toolResultHook({ toolCallId: `fb${i}`, toolName: "bash", input: { command: `echo ${i} >> log && exit 1` }, isError: true, content: "exit 1" }, roCtx);
               if (i === 4) expect(fbRes?.content?.at(-1)?.text).toContain("[omp-rails coordinator]");
               else expect(fbRes).toBeUndefined();
             }
-            expect(toolCallHook({ toolCallId: "fb6", toolName: "bash", input: { command: "echo 6 >> log && exit 1" } }, roCtx)?.block).toBe(true);
 
             // P2-2: patch/apply_patch with decoy path field STILL scans patch body (blocks sensitive AGENTS.md & multi-file bypass):
             expect(extractDirectWritePaths({ toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } })).toEqual(["safe.ts", "AGENTS.md"]);
