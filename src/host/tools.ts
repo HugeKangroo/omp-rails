@@ -58,7 +58,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
-    retryable: kit.bool("Optional (action/write): set false for one-time external submissions."),
+    retryable: kit.bool("Optional (action/write): keep default true for read/idempotent remote ops; set false ONLY for irreversible one-time submissions (send/pay/delete)."),
     join: kit.en(["all", "first_pass"], "Advanced: 'all' (default) or 'first_pass' when dependsOn has multiple steps."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),

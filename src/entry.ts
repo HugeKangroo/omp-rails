@@ -9,7 +9,7 @@ import {
 } from "./core/knowledge-audit.ts";
 import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
-import { extractDirectWritePaths } from "./core/tool-observation.ts";
+import { extractDirectWritePaths, isUnexecutedToolResult } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
@@ -90,6 +90,10 @@ function registerDiagnosticCommands(deps: ToolBindingDeps): void {
     description,
     handler: async (args: string, ctx: any) => {
       const text = await runCmd(String(args ?? ""), ctx, ctx?.cwd ?? process.cwd());
+      if (typeof pi?.sendMessage === "function") {
+        try { pi.sendMessage({ customType: `omp-rails-${name}`, content: text, display: true }, { triggerTurn: false }); return; }
+        catch (err) { void err; }
+      }
       if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
       else console.log(text);
     },
@@ -146,6 +150,29 @@ async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<v
   finally { if (timer) clearTimeout(timer); }
 }
 
+function extractAskHumanAnswers(ev: any): string[] {
+  if (String(ev?.toolName ?? "").toLowerCase() !== "ask" || ev?.isError === true) return [];
+  const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+  if (!details || isUnexecutedToolResult(details) || details.timedOut === true || !Array.isArray(details.answers)) return [];
+  const out: string[] = [];
+  const pushClean = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const cleaned = raw.trim().replace(/^(?:Other|其他)\s*[:：]\s*/i, "").trim();
+    if (cleaned) out.push(cleaned);
+  };
+  for (const item of details.answers) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.timedOut === true) continue;
+    if (typeof rec.answer === "string") pushClean(rec.answer);
+    else {
+      if (Array.isArray(rec.selectedOptions)) for (const opt of rec.selectedOptions) pushClean(opt);
+      pushClean(rec.customInput);
+    }
+  }
+  return out;
+}
+
 function createTurnTracker(pi: any) {
   let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
   let reply: ReplyScope | undefined;
@@ -195,6 +222,18 @@ function createTurnTracker(pi: any) {
         original, numbered, paused: new Set(),
         clauses: numbered ? original.match(/\d+/g)! : original.split(/[,，;；。\n]/).map(part => part.trim()).filter(Boolean),
       } : undefined;
+    },
+    recordAskReply(answers: readonly string[], cwd = process.cwd(), run: RunState | null = null) {
+      const cleaned = answers.map((a) => a.trim()).filter(Boolean);
+      if (!cleaned.length) return;
+      const text = cleaned.join("\n");
+      markHumanTurn(text, cwd);
+      if (!run) { reply = undefined; return; }
+      const questions = new Set(runProgress(run).waiting.map(questionKey));
+      const budget = budgetKey(run);
+      reply = questions.size || budget
+        ? { runId: run.runId, questions, budget, original: text, numbered: false, paused: new Set(), clauses: cleaned }
+        : undefined;
     },
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
@@ -290,6 +329,8 @@ export default function railsExtension(pi: any): void {
     const settings = loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     if (event === "tool_result") {
+      const askAnswers = extractAskHumanAnswers(ev);
+      if (askAnswers.length) turns.recordAskReply(askAnswers, cwd, getScheduler(cwd, ctx).getRun());
       if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
       return;
     }

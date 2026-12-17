@@ -132,15 +132,28 @@ const UNCONFIRMED_OPTIONS = ["已人工核实完成", "仍然无法核实（保�
 const unconfirmedGate = (question: string): StepGateOutcome => ({
   passed: false, feedback: "", needsDecision: { kind: "unconfirmed_action", question, options: UNCONFIRMED_OPTIONS, askedAt: Date.now() },
 });
+function describeExternalHold(step: StepState, base: string): string {
+  const ledger = step.actionLedger;
+  const stats: string[] = [];
+  if (ledger?.succeededCalls) stats.push(`成功 ${ledger.succeededCalls} 次`);
+  if (ledger?.failedCalls.length) stats.push(`失败 ${ledger.failedCalls.length} 次（${ledger.failedCalls.slice(-2).join(", ")}）`);
+  if (ledger?.inFlight.length) stats.push(`未回执 ${ledger.inFlight.length} 次`);
+  const errLine = (step.priorReceipt ?? "").split("\n").reverse().find((line) => line.includes(" ERROR: ") || line.includes("outcome unconfirmed"));
+  const parts = [base];
+  if (stats.length) parts.push(`回执统计：${stats.join("，")}。`);
+  if (errLine) parts.push(`最近异常：${errLine.slice(0, 180)}。`);
+  if (step.receiptPath) parts.push(`完整回执日志：${step.receiptPath}`);
+  return parts.join("");
+}
 function checkWorkerOutcome({ step, runtime, workerOutput }: VerifyAttempt): StepGateOutcome | null {
   const issue = externalIssue(step);
   if (!issue || issue === "review") {
     const feedback = outputMismatch(runtime.pi, step.method?.output, workerOutput);
     return feedback ? { passed: false, feedback } : null;
   }
-  if (issue === "unknown") return unconfirmedGate("上一次外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。");
+  if (issue === "unknown") return unconfirmedGate(describeExternalHold(step, "上一次外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。"));
   if (issue === "retry") return { passed: false, feedback: "只重试失败的查询或改用其他来源补证。不能重复提交。" };
-  return unconfirmedGate("外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。");
+  return unconfirmedGate(describeExternalHold(step, "外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。"));
 }
 
 export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readOnlyRepair: boolean): Promise<StepGateOutcome> {

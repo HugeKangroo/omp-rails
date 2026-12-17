@@ -36,6 +36,8 @@ function handleApplyPreview(
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
     lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，就绪后须向用户逐项说明并结束本轮，待用户下一轮明确同意后再 apply。`);
+  } else if (run.status === "ready_to_apply" && preview?.changedFiles.length) {
+    lines.push("提示：本次仅含普通文件，核对差异与未核验项无误后，可直接调用 dag_apply(action=\"apply\") 唤起宿主确认弹窗一步写回。");
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);

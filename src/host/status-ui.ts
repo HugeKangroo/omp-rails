@@ -77,6 +77,7 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   if (s.decision) {
     const retryNote = needsRetryApproval(s) ? " (re-run needs user approval + allowActionRetry=true)" : "";
     bits.push(`question="${formatDecision(s)}"${retryNote}`);
+    if (s.decision.kind === "unconfirmed_action" && s.receiptPath) bits.push(`receipt="${s.receiptPath}"`);
   }
   if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
   if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);

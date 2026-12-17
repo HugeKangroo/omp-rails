@@ -26,6 +26,14 @@ function resolveOptionAnswer(answer: string, opts?: readonly string[]) {
   if (meaning) return { text: numeric ? meaning : text, meaning };
   if (value.startsWith("确认") && labels.filter(label => value.includes(label)).length === 1
     && labels.some(label => value.startsWith("确认" + label))) return { text, meaning: text };
+  const prefixed = opts.filter((opt, idx) => {
+    const label = labels[idx]!;
+    if (!label || !value.startsWith(label)) return false;
+    const rest = value.slice(label.length);
+    if (!/^(?:\s*[（(][^）)]*[）)])?(?:\s*[:：—-]|$)/.test(rest)) return false;
+    return !labels.some((other, j) => j !== idx && other && value.includes(other));
+  });
+  if (prefixed.length === 1) return { text, meaning: prefixed[0]!.trim() };
 }
 
 function cancelsRun(text: string): boolean {

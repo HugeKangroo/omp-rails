@@ -56,6 +56,7 @@ export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: st
   if (mode !== "action") return false;
   const low = rawName.trim().toLowerCase();
   if (low === "read") return /^https?:\/\//i.test(String(input?.path ?? input?.file_path ?? "").trim());
+  if (cls === "read_only") return low === "web_search";
   return cls !== "local_file_mutate";
 }
 

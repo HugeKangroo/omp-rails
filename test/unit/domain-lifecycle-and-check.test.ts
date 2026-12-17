@@ -47,6 +47,8 @@ describe("Domain 2: single-source tool capability classifier", () => {
   const pi = makeFakePi([
     { name: "read", sourceInfo: { source: "builtin" }, readOnly: true },
     { name: "grep", sourceInfo: { source: "builtin" }, readOnly: true },
+    { name: "glob", sourceInfo: { source: "builtin" }, readOnly: true },
+    { name: "find", sourceInfo: { source: "builtin" }, readOnly: true },
     { name: "web_search", sourceInfo: { source: "builtin" }, readOnly: true },
     { name: "write", sourceInfo: { source: "builtin" } },
     { name: "edit", sourceInfo: { source: "builtin" } },
@@ -130,6 +132,10 @@ describe("Domain 2: single-source tool capability classifier", () => {
     expect(shouldObserveToolSideEffect(pi, "read", "read", { path: "https://example.com" })).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "local.txt" })).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "https://example.com" })).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "action", "grep", { pattern: "foo" })).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "glob", { pattern: "*.py" })).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "find", { path: "." })).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "web_search", { query: "test" })).toBe(true);
     expect(shouldObserveToolSideEffect(pi, "action", "bash")).toBe(true);
   });
 });
@@ -1054,6 +1060,98 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(declinedRetry.reason).toContain("rejected_by_user");
     } finally {
       rmSync(rawIsoDir, { recursive: true, force: true });
+    }
+  });
+
+  test("OMP native ask tool submits genuine human replies to dag_control answer (rejecting cancelled & timed-out defaults), and unconfirmed_action surfaces receipt diagnostics", async () => {
+    const rawDir = mkdtempSync(path.join(tmpdir(), "rails-native-ask-"));
+    const dir = realpathSync(rawDir);
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(dir, "cache");
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo, { recursive: true });
+    try {
+      const sid = "sess-native-ask";
+      const handlers = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      railsExtension({
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+      });
+      const ctx = {
+        cwd: repo, isProjectTrusted: true, hasUI: true,
+        sessionManager: { getSessionFile: () => "/tmp/ask.jsonl", getSessionId: () => sid },
+      };
+      await handlers.get("session_start")!({}, ctx);
+
+      // Start an action step that fails once (with retryable=false) -> unconfirmed_action must include receipt stats, last error & receiptPath
+      const scheduler = new DagScheduler(sid);
+      scheduler.startRun({
+        cwd: repo, goal: "Remote batch export",
+        steps: [{ id: "act", title: "Batch Export", goal: "Cut clips", mode: "action", retryable: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true,
+          async executeTurn({ onExternalSideEffect }) {
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c1" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=command-ref=aaa • 3 items exported" });
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=command-ref=bbb • transport: connection reset" });
+            return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const heldRun = scheduler.getRun()!;
+      expect(heldRun.status).toBe("waiting_decision");
+      const q = heldRun.steps[0]!.decision!.question;
+      expect(q).toContain("成功 1 次，失败 1 次");
+      expect(q).toContain("transport: connection reset");
+      expect(q).toContain("完整回执日志：");
+
+      // Hydrate into extension and verify cancelled / timedOut ask NEVER unlocks dag_control answer
+      await handlers.get("session_switch")!({}, ctx);
+      const onResult = handlers.get("tool_result")!;
+      onResult({ toolName: "ask", isError: true, details: { answers: [{ name: "d", answer: "已人工核实完成" }] } }, ctx);
+      const afterCancel = await tools.get("dag_control")!.execute("a1", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx);
+      expect(afterCancel.content[0].text).toContain("拍板回复已拦截");
+
+      onResult({ toolName: "ask", isError: false, details: { timedOut: true, answers: [{ name: "d", answer: "已人工核实完成" }] } }, ctx);
+      const afterTimeout = await tools.get("dag_control")!.execute("a2", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx);
+      expect(afterTimeout.content[0].text).toContain("拍板回复已拦截");
+
+      // Conflicting answer mixing two options ("已人工核实完成：还是取消本次任务") MUST cancel (never falsely confirm!)
+      const conflictLabel = "已人工核实完成：还是先取消本次任务";
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "Other: 这个我怎么替你核实？" }] } }, ctx);
+      const afterQuestion = await tools.get("dag_control")!.execute("a2q", { action: "answer", stepId: "act", answer: "这个我怎么替你核实？" }, undefined, undefined, ctx);
+      expect(afterQuestion.content[0].text).toContain("仍处于待核实状态");
+      expect(conflictLabel).toContain("取消本次任务");
+
+      // Genuine user submission via OMP native ask form (including "<option>（推荐）：说明" label style!) unlocks dag_control answer
+      const label = "已人工核实完成（推荐）：本地产物已核对一致";
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: label }] } }, ctx);
+      const accepted = await tools.get("dag_control")!.execute("a3", { action: "answer", stepId: "act", answer: label }, undefined, undefined, ctx);
+      expect(accepted.content[0].text).toContain("已将用户拍板传回");
+      expect(accepted.content[0].text).not.toContain("拍板回复已拦截");
+
+      // /dag and /audit prefer native pi.sendMessage(..., { triggerTurn: false }) so multi-line reports stay scrollable in chat, falling back to ui.notify
+      const sent: Array<{ msg: any; opts: any }> = [];
+      const cmds = new Map<string, any>();
+      railsExtension({
+        registerTool: () => undefined,
+        registerCommand: (n: string, def: any) => cmds.set(n, def),
+        on: () => undefined,
+        sendMessage: (msg: any, opts: any) => sent.push({ msg, opts }),
+      });
+      await cmds.get("dag")!.handler("", ctx);
+      await cmds.get("audit")!.handler("", ctx);
+      expect(sent.map((s) => s.msg.customType)).toEqual(["omp-rails-dag", "omp-rails-audit"]);
+      expect(sent.every((s) => s.msg.display === true && s.opts?.triggerTurn === false)).toBe(true);
+      expect(sent[0]!.msg.content).toContain("目标: Remote batch export");
+    } finally {
+      rmSync(rawDir, { recursive: true, force: true });
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
     }
   });
 

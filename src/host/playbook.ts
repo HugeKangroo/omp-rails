@@ -26,7 +26,7 @@ const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
   + "- 单目标可用模板（implement/refactor/investigate/action/swarm_explore，分支设 branchMode=\"check\" 或 \"action\"）；"
   + "多模块或分阶段任务直接写 steps + dependsOn：无依赖步骤自动并行隔离执行并合并，有依赖的按阶段串联。\n"
   + "- 交付步已内置零历史盲审，勿叠纯复述 read 步；上游缺口用 read 只读补证，本地跑测/复算用 mode=\"check\"；"
-  + "只读外部查询保持默认 retryable（按 actionRetry 重试失败查询并交独立盲审），一次性不可逆外部提交独立成步设 retryable=false；"
+  + "只读外部查询或幂等远端操作保持默认 retryable（按 actionRetry 重试失败查询并交独立盲审），一次性不可逆外部提交独立成步设 retryable=false；"
   + "重要自拟方案交付前可派单步只读核对原件（列已证实/不符/未核实，不重做原件）；超大目录用 scopeDir，体检用 project_audit。\n"
   + "- 折叠为 bash CLI 时用 `dag_run -j - <<'JSON'`（参数见 `--help`；优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns，默认最多 6 条原话）。";
 
@@ -36,8 +36,9 @@ const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取�
 function formatRunPhaseGuide(run: RunState): string | null {
   const { waiting } = runProgress(run);
   if (run.budgetPaused || run.status === "waiting_decision" || waiting.length > 0) {
-    return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
-      + "按题转交用户本轮明确答复的完整分句调用 dag_control(action=\"answer\")（进度询问/暂缓不能充当选择，唤醒回合不可沿用上轮答复）；"
+    return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），步骤拍板可用聊天回复或 OMP 原生 ask 表单复用原选项词让用户点选（unconfirmed_action 勿预选确认项，超时/取消不可代答；预算暂停直接文字告知已用费用与上限，勿再用 ask 叠加宿主预算选择框），已问过的勿重复打扰。"
+      + "遇到外部核实暂停时，先按回执日志向用户说清具体失败操作与核对标准，勿编造「凡外部操作必确认」。"
+      + "按题转交用户主动提交的原话或选项调用 dag_control(action=\"answer\")（进度询问/暂缓不能充当选择，唤醒回合不可沿用上轮答复）；"
       + "缺回执、成功后又失败或已人工核实完成的外部操作不自动重放，仅用户明确同意重跑时传 allowActionRetry=true；"
       + "答复扩大范围或用户要求先看时传 applyMode=\"confirm\"；预算暂停省略 stepId。";
   }
@@ -46,8 +47,9 @@ function formatRunPhaseGuide(run: RunState): string | null {
       + "需求或范围变化先按 stepId 暂停旧去向，再 dag_control(action=\"extend\") 追加下游步骤，只重做受影响部分。";
   }
   if (run.status === "ready_to_apply") {
-    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项，"
-      + "向用户逐项写清原因、选项与推荐项并结束本轮，等用户下一轮明确同意后再 dag_apply(action=\"apply\")（绝不同轮偷跑）；"
+    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
+      + "若含受保护/敏感文件，须向用户逐项说明原因、选项与推荐项并结束本轮，等用户下一轮明确同意（或经 ask 点选同意）后再 dag_apply(action=\"apply\")（绝不同轮偷跑）；"
+      + "若仅普通文件，核对差异无误后可直接调用 dag_apply(action=\"apply\") 由宿主弹窗一步确认（不必先在聊天里重复确认两遍）。"
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
