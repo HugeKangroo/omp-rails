@@ -156,7 +156,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
     expect(specBlock).toContain("伴随模式");
-    expect(specBlock).toContain("dag_run -j");
+    expect(specBlock).toContain("dag_control");
+    expect(specBlock).toContain("-j - <<'JSON'");
+    expect(specBlock).toContain("agent://<id>");
+    expect(specBlock).not.toContain("agentHubId");
     expect(specBlock).toContain("skill://interrogate");
     expect(specBlock).toContain("做计划拆解");
     expect(specBlock).toContain("直接修改不纳入后台撤回");
@@ -830,7 +833,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const pb = buildPlaybookBlock("assist", null)!;
       expect(pb).toContain("事前验尸");
       expect(pb).toContain("验收标准");
-      expect(pb).toContain('branchMode="check" 或 "action"');
+      expect(pb).toContain('mode="check"');
       expect(pb).toContain("默认假设与待目检项");
 
       // P0-1 & R6: Custom multi-step DAG merges top-level + local acceptance & verify on terminal/non-read steps instead of dropping top-level:
@@ -1274,8 +1277,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             }
             for (const good of [
               "git status && git branch --show-current", "find . -name '*.ts' -type f",
-              "rg -n \"foo|bar\" src/ | head -n 20", "sort -u in.txt | uniq -c",
-              "tree -L 2", "sort --check in.txt", "uniq -- -a",
+              "rg -n \"foo|bar\" src/ | head -n 20", "wc -l in.txt | cut -d' ' -f1",
+              "stat package.json", "git diff HEAD",
             ]) {
               expect(isReadOnlyInspectionBash("bash", { command: good })).toBe(true);
             }

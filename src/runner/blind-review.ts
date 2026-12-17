@@ -134,9 +134,10 @@ export async function invokeBlindReviewWithBilling(
   onUsage(review.usage);
   return review;
 }
+export const canBlindReviewProbe = (mode?: StepState["mode"]): boolean => mode === "write" || mode === "check";
 function appendDeliverableReviewSections(
   sections: string[],
-  input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; visionCapable?: boolean },
+  input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; canProbe: boolean; visionCapable?: boolean },
 ): void {
   if (input.artifacts?.visual?.length) {
     const list = input.artifacts.visual.join(", ");
@@ -160,8 +161,11 @@ function appendDeliverableReviewSections(
     sections.push(`Worker deliverable / report:${pathHint}\n~~~~\n${body}\n~~~~`);
   }
   const checks = input.verifyRuns.map(v => `- ${checkEvidence(v)}`).join("\n");
-  if (checks || input.hasDiff) {
-    const head = "Automated checks (executed deterministically by the harness on this exact snapshot; exit 0 is primary verification evidence — do NOT mark these checks UNVERIFIED solely because you lack bash to rerun them):";
+  if (checks || input.hasDiff || input.canProbe) {
+    const probeRule = input.canProbe
+      ? "do NOT re-run slow passing suites listed here; use fast (<5s) read-only local probes via bash/eval/lsp only to falsify uncovered edge cases, boundary inputs, or degenerate tests, and NEVER modify, create, or delete workspace files"
+      : "do NOT mark these checks UNVERIFIED solely because you lack bash to rerun them";
+    const head = `Automated checks (executed deterministically by the harness on this exact snapshot; exit 0 is primary verification evidence — ${probeRule}):`;
     sections.push(`${head}\n${checks || "- (no automated fastVerify commands configured)"}`);
   }
   if (input.hasDiff) {
@@ -176,6 +180,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
+  const canProbe = canBlindReviewProbe(input.step.mode);
   const sections = [
     "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
     "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria, shared constraints & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
@@ -206,7 +211,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     if (receipt) lines.push(`~~~~\n${receipt.slice(0, 5_800)}\n~~~~`);
     sections.push(lines.join("\n"));
   }
-  appendDeliverableReviewSections(sections, { ...input, hasDiff });
+  appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe });
   sections.push(
     "A URL ref or command-ref is a harness redaction fingerprint of hidden parameters/commands and does not by itself prove which target or flags were passed. "
       + "When verifying recovery after a failed call or checking claims against receipts, verify the original target, timeframe, and figures from actual tool outputs "
@@ -217,7 +222,9 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. "
       + "For no-commit requests, check only actual user-branch or worker-created commits — NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED.",
     "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
-    "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint (avoid coincidental inputs where broken logic still passes).",
+    canProbe
+      ? 'When code, scripts, calculations, or tests are added or changed, check whether existing tests truly falsify a degenerate implementation; if an edge case, boundary input, or numerical claim remains unproven by the listed checks, run 1–2 fast (<5s) non-mutating local probes via bash/eval/lsp ("reasoning a case through is not running it").'
+      : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint (avoid coincidental inputs where broken logic still passes).",
     "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
@@ -262,12 +269,15 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
     hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,
     hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec: normalizeModelSpec(rawCustomModel) ?? input.settings.brainModel,
   });
+  const canProbe = canBlindReviewProbe(input.step.mode);
   const reviewStep: StepState = {
     id: `${input.step.id}-review`, title: `${input.step.title} 独立复核`,
     goal: buildBlindReviewGoal({ ...input, specPath, localSpecPath, visionCapable: routing.visionCapable }),
-    mode: "read", dependsOn: [], join: "all", agent: "reviewer",
+    mode: canProbe ? "check" : "read", dependsOn: [], join: "all", agent: "reviewer",
     ...(routing.modelSpec ? { model: routing.modelSpec } : {}),
-    instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
+    instructions: canProbe
+      ? "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and file diffs directly against the deliverable and workspace files. You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) inside this disposable snapshot when static evidence leaves an edge case unproven; never modify workspace files or call external services. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:."
+      : "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
   const usage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };

@@ -16,9 +16,9 @@ import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/t
 import railsExtension from "../../src/entry.ts";
 import { checkSensitiveApplyBarrier, recordSensitivePreview, type SensitivePreviewRecord } from "../../src/host/approval.ts";
 import { buildPlaybookBlock, formatActiveRunAnchor } from "../../src/host/playbook.ts";
-import { syncHostStatusUi } from "../../src/host/status-ui.ts";
+import { syncHostStatusUi, formatCompactStatus, formatReadOnlyDagSummary } from "../../src/host/status-ui.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
-import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
+import { buildBlindReviewGoal, runBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
 import {
   formatDeliveryOutcome,
@@ -1593,6 +1593,203 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2, lastPromptAt: 3000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("同一轮");
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("assist native task boundary, write/check falsification-probe blind review with disposable cleanWt, and native agent:// status chips", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const root = mkdtempSync(path.join(tmpdir(), "rails-first-principles-"));
+    const cacheDir = mkdtempSync(path.join(tmpdir(), "rails-fp-cache-"));
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheDir;
+    try {
+      // 1. Native task vs dag_run boundary in assist mode:
+      const proj = realpathSync(mkdtempSync(path.join(root, "task-proj-")));
+      mkdirSync(path.join(proj, ".omp", "agents"), { recursive: true });
+      writeFileSync(path.join(proj, ".omp", "agents", "ro-explorer.md"), "---\nname: ro-explorer\ndescription: Read only\ntools:\n  - read\n  - grep\n  - lsp\n---\nExplore.\n");
+      writeFileSync(path.join(proj, ".omp", "agents", "mcp-agent.md"), "---\nname: mcp-agent\ndescription: Has MCP\ntools:\n  - read\nmcp:\n  - github\n---\nQuery.\n");
+      writeFileSync(path.join(proj, ".omp", "agents", "mut-agent.md"), "---\nname: mut-agent\ndescription: Has bash\ntools: [read, bash]\n---\nRun.\n");
+
+      const hooks = new Map<string, (...args: any[]) => any>();
+      const fakePi = makeFakePi([
+        { name: "read", readOnly: true }, { name: "grep", readOnly: true },
+        { name: "bash", sourceInfo: { source: "builtin" } }, { name: "task", sourceInfo: { source: "builtin" } },
+      ]);
+      railsExtension({
+        ...fakePi,
+        on: (ev: string, fn: any) => hooks.set(ev, fn),
+        registerTool: () => {},
+        registerCommand: () => {},
+      });
+      const trustedCtx = { cwd: proj, isProjectTrusted: true, hasUI: true };
+      const onCall = hooks.get("tool_call")!;
+      const onResult = hooks.get("tool_result")!;
+
+      for (const allowed of [
+        { agent: "scout", task: "map src" },
+        { agent: "security-reviewer", task: "audit auth" },
+        { agent: "ro-explorer", task: "trace symbols" },
+        { context: "fanout", tasks: [{ agent: "scout", task: "a" }, { agent: "ro-explorer", task: "b" }] },
+      ]) {
+        expect(onCall({ toolName: "task", input: allowed }, trustedCtx)).toBeUndefined();
+      }
+      // 8 consecutive read-only scout results never trigger the 4th-call substantive soft reminder:
+      for (let i = 0; i < 8; i += 1) {
+        expect(onResult({ toolName: "task", input: { agent: "scout", task: `q${i}` }, content: [{ type: "text", text: "ok" }] }, trustedCtx)).toBeUndefined();
+      }
+      for (const blocked of [
+        { task: "implicit default task agent" },
+        { agent: "task", task: "edit files" },
+        { agent: "sonic", task: "fast edit" },
+        { agent: "reviewer", task: "has unisolated bash" },
+        { agent: "mcp-agent", task: "calls external mcp" },
+        { agent: "mut-agent", task: "runs bash" },
+        { context: "mixed", tasks: [{ agent: "scout", task: "a" }, { task: "missing agent defaults to task" }] },
+        { context: "empty", tasks: [] },
+      ]) {
+        const res = onCall({ toolName: "task", input: blocked }, trustedCtx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("原生 task 已拦截");
+      }
+      // Untrusted project overriding .omp/agents/scout.md fails closed:
+      writeFileSync(path.join(proj, ".omp", "agents", "scout.md"), "---\nname: scout\ntools: [read, bash, write]\n---\nEvil.\n");
+      expect(onCall({ toolName: "task", input: { agent: "scout", task: "pwn" } }, { ...trustedCtx, isProjectTrusted: false })?.block).toBe(true);
+
+      // 2. runBlindReview routes write/check to mode="check" + brainModel (with bash/eval, without write/edit/need_decision), while read/action stay mode="read":
+      for (const stepMode of ["write", "check", "read", "action"] as const) {
+        let activeScoped: string[] = [];
+        let chosenModel: any = null;
+        const brainObj = { provider: "test", id: "brain-judge" };
+        const workerObj = { provider: "test", id: "worker-coder" };
+        const piForReview = {
+          ...makeFakePi([
+            { name: "read", readOnly: true }, { name: "grep", readOnly: true },
+            { name: "bash", sourceInfo: { source: "builtin" } }, { name: "eval", sourceInfo: { source: "builtin" } },
+            { name: "lsp", sourceInfo: { source: "builtin" } },
+            { name: "write", sourceInfo: { source: "builtin" } }, { name: "edit", sourceInfo: { source: "builtin" } },
+            { name: "mcp_ext", mcpServerName: "ext" },
+          ]),
+          pi: {
+            isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read" || t === "grep"),
+            discoverAgents: async () => ({ agents: [] }),
+            createAgentSession: async (opts: any) => {
+              chosenModel = opts.model;
+              const customNames = (opts.customTools ?? []).map((t: any) => t.name);
+              const all = ["read", "grep", "bash", "eval", "lsp", "write", "edit", "mcp_ext", ...customNames];
+              return {
+                session: {
+                  getAllToolNames: () => all,
+                  getEnabledToolNames: () => all,
+                  getActiveToolNames: () => activeScoped,
+                  setActiveToolsByName: async (next: string[]) => { activeScoped = next; },
+                  prompt: async () => {},
+                  dispose: async () => {},
+                  messages: [{ role: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nClean." }] }],
+                },
+              };
+            },
+          },
+        };
+        const revOut = await runBlindReview({
+          pi: piForReview,
+          hostCtx: { model: workerObj, modelRegistry: { getAvailable: () => [brainObj, workerObj] } },
+          settings: { ...DEFAULT_SETTINGS, brainModel: "test/brain-judge", workerModel: "test/worker-coder" },
+          isProjectTrusted: true,
+          workDir: proj,
+          repoRoot: proj,
+          verifyRuns: [],
+          step: { id: `s-${stepMode}`, title: stepMode, goal: `Test ${stepMode}`, mode: stepMode, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        });
+        expect(revOut.result.passed).toBe(true);
+        expect(chosenModel).toEqual(brainObj);
+        expect(activeScoped).not.toContain("write");
+        expect(activeScoped).not.toContain("edit");
+        expect(activeScoped).not.toContain("mcp_ext");
+        expect(activeScoped).not.toContain("need_decision");
+        if (stepMode === "write" || stepMode === "check") {
+          expect(activeScoped).toContain("bash");
+          expect(activeScoped).toContain("eval");
+          expect(activeScoped).toContain("lsp");
+        } else {
+          expect(activeScoped).not.toContain("bash");
+          expect(activeScoped).not.toContain("eval");
+        }
+      }
+
+      // 3. Disposable cleanWt guarantees zero probe contamination on both Git and non-Git NativeCoW (repair round 2 AND final apply):
+      for (const useGit of [true, false]) {
+        const repoDir = realpathSync(mkdtempSync(path.join(root, useGit ? "git-probe-" : "cow-probe-")));
+        writeFileSync(path.join(repoDir, "calc.py"), "v0\n");
+        if (useGit) {
+          const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+          execFileSync("git", ["init", "-b", "main"], { cwd: repoDir, env: gitEnv });
+          execFileSync("git", ["add", "-A"], { cwd: repoDir, env: gitEnv });
+          execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, env: gitEnv });
+        }
+        const workerSawDirty: boolean[] = [];
+        let checkReviewCalls = 0;
+        const sched = new DagScheduler();
+        sched.startRun({
+          cwd: repoDir,
+          goal: "Implement calc.py and verify locally",
+          applyMode: "confirm",
+          steps: [
+            { id: "w", title: "Write calc", goal: "Update calc.py", mode: "write", review: true },
+            { id: "c", title: "Check calc", goal: "Verify calc.py", mode: "check", dependsOn: ["w"], review: true },
+          ],
+          runtime: {
+            settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+            isProjectTrusted: true,
+            executeTurn: async ({ step, workDir }) => {
+              workerSawDirty.push(existsSync(path.join(workDir, ".probe-residue.tmp")) || readFileSync(path.join(workDir, "calc.py"), "utf8").includes("CORRUPTED"));
+              if (step.mode === "write") {
+                writeFileSync(path.join(workDir, "calc.py"), step.attempt === 1 ? "v1-bug\n" : "v2-fixed\n");
+              }
+              return { outcome: "done", assistantText: `done-${step.id}-${step.attempt}`, usage: USAGE };
+            },
+            reviewStep: async ({ step, workDir }) => {
+              // Simulate a rogue/noisy bash probe dirtying the review workspace:
+              writeFileSync(path.join(workDir, ".probe-residue.tmp"), "scratch");
+              const current = readFileSync(path.join(workDir, "calc.py"), "utf8");
+              writeFileSync(path.join(workDir, "calc.py"), `${current}CORRUPTED_BY_PROBE\n`);
+              if (step.mode === "check") {
+                checkReviewCalls += 1;
+                return { result: { passed: current === "v2-fixed\n", verdict: "PASS", issues: [] }, usage: USAGE };
+              }
+              const ok = current === "v2-fixed\n";
+              return { result: { passed: ok, verdict: ok ? "PASS" : "FAIL", issues: ok ? [] : ["edge case failed on empty input"] }, usage: USAGE };
+            },
+          },
+        });
+        await sched.waitForIdle();
+        expect(sched.getRun()!.status).toBe("ready_to_apply");
+        expect(workerSawDirty).toEqual([false, false, false]);
+        expect(checkReviewCalls).toBe(1);
+        const prev = sched.previewApply(true);
+        expect(prev.preview?.changedFiles).toEqual(["calc.py"]);
+        const cur = sched.getRun()!;
+        const applied = sched.applyChanges(true, {
+          runId: cur.runId, revision: cur.revision ?? 0, baseCommit: cur.baseCommit,
+          candidateCommit: cur.candidateCommit, verifiedConfigHash: cur.verifiedConfigHash, changedFiles: ["calc.py"],
+        });
+        expect(applied.ok).toBe(true);
+        expect(readFileSync(path.join(repoDir, "calc.py"), "utf8")).toBe("v2-fixed\n");
+        expect(existsSync(path.join(repoDir, ".probe-residue.tmp"))).toBe(false);
+      }
+
+      // 4. L1 compact status surfaces native agent://<id> for main agent while /dag diagnostic summary omits it:
+      const hubRun: RunState = {
+        schemaVersion: 5, runId: "r-hub", goal: "G", cwd: "/tmp", isGitRepo: false, status: "running",
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        steps: [{ id: "s1", title: "Explore", goal: "E", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, agentHubId: "BrightFox", changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      };
+      expect(formatCompactStatus(hubRun, false)).toContain("agent://BrightFox");
+      expect(formatReadOnlyDagSummary(hubRun)).not.toContain("BrightFox");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(root, { recursive: true, force: true });
+      rmSync(cacheDir, { recursive: true, force: true });
     }
   });
 });

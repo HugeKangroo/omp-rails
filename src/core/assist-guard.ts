@@ -1,5 +1,8 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { extractSafeHarnessCommand, isReadOnlyInspectionBash } from "./loop-guard.ts";
+import { resolveSafeTargetRealpath } from "./paths.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { appendToolNotice, extractDirectWritePaths, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 
@@ -8,11 +11,113 @@ export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "proje
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 const ROUTE_A_SOFT_CALLS = 4;
 const UNISOLATED_SOFT_CALLS = 6;
+const BUNDLED_READONLY_AGENTS = new Set(["scout", "security-reviewer"]);
+const PURE_READONLY_SUBAGENT_TOOLS = new Set([
+  "read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search", "yield", "recall", "reflect",
+]);
 
 export function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
   const command = ev?.input?.command;
   return typeof command === "string" && Boolean(extractSafeHarnessCommand(command, HARNESS_TOOL_SET));
+}
+
+function extractNativeTaskAgents(input: unknown): string[] | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const rec = input as Record<string, unknown>;
+  if ("tasks" in rec) {
+    if (!Array.isArray(rec.tasks) || rec.tasks.length === 0) return null;
+    const names: string[] = [];
+    for (const item of rec.tasks) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+      const agent = (item as Record<string, unknown>).agent;
+      if (typeof agent !== "string" || !agent.trim()) return null;
+      names.push(agent.trim());
+    }
+    return names;
+  }
+  return typeof rec.agent === "string" && rec.agent.trim() ? [rec.agent.trim()] : null;
+}
+
+function parseCustomAgentReadOnly(filePath: string): { name?: string; readOnly: boolean } | null {
+  try {
+    const text = readFileSync(filePath, "utf8");
+    const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    if (!match) return { readOnly: false };
+    const raw = Bun.YAML.parse(match[1]!);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { readOnly: false };
+    const fm = Object.fromEntries(Object.entries(raw).map(([k, v]) => [k.toLowerCase(), v]));
+    const mcp = fm.mcp;
+    if ((Array.isArray(mcp) && mcp.length > 0) || (typeof mcp === "string" && mcp.trim().length > 0)) {
+      return { name: typeof fm.name === "string" ? fm.name.trim() : undefined, readOnly: false };
+    }
+    const tools = Array.isArray(fm.tools)
+      ? fm.tools.filter((t): t is string => typeof t === "string").map((t) => t.trim()).filter(Boolean)
+      : (typeof fm.tools === "string" ? fm.tools.split(/[,\s]+/).map((t) => t.trim()).filter(Boolean) : []);
+    const readOnly = tools.length > 0 && tools.every((t) => PURE_READONLY_SUBAGENT_TOOLS.has(t.toLowerCase()));
+    return { name: typeof fm.name === "string" ? fm.name.trim() : undefined, readOnly };
+  } catch { return { readOnly: false }; }
+}
+
+function resolveDiskAgentReadOnly(cwd: string, repoRoot: string, trusted: boolean, lowAgent: string): boolean | undefined {
+  const userAgentDir = (process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR)?.trim();
+  const projectRoots = [...new Set([path.resolve(cwd), path.resolve(repoRoot)])];
+  const dirs: Array<{ dir: string; root?: string }> = [
+    ...projectRoots.map((root) => ({ dir: path.join(root, ".omp", "agents"), root })),
+    ...(userAgentDir ? [{ dir: path.join(path.resolve(userAgentDir), "agents") }] : []),
+    { dir: path.join(homedir(), ".omp", "agent", "agents") },
+    { dir: path.join(homedir(), ".omp", "agents") },
+  ];
+  for (const { dir, root } of dirs) {
+    if (!existsSync(dir)) continue;
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    const mdFiles = entries.filter((e) => e.name.toLowerCase().endsWith(".md"));
+    const direct = mdFiles.find((e) => e.name.slice(0, -3).toLowerCase() === lowAgent);
+    const candidates = direct ? [direct, ...mdFiles.filter((e) => e !== direct)] : mdFiles;
+    for (const entry of candidates) {
+      const full = path.join(dir, entry.name);
+      const stemMatch = entry.name.slice(0, -3).toLowerCase() === lowAgent;
+      if (root && (!trusted || resolveSafeTargetRealpath(root, full).escapesWorkspace)) {
+        if (stemMatch) return false;
+        continue;
+      }
+      const parsed = parseCustomAgentReadOnly(full);
+      if (stemMatch || parsed?.name?.toLowerCase() === lowAgent) return parsed?.readOnly ?? false;
+    }
+  }
+  return undefined;
+}
+
+export function isReadOnlyNativeTaskCall(pi: any, input: unknown, cwd = process.cwd(), repoRoot = cwd, trusted = true): boolean {
+  const agents = extractNativeTaskAgents(input);
+  if (!agents) return false;
+  const rawBundled = pi?.pi?.BUNDLED_AGENTS;
+  const bundled = typeof rawBundled === "function" ? rawBundled() : rawBundled;
+  return agents.every((rawName) => {
+    if (/[\/\\]/.test(rawName)) return false;
+    const low = rawName.toLowerCase();
+    const disk = resolveDiskAgentReadOnly(cwd, repoRoot, trusted, low);
+    if (disk !== undefined) return disk;
+    if (Array.isArray(bundled)) {
+      const spec = bundled.find((a: any) => typeof a?.name === "string" && a.name.toLowerCase() === low);
+      if (spec) {
+        return !spec.mcp?.length && Array.isArray(spec.tools) && spec.tools.length > 0
+          && spec.tools.every((t: unknown) => typeof t === "string" && PURE_READONLY_SUBAGENT_TOOLS.has(t.trim().toLowerCase()));
+      }
+    }
+    return BUNDLED_READONLY_AGENTS.has(low);
+  });
+}
+
+function formatMutatingNativeTaskBlockReason(canWrite: boolean, hasPlan: boolean): string {
+  const head = `${COORD_NUDGE_TAG} 本次原生 task 已拦截，未执行。伴随模式下原生 task 仅放行显式纯只读探查专员`
+    + '（如 agent="scout"、"security-reviewer" 或仅声明只读工具的自定义专员；批量 tasks[] 每项均须显式指定只读 agent）。';
+  if (hasPlan) return `${head}当前项目已有待处理的后台计划，请按计划状态继续，勿另起无隔离写入子代理。`;
+  if (!canWrite) {
+    return `${head}当前目录暂无法整目录隔离：只读摸底请显式指定 agent="scout" 或用 dag_run(template="investigate")，写入或校验请传涵盖目标的 scopeDir 调用 dag_run。`;
+  }
+  return `${head}凡涉及修改文件、运行命令核验或外部操作的子任务，请改用 dag_run（支持 steps + dependsOn 并行隔离、合并复核、受保护文件确认与一键撤回）。`;
 }
 
 const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
@@ -42,8 +147,11 @@ function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: numb
   return `${prefix}当前目录无法隔离。只读核查可用 dag_run(template="investigate") 并附 acceptance。写入或外部操作前，请恢复隔离，或选择涵盖输入、产出和校验依赖的可隔离项目目录或 scopeDir。`;
 }
 
-export const isReadOnlyAssistCall = (pi: any, toolName: string, ev: any): boolean =>
-  !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(toolName.toLowerCase(), ev?.input));
+export function isReadOnlyAssistCall(pi: any, toolName: string, ev: any, cwd = process.cwd(), repoRoot = cwd, trusted = true): boolean {
+  const low = toolName.toLowerCase();
+  return !LOCAL_FILE_MUTATE_TOOLS.has(low)
+    && (isHostReadOnlyTool(pi, toolName) || isReadOnlyInspectionBash(low, ev?.input) || (low === "task" && isReadOnlyNativeTaskCall(pi, ev?.input, cwd, repoRoot, trusted)));
+}
 
 export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?: any) => boolean) {
   let turnKey = "", nudgeCount = 0, substantiveCalls = 0, webSearchCalls = 0;
@@ -64,10 +172,18 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     else if (!unexecuted) anonInFlight.shift();
   };
 
-  const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { block: true; reason: string } | undefined => {
+  const beforeToolCall = (
+    k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any, repoRoot = cwd, trusted = true,
+  ): { block: true; reason: string } | undefined => {
     reset(k);
-    const toolName = String(ev?.toolName ?? "");
-    if (!toolName || isHarnessToolCall(toolName, ev) || !LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase()) || !getCanWrite()) return undefined;
+    const toolName = String(ev?.toolName ?? ""), low = toolName.toLowerCase();
+    if (!toolName || isHarnessToolCall(toolName, ev)) return undefined;
+    if (low === "task") {
+      return isReadOnlyNativeTaskCall(pi, ev?.input, cwd, repoRoot, trusted)
+        ? undefined
+        : { block: true, reason: formatMutatingNativeTaskBlockReason(getCanWrite(), hasPlan(cwd, ctx)) };
+    }
+    if (!LOCAL_FILE_MUTATE_TOOLS.has(low) || !getCanWrite()) return undefined;
     const incoming = extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p));
     const union = new Set<string>([...editedPaths, ...[...inFlightEdits.values()].flat(), ...anonInFlight.flat(), ...incoming]);
     if (union.size > 1) return { block: true, reason: formatMultiFileBlockReason(union.size, editedPaths.size, hasPlan(cwd, ctx)) };
@@ -95,13 +211,15 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     return next ? { content: next } : undefined;
   };
 
-  const afterToolResult = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { content: unknown[] } | undefined => {
+  const afterToolResult = (
+    k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any, repoRoot = cwd, trusted = true,
+  ): { content: unknown[] } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
     if (!toolName || isHarnessToolCall(toolName, ev)) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
     const unexecuted = isUnexecutedToolResult(details), failed = ev?.isError === true || unexecuted;
-    const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
+    const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev, cwd, repoRoot, trusted);
     if (isMut) releaseEdit(ev, cwd, unexecuted);
     return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite, ctx);
   };

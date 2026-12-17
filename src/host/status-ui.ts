@@ -62,6 +62,7 @@ export function formatPrerequisites(step: StepState): string {
 }
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];
+  if (!diagnostic && s.agentHubId) bits.push(`agent://${s.agentHubId}`);
   if (diagnostic) bits.push(s.mode, `改动 ${s.changedFiles.length} 个文件`);
   if (s.dependsOn.length && (diagnostic || s.status === "pending")) bits.push(formatPrerequisites(s));
   if (s.changedFiles.length > 0) bits.push(`files=[${formatFileList(s.changedFiles, 6)}]`);

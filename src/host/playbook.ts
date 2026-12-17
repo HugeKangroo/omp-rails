@@ -8,27 +8,25 @@ export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 export { HARNESS_TOOL_NAMES } from "../core/assist-guard.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
-const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/agentHubId/内部工具名。"
+const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（在运行步骤可用原生 `agent://<id>` 状态胶囊指代）。"
   + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”还原。";
 
 const ASSIST_MODE_GUIDE = "伴随模式（默认优先走 dag_run，允许轻量场景跳过）：\n"
-  + "- 为减少模型幻觉与误改，凡是需要产出成果、修改文件、核查验证或执行外部操作的任务，默认推荐使用 dag_run"
-  + "（自带隔离工作区、并行合并、客观校验、零历史盲审与可撤回备份；Git 与非 Git 均支持；"
+  + "- 为减少幻觉与误改，凡需产出成果、改文件、本地核验或外部操作的任务，默认推荐使用 dag_run"
+  + "（隔离、并行合并、客观校验、零历史盲审与一键撤回；Git 与非 Git 均支持；"
   + "普通文件验过自动写回，要先看传 applyMode=\"confirm\"，AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件预览确认再落盘）。\n"
-  + "- 仅在纯闲聊、简单问答、轻量只读摸底（可复用原生 scout），或一眼看全且无需独立复核的单文件微改时，允许跳过直接处理"
-  + "（直接修改不纳入后台撤回；同轮改第 2 个文件或受保护文件会拦下转 dag_run）。";
+  + "- 仅在纯问答、轻量只读摸底（可复用原生 scout，如 task 指定 agent=\"scout\"/\"security-reviewer\"），或无需复核的单文件微改时允许直接处理"
+  + "（直接修改不纳入后台撤回；改文件子代理、同轮改第 2 个文件或受保护文件均拦下转 dag_run）。";
 
 const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
   + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
 
 const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
   + "- 派工前先想清整体目标，一次提交完整多步/并行计划；勿干一小步回主会话再串行派下一步，也别把无关大模块硬塞成单步。\n"
-  + "- 单目标可用模板（implement/refactor/investigate/action/swarm_explore，分支设 branchMode=\"check\" 或 \"action\"）；"
-  + "多模块或分阶段任务直接写 steps + dependsOn：无依赖步骤自动并行隔离执行并合并，有依赖的按阶段串联。\n"
-  + "- 交付步已内置零历史盲审，勿叠纯复述 read 步；上游缺口用 read 只读补证，本地跑测/复算用 mode=\"check\"；"
-  + "只读外部查询或幂等远端操作保持默认 retryable（按 actionRetry 重试失败查询并交独立盲审），一次性不可逆外部提交独立成步设 retryable=false；"
+  + "- 单目标用 template，多模块或分阶段写 steps + dependsOn（无依赖自动并行合并）；交付步已内置零历史盲审，勿叠纯复述 read 步；上游缺口用 read 只读补证，本地跑测/复算用 mode=\"check\"。\n"
+  + "- 只读外部查询保持默认 retryable，一次性不可逆外部提交独立成步设 retryable=false；"
   + "重要自拟方案交付前可派单步只读核对原件（列已证实/不符/未核实，不重做原件）；超大目录用 scopeDir，体检用 project_audit。\n"
-  + "- 折叠为 bash CLI 时用 `dag_run -j - <<'JSON'`（参数见 `--help`；优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns，默认最多 6 条原话）。";
+  + "- 优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns（默认最多 6 条原话）；折叠进 bash 的命令（如 dag_control）可用 `-j - <<'JSON'`（参数见 `--help`）。";
 
 const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取舍或不可逆操作前，先独立核查代码与日志/样本（查影响与历史先读 `skill://interrogate`，模糊想法用 sharpen，指标用 benchmark-check），"
   + "用样例与事前验尸视角对齐首要风险、验收标准（区分实测与目检）和不可逆边界；只问查不到且影响选择的事（合并 1–3 问并给推荐项）。未授权的发送/扣款/删库只做准备。";

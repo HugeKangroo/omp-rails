@@ -156,32 +156,38 @@ function checkWorkerOutcome({ step, runtime, workerOutput }: VerifyAttempt): Ste
   return unconfirmedGate(describeExternalHold(step, "外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。"));
 }
 
+async function withCleanStepWorkspace<T>(
+  run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean, scopedFiles: readonly string[] | undefined,
+  fn: (cleanWt: ReturnType<typeof workspace.createInternalWorkspace> | null) => Promise<T>,
+): Promise<T> {
+  const hasDriver = Boolean(run.isGitRepo || workspace.isCowRun(run));
+  const cleanWt = enabled && hasDriver && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, stepId, scopedFiles) : null;
+  try { return await fn(cleanWt); }
+  finally { if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName); }
+}
+
 export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readOnlyRepair: boolean): Promise<StepGateOutcome> {
   const { step, run, runtime, effectiveSettings, workDir, workerOutput } = input;
   const commands = stepCommands(step);
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
   const issue = checkWorkerOutcome(input);
   const verifySnap = step.mode !== "read" && commands?.length ? snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, commands) : undefined;
-  if (verifySnap) {
-    const cleanWt = step.mode === "check" && step.baseCommit ? workspace.createInternalWorkspace(run, "clean", step.baseCommit, step.id) : null;
-    try {
-      const failed = await runStepVerifyPhase(cleanWt ? { ...input, workDir: cleanWt.worktreePath } : input, verifySnap);
+  const recovering = externalIssue(step) === "review";
+  const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
+  const review = !issue && shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], ...getStepReviewTopology(run, step) });
+  const needReview = !issue && hasReviewer && (recovering || review);
+  return withCleanStepWorkspace(run, step.id, step.baseCommit, step.mode === "check" && (Boolean(verifySnap) || needReview), undefined, async (cleanWt) => {
+    const target = cleanWt ? { ...input, workDir: cleanWt.worktreePath } : input;
+    if (verifySnap) {
+      const failed = await runStepVerifyPhase(target, verifySnap);
       if (failed?.aborted) return failed;
       if (failed && !issue) return readOnlyRepair ? { ...failed, fatal: true } : failed;
-    } finally {
-      if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName);
     }
-  }
-  if (issue) return issue;
-  const recovering = externalIssue(step) === "review";
-  step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
-  const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
-  const review = shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], ...getStepReviewTopology(run, step) });
-  if (recovering && (!hasReviewer || (!review && step.review === false))) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
-  if (hasReviewer && (recovering || review)) {
-    return runStepBlindReviewGate({ ...input, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash });
-  }
-  return { passed: true, feedback: "" };
+    if (issue) return issue;
+    step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
+    if (recovering && (!hasReviewer || (!review && step.review === false))) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
+    return needReview ? runStepBlindReviewGate({ ...target, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash }) : { passed: true, feedback: "" };
+  });
 }
 export const runScopeOptions = (run: RunState): { repoRoot: string; scopeDir: string } | undefined =>
   run.scopeDir ? { repoRoot: run.cwd, scopeDir: run.scopeDir } : undefined;
@@ -189,10 +195,9 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
   const { run, runtime, effectiveSettings, step, workDir, workerOutput, pending } = input;
   const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, stepCommands(step), runScopeOptions(run));
   const projectChangedFiles = workspace.toProjectRelPaths(run, step.changedFiles);
-  const needsCleanWt = Boolean(step.commitSha) || Boolean(run.scopeDir && verifySnap.rules.length > 0 && cleanRef);
-  const cleanWt = needsCleanWt && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, step.id, verifySnap.scopedInputs?.files) : null;
-  const verifyDir = cleanWt?.worktreePath ?? workDir;
-  try {
+  const needsCleanWt = Boolean(step.commitSha || runtime.reviewStep || runtime.pi || (run.scopeDir && verifySnap.rules.length > 0));
+  return withCleanStepWorkspace(run, step.id, cleanRef, needsCleanWt, verifySnap.scopedInputs?.files, async (cleanWt) => {
+    const verifyDir = cleanWt?.worktreePath ?? workDir;
     const changed = new Set(step.changedFiles);
     const missing = step.omittedFiles!.filter(file => !cleanWt || !changed.has(file) || !safeLstat(path.join(verifyDir, file))?.isFile());
     const sealed = { ...input, workDir: verifyDir };
@@ -216,9 +221,7 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
     }
     step.verifiedCommitSha = step.commitSha; step.verifiedConfigHash = verifySnap.hash; step.conflictFiles = undefined;
     return { passed: true, feedback: "" };
-  } finally {
-    if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName);
-  }
+  });
 }
 
 export async function verifyAndReviewWriteStep(

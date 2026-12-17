@@ -478,7 +478,7 @@ describe("F6-F11 delivery & review regressions", () => {
   test("F11: playbook guides independent read-only self-check (已证实/不符/未核实), retryable/one-time action split, and waiting_decision non-replay rules", () => {
     const block = buildPlaybookBlock("assist", null)!;
     expect(block).toContain("已证实/不符/未核实");
-    expect(block).toContain("按 actionRetry 重试失败查询并交独立盲审");
+    expect(block).toContain("默认 retryable");
     expect(block).toContain("retryable=false");
     expect(block).toContain("一次性不可逆外部提交");
     const waitingBlock = buildPlaybookBlock("assist", {

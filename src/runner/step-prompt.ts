@@ -150,7 +150,7 @@ export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "
   }
   return parts.join("\n\n");
 }
-export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel">, agentSpec: DiscoveredAgentSpec | null): string | undefined {
+export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel" | "noContextFiles">, agentSpec: DiscoveredAgentSpec | null): string | undefined {
   const stepModel = normalizeModelSpec(input.step.model);
   if (stepModel) return stepModel;
   if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
@@ -158,5 +158,5 @@ export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settin
     const customModel = normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
     if (customModel) return customModel;
   }
-  return normalizeModelSpec(input.step.mode === "read" ? input.settings.brainModel : input.settings.workerModel);
+  return normalizeModelSpec(input.step.mode === "read" || input.noContextFiles ? input.settings.brainModel : input.settings.workerModel);
 }

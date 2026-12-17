@@ -338,13 +338,13 @@ export default function railsExtension(pi: any): void {
     pi.on(event, async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
   }
   for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd();
+    const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
     const trusted = resolveProjectTrust(ctx, cwd);
     const settings = loadSettings(ctx, cwd, trusted);
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) turns.recordAskReply(askAnswers, cwd, getScheduler(cwd, ctx).getRun());
-      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
+      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx, repoRoot, trusted);
       return;
     }
     if (settings.mode === "off") return undefined;
@@ -359,12 +359,12 @@ export default function railsExtension(pi: any): void {
     }
     const readOnly = !name || name === "wait" || harnessCall || isHostReadOnlyTool(pi, name);
     if (!readOnly) {
-      const blocked = guardDirectWrite(ev, cwd, resolveRepoKey(cwd), trusted);
+      const blocked = guardDirectWrite(ev, cwd, repoRoot, trusted);
       if (blocked) return blocked;
       if (settings.mode === "strict_coordinator") return { block: true, reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。` };
     }
     if (settings.mode !== "assist") return;
-    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
+    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx, repoRoot, trusted);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

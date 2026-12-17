@@ -380,6 +380,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let reviewSysPrompt = "";
   let childSawUserBrief = false;
   let reviewSawUserBrief = false;
+  let reviewProbeSawOk = false;
   let previewTurnNeedsSameTurnApply = false;
 
   await runOmpScenario({
@@ -406,6 +407,10 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           reviewToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           reviewSysPrompt = msgText(msgs[0] ?? {});
         }
+        if (last?.role !== "tool") {
+          return sseToolCall("rev-probe-1", "bash", { command: "cat result.txt && printf scratch > .blind-probe.tmp" });
+        }
+        if (msgText(last).trim() === "ok") reviewProbeSawOk = true;
         return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
@@ -497,17 +502,21 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "task", "memory_edit"]) {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
       }
-      for (const mut of ["bash", "edit", "write", "eval"]) {
-        assert.ok(!reviewToolNames.includes(mut), `read-only blind review must exclude ${mut}`);
+      for (const probeTool of ["bash", "eval"]) {
+        assert.ok(reviewToolNames.includes(probeTool), `write blind review must expose isolated local probe tool ${probeTool}`);
+      }
+      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "dag_run", "need_decision", "manage_skill", "learn"]) {
+        assert.ok(!reviewToolNames.includes(mut), `write blind review must exclude ${mut}`);
       }
       assert.ok(childSysPrompt.includes("Every turn costs seconds") && childSysPrompt.includes("# Tool Inventory"), "child write session must inherit OMP native system prompt");
       assert.ok(childSysPrompt.includes("need_decision"), "child write system prompt must expose need_decision");
       const reviewInv = reviewSysPrompt.match(/# Tool Inventory\n([^\n]+)/)?.[1] ?? "";
       assert.ok(reviewSysPrompt.includes("Every turn costs seconds"), "blind review must inherit OMP native system prompt");
       assert.ok(!reviewSysPrompt.includes("<repo-rules>"), "zero-history blind review (noContextFiles=true) must not inject AGENTS.md repo rules");
-      for (const mut of ["bash", "edit", "write", "eval"]) {
+      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "dag_run", "need_decision", "manage_skill", "learn"]) {
         assert.ok(!reviewInv.split(/[,\s]+/).includes(mut), `blind review # Tool Inventory must exclude ${mut}`);
       }
+      assert.equal(reviewProbeSawOk, true, "write blind review must execute real bash falsification probe against sealed snapshot");
 
       const previewSettled = waitForNext((e) => e.type === "session_settled", "preview-blocked settled");
       await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
@@ -515,6 +524,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(blockedSameTurnApply, true, "same-turn apply after preview on AGENTS.md must be blocked");
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked same-turn apply must not touch workspace");
       assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
+      assert.ok(!previewText.includes(".blind-probe.tmp"), "blind review scratch probe file must never enter candidate preview");
 
       allowConfirm = false;
       const declineSettled = waitForNext((e) => e.type === "session_settled", "decline-apply settled");
@@ -535,6 +545,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(confirmCalls, 2, "approved apply must trigger host UI confirm dialog");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
+      assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak into applied workspace");
       assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
       assert.equal(childSawUserBrief, true, "child worker must receive verbatim human user request");
       assert.equal(reviewSawUserBrief, true, "zero-history blind review must receive verbatim human user request");
@@ -586,6 +597,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.notEqual(readRun(cwd).autoApplied, true);
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
+      assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak into applied workspace");
 
       const namedUndoSettled = waitForNext((e) => e.type === "session_settled", "named undo settled");
       await send({ type: "prompt", id: "p-undo-named", message: "撤回本次规范改动" });
@@ -1316,8 +1328,12 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           }
           if (allText.includes("Update PDF attachment")) return sseText("VERDICT: PASS\nAttachment bytes updated.");
           if (allText.includes("Read-only non-git survey")) {
+            const roTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+            for (const mut of ["bash", "eval", "edit", "write"]) assert.ok(!roTools.includes(mut), `read blind review must exclude ${mut}`);
             return sseText("VERDICT: PASS\nRead-only survey verified cleanly.");
           }
+          const actRevTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+          for (const mut of ["bash", "eval", "edit", "write"]) assert.ok(!actRevTools.includes(mut), `action blind review must exclude ${mut}`);
           actionReviewCount += 1;
           if (allText.includes("External non-git check")) actionReviewSawGoal = true;
           if (actionReviewCount >= 2 && allText.includes("Captured external execution receipt") && allText.includes("EXT-42")) actionReviewSawReceipt = true;

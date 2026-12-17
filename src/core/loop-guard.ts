@@ -10,45 +10,15 @@ export interface LoopGuardDecision {
 }
 
 const STATIC_READ_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep", "web_search"]);
-const READONLY_CMD_SET = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "find", "rg", "grep", "sort", "uniq", "cut", "tr", "stat", "file", "which", "tree", "true", ":"]);
+const READONLY_CMD_SET = new Set(["ls", "pwd", "cat", "head", "tail", "wc", "find", "rg", "grep", "cut", "tr", "stat", "file", "which", "true", ":"]);
 const READONLY_GIT_SUBCMDS = new Set(["status", "diff", "log", "show", "branch", "rev-parse"]);
 const READONLY_GIT_BRANCH_FLAG_RE = /^(?:-[arvl]+|--(?:all|remotes|list|verbose|show-current|contains|no-contains|merged|no-merged))$/;
-const FIND_WRITE_FLAG_RE = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?:=|$)/;
+const UNSAFE_INSPECT_FLAG_RE = /^(?:-[a-zA-Z]*o|--(?:o|co|pre)|-(?:delete|exec|ok|fprint|fls))/;
 const GENERIC_FOOTER_RE = /^(?:error:\s*script\b.*exited with code|found\s+\d+\s+errors?\b|ran\s+\d+\s+tests?\b|=+\s*\d+\s+failed\b|command failed\b|exit(?:ed)?\s+(?:with\s+)?code\s+\d+)/i;
 
-function tokenizeInspection(cmd: string): string[][] {
-  const segments: string[][] = [];
-  let args: string[] = [], token: string | undefined, quote = "";
-  for (let i = 0; i < cmd.length; i += 1) {
-    const ch = cmd[i]!;
-    if (!quote && /[\s|&]/.test(ch)) {
-      if (token !== undefined) args.push(token);
-      token = undefined;
-      if (ch !== "|" && ch !== "&") continue;
-      if (cmd[i + 1] === ch) i++;
-      else if (ch === "&") return [];
-      if (args.length) segments.push(args);
-      args = [];
-      continue;
-    }
-    token ??= "";
-    if (ch === "\\" && quote !== "'") {
-      i++;
-      if (i === cmd.length || (!quote && /^\s+[|&]/.test(cmd.slice(i)))) return [];
-      token += cmd[i]!;
-    } else if (ch === quote) quote = "";
-    else if (!quote && (ch === "'" || ch === '"')) quote = ch;
-    else token += ch;
-  }
-  if (quote) return [];
-  if (token !== undefined) args.push(token);
-  if (args.length) segments.push(args);
-  return segments;
-}
-
 const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=$|[\s|])/;
-const SAFE_STDERR_RE = /^(?:2>&1|2>\/dev\/null)(?=$|[\s|])/;
-const BLOCKED_UNQUOTED_CH_RE = /[\n\r;&<>$`]/;
+const SAFE_STDERR_RE = /^(?:2>&1|2>\/dev\/null)(?=$|[\s|&])/;
+const BLOCKED_UNQUOTED_CH_RE = /[\n\r;<>`$]/;
 
 function readQuotedSpan(cmd: string, start: number, quote: "'" | '"'): { text: string; end: number } | null {
   let out = "";
@@ -92,7 +62,7 @@ function stripSingleQuotedHeredoc(command: string): string | undefined {
   return undefined;
 }
 
-function tokenizeSafeHarnessPipeline(cmd: string): string[][] {
+function tokenizeSafeShellSegments(cmd: string, allowAnd = false): string[][] {
   const segments: string[][] = [];
   let args: string[] = [], token: string | undefined;
   const flushToken = () => { if (token !== undefined) { args.push(token); token = undefined; } };
@@ -104,9 +74,10 @@ function tokenizeSafeHarnessPipeline(cmd: string): string[][] {
       if (m) { i += m[0].length - 1; continue; }
     }
     if (/\s/.test(ch)) { flushToken(); continue; }
-    if (ch === "|") {
+    if (ch === "|" || ch === "&") {
       flushToken();
-      if (cmd[i + 1] === "|" || !args.length) return [];
+      if (ch === "|") { if (cmd[i + 1] === "|" || !args.length) return []; }
+      else { if (!allowAnd || cmd[i + 1] !== "&" || !args.length) return []; i += 1; }
       segments.push(args); args = [];
       continue;
     }
@@ -128,7 +99,7 @@ function tokenizeSafeHarnessPipeline(cmd: string): string[][] {
 export function extractSafeHarnessCommand(command: string, allowed: ReadonlySet<string>): string | undefined {
   const trimmed = command.trim();
   const check = (header: string): string | undefined => {
-    const segs = tokenizeSafeHarnessPipeline(header);
+    const segs = tokenizeSafeShellSegments(header, false);
     const head = segs[0]?.[0];
     return head && allowed.has(head) && segs.slice(1).every(isSafeReadOnlySegment) ? head : undefined;
   };
@@ -139,34 +110,19 @@ export function extractSafeHarnessCommand(command: string, allowed: ReadonlySet<
 }
 
 function isSafeReadOnlySegment(toks: string[]): boolean {
-  const [cmd, sub] = toks;
+  const [cmd, sub, ...rest] = toks;
   if (cmd === "git") {
     if (!sub || !READONLY_GIT_SUBCMDS.has(sub)) return false;
-    if (sub === "branch") return toks.slice(2).every((t) => READONLY_GIT_BRANCH_FLAG_RE.test(t));
-    if (sub === "diff" || sub === "log" || sub === "show") return !toks.slice(2).some((t) => /^--out/.test(t));
-    return true;
+    return sub === "branch" ? rest.every((t) => READONLY_GIT_BRANCH_FLAG_RE.test(t)) : !rest.some((t) => /^--out/.test(t));
   }
-  if (!READONLY_CMD_SET.has(cmd!)) return false;
-  if (cmd === "sort") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--(?:o|co)/.test(t));
-  if (cmd === "tree") return !toks.slice(1).some((t) => /^-[a-zA-Z]*o/.test(t) || /^--out/.test(t));
-  if (cmd === "rg") return !toks.slice(1).some((t) => /^--pre(?:=|$)/.test(t));
-  if (cmd === "find") return !toks.slice(1).some((t) => FIND_WRITE_FLAG_RE.test(t));
-  if (cmd === "uniq") {
-    let pos = 0, afterDd = false;
-    for (const t of toks.slice(1)) {
-      if (!afterDd && t === "--") { afterDd = true; continue; }
-      if (afterDd || t === "-" || !t.startsWith("-")) pos += 1;
-    }
-    return pos < 2;
-  }
-  return true;
+  return Boolean(cmd && READONLY_CMD_SET.has(cmd)) && !toks.slice(1).some((t) => UNSAFE_INSPECT_FLAG_RE.test(t));
 }
 
 export function isReadOnlyInspectionBash(toolName: string, input: unknown): boolean {
   if (toolName !== "bash") return false;
-  const cmd = String(asRecord(input)?.command ?? "").replace(/(?:^|\s)2>\/dev\/null(?=\s|$)/g, " ").trim();
-  if (!cmd || /[\n\r><`;]|\$['"({]|(?<!&)&(?!&)/.test(cmd)) return false;
-  const segs = tokenizeInspection(cmd);
+  const cmd = String(asRecord(input)?.command ?? "").trim();
+  if (!cmd) return false;
+  const segs = tokenizeSafeShellSegments(cmd, true);
   return segs.length > 0 && segs.every(isSafeReadOnlySegment);
 }
 const ERROR_LINE_RE = new RegExp(
