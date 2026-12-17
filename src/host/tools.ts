@@ -17,7 +17,14 @@ export interface ReplyScope {
   budget?: string; answering?: boolean; restrictionFailed?: boolean;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
-const BRIEF_TURNS = "Omit for all available messages (up to 6). A positive integer N keeps at most the last N.";
+const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
+const DAG_RUN_DESCRIPTION =
+  "Run isolated, verified work with zero-history blind review and auto-apply/undo (SHOULD be preferred by default).\n\n"
+  + "# Quick Start\n"
+  + "- Single goal (including 1-file docs/tables/code): `dag_run({ goal: \"...\" })`. Omit optional fields unless needed.\n"
+  + "- Parallel or staged work: pass `steps` + `dependsOn` in ONE call (steps without `dependsOn` run concurrently in isolated workspaces and auto-merge; dependent steps run after prerequisites pass). Never serialize independent work across turns.\n"
+  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
+  + "- Lifecycle: returns immediately after launch — give a brief status and end your turn to wait for automatic wakeup (never poll with `wait` or `dag_control status`). Verified ordinary files auto-apply with 1-click undo; protected files (`AGENTS.md`, `SPEC.md`, `.omp/**`) hold for preview & user confirmation.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -39,31 +46,29 @@ function makeSchemaKit(tb: any) {
 }
 function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
   return kit.obj({
-    id: kit.str("Unique short step id (alphanumeric, '-', '_')."),
-    title: kit.str("Short plain-language step title."),
-    goal: kit.str("Clear concrete goal for this step."),
+    id: kit.str("Short step id (alphanumeric, '-', '_')."),
+    title: kit.str("Short plain-language title."),
+    goal: kit.str("Concrete goal for this step."),
     mode: kit.en(
       ["read", "check", "action", "write"],
-      "'read' for strictly read-only evidence gathering (no bash/eval/verify, supports need_decision). "
-      + "'check' for isolated local verification, tests, builds, or recomputation on a clean snapshot (read-only + bash/eval/lsp/debug + verify; no file edits, no MCP/browser/external tools, not blocked by upstream unverified). "
-      + "'action' for external OMP tools (browser, MCP, external commands) without local file edits (subject to receipt & unverified gates). "
-      + "'write' for isolated local file edits (Git worktree in Git repos, OS-native CoW isolation in non-Git directories).",
+      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), "
+      + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops).",
     ),
-    dependsOn: kit.arr(kit.str(), "Prerequisite step ids. Omit or share prerequisites to run independent steps in parallel; for mandatory order, verify prerequisite inputs/results on the producing step first."),
-    join: kit.en(["all", "first_pass"], "Join rule when dependsOn has multiple steps (default 'all')."),
-    agent: kit.str("Optional native agent name (bundled or .omp/agents/<name>.md)."),
-    instructions: kit.str("Chosen method for this step. Keep mandatory inputs, order and fallback explicit. Leave open choices to the worker. Stored for this run, never include secrets."),
-    useSkills: kit.arr(kit.str(), "Preload selected visible OMP skills for this step. Their instructions stay fixed on retry. Omit to let the worker explore."),
-    requiredTools: kit.arr(kit.str(), "Required OMP tool names only. Executables such as bun belong in verify, not here."),
-    model: kit.str("Optional model spec override (e.g. '@slow', '@smol')."),
+    dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
+    acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
+    verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
+    review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
+    retryable: kit.bool("Optional (action/write): set false for one-time external submissions."),
+    join: kit.en(["all", "first_pass"], "Advanced: 'all' (default) or 'first_pass' when dependsOn has multiple steps."),
+    agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
+    instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
+    useSkills: kit.arr(kit.str(), "Advanced: preload selected visible OMP skill names (fixed on retry)."),
+    requiredTools: kit.arr(kit.str(), "Advanced: required OMP tool names only (put shell binaries like bun in verify)."),
+    model: kit.str("Advanced: optional model override (e.g. '@slow', '@smol')."),
     handoff: kit.obj({
-      acceptance: kit.arr(kit.str(), "Requirements only for this handoff, e.g. a temporary draft. Write acceptance outside handoff also applies to the finished product."),
-      verify: kit.arr(kit.str(), "Handoff only (check/action/write). At most five commands total per step."),
+      acceptance: kit.arr(kit.str(), "Advanced: handoff-only requirements (e.g. temporary draft), not required on final product."),
+      verify: kit.arr(kit.str(), "Advanced: handoff-only checks (check/action/write; <=5 commands total per step)."),
     }, []),
-    acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria and non-negotiable constraints."),
-    verify: kit.arr(kit.str(), "Run after check/action/write. Write checks also apply to the merged result. Not allowed on read; use mode='check' for isolated local verification."),
-    review: kit.bool("True requests blind review. False may skip fast or intermediate balanced review. Protected changes, balanced deliverables and all strict steps require review."),
-    retryable: kit.bool("Retry policy for action/write only. Actions inherit actionRetry. Writes default to false. Set false for one-time submissions."),
   }, ["id", "title", "goal", "mode"]);
 }
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
@@ -148,21 +153,21 @@ function buildDagRunTool(
   const option = (values: readonly string[], description: string) =>
     deps.pi.arktype?.withJsonSchema?.(kit.str(), { type: "string", enum: [...values], description }) ?? kit.en(values, description);
   return {
-    name: "dag_run", label: "Run Background Plan",
-    description: "Plan & run isolated work with parallel waves, auto-merge, checks, zero-history blind review, and auto-apply + undo. Use one steps/dependsOn plan for >=2 files, parallel independent modules/research, isolated checks/tests, external ops, or protected docs.",
+    name: "dag_run", label: "Run Background Plan", loadMode: "essential" as const,
+    description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Clear overall task goal."),
-      briefTurns: kit.num(BRIEF_TURNS),
-      template: option(TEMPLATE_NAMES, "Optional single-goal template: implement, action, investigate, refactor, or swarm_explore."),
-      scopeDir: kit.str("Omit normally. For oversized workspaces only, select a folder containing both task inputs and outputs."),
+      goal: kit.str("Clear overall goal. Often the only field you need."),
+      steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template). Omit or share dependsOn to run steps in parallel with auto-merge."),
+      acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
+      verify: kit.arr(kit.str(), "Optional shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
+      applyMode: option(["auto", "confirm"], "Optional: 'auto' (default, applies verified ordinary files) or 'confirm' (preview first)."),
       context: kit.str("Optional constraints, user preferences, or background context."),
-      steps: kit.arr(stepSchema, "Custom DAG steps (overrides template). Steps without dependsOn (or sharing satisfied prerequisites) run in parallel in isolated workspaces and merge cleanly — prefer one decomposed plan over serial single-step calls."),
-      acceptance: kit.arr(kit.str(), "Optional plan-level acceptance criteria & non-negotiable constraints."),
-      verify: kit.arr(kit.str(), "Run from isolated cwd with relative paths. Commands only, no prose or expected output. Check/write/action only."),
-      branches: kit.arr(kit.str(), "Optional 2–4 parallel branch goals for template='swarm_explore'."),
-      branchMode: option(["read", "check", "action"], "For swarm_explore only. Default read. Choose check for isolated local commands/tests or action for external tools."),
-      retryable: kit.bool("Override actionRetry for action/swarm_explore. Set false for one-time submissions."),
-      applyMode: option(["auto", "confirm"], "For preview use confirm. Default auto requires trusted UI and verified ordinary files."),
+      template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
+      branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
+      branchMode: option(["read", "check", "action"], "swarm_explore only: branch mode — read (default), check, or action."),
+      retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
+      scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),
+      briefTurns: kit.num(BRIEF_TURNS),
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const { cwd, settings, runtime } = buildRuntime(deps, ctx);
@@ -293,7 +298,7 @@ function buildDagControlTool(
   return {
     name: "dag_control",
     label: "Control Background Plan",
-    description: "Inspect status (or a single step's full summary), pause/resume from checkpoint, append new downstream steps (extend), answer a paused decision, or cancel.",
+    description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend with new steps, answer a paused decision, or cancel.",
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
       stepId: kit.str("Target for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation or a budget decision."),

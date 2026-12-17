@@ -104,10 +104,8 @@ async function handleApplyDiscard(scheduler: DagScheduler, finish: () => void) {
 export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();
   return {
-    name: "dag_apply", label: "Preview, Apply, or Undo Changes",
-    description:
-      "Preview isolated candidate changes (highlighting AGENTS.md, CLAUDE.md, SPEC.md, docs/SPEC.md, .omp/agents, "
-      + ".omp/skills, .omp/plugin-overrides.json), apply after user confirmation, undo the last apply, or discard.",
+    name: "dag_apply", label: "Preview, Apply, or Undo Changes", loadMode: "essential" as const,
+    description: "Preview, confirm-apply, undo, or discard the current session's isolated dag_run changes (no runId/confirm args; highlights protected docs like AGENTS.md, SPEC.md, .omp/**).",
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);

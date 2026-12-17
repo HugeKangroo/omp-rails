@@ -137,14 +137,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
     expect(strictBlock).toContain("Git 与非 Git");
-    expect(block).toContain("伴随模式（按客观特征选直做 vs 主动用 dag_run");
-    expect(strictBlock).not.toContain("伴随模式（按客观特征");
+    expect(block).toContain("伴随模式（默认优先走 dag_run，允许轻量场景跳过）");
+    expect(strictBlock).not.toContain("伴随模式（默认优先走");
     // Idle playbook stays compact and omits active-run state-machine noise:
-    expect(block.length).toBeLessThan(1_350);
+    expect(block.length).toBeLessThan(1_300);
     expect(block).not.toContain("allowActionRetry=true");
     expect(block).not.toContain("当前阶段规程");
-    expect(block).toContain("不凭“难不难”拍脑袋");
-    expect(block).toContain("改 ≥2 个文件");
+    expect(block).toContain("默认推荐使用 dag_run");
+    expect(block).toContain("可复用原生 scout");
     for (const guide of [block, strictBlock]) {
       for (const cue of ["实测与目检", "单步只读", "不重做原件", "做计划拆解，不做串行传话", "steps + dependsOn", "instructions", "scopeDir", "最多 6 条", "只读补证"]) {
         expect(guide).toContain(cue);
@@ -794,6 +794,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       inputHook({ source: "user" }, ctx);
       const help = { toolName: "bash", input: { command: "dag_run --help" } };
       expect(toolResultHook({ ...help, content: "Usage: dag_run" }, ctx)).toBeUndefined();
+      // Core launch & delivery tools promote via loadMode="essential" in OMP >=19.7; mid-run control & audit stay discoverable on demand:
+      expect(tools.get("dag_run")?.loadMode).toBe("essential");
+      expect(tools.get("dag_apply")?.loadMode).toBe("essential");
+      expect(tools.get("dag_control")?.loadMode).toBeUndefined();
+      expect(tools.get("project_audit")?.loadMode).toBeUndefined();
       const project = { ...ctx, startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }) };
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, project);
       expect(res.content[0].text).toContain("已启动后台计划");

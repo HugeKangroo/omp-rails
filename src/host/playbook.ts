@@ -11,14 +11,12 @@ export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/agentHubId/内部工具名。"
   + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”还原。";
 
-const ASSIST_MODE_GUIDE = "伴随模式（按客观特征选直做 vs 主动用 dag_run，不凭“难不难”拍脑袋）：\n"
-  + "- 仅纯问答、只读查代码或一眼看全的单文件小改直做最快（直接修改不纳入后台撤回）。\n"
-  + "- 满足任一客观条件就直接用 dag_run（比主会话逐步操作或调原生 task 更稳更快）："
-  + "① 改 ≥2 个文件，或触及 AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件；"
-  + "② 有 ≥2 块可并行推进的独立模块、多源查证或方案对比；"
-  + "③ 需隔离跑测/构建/复算、零历史盲审与自动返修，或希望完整备份可一键撤回；"
-  + "④ 涉及浏览器/MCP/外部操作需回执留证与防重放。"
-  + "普通文件通过校验与盲审后自动写回（要先看传 applyMode=\"confirm\"），受保护文件预览确认再落盘；Git 与非 Git 均支持隔离。";
+const ASSIST_MODE_GUIDE = "伴随模式（默认优先走 dag_run，允许轻量场景跳过）：\n"
+  + "- 为减少模型幻觉与误改，凡是需要产出成果、修改文件、核查验证或执行外部操作的任务，默认推荐使用 dag_run"
+  + "（自带隔离工作区、并行合并、客观校验、零历史盲审与可撤回备份；Git 与非 Git 均支持；"
+  + "普通文件验过自动写回，要先看传 applyMode=\"confirm\"，AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件预览确认再落盘）。\n"
+  + "- 仅在纯闲聊、简单问答、轻量只读摸底（可复用原生 scout），或一眼看全且无需独立复核的单文件微改时，允许跳过直接处理"
+  + "（直接修改不纳入后台撤回；同轮改第 2 个文件或受保护文件会拦下转 dag_run）。";
 
 const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
   + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
@@ -49,7 +47,8 @@ function formatRunPhaseGuide(run: RunState): string | null {
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项，"
-      + "向用户逐项写清原因、选项与推荐项并结束本轮，等用户下一轮明确同意后再 dag_apply(action=\"apply\")（绝不同轮偷跑）；需补修可 extend 或 resume。";
+      + "向用户逐项写清原因、选项与推荐项并结束本轮，等用户下一轮明确同意后再 dag_apply(action=\"apply\")（绝不同轮偷跑）；"
+      + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
     return "当前阶段规程（已暂停/失败）：如实说明未完成项、失败原因或磁盘影响，切勿汇报已完成。"

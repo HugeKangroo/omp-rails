@@ -31,8 +31,7 @@ function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: numb
   if (canWrite) {
     return nudgeCount === 0 && subCalls === ROUTE_A_SOFT_CALLS
       ? `${COORD_NUDGE_TAG} 伴随模式提醒：本轮已有 ${subCalls} 次工具操作（未拦截）。`
-        + "若本次涉及改 ≥2 个文件、并行推进多块独立工作、隔离跑测/复算与零历史盲审、可撤回备份或外部操作留证，"
-        + "建议把剩余工作一次性拆解为完整的 dag_run 计划（steps + dependsOn），比主会话逐步操作更稳更快。"
+        + "为避免幻觉与漏检，伴随模式默认推荐将实质工作一次性交给 dag_run（steps + dependsOn）拿隔离、并行、校验与零历史盲审；若仅是轻量探查可继续。"
       : null;
   }
   const first = nudgeCount === 0 && (editedCount >= 2 || subCalls >= UNISOLATED_SOFT_CALLS);

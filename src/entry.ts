@@ -100,6 +100,28 @@ function registerDiagnosticCommands(deps: ToolBindingDeps): void {
     (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
 
+const INTERNAL_STATE_PATH_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/(?:runs|worktrees|active-run\.json)|rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
+
+function collectRunIsolationRoots(run: RunState): string[] {
+  const roots = new Set<string>();
+  for (const dir of [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)]) {
+    if (typeof dir === "string" && dir.trim()) roots.add(dir.trim());
+  }
+  return [...roots];
+}
+
+function guardInternalIsolationAccess(ev: any, run: RunState | null): { block: true; reason: string } | undefined {
+  if (!run || !runNeedsDeliveryTools(run)) return undefined;
+  const raw = typeof ev?.input === "string" ? ev.input : JSON.stringify(ev?.input ?? "");
+  if (!raw) return undefined;
+  if (!INTERNAL_STATE_PATH_RE.test(raw) && !collectRunIsolationRoots(run).some((dir) => raw.includes(dir))) return undefined;
+  return {
+    block: true,
+    reason: "本次操作已拦截，未执行。禁止主会话直接读取插件内部运行状态或访问隔离工作区；"
+      + "查看状态与差异请用 dag_control / dag_apply preview，写回必须经 dag_apply apply 取得用户确认，不可手工复制绕过。",
+  };
+}
+
 function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true; reason: string } | undefined {
   if (String(ev?.toolName ?? "").toLowerCase() !== "wait" || !scheduler.hasOwnedActiveRun()) return undefined;
   const run = scheduler.getRun(), runId = run?.runId ?? "";
@@ -271,10 +293,16 @@ export default function railsExtension(pi: any): void {
       if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx);
       return;
     }
-    const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd, ctx));
+    const scheduler = getScheduler(cwd, ctx);
+    const waitBlock = guardActiveRunWaitPoll(ev, scheduler);
     if (waitBlock) return waitBlock;
     const name = ev?.toolName;
-    const readOnly = !name || name === "wait" || isHarnessToolCall(name, ev) || isHostReadOnlyTool(pi, name);
+    const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
+    if (!harnessCall) {
+      const isoBlock = guardInternalIsolationAccess(ev, scheduler.getRun());
+      if (isoBlock) return isoBlock;
+    }
+    const readOnly = !name || name === "wait" || harnessCall || isHostReadOnlyTool(pi, name);
     if (!readOnly) {
       const blocked = guardDirectWrite(ev, cwd, resolveRepoKey(cwd), trusted);
       if (blocked) return blocked;

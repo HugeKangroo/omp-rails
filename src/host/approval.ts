@@ -49,7 +49,11 @@ export function checkSensitiveApplyBarrier(
 
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return { approved: false, reason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；请在交互式 OMP 终端中确认写回。" };
+    return {
+      approved: false,
+      reason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
+        + "请立即停轮告知用户在交互式 OMP 终端中确认写回，严禁从隔离目录直接复制文件绕过确认。",
+    };
   }
   const hasSensitive = input.sensitiveFiles.length > 0;
   const title = hasSensitive ? "确认写回改动（含受保护规范/配置文件）" : "确认写回后台任务改动";
@@ -67,7 +71,14 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
   lines.push(undoNote);
   try {
     const ok = (await ctx.ui.confirm(title, lines.join("\n"))) === true;
-    return ok ? { approved: true } : { approved: false, reason: "写回已取消：用户未确认本次写回，候选改动保留在隔离区，工作区未作任何修改。" };
+    return ok
+      ? { approved: true }
+      : {
+          approved: false,
+          reason: "写回已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了写回（并非缺少 confirm 参数，也不是工具故障）。"
+            + "候选改动保留在隔离区，工作区未作任何修改。审批拒批高于任务完成，请立即停止并结束本轮向用户汇报；"
+            + "严禁重试 apply、严禁从隔离目录或 .omp-rails/ 复制文件绕过确认。",
+        };
   } catch { return { approved: false, reason: "写回已中止：宿主确认交互失败，工作区未作任何修改。" }; }
 }
 export async function verifyHostActionRetryApproval(ctx: any, run: RunState, step: StepState, answer: string): Promise<HostApplyApprovalResult> {
@@ -78,7 +89,13 @@ export async function verifyHostActionRetryApproval(ctx: any, run: RunState, ste
   const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}\n\n确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）`;
   try {
     const ok = (await ctx.ui.confirm("确认重新开放外部操作权限", body)) === true;
-    return ok ? { approved: true } : { approved: false, reason: "重新开放外部操作已取消：用户未确认再次执行，步骤保持等待拍板状态。" };
+    return ok
+      ? { approved: true }
+      : {
+          approved: false,
+          reason: "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。"
+            + "步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。",
+        };
   } catch { return { approved: false, reason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。" }; }
 }
 export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {

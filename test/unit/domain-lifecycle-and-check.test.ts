@@ -918,7 +918,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("Plan A: assistGuard never hard-blocks or self-locks bash/eval/harness calls (only structured 2nd-file edits), while strict_coordinator fallback guards folded bash via single source", () => {
+  test("Plan A: assistGuard never hard-blocks or self-locks bash/eval/harness calls (only structured 2nd-file edits), while strict_coordinator fallback guards folded bash via single source", async () => {
     const guard = createAssistDelegationGuard({}, () => false);
     const cwd = "/tmp/demo";
     const key = "1:1:0";
@@ -996,6 +996,64 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+
+    // Approval-rejection bypass guard: blocks main-session inspection/copy of .omp-rails/runs or isolated worktrees during unapplied runs, while allowing reports and normal scripts
+    const rawIsoDir = mkdtempSync(path.join(tmpdir(), "rails-iso-guard-"));
+    const isoDir = realpathSync(rawIsoDir);
+    try {
+      const fakeCand = path.join(isoDir, ".omp-rails", "worktrees", "run-iso1", "cand");
+      mkdirSync(fakeCand, { recursive: true });
+      mkdirSync(path.join(isoDir, ".omp-rails", "runs"), { recursive: true });
+      const sid = "sess-iso-bypass";
+      writeFileSync(path.join(isoDir, ".omp-rails", "runs", `${sid}.json`), JSON.stringify({
+        schemaVersion: 4, runId: "run-iso1", cwd: isoDir, sessionId: sid, goal: "Test", isGitRepo: false,
+        status: "ready_to_apply", candidateWorktree: fakeCand, applyMode: "confirm",
+        steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.py"], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      }));
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+      });
+      const ctx = { cwd: isoDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => false }, sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => sid } };
+      await handlers.get("session_start")!({}, ctx);
+      const onToolCall = handlers.get("tool_call")!;
+      // Blocked: snooping run JSON or copying from isolated worktree / rails-workspaces
+      for (const bad of [
+        { toolName: "bash", input: { command: `jq -r .candidateWorktree .omp-rails/runs/${sid}.json` } },
+        { toolName: "read", input: { path: `.omp-rails/runs/${sid}.json` } },
+        { toolName: "bash", input: { command: `cp "${fakeCand}/a.py" a.py` } },
+        { toolName: "bash", input: { command: "ls /tmp/demo-user/.omp/rails-workspaces/abc/run-iso1" } },
+        { toolName: "read", input: { path: ".omp-rails/active-run.json" } },
+      ]) {
+        const res = onToolCall(bad, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("禁止主会话直接读取插件内部运行状态或访问隔离工作区");
+      }
+      // Allowed: reading step reports, normal project bash/read, and dag_apply preview
+      for (const ok of [
+        { toolName: "read", input: { path: ".omp-rails/reports/run-iso1/w.md" } },
+        { toolName: "bash", input: { command: "python3 -m unittest discover -s tests" } },
+        { toolName: "bash", input: { command: "dag_apply preview 2>&1 | head -60" } },
+      ]) {
+        expect(onToolCall(ok, ctx)).toBeUndefined();
+      }
+      // User declining host confirm emits explicit rejected_by_user stop-turn directive (both apply & action retry)
+      const { verifyHostApplyApproval, verifyHostActionRetryApproval } = await import("../../src/host/approval.ts");
+      const fakeRun = { runId: "run-iso1", cwd: isoDir, goal: "Test", isGitRepo: false, status: "ready_to_apply", steps: [], spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1 } as any;
+      const declinedApply = await verifyHostApplyApproval(ctx, { repoKey: isoDir, run: fakeRun, changedFiles: ["a.py"], sensitiveFiles: [] });
+      expect(declinedApply.approved).toBe(false);
+      expect(declinedApply.reason).toContain("写回已取消");
+      expect(declinedApply.reason).toContain("rejected_by_user");
+      expect(declinedApply.reason).toContain("审批拒批高于任务完成");
+      const declinedRetry = await verifyHostActionRetryApproval(ctx, fakeRun, { id: "a", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }, "重跑");
+      expect(declinedRetry.approved).toBe(false);
+      expect(declinedRetry.reason).toContain("rejected_by_user");
+    } finally {
+      rmSync(rawIsoDir, { recursive: true, force: true });
     }
   });
 
