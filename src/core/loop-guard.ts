@@ -16,18 +16,11 @@ const READONLY_GIT_BRANCH_FLAG_RE = /^(?:-[arvl]+|--(?:all|remotes|list|verbose|
 const FIND_WRITE_FLAG_RE = /^-(?:delete|exec|execdir|ok|okdir|fprint0?|fprintf|fls)(?:=|$)/;
 const GENERIC_FOOTER_RE = /^(?:error:\s*script\b.*exited with code|found\s+\d+\s+errors?\b|ran\s+\d+\s+tests?\b|=+\s*\d+\s+failed\b|command failed\b|exit(?:ed)?\s+(?:with\s+)?code\s+\d+)/i;
 
-function isShellOperator(ch: string, quote: string): boolean {
-  if (quote === "'") return false;
-  if (ch === "$" || ch === "`") return true;
-  return !quote && /[\n\r;&|<>]/.test(ch);
-}
-
-function tokenizeInspection(cmd: string, singleCommand = false): string[][] {
+function tokenizeInspection(cmd: string): string[][] {
   const segments: string[][] = [];
   let args: string[] = [], token: string | undefined, quote = "";
   for (let i = 0; i < cmd.length; i += 1) {
     const ch = cmd[i]!;
-    if (singleCommand && isShellOperator(ch, quote)) return [];
     if (!quote && /[\s|&]/.test(ch)) {
       if (token !== undefined) args.push(token);
       token = undefined;
@@ -53,8 +46,96 @@ function tokenizeInspection(cmd: string, singleCommand = false): string[][] {
   return segments;
 }
 
-export function standaloneCommandName(command: string): string | undefined {
-  return tokenizeInspection(command.trim(), true)[0]?.[0];
+const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=$|[\s|])/;
+const SAFE_STDERR_RE = /^(?:2>&1|2>\/dev\/null)(?=$|[\s|])/;
+const BLOCKED_UNQUOTED_CH_RE = /[\n\r;&<>$`]/;
+
+function readQuotedSpan(cmd: string, start: number, quote: "'" | '"'): { text: string; end: number } | null {
+  let out = "";
+  for (let i = start + 1; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote === "'") {
+      if (ch === "'") return { text: out, end: i };
+      out += ch;
+      continue;
+    }
+    if (ch === "$" || ch === "`") return null;
+    if (ch === "\\") { if (++i >= cmd.length) return null; out += cmd[i]!; continue; }
+    if (ch === '"') return { text: out, end: i };
+    out += ch;
+  }
+  return null;
+}
+
+function stripSingleQuotedHeredoc(command: string): string | undefined {
+  const nl = command.indexOf("\n");
+  if (nl < 0) return undefined;
+  const first = command.slice(0, nl).replace(/\r$/, ""), rest = command.slice(nl + 1);
+  for (let i = 0; i < first.length; i += 1) {
+    const ch = first[i]!;
+    if (ch === "\\") { i++; continue; }
+    if (ch === "'" || ch === '"') {
+      const span = readQuotedSpan(first, i, ch);
+      if (!span) return undefined;
+      i = span.end;
+      continue;
+    }
+    if (ch !== "<" || first[i + 1] !== "<") continue;
+    const m = HEREDOC_OP_RE.exec(first.slice(i));
+    if (!m) return undefined;
+    const stripTabs = m[1] === "-", delim = m[2] ?? m[3] ?? m[4]!;
+    const lines = rest.split(/\r?\n/);
+    const endIdx = lines.findIndex((line) => (stripTabs ? line.replace(/^\t+/, "") : line) === delim);
+    if (endIdx < 0 || lines.slice(endIdx + 1).some((line) => line.trim() !== "")) return undefined;
+    return `${first.slice(0, i)} ${first.slice(i + m[0].length)}`;
+  }
+  return undefined;
+}
+
+function tokenizeSafeHarnessPipeline(cmd: string): string[][] {
+  const segments: string[][] = [];
+  let args: string[] = [], token: string | undefined;
+  const flushToken = () => { if (token !== undefined) { args.push(token); token = undefined; } };
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (BLOCKED_UNQUOTED_CH_RE.test(ch)) return [];
+    if (token === undefined && ch === "2") {
+      const m = SAFE_STDERR_RE.exec(cmd.slice(i));
+      if (m) { i += m[0].length - 1; continue; }
+    }
+    if (/\s/.test(ch)) { flushToken(); continue; }
+    if (ch === "|") {
+      flushToken();
+      if (cmd[i + 1] === "|" || !args.length) return [];
+      segments.push(args); args = [];
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const span = readQuotedSpan(cmd, i, ch);
+      if (!span) return [];
+      token = (token ?? "") + span.text; i = span.end;
+      continue;
+    }
+    if (ch === "\\") { if (++i >= cmd.length) return []; token = (token ?? "") + cmd[i]!; continue; }
+    token = (token ?? "") + ch;
+  }
+  flushToken();
+  if (!args.length) return [];
+  segments.push(args);
+  return segments;
+}
+
+export function extractSafeHarnessCommand(command: string, allowed: ReadonlySet<string>): string | undefined {
+  const trimmed = command.trim();
+  const check = (header: string): string | undefined => {
+    const segs = tokenizeSafeHarnessPipeline(header);
+    const head = segs[0]?.[0];
+    return head && allowed.has(head) && segs.slice(1).every(isSafeReadOnlySegment) ? head : undefined;
+  };
+  const direct = check(trimmed);
+  if (direct) return direct;
+  const header = stripSingleQuotedHeredoc(trimmed);
+  return header ? check(header) : undefined;
 }
 
 function isSafeReadOnlySegment(toks: string[]): boolean {

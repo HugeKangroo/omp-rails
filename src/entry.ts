@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { createAssistDelegationGuard } from "./core/assist-guard.ts";
+import { createAssistDelegationGuard, isHarnessToolCall } from "./core/assist-guard.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
 import {
@@ -274,7 +274,7 @@ export default function railsExtension(pi: any): void {
     const waitBlock = guardActiveRunWaitPoll(ev, getScheduler(cwd, ctx));
     if (waitBlock) return waitBlock;
     const name = ev?.toolName;
-    const readOnly = !name || name === "wait" || HARNESS_TOOL_SET.has(name) || isHostReadOnlyTool(pi, name);
+    const readOnly = !name || name === "wait" || isHarnessToolCall(name, ev) || isHostReadOnlyTool(pi, name);
     if (!readOnly) {
       const blocked = guardDirectWrite(ev, cwd, resolveRepoKey(cwd), trusted);
       if (blocked) return blocked;

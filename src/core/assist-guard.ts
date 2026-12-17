@@ -1,38 +1,29 @@
 import path from "node:path";
-import { isReadOnlyInspectionBash, standaloneCommandName } from "./loop-guard.ts";
+import { extractSafeHarnessCommand, isReadOnlyInspectionBash } from "./loop-guard.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { appendToolNotice, extractDirectWritePaths, isUnexecutedToolResult, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 
 const COORD_NUDGE_TAG = "[omp-rails coordinator]";
 export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
+const HARNESS_MENTION_RE = /\b(?:dag_run|dag_control|dag_apply|project_audit)\b/;
 const ROUTE_A_SOFT_CALLS = 4;
 const ROUTE_A_HARD_CALLS = 6;
 
-const QUOTED_HEREDOC_RE = /^(.*?)\s*(<<-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))\s*\r?\n([\s\S]*)$/;
-function standaloneHarnessCommandName(command: string): string | undefined {
-  const direct = standaloneCommandName(command);
-  if (direct) return direct;
-  const match = QUOTED_HEREDOC_RE.exec(command.trim());
-  if (!match) return undefined;
-  const headerCmd = standaloneCommandName(match[1]!);
-  if (!headerCmd) return undefined;
-  const stripTabs = match[2] === "<<-";
-  const delim = match[3] ?? match[4] ?? match[5]!;
-  const lines = match[6]!.split(/\r?\n/);
-  const endIdx = lines.findIndex((line) => (stripTabs ? line.replace(/^\t+/, "") : line) === delim);
-  if (endIdx < 0 || lines.slice(endIdx + 1).some((line) => line.trim() !== "")) return undefined;
-  return headerCmd;
-}
-function harnessCall(toolName: string, ev: any): boolean {
+export function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
   const command = ev?.input?.command;
-  return typeof command === "string" && HARNESS_TOOL_SET.has(standaloneHarnessCommandName(command) ?? "");
+  return typeof command === "string" && Boolean(extractSafeHarnessCommand(command, HARNESS_TOOL_SET));
+}
+function attemptedHarnessWrapper(toolName: string, ev: any): boolean {
+  const low = toolName.toLowerCase();
+  const raw = low === "bash" ? ev?.input?.command : (low === "eval" ? ev?.input?.code : "");
+  return typeof raw === "string" && HARNESS_MENTION_RE.test(raw);
 }
 
 const appendCoordinatorNotice = (content: unknown, notice: string) => appendToolNotice(content, notice, COORD_NUDGE_TAG);
 
-function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number, hasPlan: boolean): string {
+function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: number, editedCount: number, hasPlan: boolean, wrappedHarness = false): string {
   const detail = kind === "multi_file"
     ? `伴随模式每轮只允许直接修改 1 个文件，计入本次将涉及 ${count} 个文件`
     : `本次调用未识别为只读，计为本轮第 ${count} 次。伴随模式从第 ${ROUTE_A_HARD_CALLS} 次起要求转交后台`;
@@ -40,7 +31,8 @@ function formatHardCutReason(kind: "multi_file" | "substantive_cap", count: numb
   const next = hasPlan
     ? "当前项目已有待处理的后台计划，请按计划状态继续，勿并行直改。"
     : '当前没有待处理的后台计划。请用 dag_run 派发后续操作并附 acceptance，改文件用 template="implement"，本地核验或复算用 steps 的 mode="check"，外部操作用 template="action"。';
-  return `${COORD_NUDGE_TAG} 本次操作已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}`;
+  const escape = wrappedHarness ? "调用框架命令请单独执行纯 dag_run / dag_control / dag_apply（可带引号 heredoc、2>&1 或 | head，勿混杂 &&、;、写文件重定向或经 eval 包装）。" : "";
+  return `${COORD_NUDGE_TAG} 本次操作已拦截，未执行。${detail}。主会话仍可用原生只读工具核查。${prior}${next}${escape}`;
 }
 
 function pickSoftNotice(canWrite: boolean, nudgeCount: number, editedCount: number, subCalls: number): string | null {
@@ -83,7 +75,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
   const beforeToolCall = (k: string, ev: any, cwd: string, getCanWrite: () => boolean, ctx?: any): { block: true; reason: string } | undefined => {
     reset(k);
     const toolName = String(ev?.toolName ?? "");
-    if (!toolName || harnessCall(toolName, ev) || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
+    if (!toolName || isHarnessToolCall(toolName, ev) || isReadOnlyAssistCall(pi, toolName, ev) || !getCanWrite()) return undefined;
     const isMut = LOCAL_FILE_MUTATE_TOOLS.has(toolName.toLowerCase());
     const incoming = isMut ? extractDirectWritePaths(ev).map((p) => path.resolve(cwd, p)) : [];
     if (isMut) {
@@ -91,7 +83,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
       if (union.size > 1) return { block: true, reason: formatHardCutReason("multi_file", union.size, editedPaths.size, hasPlan(cwd, ctx)) };
     }
     const activeSub = substantiveCalls + inFlightSubIds.size + anonInFlightSub;
-    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size, hasPlan(cwd, ctx)) };
+    if (activeSub >= ROUTE_A_HARD_CALLS - 1) return { block: true, reason: formatHardCutReason("substantive_cap", activeSub + 1, editedPaths.size, hasPlan(cwd, ctx), attemptedHarnessWrapper(toolName, ev)) };
     const id = callIdOf(ev);
     if (id) inFlightSubIds.add(id); else anonInFlightSub += 1;
     if (isMut) { if (id) inFlightEdits.set(id, incoming); else anonInFlight.push(incoming); }
@@ -123,7 +115,7 @@ export function createAssistDelegationGuard(pi: any, hasPlan: (cwd: string, ctx?
     if (!toolName) return undefined;
     const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
     const unexecuted = isUnexecutedToolResult(details), failed = ev?.isError === true || unexecuted;
-    if (harnessCall(toolName, ev)) return undefined;
+    if (isHarnessToolCall(toolName, ev)) return undefined;
     const low = toolName.toLowerCase(), isMut = LOCAL_FILE_MUTATE_TOOLS.has(low), isRo = isReadOnlyAssistCall(pi, toolName, ev);
     if (!isRo) release(ev, isMut, unexecuted);
     return unexecuted ? undefined : recordResult(low, isMut, isRo, failed, ev, cwd, getCanWrite, ctx);
