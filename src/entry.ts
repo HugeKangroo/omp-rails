@@ -2,14 +2,13 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
-import { auditProjectKnowledge, formatKnowledgeAuditReport } from "./core/knowledge-audit.ts";
 import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import { extractDirectWritePaths, isHarnessToolCall, isUnexecutedToolResult } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
-import { registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
+import { budgetKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
+import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
@@ -79,26 +78,6 @@ function resolveSessionId(ctx: any): string | undefined {
   return normalizeSessionId(typeof id === "string" ? id : undefined);
 }
 
-function registerDiagnosticCommands(deps: ToolBindingDeps): void {
-  const { pi, getScheduler, resolveRepoRoot } = deps;
-  const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
-    description,
-    handler: async (args: string, ctx: any) => {
-      const text = await runCmd(String(args ?? ""), ctx, ctx?.cwd ?? process.cwd());
-      if (typeof pi?.sendMessage === "function") {
-        try { pi.sendMessage({ customType: `omp-rails-${name}`, content: text, display: true }, { triggerTurn: false }); return; }
-        catch (err) { void err; }
-      }
-      if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
-      else console.log(text);
-    },
-  });
-  register("dag", "查看当前会话后台任务进度摘要（只读）",
-    (_args, ctx, cwd) => formatReadOnlyDagSummary(getScheduler(cwd, ctx).hydrate(cwd)));
-  register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
-    (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
-}
-
 const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
 const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
 const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
@@ -159,7 +138,7 @@ function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler, mode: RailsSet
 async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
   const waitList: Promise<void>[] = [];
   for (const scheduler of schedulers) {
-    if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(); } catch (err) { void err; } }
+    if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(undefined, true); } catch (err) { void err; } }
     waitList.push(scheduler.waitForIdle());
   }
   if (waitList.length === 0) return;
@@ -187,6 +166,9 @@ function extractAskHumanAnswers(ev: any): string[] {
       if (Array.isArray(rec.selectedOptions)) for (const opt of rec.selectedOptions) pushClean(opt);
       pushClean(rec.customInput);
     }
+  }
+  if (Array.isArray(details.notes)) {
+    for (const note of details.notes) if (note && typeof note === "object") pushClean((note as Record<string, unknown>).text);
   }
   return out;
 }
@@ -252,6 +234,7 @@ function createTurnTracker(pi: any) {
       reply = buildReplyScope(run, true, reply);
     },
     currentReply: () => reply,
+    isRetryContinuation: (ev: any) => !sawInput && ev?.reason === undefined && ev?.prompt === "",
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
     currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | null) {
       const pending = prompt?.cwd === cwd ? prompt.texts : [];
@@ -297,6 +280,21 @@ function createExtensionRuntimeCaches() {
   return { schedulers, resolveRepoKey, getScheduler };
 }
 
+async function autoResumeIfInterrupted(
+  bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, run: RunState | null,
+): Promise<RunState | null> {
+  if (!run || run.status !== "paused" || !run.interrupted || run.budgetPaused || settings.mode === "off") return run;
+  const scheduler = bindings.getScheduler(cwd, ctx);
+  if (scheduler.hasOwnedActiveRun()) return run;
+  try {
+    const resumed = await scheduler.resumeRun(buildRuntime(bindings, ctx).runtime, true);
+    syncHostStatusUi(ctx, settings.mode, resumed);
+    return resumed;
+  } catch (err) { void err; return run; }
+}
+
+const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
+
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
@@ -328,15 +326,19 @@ export default function railsExtension(pi: any): void {
     return { cwd, repoKey, settings, run };
   };
 
-  const bindings = {
-    pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId, resolveTrust: resolveProjectTrust, loadSettings,
+  const bindings: ToolBindingDeps = {
+    pi, sessionNonce: crypto.randomUUID(), getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId,
+    resolveTrust: resolveProjectTrust, loadSettings,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
   };
   registerHarnessTools(bindings);
-  registerDiagnosticCommands(bindings);
+  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx));
 
   for (const event of ["session_start", "session_switch", "session_branch"]) {
-    pi.on(event, async (_ev: any, ctx: any) => { await syncSessionSurface(ctx, true); });
+    pi.on(event, async (_ev: any, ctx: any) => {
+      const { cwd, settings, run } = await syncSessionSurface(ctx, true);
+      if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
+    });
   }
   for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
@@ -372,8 +374,10 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
+    let { cwd, repoKey, settings, run } = await syncSessionSurface(ctx, false);
+    const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, run);
+    if (isRetry) run = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;

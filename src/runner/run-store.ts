@@ -93,8 +93,12 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   for (const s of loaded.steps) {
     if (s.status === "running") { Object.assign(s, { status: "paused", pausedByBudget: undefined }); dirty = true; }
   }
-  if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded; }
-  if (dirty || loaded.status === "running") { const p = projectSafeRunStatus(loaded); loaded.status = p === "running" ? "paused" : p; }
+  if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; loaded.interrupted = true; return loaded; }
+  if (dirty || loaded.status === "running") {
+    const p = projectSafeRunStatus(loaded);
+    loaded.status = p === "running" ? "paused" : p;
+    if (loaded.status === "paused") loaded.interrupted = true;
+  }
   return loaded;
 }
 export function createInitialRunState(params: {

@@ -62,7 +62,7 @@ export interface RunState {
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
   conflictSources?: ConflictSources;
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
-  budgetPaused?: boolean; budgetStopped?: boolean; steps: StepState[];
+  budgetPaused?: boolean; budgetStopped?: boolean; interrupted?: boolean; steps: StepState[];
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];

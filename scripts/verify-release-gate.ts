@@ -2337,15 +2337,15 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
     setupProject(cwd) {
       writeFileSync(path.join(cwd, ".gitignore"), "data/\n.venv/\n.env\n", "utf8");
       writeFileSync(path.join(cwd, ".ompignore"), "private_service_keys.txt\n", "utf8");
-      writeFileSync(path.join(cwd, "SPEC.md"), "# Telemetry Aggregation Spec v1\n- Rank tickers by momentum.\n", "utf8");
+      writeFileSync(path.join(cwd, "SPEC.md"), "# Telemetry Aggregation Spec v1\n- Count records per service.\n", "utf8");
       execFileSync("git", ["add", ".gitignore", ".ompignore", "SPEC.md"], { cwd, env: GIT_ENV });
-      execFileSync("git", ["commit", "-m", "add quant spec and ignores"], { cwd, env: GIT_ENV });
+      execFileSync("git", ["commit", "-m", "add telemetry spec and ignores"], { cwd, env: GIT_ENV });
 
       mkdirSync(path.join(cwd, "data"), { recursive: true });
       writeFileSync(path.join(cwd, "data", "sample_metrics.csv"), "svc_a,140\nsvc_b,225\nsvc_c,430\n", "utf8");
       mkdirSync(path.join(cwd, ".venv", "bin"), { recursive: true });
       writeFileSync(
-        path.join(cwd, ".venv", "bin", "factor_calc.sh"),
+        path.join(cwd, ".venv", "bin", "metric_calc.sh"),
         "#!/bin/sh\nwc -l < \"$1\" | tr -d ' '\n",
         { mode: 0o755 },
       );
@@ -2371,16 +2371,16 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
       const all = msgs.map(msgText).join("\n");
 
       if (isBlindReviewSession(msgs)) {
-        if (all.includes("Audit gitignored factor dataset")) {
+        if (all.includes("Audit gitignored telemetry dataset")) {
           if (last?.role !== "tool") {
-            return sseToolCall("s16-rev-inv", "bash", { command: "sh .venv/bin/factor_calc.sh data/sample_metrics.csv" });
+            return sseToolCall("s16-rev-inv", "bash", { command: "sh .venv/bin/metric_calc.sh data/sample_metrics.csv" });
           }
           if (msgText(last).trim() === "3") invReviewerProbedCsv = true;
-          return sseText("VERDICT: PASS\nVerified 3 tickers in bridged gitignored dataset via .venv script.");
+          return sseText("VERDICT: PASS\nVerified 3 records in bridged gitignored dataset via .venv script.");
         }
-        if (all.includes("Build factor_engine.sh")) {
+        if (all.includes("Build metric_engine.sh")) {
           if (last?.role !== "tool") {
-            return sseToolCall("s16-rev-eng", "bash", { command: "sh factor_engine.sh --empty-check" });
+            return sseToolCall("s16-rev-eng", "bash", { command: "sh metric_engine.sh --empty-check" });
           }
           if (msgText(last).includes("DIV_ZERO")) {
             engineReviewerFalsifiedBug = true;
@@ -2388,76 +2388,76 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           }
           return sseText("VERDICT: PASS\nEmpty input falsification probe passed cleanly.");
         }
-        if (all.includes("Generate backtest_summary.md")) {
-          return sseText("VERDICT: PASS\nSummary matches 3 tickers.");
+        if (all.includes("Generate metrics_summary.md")) {
+          return sseText("VERDICT: PASS\nSummary matches 3 services.");
         }
-        if (all.includes("Cross-check merged quant outputs")) {
+        if (all.includes("Cross-check merged telemetry outputs")) {
           return sseText("VERDICT: PASS\nIndependent check step verified.");
         }
-        if (all.includes("集成复核") || (all.includes("factor_engine.sh") && all.includes("backtest_summary.md"))) {
+        if (all.includes("集成复核") || (all.includes("metric_engine.sh") && all.includes("metrics_summary.md"))) {
           integratedReviewRan = true;
           return sseText("VERDICT: PASS\nIntegrated parallel deliverables verified.");
         }
         if (all.includes("Update SPEC.md v2")) {
           return sseText("VERDICT: PASS\nSPEC.md v2 matches empty-input rule.");
         }
-        if (all.includes("Retryable market ping")) {
-          return all.includes("MARKET_PING_OK")
-            ? sseText("VERDICT: PASS\nPing receipt MARKET_PING_OK verified.")
-            : sseText("VERDICT: FAIL\n- Receipt shows transient_502 without MARKET_PING_OK; retry the market ping.");
+        if (all.includes("Retryable status ping")) {
+          return all.includes("STATUS_PING_OK")
+            ? sseText("VERDICT: PASS\nPing receipt STATUS_PING_OK verified.")
+            : sseText("VERDICT: FAIL\n- Receipt shows transient_502 without STATUS_PING_OK; retry the status ping.");
         }
         return sseText("VERDICT: PASS\nAction deliverable verified.");
       }
 
       if (isChildSession(msgs)) {
-        if (all.includes("Audit gitignored factor dataset")) {
+        if (all.includes("Audit gitignored telemetry dataset")) {
           const toolCount = msgs.filter((m) => m.role === "tool").length;
           if (toolCount === 0) {
             return sseToolCall("s16-inv-b1", "bash", {
-              command: "test ! -e .env && test ! -e private_service_keys.txt && printf SECRETS_HIDDEN_OK && sh .venv/bin/factor_calc.sh data/sample_metrics.csv",
+              command: "test ! -e .env && test ! -e private_service_keys.txt && printf SECRETS_HIDDEN_OK && sh .venv/bin/metric_calc.sh data/sample_metrics.csv",
             });
           }
           const out = msgText(last ?? {});
           if (out.includes("SECRETS_HIDDEN_OK")) invWorkerConfirmedSecretsHidden = true;
           if (out.includes("3")) invWorkerSawCsvAndVenv = true;
-          return sseText("Dataset contains 3 service records (svc_a, svc_b, svc_c); .venv factor_calc verified.");
+          return sseText("Dataset contains 3 service records (svc_a, svc_b, svc_c); .venv metric_calc verified.");
         }
-        if (all.includes("Build factor_engine.sh")) {
-          if (last?.role === "tool") return sseText(`factor_engine.sh ready (attempt ${engineWorkerAttempt}).`);
+        if (all.includes("Build metric_engine.sh")) {
+          if (last?.role === "tool") return sseText(`metric_engine.sh ready (attempt ${engineWorkerAttempt}).`);
           engineWorkerAttempt += 1;
           const script = engineWorkerAttempt === 1
             ? "#!/bin/sh\nif [ \"$1\" = \"--empty-check\" ]; then echo DIV_ZERO; exit 1; fi\nwc -l < \"$1\" | tr -d ' '\n"
             : "#!/bin/sh\nif [ \"$1\" = \"--empty-check\" ]; then echo EMPTY_OK; exit 0; fi\nwc -l < \"$1\" | tr -d ' '\n";
-          return sseToolCall(`s16-eng-w-${engineWorkerAttempt}`, "write", { path: "factor_engine.sh", content: script });
+          return sseToolCall(`s16-eng-w-${engineWorkerAttempt}`, "write", { path: "metric_engine.sh", content: script });
         }
-        if (all.includes("Generate backtest_summary.md")) {
+        if (all.includes("Generate metrics_summary.md")) {
           const toolCount = msgs.filter((m) => m.role === "tool").length;
           if (toolCount === 0) {
             return sseToolCall("s16-sum-scratch", "bash", { command: "printf scratch > data/ephemeral.tmp && cat data/sample_metrics.csv" });
           }
           if (toolCount === 1) {
-            return sseToolCall("s16-sum-w", "write", { path: "backtest_summary.md", content: "# Backtest\nTickers: 3 (svc_a, svc_b, svc_c)\n" });
+            return sseToolCall("s16-sum-w", "write", { path: "metrics_summary.md", content: "# Telemetry\nServices: 3 (svc_a, svc_b, svc_c)\n" });
           }
-          return sseText("Wrote backtest_summary.md.");
+          return sseText("Wrote metrics_summary.md.");
         }
-        if (sys.includes("(mode: check)") && all.includes("Cross-check merged quant outputs")) {
+        if (sys.includes("(mode: check)") && all.includes("Cross-check merged telemetry outputs")) {
           if (last?.role !== "tool") {
-            return sseToolCall("s16-chk-run", "bash", { command: "sh factor_engine.sh data/sample_metrics.csv && grep -q 'Tickers: 3' backtest_summary.md" });
+            return sseToolCall("s16-chk-run", "bash", { command: "sh metric_engine.sh data/sample_metrics.csv && grep -q 'Services: 3' metrics_summary.md" });
           }
           if (msgText(last ?? {}).trim() === "3") checkStepVerifiedBoth = true;
-          return sseText("Merged factor_engine.sh and backtest_summary.md verified against data/sample_metrics.csv.");
+          return sseText("Merged metric_engine.sh and metrics_summary.md verified against data/sample_metrics.csv.");
         }
         if (all.includes("Update SPEC.md v2")) {
           if (last?.role === "tool") return sseText("Updated SPEC.md to v2.");
           return sseToolCall("s16-spec-w", "write", {
             path: "SPEC.md",
-            content: "# Telemetry Aggregation Spec v2\n- Rank tickers by momentum.\n- Empty ticker list returns EMPTY_OK.\n",
+            content: "# Telemetry Aggregation Spec v2\n- Count records per service.\n- Empty record list returns EMPTY_OK.\n",
           });
         }
-        if (all.includes("Retryable market ping")) {
+        if (all.includes("Retryable status ping")) {
           if (last?.role === "tool") return sseText(`Ping attempt ${retryableActionAttempts} finished.`);
           retryableActionAttempts += 1;
-          const cmd = retryableActionAttempts === 1 ? "echo transient_502 >&2; exit 1" : "echo MARKET_PING_OK";
+          const cmd = retryableActionAttempts === 1 ? "echo transient_502 >&2; exit 1" : "echo STATUS_PING_OK";
           return sseToolCall(`s16-ping-${retryableActionAttempts}`, "bash", { command: cmd });
         }
         if (all.includes("One-shot webhook notify")) {
@@ -2488,22 +2488,22 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
       if (prompt.includes("第1步：隔离核查数据集")) {
         return sseToolCall("m-s16-inv", "dag_run", {
           template: "investigate",
-          goal: "Audit gitignored factor dataset",
-          verify: ["test -f data/sample_metrics.csv && test -f .venv/bin/factor_calc.sh"],
+          goal: "Audit gitignored telemetry dataset",
+          verify: ["test -f data/sample_metrics.csv && test -f .venv/bin/metric_calc.sh"],
         });
       }
-      if (prompt.includes("第2步：并行构建量化脚本与回测报告")) {
+      if (prompt.includes("第2步：并行构建统计脚本与汇总报告")) {
         return sseToolCall("m-s16-par", "dag_run", {
-          goal: "Parallel strict quant build and check",
-          verify: ["sh factor_engine.sh --empty-check && test -f backtest_summary.md"],
+          goal: "Parallel strict telemetry build and check",
+          verify: ["sh metric_engine.sh --empty-check && test -f metrics_summary.md"],
           steps: [
-            { id: "engine", title: "Factor Engine", goal: "Build factor_engine.sh", mode: "write" },
-            { id: "summary", title: "Backtest Summary", goal: "Generate backtest_summary.md", mode: "write" },
-            { id: "chk", title: "Quant Check", goal: "Cross-check merged quant outputs", mode: "check", dependsOn: ["engine", "summary"], verify: ["sh factor_engine.sh data/sample_metrics.csv"] },
+            { id: "engine", title: "Metric Engine", goal: "Build metric_engine.sh", mode: "write" },
+            { id: "summary", title: "Metrics Summary", goal: "Generate metrics_summary.md", mode: "write" },
+            { id: "chk", title: "Telemetry Check", goal: "Cross-check merged telemetry outputs", mode: "check", dependsOn: ["engine", "summary"], verify: ["sh metric_engine.sh data/sample_metrics.csv"] },
           ],
         });
       }
-      if (prompt.includes("撤回量化改动")) return sseToolCall("m-s16-undo", "dag_apply", { action: "undo" });
+      if (prompt.includes("撤回统计改动")) return sseToolCall("m-s16-undo", "dag_apply", { action: "undo" });
       if (prompt.includes("第3步：更新 SPEC.md")) {
         return sseToolCall("m-s16-spec", "dag_run", {
           goal: "Update SPEC.md v2",
@@ -2519,7 +2519,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         return sseToolCall("m-s16-act", "dag_run", {
           goal: "Strict action retryable vs one-shot",
           steps: [
-            { id: "ping", title: "Ping", goal: "Retryable market ping", mode: "action" },
+            { id: "ping", title: "Ping", goal: "Retryable status ping", mode: "action" },
             { id: "hook", title: "Webhook", goal: "One-shot webhook notify", mode: "action", dependsOn: ["ping"], retryable: false },
           ],
         });
@@ -2547,7 +2547,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
 
       // Stage 2: Parallel write branches + strict blind-review falsification FAIL -> repair -> check step -> _integrate review -> auto-apply -> 1-click undo
       const s2 = waitForNext((e) => e.type === "session_settled", "s16 stage2 settled");
-      await send({ type: "prompt", id: "p-s16-2", message: "第2步：并行构建量化脚本与回测报告" });
+      await send({ type: "prompt", id: "p-s16-2", message: "第2步：并行构建统计脚本与汇总报告" });
       await Promise.all([
         s2,
         waitForState(() => {
@@ -2561,16 +2561,16 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
       assert.equal(checkStepVerifiedBoth, true, "downstream mode=check step must verify merged deliverables against bridged gitignored data");
       assert.equal(integratedReviewRan, true, "parallel write branches under strict rigor must run merged _integrate blind review");
       assert.equal(parRun.steps.every((st: any) => st.reviewResult?.passed === true), true, "every step under strict rigor must have a passed blind review");
-      assert.equal(existsSync(path.join(cwd, "factor_engine.sh")), true);
-      assert.equal(existsSync(path.join(cwd, "backtest_summary.md")), true);
+      assert.equal(existsSync(path.join(cwd, "metric_engine.sh")), true);
+      assert.equal(existsSync(path.join(cwd, "metrics_summary.md")), true);
       assert.equal(existsSync(path.join(cwd, "data", "ephemeral.tmp")), false, "scratch writes inside bridged gitignored data/ must never leak to host");
       assert.equal(confirmModals, 0, "ordinary files must auto-apply silently even under strict rigor");
 
       const s2u = waitForNext((e) => e.type === "session_settled", "s16 undo settled");
-      await send({ type: "prompt", id: "p-s16-2u", message: "撤回量化改动" });
+      await send({ type: "prompt", id: "p-s16-2u", message: "撤回统计改动" });
       await Promise.all([
         s2u,
-        waitForState(() => !existsSync(path.join(cwd, "factor_engine.sh")) && !existsSync(path.join(cwd, "backtest_summary.md")), "s16 undo restored workspace"),
+        waitForState(() => !existsSync(path.join(cwd, "metric_engine.sh")) && !existsSync(path.join(cwd, "metrics_summary.md")), "s16 undo restored workspace"),
       ]);
 
       // Stage 3: Protected SPEC.md under strict rigor -> held -> unpreviewed apply blocked -> A3 same-turn preview -> apply via host confirm

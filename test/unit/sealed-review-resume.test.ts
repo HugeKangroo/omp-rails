@@ -37,7 +37,7 @@ test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while
   initGit(true);
   mkdirSync(join(cwd, "data"), { recursive: true });
   mkdirSync(join(cwd, ".venv", "bin"), { recursive: true });
-  writeFileSync(join(cwd, "data", "prices.csv"), "svc_a,210\nsvc_b,135\n");
+  writeFileSync(join(cwd, "data", "samples.csv"), "svc_a,210\nsvc_b,135\n");
   writeFileSync(join(cwd, ".venv", "bin", "cfg.txt"), "PY=3.12\n");
   writeFileSync(join(cwd, ".env"), "SECRET_KEY=never_bridge\n");
   writeFileSync(join(cwd, ".ompignore"), "private-notes.txt\n");
@@ -49,20 +49,20 @@ test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while
     isProjectTrusted: true,
     canAutoApply: () => true,
     async executeTurn({ workDir }) {
-      const csv = readFileSync(join(workDir, "data", "prices.csv"), "utf8");
+      const csv = readFileSync(join(workDir, "data", "samples.csv"), "utf8");
       const venv = readFileSync(join(workDir, ".venv", "bin", "cfg.txt"), "utf8");
       expect(csv).toContain("svc_b,135");
       expect(venv).toContain("PY=3.12");
       expect(existsSync(join(workDir, ".env"))).toBe(false);
       expect(existsSync(join(workDir, "private-notes.txt"))).toBe(false);
-      writeFileSync(join(workDir, "data", "prices.csv"), "MUTATED_IN_ISOLATION");
+      writeFileSync(join(workDir, "data", "samples.csv"), "MUTATED_IN_ISOLATION");
       writeFileSync(join(workDir, "tmp_cache.csv"), "ephemeral");
-      writeFileSync(join(workDir, "summary.txt"), "rows=2 mode=backtest");
+      writeFileSync(join(workDir, "summary.txt"), "rows=2 mode=verified");
       return { outcome: "done", assistantText: "done", usage };
     },
     async reviewStep({ workDir }) {
-      expect(readFileSync(join(workDir, "data", "prices.csv"), "utf8")).toContain("svc_b,135");
-      expect(readFileSync(join(workDir, "summary.txt"), "utf8")).toBe("rows=2 mode=backtest");
+      expect(readFileSync(join(workDir, "data", "samples.csv"), "utf8")).toContain("svc_b,135");
+      expect(readFileSync(join(workDir, "summary.txt"), "utf8")).toBe("rows=2 mode=verified");
       return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
     },
   };
@@ -71,8 +71,8 @@ test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while
   const run = scheduler.getRun()!;
   expect(run.status).toBe("applied");
   expect(run.autoApplied).toBe(true);
-  expect(readFileSync(join(cwd, "summary.txt"), "utf8")).toBe("rows=2 mode=backtest");
-  expect(readFileSync(join(cwd, "data", "prices.csv"), "utf8")).toBe("svc_a,210\nsvc_b,135\n");
+  expect(readFileSync(join(cwd, "summary.txt"), "utf8")).toBe("rows=2 mode=verified");
+  expect(readFileSync(join(cwd, "data", "samples.csv"), "utf8")).toBe("svc_a,210\nsvc_b,135\n");
   expect(existsSync(join(cwd, "tmp_cache.csv"))).toBe(false);
 });
 

@@ -1,7 +1,9 @@
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
-import type { RailsMode, RunState, StepState } from "../core/types.ts";
+import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
+import type { RailsMode, RailsSettings, RunState, StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList } from "./approval.ts";
+import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { formatBudgetPauseQuestion, requiresExternalConfirmation, requiresReconciliation } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
@@ -31,11 +33,13 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
     return { sig, level: "warning", line: `${request} · ${summary} · 请在对话中回复` };
   }
   if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 待预览或确认写回` };
-  if (run.status === "paused") return { line: `后台任务已暂停 · ${summary} · 可随时继续` };
+  if (run.status === "paused") return { line: pausedStatusLine(run, summary) };
   const activity = ACTIVITY[run.status];
   if (activity) return { line: `${activity} · ${summary}` };
   return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
+const pausedStatusLine = (run: RunState, summary: string) =>
+  run.interrupted ? `后台任务因退出中断 · ${summary} · 按 F5、/dag resume 或在对话中继续` : `后台任务已暂停 · ${summary} · 可随时继续`;
 export const formatStatusLine = (mode: RailsMode, run: RunState | null) => hostStatus(mode, run).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {
   const ui = hostCtx?.ui;
@@ -98,4 +102,37 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";
   return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
+}
+export function registerDiagnosticCommands(
+  pi: any, getScheduler: (cwd: string, ctx?: any) => DagScheduler, resolveRepoRoot: (cwd: string) => string,
+  makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime },
+): void {
+  const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
+    description,
+    handler: async (args: string, ctx: any) => {
+      const text = await runCmd(String(args ?? ""), ctx, ctx?.cwd ?? process.cwd());
+      if (typeof pi?.sendMessage === "function") {
+        try { pi.sendMessage({ customType: `omp-rails-${name}`, content: text, display: true }, { triggerTurn: false }); return; }
+        catch (err) { void err; }
+      }
+      if (ctx?.ui?.notify) ctx.ui.notify(text, "info");
+      else console.log(text);
+    },
+  });
+  register("dag", "查看当前会话后台任务进度摘要（只读），或传 `/dag resume` 恢复中断任务",
+    async (args, ctx, cwd) => {
+      const sub = args.trim().toLowerCase();
+      const scheduler = getScheduler(cwd, ctx);
+      if (sub === "resume" || sub === "continue") {
+        const { settings, runtime } = makeRuntime(ctx);
+        if (settings.mode === "off") return "后台模式已关闭，无法恢复任务。";
+        scheduler.hydrate(cwd);
+        const resumed = await scheduler.resumeRun(runtime, true);
+        syncHostStatusUi(ctx, settings.mode, resumed);
+        return `已从保留现场恢复后台任务。\n${formatCompactStatus(resumed, true)}`;
+      }
+      return formatReadOnlyDagSummary(scheduler.hydrate(cwd));
+    });
+  register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
+    (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }

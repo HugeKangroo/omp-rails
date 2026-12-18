@@ -165,7 +165,7 @@ export class DagScheduler {
     this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
     await this.kickSchedule(runRef);
   }
-  pauseRun(stepId?: string): RunState {
+  pauseRun(stepId?: string, interrupted = false): RunState {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "暂停");
     this.assertNotOwnedElsewhere(run, "暂停");
@@ -177,6 +177,7 @@ export class DagScheduler {
     if (pausingWholeVerify) this.verifyAbort?.abort();
     this.closeLaneHandles(stepId);
     run.status = pausingWholeVerify ? "paused" : store.projectSafeRunStatus(run);
+    run.interrupted = !stepId && interrupted && run.status === "paused" ? true : undefined;
     this.persist(); return run;
   }
 
@@ -199,8 +200,7 @@ export class DagScheduler {
     store.applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
-    run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
-    run.status = "running";
+    run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false; run.interrupted = undefined; run.status = "running";
     if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
     else { this.persist(); this.kickSchedule(); }
     return run;
@@ -213,7 +213,7 @@ export class DagScheduler {
     const changed = store.markTargetStepsCancelled(runRef, stepId);
     for (const step of changed) this.controllers.get(step.id)?.abort();
     if (!stepId) {
-      runRef.budgetPaused = false; runRef.status = "cancelled";
+      runRef.budgetPaused = false; runRef.interrupted = undefined; runRef.status = "cancelled";
       this.verifyAbort?.abort();
     }
     this.closeLaneHandles(stepId);

@@ -11,19 +11,17 @@ export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（在运行步骤可用原生 `agent://<id>` 状态胶囊指代）。"
   + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”还原。";
 
-const ASSIST_MODE_GUIDE = "伴随模式（默认优先走 dag_run，轻量场景可直接使用原生工具）：\n"
-  + "- 涉及多步/多模块改动、需要客观校验与零历史盲审、并行合并或希望保留一键撤回的任务，默认优先使用 dag_run"
-  + "（隔离工作区自动桥接 .gitignore 数据与虚拟环境；普通文件验过自动写回，要先看传 applyMode=\"confirm\"）。\n"
-  + "- 纯问答、只读摸底、原生 task 子代理（含 .omp/agents/*.md 专员）与简单直接的本地微改可直接在主会话完成（直接修改不纳入后台撤回）；"
-  + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件始终拦截直写，须走 dag_run 隔离修改、preview 展示差异并经宿主确认框写回。";
+const ASSIST_MODE_GUIDE = "伴随模式（默认优先使用 dag_run 隔离与盲审）：\n"
+  + "- 凡是新建或修改文件（哪怕只写单张汇总表或改单个脚本）、排查项目隐患/实测核对样本数据（不改文件也默认调 `dag_run(template=\"investigate\")`）、或执行外部操作，默认必须直接调 dag_run（隔离区自动桥接 .gitignore 数据与虚拟环境，防计算/口径幻觉并保留一键撤回；要先看传 applyMode=\"confirm\"），勿先在主会话用 bash 做完。\n"
+  + "- 仅在单点配置/常量速查、纯概念问答，或用户明确要求直接在主会话/原生 task 子代理（含 .omp/agents/*.md）处理时才直用原生工具；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须走 dag_run 预览并确认写回。";
 
 const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
   + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
 
 const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
-  + "- 派工前先想清整体目标，一次提交完整多步/并行计划；勿干一小步回主会话再串行派下一步，也别把无关大模块硬塞成单步。\n"
-  + "- 单目标用 template，多模块或分阶段写 steps + dependsOn（无依赖自动并行合并）；交付步已内置零历史盲审，勿叠纯复述 read 步；上游缺口用 read 只读补证，本地跑测/复算用 mode=\"check\"。\n"
-  + "- 只读外部查询保持默认 retryable，一次性不可逆外部提交独立成步设 retryable=false；"
+  + "- 派工前一次提交完整计划：涉及 2+ 个互不依赖的文件/模块时，拆成多个并行 `write`/`read` 步（`dependsOn: []`）加下游联调/汇总步（`dependsOn: [...]`），勿把独立模块塞进单步或跨轮串行派发。\n"
+  + "- 单目标用 template（只读排查+样本核验用 `investigate`），分阶段写 steps + dependsOn；交付步已含零历史盲审，勿叠纯复述 read 步；缺口用 read 补证，本地跑测/复算用 mode=\"check\"。\n"
+  + "- 只读外部查询与探针保持默认 retryable，一次性不可逆外部提交（扣款/外发/远端改删）独立成步设 retryable=false；"
   + "重要自拟方案交付前可派单步只读核对原件（列已证实/不符/未核实，不重做原件）；超大目录用 scopeDir，体检用 project_audit。\n"
   + "- 优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns（默认最多 6 条原话）；折叠进 bash 的命令（如 dag_control）可用 `-j - <<'JSON'`（参数见 `--help`）。";
 
@@ -49,7 +47,8 @@ function formatRunPhaseGuide(run: RunState): string | null {
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
-    return "当前阶段规程（已暂停/失败）：如实说明未完成项、失败原因或磁盘影响，切勿汇报已完成。"
+    const intr = run.status === "paused" && run.interrupted ? "（上次运行因会话退出或中断暂停，可直接调用 dag_control(action=\"resume\") 继续）" : "";
+    return `当前阶段规程（已暂停/失败）：如实说明未完成项、失败原因或磁盘影响，切勿汇报已完成。${intr}`
       + "按用户指定范围调用 dag_control(action=\"resume\", stepId=...)、extend 或 cancel；写回中断须先核对磁盘或撤回，勿重复写回。";
   }
   return null;

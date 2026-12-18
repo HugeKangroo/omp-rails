@@ -1057,7 +1057,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const scheduler = new DagScheduler(sid);
       scheduler.startRun({
         cwd: repo, goal: "Remote batch export",
-        steps: [{ id: "act", title: "Batch Export", goal: "Cut clips", mode: "action", retryable: false }],
+        steps: [{ id: "act", title: "Batch Export", goal: "Export batch", mode: "action", retryable: false }],
         runtime: {
           settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true,
           async executeTurn({ onExternalSideEffect }) {
@@ -1094,18 +1094,18 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(afterConflict.content[0].text).toContain("已将用户拍板传回");
       expect(scheduler.hydrate(repo)!.status).toBe("cancelled");
 
-      // Re-seed unconfirmed_action run to test natural human phrasing ("确认放行") via host select
+      // Re-seed unconfirmed_action run to test natural human phrasing via host select
       const scheduler2 = new DagScheduler(sid);
       scheduler2.startRun({
         cwd: repo, goal: "Remote batch export",
-        steps: [{ id: "act", title: "Batch Export", goal: "Cut clips", mode: "action", retryable: false }],
+        steps: [{ id: "act", title: "Batch Export", goal: "Export batch", mode: "action", retryable: false }],
         runtime: {
           settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true,
           async executeTurn({ onExternalSideEffect }) {
             onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c1" });
-            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=ssh box • 3 items exported" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=worker • 3 items exported" });
             onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2" });
-            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=ssh box • transport: connection reset" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=worker • transport: connection reset" });
             return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
@@ -1113,7 +1113,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await scheduler2.waitForIdle();
       await handlers.get("session_switch")!({}, ctx);
 
-      // Natural human phrasing ("确认放行") on unconfirmed_action fails closed without UI, keeps paused if user picks keep_paused, and confirms via native host select!
+      // Natural human phrasing on unconfirmed_action fails closed without UI, keeps paused if user picks keep_paused, and confirms via native host select!
       onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "确认放行：本地产物已核对一致" }] } }, ctx);
       const noUiRes = await tools.get("dag_control")!.execute("a3-noui", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, { ...ctx, hasUI: false });
       expect(noUiRes.details?.blocked).toBe(true);
@@ -1151,11 +1151,11 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
   test("interpretDecision and dag_control answer resolve lettered/natural options (C, 选C, 方案C, 选项C, stripped body, punctuation variants) without CAPTCHA copy-paste, while rejecting negations, contradictions, and ambiguities", async () => {
     const { interpretDecision } = await import("../../src/core/decisions.ts");
     const step = {
-      id: "step_parse", title: "Fetch", goal: "Fetch", mode: "read" as const, dependsOn: [], join: "all" as const,
+      id: "step_parse", title: "Parse", goal: "Parse", mode: "read" as const, dependsOn: [], join: "all" as const,
       status: "waiting_decision" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
       decision: {
         question: "如何处理边界记录？",
-        options: ["A 跳过异常行", "B 直接重跑", "C 先只读采样核对格式"],
+        options: ["A 跳过异常行", "B 使用默认值", "C 先只读采样核对格式"],
         askedAt: 1,
       },
     };
@@ -1760,6 +1760,159 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(root, { recursive: true, force: true });
       rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  test("interrupted F5 / /dag resume auto-recovery, self-recovered intermediate action call non-lock, and quoted-question / option-prefix decision answers", async () => {
+    const { interpretDecision, resolveOptionIndex } = await import("../../src/core/decisions.ts");
+    const { externalIssue, normalizeHydratedRun } = await import("../../src/runner/run-store.ts");
+
+    // 1. Natural option prefixes ("选 C", "方案 C", "选项 3", "C: ...") + quoted question marks in multi-clause answers:
+    const opts = ["A 跳过异常行", "B 使用默认值", "C 先只读采样核对格式"];
+    for (const raw of ["C", "选 C", "方案 C", "选项 3", "选 C：先只读采样核对格式", "请用方案c"]) {
+      expect(resolveOptionIndex(raw, opts)?.meaning).toBe("C 先只读采样核对格式");
+    }
+    const ordStep: any = {
+      id: "step_parse", title: "Parse", goal: "Parse", mode: "read", dependsOn: [], join: "all",
+      status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      decision: { question: "如何处理边界记录？", options: opts, askedAt: 1 },
+    };
+    expect(interpretDecision(ordStep, "刚才怎么回事？算了直接走 C 方案")?.action).toBe("accept");
+    expect(interpretDecision(ordStep, "先等我把配置核完，这步用方案 C")?.action).toBe("accept");
+    expect(interpretDecision(ordStep, "能否取消本次任务？")).toBeUndefined();
+    expect(interpretDecision(ordStep, "先不选")).toBeUndefined();
+
+    // 2. Default retryable read-only external probe with intermediate non-zero exit does NOT false-lock:
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-f5-and-action-"));
+    const cwd = realpathSync(dir);
+    try {
+      const sRecover = new DagScheduler("sess-recover");
+      sRecover.startRun({
+        cwd, goal: "Read-only log aggregation",
+        steps: [{ id: "log_probe", title: "Probe", goal: "Count", mode: "action", review: false }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+          executeTurn: async ({ onExternalSideEffect }) => {
+            onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "start" });
+            onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "result", isError: true, receipt: "parse_check=fail [exit code 3]" });
+            onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "start" });
+            onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "result", isError: false, receipt: "probe_exit=0" });
+            return { outcome: "done", assistantText: "15 lines grouped", usage: USAGE };
+          },
+        },
+      });
+      await sRecover.waitForIdle();
+      expect(sRecover.getRun()!.status).toBe("completed");
+      expect(externalIssue(sRecover.getRun()!.steps[0]!)).toBeUndefined();
+
+      // 3. Quoted user question ("这个怎么核实？...") passes through to host ctx.ui.select reconciliation popup:
+      const sidHold = "sess-quote-hold";
+      const holdFile = runStateFilePath(cwd, sidHold);
+      mkdirSync(path.dirname(holdFile), { recursive: true });
+      writeFileSync(holdFile, JSON.stringify({
+        schemaVersion: 4, runId: "run-qhold", sessionId: sidHold, cwd, launchCwd: cwd, isGitRepo: false,
+        goal: "Export check", applyMode: "confirm", status: "waiting_decision",
+        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        steps: [{
+          id: "action", title: "Export batch", goal: "Export", mode: "action", retryable: false, dependsOn: [], join: "all",
+          status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, lastExternalFailed: true,
+          decision: { kind: "unconfirmed_action", question: "核实？", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 1 },
+        }],
+      }));
+
+      const hooks = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      const commands = new Map<string, any>();
+      const pi: any = {
+        on: (n: string, fn: any) => hooks.set(n, fn),
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: (n: string, c: any) => commands.set(n, c),
+        getActiveTools: () => ["read", "dag_run", "dag_control", "dag_apply"],
+        setActiveTools: () => {},
+        getThinkingLevel: () => "medium",
+        pi: {
+          discoverAgents: async () => ({ agents: [] }),
+          createAgentSession: async () => ({
+            session: {
+              subscribe: () => () => {},
+              prompt: async () => {},
+              dispose: async () => {},
+              messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "resumed-ok" }] }],
+            },
+          }),
+        },
+      };
+      railsExtension(pi);
+      let selectCalls = 0;
+      const makeCtx = (sid: string) => ({
+        cwd, hasUI: true, isProjectTrusted: true,
+        sessionManager: { getSessionId: () => sid, getSessionFile: () => path.join(cwd, `${sid}.jsonl`) },
+        ui: {
+          notify: () => {}, setStatus: () => {}, setWidget: () => {},
+          confirm: async () => true,
+          select: async (_t: string, choices: string[]) => { selectCalls += 1; return choices[0]!; },
+        },
+      });
+      const ctxHold = makeCtx(sidHold);
+      await hooks.get("session_start")!({}, ctxHold);
+      await hooks.get("input")!({ text: "这个怎么核实？缺少核对标准" }, ctxHold);
+      await hooks.get("before_agent_start")!({ reason: "prompt", prompt: "这个怎么核实？", systemPrompt: "" }, ctxHold);
+      // Simulate OMP 19.7 ask tool result with notes:
+      await hooks.get("tool_result")!({
+        toolName: "ask",
+        details: { answers: [{ name: "q1", answer: "确认放行（推荐）：本地产物已就绪" }], notes: [{ text: "继续后续步骤" }] },
+      }, ctxHold);
+      const ansRes = await tools.get("dag_control").execute("tc-q", {
+        action: "answer", stepId: "action",
+        answer: "用户答复原文：「这个怎么核实？ 缺少核对标准」— 主会话已独立核对本地文件校验和一致，用户点选确认放行。",
+      }, undefined, undefined, ctxHold);
+      expect(ansRes.details?.blocked).not.toBe(true);
+      expect(selectCalls).toBe(1);
+      expect(ansRes.content[0].text).toContain("已将用户拍板传回");
+
+      // 4. Dead-PID hydration & F5 empty-prompt before_agent_start auto-resume (while manual user pause does NOT auto-resume on F5):
+      const sidF5 = "sess-f5-resume";
+      const f5File = runStateFilePath(cwd, sidF5);
+      const deadRunning: any = {
+        schemaVersion: 4, ownerPid: 99999999, runId: "run-f5", sessionId: sidF5, cwd, launchCwd: cwd, isGitRepo: false,
+        goal: "Interrupted task", applyMode: "confirm", status: "running",
+        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
+        steps: [{ id: "s1", title: "Step 1", goal: "Read", mode: "read", review: false, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      };
+      const norm = normalizeHydratedRun(structuredClone(deadRunning));
+      expect(norm.status).toBe("paused");
+      expect(norm.interrupted).toBe(true);
+      writeFileSync(f5File, JSON.stringify(deadRunning));
+
+      const ctxF5 = makeCtx(sidF5);
+      await hooks.get("session_start")!({}, ctxF5);
+      // Pressing F5 in OMP triggers manual-retry before_agent_start with empty prompt and no input event:
+      await hooks.get("before_agent_start")!({ prompt: "", systemPrompt: "BASE" }, ctxF5);
+      for (let i = 0; i < 30 && loadActiveRun(cwd, sidF5)?.status !== "completed"; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(loadActiveRun(cwd, sidF5)?.status).toBe("completed");
+      expect(loadActiveRun(cwd, sidF5)?.interrupted).toBeUndefined();
+
+      // Manual pause (interrupted === undefined) stays paused on F5, but `/dag resume` explicitly resumes it:
+      const sidManual = "sess-manual-pause";
+      writeFileSync(runStateFilePath(cwd, sidManual), JSON.stringify({
+        ...deadRunning, runId: "run-man", sessionId: sidManual, status: "paused", interrupted: undefined,
+        steps: [{ ...deadRunning.steps[0], status: "paused" }],
+      }));
+      const ctxMan = makeCtx(sidManual);
+      await hooks.get("session_start")!({}, ctxMan);
+      await hooks.get("before_agent_start")!({ prompt: "", systemPrompt: "BASE" }, ctxMan);
+      expect(loadActiveRun(cwd, sidManual)?.status).toBe("paused");
+      await commands.get("dag").handler("", ctxMan);
+      expect(loadActiveRun(cwd, sidManual)?.status).toBe("paused");
+      await commands.get("dag").handler("resume", ctxMan);
+      for (let i = 0; i < 30 && loadActiveRun(cwd, sidManual)?.status !== "completed"; i += 1) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(loadActiveRun(cwd, sidManual)?.status).toBe("completed");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

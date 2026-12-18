@@ -56,7 +56,7 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
     : (input.step.mode === "read"
       ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
       : (input.step.mode === "check"
-        ? "You are executing an isolated local verification and recomputation step. Use read-only and local workspace tools (bash, eval, lsp, debug) to run tests, scripts, builds, or calculations against this isolated snapshot (gitignored local data, .env, and virtualenvs/dependencies are bridged in) without modifying project deliverables or calling external services. "
+        ? "You are executing an isolated local verification and recomputation step. Use read-only and local workspace tools (bash, eval, lsp, debug) to run tests, scripts, builds, diagnostics, or calculations against this isolated snapshot (gitignored local data, .env, and virtualenvs/dependencies are bridged in) without modifying project deliverables. "
           + `Cite exact commands, exit codes, and observed outputs; distinguish verified results from remaining gaps.${decisionRule} Finish with a concise verification report.`
         : (input.step.mode === "action"
           ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "

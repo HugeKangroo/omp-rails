@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -20,7 +20,7 @@
           "strict_coordinator"
         ],
         "default": "assist",
-        "description": "assist (default: native OMP + 4 harness tools, protected-file direct-write guard & objective DAG guidance), off (no new plans, existing plans retain delivery controls), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated, verified delivery)"
+        "description": "assist (default: dag_run by default for edits/checks/audits, direct answer for trivial Q&A), off, or strict_coordinator"
       },
       "rigor": {
         "type": "enum",
@@ -30,7 +30,7 @@
           "strict"
         ],
         "default": "balanced",
-        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, mandatory deliverable blind review), or strict (3 repairs, mandatory step-by-step blind review)"
+        "description": "Verification rigor: fast (1 repair), balanced (default: 2 repairs + deliverable blind review), or strict (3 repairs + step-by-step review)"
       },
       "brainModel": {
         "type": "enum",
@@ -45,7 +45,7 @@
           "@tiny"
         ],
         "default": "inherit",
-        "description": "OMP model role for read-only steps, blind review, and escalated repairs (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
+        "description": "OMP model role for read/check steps, blind review, and escalated repairs (inherit = active session model)"
       },
       "workerModel": {
         "type": "enum",
@@ -60,20 +60,20 @@
           "@advisor"
         ],
         "default": "inherit",
-        "description": "OMP model role for isolated write and external action steps (inherit = current session model; map roles via /model; custom @role or provider/model also supported in .omp/plugin-overrides.json)"
+        "description": "OMP model role for isolated write and external action steps (inherit = active session model)"
       },
       "actionRetry": {
         "type": "enum",
         "values": ["auto", "hold"],
         "default": "auto",
-        "description": "Default retry policy for mode='action': 'auto' (default: retryable queries/probes recover automatically without replay lock) or 'hold' (pause on external errors or missing receipts for human reconciliation). Set retryable=false on one-time irreversible submissions."
+        "description": "Default mode='action' retry policy: auto (retryable queries recover automatically) or hold (pause for human reconciliation)"
       },
       "maxCostUsd": {
         "type": "number",
         "default": 0,
         "min": 0,
         "max": 1000,
-        "description": "Optional per-plan cost cap in USD across DAG steps and blind reviews (0 disables limit; pauses for user approval when reached)"
+        "description": "Per-plan cost cap in USD across steps and blind reviews (0 disables limit)"
       }
     }
   },

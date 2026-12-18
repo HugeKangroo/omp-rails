@@ -22,12 +22,12 @@ export interface ReplyScope {
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Run isolated, verified work with zero-history blind review and auto-apply/undo (recommended default for multi-step, multi-file, or verification-backed deliverables).\n\n"
+  "Default execution tool in assist & strict modes whenever creating or editing files (code, tables, scripts, docs), auditing/verifying project logic or sample data (even read-only audits without file edits — pass template='investigate' or parallel read/check steps for zero-history blind review), or running external operations. Isolates workspace changes (bridging .gitignore data/venvs), runs zero-history blind review to catch hallucinations, and auto-applies verified ordinary files with 1-click undo. Skip only for trivial Q&A, single-config lookups, or when the user explicitly asks to act directly without it.\n\n"
   + "# Quick Start\n"
-  + "- Single goal: `dag_run({ goal: \"...\" })`. Omit optional fields unless needed.\n"
-  + "- Parallel or staged work: pass `steps` + `dependsOn` in ONE call (steps without `dependsOn` run concurrently in isolated workspaces and auto-merge; dependent steps run after prerequisites pass). Never serialize independent work across turns.\n"
-  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
-  + "- Lifecycle: returns immediately after launch — give a brief status and end your turn to wait for automatic wakeup (never poll with `wait` or `dag_control status`). Verified ordinary files auto-apply with 1-click undo; protected files (`AGENTS.md`, `SPEC.md`, `.omp/**`) hold for preview & host confirmation.";
+  + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
+  + "- Multi-module or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream test/summary step (`dependsOn: [...]`) in ONE `dag_run` call (auto-merged). Do not pack independent modules into 1 step or serialize across turns.\n"
+  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/diagnostics/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
+  + "- Lifecycle: returns immediately after launch (isolated files do NOT appear in main cwd until background completion!) — immediately tell the user in 1 sentence and end your turn to wait for automatic wakeup; NEVER run bash/read to check outputs or call dag_run again in the launch turn.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -61,7 +61,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
-    retryable: kit.bool("Optional (action only): omit to follow actionRetry setting (default auto); set false for irreversible one-time submissions (send/pay/delete). Ignored on write steps."),
+    retryable: kit.bool("Optional (action only): keep default true for read-only external queries or probes; set false ONLY for irreversible one-time mutations (pay/send/remote write or delete). Ignored on write steps."),
     join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
@@ -75,7 +75,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
   }, ["id", "title", "goal", "mode"]);
 }
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
-function buildRuntime(deps: ToolBindingDeps, ctx: any) {
+export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
   const isTrusted = deps.resolveTrust(ctx, cwd);
   const settings = deps.loadSettings(ctx, cwd, isTrusted);
@@ -191,7 +191,7 @@ function buildDagRunTool(
         });
         brief?.consume(run.runId);
         return textResult(
-          `已启动后台计划（共 ${run.steps.length} 步）。${nextActionHint(run)}\n${formatCompactStatus(run)}`,
+          `已启动后台计划（共 ${run.steps.length} 步，隔离产出在后台完成前不会出现在主目录）。请立即简报并结束本轮等待自动唤醒，勿在本轮用 bash/read 检查产出或重复调用 dag_run。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
@@ -299,7 +299,8 @@ function controlStatus(run: RunState | null, stepId?: string) {
 async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
   let run: RunState, heading: string;
   if (params.action === "resume") {
-    if (deps.currentReply && (!scope || scope.runId !== scheduler.getRun()?.runId)) {
+    const cur = scheduler.getRun();
+    if (deps.currentReply && !cur?.interrupted && (!scope || scope.runId !== cur?.runId)) {
       return textResult("恢复已拦截：需要用户明确要求继续当前任务。", { blocked: true });
     }
     if (scope?.paused.size && (!stepId || scope.paused.has(undefined) || scope.paused.has(stepId))) {
@@ -380,7 +381,7 @@ function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof mak
   };
 }
 export function registerHarnessTools(bindings: ToolBindingDeps): void {
-  const deps = { ...bindings, sessionNonce: crypto.randomUUID() };
+  const deps = bindings.sessionNonce ? bindings : { ...bindings, sessionNonce: crypto.randomUUID() };
   const kit = makeSchemaKit(deps.pi?.typebox), stepSchema = buildStepSchema(kit);
   deps.pi.registerTool(buildDagRunTool(deps, kit, stepSchema));
   deps.pi.registerTool(buildDagControlTool(deps, kit, stepSchema));

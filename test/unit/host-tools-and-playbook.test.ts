@@ -124,8 +124,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
-    expect(block).toContain("伴随模式（默认优先走 dag_run");
-    expect(strictBlock).not.toContain("伴随模式（默认优先走");
+    expect(block).toContain("伴随模式（默认优先使用 dag_run");
+    expect(strictBlock).not.toContain("伴随模式（默认优先使用");
     // Idle playbook stays compact and omits active-run state-machine noise:
     expect(block.length).toBeLessThan(1_300);
     expect(block).not.toContain("allowActionRetry=true");
