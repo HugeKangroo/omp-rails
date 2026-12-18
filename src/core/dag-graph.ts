@@ -2,8 +2,12 @@ import type { ActionRetry, RunStatus, StepInput, StepMode, StepState } from "./t
 
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
+export const MAX_VERIFY_COMMAND_CHARS = 500;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const STEP_MODES = new Set<StepMode>(["read", "check", "action", "write"]);
+
+export const isValidVerifyCommand = (command: string): boolean =>
+  command.length > 0 && command.length <= MAX_VERIFY_COMMAND_CHARS && !/[\x00\r\n]/.test(command);
 
 export const cleanStringList = (raw: unknown): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
@@ -41,11 +45,16 @@ function validateStepFields(step: StepState, steps: readonly StepState[]): void 
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
   if (!STEP_MODES.has(step.mode)) throw new Error(`Step "${step.id}" has invalid mode "${String(step.mode)}"; expected "read", "check", "action", or "write".`);
   if (step.dependsOn.includes(step.id)) throw new Error(`Step "${step.id}" cannot depend on itself.`);
-  const count = stepCommands(step)?.length ?? 0;
+  const commands = stepCommands(step) ?? [];
+  const count = commands.length;
   if (count > 20) throw new Error(`Step "${step.id}" has ${count} verify commands (max 20).`);
   for (const dep of step.dependsOn) if (!steps.some(s => s.id === dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
   if (step.mode === "read" && count) {
     throw new Error(`Read-only step "${step.id}" cannot run verify commands; use mode="check" for isolated local verification.`);
+  }
+  const badCmd = commands.find((cmd) => !isValidVerifyCommand(cmd));
+  if (badCmd !== undefined) {
+    throw new Error(`Step "${step.id}" has an invalid verify command (must be a single line <= ${MAX_VERIFY_COMMAND_CHARS} chars with no newlines; use ';' or a script file).`);
   }
 }
 

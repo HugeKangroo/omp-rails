@@ -1,4 +1,4 @@
-import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
+import { collectRecentDeliveryAnchors, extractControlPlaneSummary } from "../core/context-economy.ts";
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
 export type { ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
@@ -330,7 +330,8 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   if (s.verifyRuns?.length) out.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
   else if (s.mode === "write") out.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
   const clean = s.summary?.trim() ?? "";
-  const excerpt = clean && s.reportPath ? `${clean.slice(0, 280)}…（汇报前请先读取 ${s.reportPath}）` : clean.slice(0, 600);
+  const distilled = clean ? extractControlPlaneSummary(clean, 500) : "";
+  const excerpt = distilled && s.reportPath ? `${distilled}（已摘录结论；仅缺细节时按目录行号 read ${s.reportPath}）` : distilled;
   if (excerpt) out.push(`  结论摘要：${excerpt}`);
   if (s.reportToc?.length) out.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
   if (s.artifacts?.visual?.length) out.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
@@ -351,7 +352,7 @@ export function formatDeliveryReport(run: RunState): string {
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const { summary, running, due } = runProgress(run);
   if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
-  if (running) return `步骤「${step.title}」本轮结束（${summary}）。仍有分支在运行，请勿提前打断用户。`;
+  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status) 或提前通读中间报告，直接等待整单完成。`;
   if (step.status === "paused" || run.status === "paused") {
     const why = run.error ?? step.error;
     return `任务已暂停（${summary}${why ? `：${why}` : ""}），已完成成果与断点已封存保留，可从保留的现场继续。`;

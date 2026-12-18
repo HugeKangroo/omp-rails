@@ -37,7 +37,7 @@ function formatPreviewDiffLines(
   const patchPath = offloadPreviewPatch(run.cwd, run.runId, preview.diffPatch);
   const focusedPatch = filterApprovalDiffPatch(preview.diffPatch, mustReview, run.scopeDir);
   if (focusedPatch) out.push(`需逐行确认改动详情（受保护/叠加未提交文件）:\n${focusedPatch}`);
-  if (patchPath) out.push(`完整差异文件（普通文件已通过隔离核验，按需 read 查看局部细节）：${patchPath}`);
+  if (patchPath) out.push(`完整差异文件（普通文件已通过独立复核，直接将此路径提供给用户按需查阅，主会话无需通读全文）：${patchPath}`);
   return out;
 }
 function handleApplyPreview(
@@ -99,7 +99,10 @@ async function handleApplyCommit(
   const undoHint = res.unrestorableFiles?.length
     ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
     : "；告知用户随时可说“撤回刚才的改动”一键还原";
-  return textResult(`已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，回复时勿提内部工具名）。`);
+  return textResult(
+    `已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，`
+    + "落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需在主会话重复跑相同校验，回复时勿提内部工具名）。",
+  );
 }
 function handleApplyUndo(cwd: string, scheduler: DagScheduler, finish: () => void) {
   const res = scheduler.undoLastApply(cwd);

@@ -9,21 +9,45 @@ export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 export { HARNESS_TOOL_NAMES } from "../core/tool-observation.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
-const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口与稀缺意图/整合中枢。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（运行中步骤可用原生 `agent://<id>` 胶囊指代）。"
-  + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”。";
+const CORE_MODEL = [
+  "## 角色与核心分工",
+  "主会话是唯一交互窗口与决策中枢，你的上下文是最稀缺的资源。",
+  "dag_run 是默认执行引擎：在隔离副本中用干净子会话干活，完整继承原生工具、.gitignore 数据、运行环境与当前未提交改动（代码、脚本、文本或二进制产出皆可），"
+    + "自带校验、零历史盲审与普通文件自动写回（可一键撤回），只把精炼结论带回主会话，避免过程试错撑爆上下文。",
+].join("\n");
 
-const ASSIST_MODE_GUIDE = "伴随模式（职责分工）：\n"
-  + "- 主会话只读工具（read/grep/glob）用于概念问答、单点速查与方案对齐；关注尾部 [context] 读数，持续多步排查、状态修改、项目核验/复算（传 template=\"investigate\" 或 check/read）或外部操作默认交由 dag_run 执行（隔离消化、.gitignore 数据与环境自动桥接、零历史盲审及一键撤回；先看差异传 applyMode=\"confirm\"），仅用户明示直改或用原生 task 时例外；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须经 dag_run 预览确认。";
+const ASSIST_MODE_GUIDE = [
+  "当前为伴随模式：",
+  "- 主会话只留轻量认知：概念问答、少量定点速查、对齐目标与整合交付。",
+  "- 凡涉及实际动手（修改或生成文件、跑脚本或核验、深度调研、外部操作），默认交由 dag_run 执行（仅用户要求先看差异再落盘时传 applyMode=\"confirm\"）；"
+    + "留意尾部 [context] 读数，一旦探索变重立刻转交 dag_run。",
+  "- 仅当用户明确说不用后台或指定用原生 task 时，才在主会话直接执行；"
+    + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁止直写，须经 dag_run 预览确认。",
+].join("\n");
 
-const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
-  + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
+const STRICT_MODE_GUIDE = [
+  "当前为严格总控模式：",
+  "- 主会话仅限只读、对齐与拆解计划；所有修改（write）、本地核验（check）与外部操作（action）"
+    + "一律交由 dag_run 隔离执行，禁止绕过隔离直接落盘（仅用户要求先看差异再落盘时传 applyMode=\"confirm\"）。",
+].join("\n");
 
-const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
-  + "- 一次提交完整计划：2+ 独立文件/模块拆为并行 `write`/`read`（`dependsOn: []`）+ 下游联调步，勿塞单步或跨轮串行派发；单目标用 template，分阶段用 steps + dependsOn；交付步已含盲审勿叠纯复述 read；缺口用 read，跑测/复算用 mode=\"check\"。\n"
-  + "- 查询/探针保持默认 retryable，一次性不可逆外部提交设 retryable=false；重要方案交付前可派只读步核对原件（列已证实/不符/未核实）；超大目录用 scopeDir，体检用 project_audit；优先复用 Skill/`.omp/agents/*.md`/instructions，切无关话题用 briefTurns 裁剪（最多 6 条原话）；CLI 折叠可用 `-j - <<'JSON'`。";
+const PLANNING_GUIDE = [
+  "## 计划拆解",
+  "- 一次提交完整计划，不做跨轮串行传话：单目标直接传 goal 或 template；多阶段或 2+ 互不重叠的独立文件/模块，"
+    + "在同一次 dag_run 里用 steps + dependsOn 并行拆分再合流（有契约依赖的用 dependsOn 串联，自带盲审的交付步后勿叠纯复述 read）。",
+  "- 按工作性质选模式：静态查缺口用 read，跑测试或复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md；"
+    + "重要方案交付前可加只读核对步对照原件（标明已证实/不符/未核实）。",
+  "- 外部操作分清可逆性：查询与探针保持默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
+].join("\n");
 
-const ALIGNMENT_GUIDE = "对齐与上下文组织：目标有歧义、多模块取舍或不可逆操作前先查事实，以事前验尸对齐风险、验收标准与边界（合并 1–3 问给推荐项，未授权外发/扣款/删库只做准备）。"
-  + "仅在方案拍板、交付完成或切话题节点用三段收口「已确认共识 / 假设与待确认 / 下一步」（小问答勿强行总结）。";
+const ALIGNMENT_AND_STYLE = [
+  "## 对齐、沟通与上下文收口",
+  "- 先对齐再动手：需求有歧义、多方案取舍或涉及不可逆操作时，先查清事实，再以事前验尸对齐风险、验收标准与边界"
+    + "（合并 1–3 问给推荐项；未授权的外发/扣款/删库只做准备）。",
+  "- 自然表达与汇报：用自然中文讲清结论、取舍与风险，不吐 DAG/worktree/commit hash/rigor 等内部术语（运行中步骤可用原生 `agent://<id>` 指代）。"
+    + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（摘要够用直接说，缺细节再按目录行号 read），自动写回后告知可说“撤回刚才的改动”。",
+  "- 节点收口：仅在方案拍板、交付完成或切话题时，用「已确认共识 / 假设与待确认 / 下一步」收拢上下文，日常小问答不必强行总结。",
+].join("\n");
 
 function formatRecentDeliveriesBlock(run: RunState | null): string | null {
   const anchors = collectRecentDeliveryAnchors(run);
@@ -83,10 +107,12 @@ export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, mainte
   if (mode === "off") return null;
   const lines = [
     PLAYBOOK_OPEN_TAG,
-    ROLE_AND_STYLE,
+    CORE_MODEL,
     mode === "strict_coordinator" ? STRICT_MODE_GUIDE : ASSIST_MODE_GUIDE,
+    "",
     PLANNING_GUIDE,
-    ALIGNMENT_GUIDE,
+    "",
+    ALIGNMENT_AND_STYLE,
   ];
   if (specPath) {
     lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);

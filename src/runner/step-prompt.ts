@@ -64,11 +64,14 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
           ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "
             + "Never repeat a one-time submission, even after a timeout. Check its status before taking further action. "
             + `Keep tool evidence that identifies the target without exposing credentials.${decisionRule} Report facts, preview/media paths and unverified boundaries.`
-          : `You are working inside an isolated workspace (gitignored local data, .env, and virtualenvs/dependencies are bridged in). Produce clean, minimal deliverables directly on disk; run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`)));
+          : `You are working inside an isolated workspace (gitignored local data, .env, and virtualenvs/dependencies are bridged in). Produce clean, minimal deliverables directly on disk; stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`)));
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     modeGuidance,
-    ...(input.step.mode === "read" ? [] : ["Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored file changes back via the main session."]),
+    ...(input.step.mode === "read" ? [] : [
+      "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored file changes back via the main session. "
+        + "Never modify host/global paths outside this workspace (~, ~/.local/bin, global configs, symlinks, or global packages); if a required runtime binary is missing, report the blocker or call need_decision instead of altering the host environment.",
+    ]),
     "Never invent file paths, figures, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];

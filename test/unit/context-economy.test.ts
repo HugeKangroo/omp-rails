@@ -194,3 +194,39 @@ test("extractControlPlaneSummary prioritizes summary headings, drops spentUsd fr
   expect(playbook).toContain("First audit");
   expect(playbook).toContain("Second audit");
 });
+
+test("fail-fast rejects multi-line/oversized verify commands at launch and keeps control-plane delivery prompts lean", async () => {
+  const { buildDagSteps } = await import("../../src/core/dag-graph.ts");
+  const { buildStepSystemPrompt } = await import("../../src/runner/step-prompt.ts");
+  const { formatDeliveryReport, formatStepLaneDelivery } = await import("../../src/runner/run-store.ts");
+  expect(() => buildDagSteps([
+    { id: "s1", title: "s1", goal: "edit", mode: "write" },
+    { id: "s2", title: "s2", goal: "check", mode: "check", dependsOn: ["s1"], verify: ["python3 -c 'print(1)\nprint(2)'"] },
+  ])).toThrow(/single line/);
+  expect(() => buildDagSteps([
+    { id: "s1", title: "s1", goal: "check", mode: "check", verify: ["echo " + "a".repeat(500)] },
+  ])).toThrow(/500/);
+
+  const cwd = makeProject();
+  const writeStep = buildDagSteps([{ id: "w", title: "w", goal: "edit", mode: "write" }])[0]!;
+  const sysPrompt = buildStepSystemPrompt({
+    pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+    step: writeStep, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+  }, null);
+  expect(sysPrompt).toContain("~/.local/bin");
+  expect(sysPrompt).toContain("assigned files/scope");
+
+  const run = {
+    runId: "run-1", cwd, goal: "g", isGitRepo: false, status: "running" as const,
+    spentUsd: 0, rigor: "balanced" as const, createdAt: 1, updatedAt: 1,
+    steps: [
+      { ...writeStep, id: "a", title: "A", status: "passed" as const, summary: "## Summary\nDone cleanly.", reportPath: "/tmp/a.md" },
+      { ...writeStep, id: "b", title: "B", status: "running" as const },
+    ],
+  };
+  const laneMsg = formatStepLaneDelivery(run, run.steps[0]!);
+  expect(laneMsg).toContain("无需调用 dag_control(status)");
+  const report = formatDeliveryReport(run);
+  expect(report).not.toContain("汇报前请先读取");
+  expect(report).toContain("仅缺细节时");
+});

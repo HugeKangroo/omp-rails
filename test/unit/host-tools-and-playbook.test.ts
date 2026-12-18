@@ -124,15 +124,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
-    expect(block).toContain("伴随模式（职责分工）");
-    expect(strictBlock).not.toContain("伴随模式（职责分工）");
+    expect(block).toContain("当前为伴随模式");
+    expect(strictBlock).not.toContain("当前为伴随模式");
     expect(block.length).toBeLessThan(1_300);
     expect(block).not.toContain("allowActionRetry=true");
     expect(block).not.toContain("当前阶段规程");
+    expect(block).not.toContain("仅用户明示直改");
     expect(block).toContain("默认交由 dag_run 执行");
+    expect(block).toContain("你的上下文是最稀缺的资源");
+    expect(block).toContain("当前未提交改动");
+    expect(block).toContain("不用后台");
     expect(block).toContain("原生 task");
     for (const guide of [block, strictBlock]) {
-      for (const cue of ["主会话是唯一交互窗口", "做计划拆解，不做串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
+      for (const cue of ["主会话是唯一交互窗口", "一次提交完整计划，不做跨轮串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
         expect(guide).toContain(cue);
       }
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
@@ -144,7 +148,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("agent://<id>");
     expect(specBlock).not.toContain("agentHubId");
     expect(specBlock).toContain("优先复用 Skill");
-    expect(specBlock).toContain("做计划拆解");
+    expect(specBlock).toContain("## 计划拆解");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
     // State-gated run phase guides inject ONLY when run is active/waiting/ready/failed:

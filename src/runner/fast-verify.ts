@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { isValidVerifyCommand } from "../core/dag-graph.ts";
 import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
 import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
@@ -10,7 +11,7 @@ export interface FastVerifyFailure {
   id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; configError?: boolean; outputTail: string;
 }
 export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVerifyEntry[]; failed?: FastVerifyFailure; }
-const MAX_PROJECT_RULES = 20, MAX_EXTRA_RULES = 20, MAX_COMMAND_CHARS = 500, MAX_OUTPUT_TAIL_CHARS = 800;
+const MAX_PROJECT_RULES = 20, MAX_EXTRA_RULES = 20, MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024, DEFAULT_TIMEOUT_SEC = 90, MIN_TIMEOUT_SEC = 5, MAX_TIMEOUT_SEC = 600;
 function normalizeInputPath(item: unknown): string | null {
   const rel = typeof item === "string" ? normalizeRelPath(item.trim()) : "";
@@ -26,7 +27,7 @@ function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | n
   if (typeof raw === "string") raw = { command: raw };
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>, command = typeof rec.command === "string" ? rec.command.trim() : "";
-  if (!command || command.length > MAX_COMMAND_CHARS || /[\x00\r\n]/.test(command)) return null;
+  if (!isValidVerifyCommand(command)) return null;
   const when = parseRuleList(rec.when, (item) => normalizeSafeGlobPattern(item, cwd));
   const inputs = parseRuleList(rec.inputs, normalizeInputPath, 32);
   if (when === null || inputs === null) return null;

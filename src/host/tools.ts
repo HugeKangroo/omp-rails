@@ -22,12 +22,21 @@ export interface ReplyScope {
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Default execution & verification engine in assist and strict modes for file creation/edits, project or data audits/recomputation (use template='investigate' or read/check steps for read-only verification), and external actions. Runs in an isolated workspace copy (bridging .gitignore data and virtualenvs), performs zero-history independent review, and auto-applies verified ordinary files with 1-click undo. Skip only for pure Q&A, single-point lookups, or when the user explicitly asks to act directly.\n\n"
+  "Default execution engine in assist and strict modes. Keeps the main conversation context clean by running actual work "
+  + "in fresh, isolated worker sessions that inherit full native tools (bash, Python, browser/MCP), .gitignore data/virtualenvs, "
+  + "and current uncommitted files — supporting code, scripts, text/binary deliverables, audits/recomputation, and external actions. "
+  + "Automatically runs verification and zero-history blind review, then auto-applies verified ordinary files with 1-click undo.\n"
+  + "Use by default for any real execution, investigation, verification, or file/deliverable work. "
+  + "Skip only for pure Q&A, tiny single-point lookups, or when the user explicitly asks NOT to use background execution (or specifies native `task`).\n\n"
   + "# Quick Start\n"
   + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
-  + "- Multi-module or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step (`dependsOn: [...]`) in ONE `dag_run` call (auto-merged). Do not pack independent modules into 1 step or serialize across turns.\n"
-  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/diagnostics/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static analysis), `action` (browser/MCP/external ops).\n"
-  + "- Lifecycle: isolated outputs land in main cwd after verification & apply — call `wait` (repeat if a long step is still verifying/reviewing) to receive the settled result in this turn, or brief the user and end your turn for automatic completion notification; NEVER kill running steps via `proc://.../kill` (cancelling a step blocks whole-plan apply), and do not inspect unwritten outputs in main cwd or call `dag_run` again while active.";
+  + "- Multi-part or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step "
+  + "(`dependsOn: [...]`) in ONE `dag_run` call; chain contract-dependent steps via `dependsOn` instead of editing the same file in parallel.\n"
+  + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
+  + "`read` (static analysis), `action` (browser/MCP/external ops).\n"
+  + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` (repeat while verifying/reviewing) to deliver in this turn, "
+  + "or brief the user and end your turn for automatic completion wakeup. Never kill running steps via `proc://.../kill` "
+  + "(cancelling blocks whole-plan apply), and do not inspect unwritten outputs in main cwd or launch another `dag_run` while active.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -59,7 +68,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     ),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
-    verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
+    verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
     retryable: kit.bool("Optional (action only): keep default true for read-only external queries or probes; set false ONLY for irreversible one-time mutations (pay/send/remote write or delete). Ignored on write steps."),
     join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
@@ -166,7 +175,7 @@ function buildDagRunTool(
       goal: kit.str("Clear overall goal. Often the only field you need."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template). Omit or share dependsOn to run steps in parallel with auto-merge."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
-      verify: kit.arr(kit.str(), "Optional shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
+      verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
       applyMode: option(["auto", "confirm"], "Optional: 'auto' (default, applies verified ordinary files) or 'confirm' (preview first)."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
