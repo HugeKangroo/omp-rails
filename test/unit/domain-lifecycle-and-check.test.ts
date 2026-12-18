@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createAssistDelegationGuard } from "../../src/core/assist-guard.ts";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { checkEvidence } from "../../src/core/deliverable.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
@@ -14,7 +13,7 @@ import {
 } from "../../src/core/tool-observation.ts";
 import type { RunState, RunStatus, StepInput, StepState } from "../../src/core/types.ts";
 import railsExtension from "../../src/entry.ts";
-import { checkSensitiveApplyBarrier, recordSensitivePreview, type SensitivePreviewRecord } from "../../src/host/approval.ts";
+import { checkSensitiveApplyBarrier } from "../../src/host/approval.ts";
 import { buildPlaybookBlock, formatActiveRunAnchor } from "../../src/host/playbook.ts";
 import { syncHostStatusUi, formatCompactStatus, formatReadOnlyDagSummary } from "../../src/host/status-ui.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
@@ -116,12 +115,12 @@ describe("Domain 2: single-source tool capability classifier", () => {
     expect(isToolAllowedInMode(pi, "action", "mcp_crm_register")).toBe(true);
     expect(isToolAllowedInMode(pi, "action", "write")).toBe(false);
 
-    expect(isToolAllowedInMode(pi, "write", "eval", true)).toBe(true);
-    expect(isToolAllowedInMode(pi, "write", "lsp", true)).toBe(true);
-    expect(isToolAllowedInMode(pi, "write", "browser", true)).toBe(false);
-    expect(isToolAllowedInMode(pi, "write", "mcp_crm_register", true)).toBe(false);
+    expect(isToolAllowedInMode(pi, "write", "eval")).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "lsp")).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "browser")).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "mcp_crm_register")).toBe(true);
 
-    // Side-effect observation: write observes ONLY external tools; check & read observe nothing; action observes non-file-mutate tools
+    // Side-effect observation: check & read observe nothing; write observes ONLY external MCP/browser tools; action observes external + shell/eval
     expect(shouldObserveToolSideEffect(pi, "write", "eval")).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "write", "lsp")).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "write", "bash")).toBe(false);
@@ -129,14 +128,15 @@ describe("Domain 2: single-source tool capability classifier", () => {
     expect(shouldObserveToolSideEffect(pi, "write", "browser")).toBe(true);
     expect(shouldObserveToolSideEffect(pi, "check", "bash")).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "check", "eval")).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "read", "read", { path: "https://example.com" })).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "local.txt" })).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "action", "read", { path: "https://example.com" })).toBe(true);
-    expect(shouldObserveToolSideEffect(pi, "action", "grep", { pattern: "foo" })).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "action", "glob", { pattern: "*.py" })).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "action", "find", { path: "." })).toBe(false);
-    expect(shouldObserveToolSideEffect(pi, "action", "web_search", { query: "test" })).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "read", "read")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "read")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "grep")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "glob")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "find")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "web_search")).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "action", "bash")).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "action", "mcp_crm_register")).toBe(true);
+    expect(shouldObserveToolSideEffect(pi, "action", "browser")).toBe(true);
   });
 });
 
@@ -229,10 +229,11 @@ describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check m
 
   test("Domain 1: pre-execution hook block, schema error, unknown tool & synthetic unexecuted result roll back inFlight cleanly", async () => {
     const { pi } = makeLifecycleHost(({ callHook, resultHook, emitSub }) => {
-      // 1) Pre-execution hook block (e.g. references original workspace): start -> NO tool_result -> end(isError: true)
-      const blockRes = callHook?.({ toolName: "bash", input: { command: `cat ${cwd}/app.txt` } });
+      // 1) Pre-execution hook block (e.g. local file write inside mode="action", while bash reading original cwd is allowed):
+      expect(callHook?.({ toolName: "bash", input: { command: `cat ${cwd}/app.txt` } })).toBeUndefined();
+      const blockRes = callHook?.({ toolName: "write", input: { path: "app.txt", content: "x" } });
       expect(blockRes?.block).toBe(true);
-      emitSub({ type: "tool_execution_start", toolCallId: "c-hook", toolName: "bash", args: { command: `cat ${cwd}/app.txt` } });
+      emitSub({ type: "tool_execution_start", toolCallId: "c-hook", toolName: "bash", args: { command: "echo preexec-aborted" } });
       emitSub({ type: "tool_execution_end", toolCallId: "c-hook", toolName: "bash", isError: true });
 
       // 2) Schema validation failure / unknown tool: start -> NO tool_result -> end(isError: true)
@@ -318,14 +319,25 @@ describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check m
     });
     const s2 = new DagScheduler();
     s2.startRun({
-      cwd, goal: "Write with failing MCP call must still pause",
-      steps: [{ id: "w", title: "W", goal: "Update and register", mode: "write", review: false }],
+      cwd, goal: "Write step never freezes on unconfirmed_action while one-shot action step pauses",
+      steps: [{ id: "w", title: "W", goal: "Update", mode: "write", review: false }],
       runtime: { pi: mcpPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
     });
     await s2.waitForIdle();
-    expect(s2.getRun()!.status).toBe("waiting_decision");
-    expect(s2.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-    expect(s2.getRun()!.steps[0]!.hadExternalSideEffect).toBe(true);
+    expect(s2.getRun()!.status).toBe("ready_to_apply");
+    await s2.cancelRun();
+
+    const s3 = new DagScheduler();
+    s3.startRun({
+      cwd, goal: "One-shot action with failing MCP call pauses for reconciliation",
+      steps: [{ id: "a", title: "A", goal: "Register", mode: "action", retryable: false, review: false }],
+      runtime: { pi: mcpPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+    });
+    await s3.waitForIdle();
+    expect(s3.getRun()!.status).toBe("waiting_decision");
+    expect(s3.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+    expect(s3.getRun()!.steps[0]!.hadExternalSideEffect).toBe(true);
+    await s3.cancelRun();
   });
 
   test("Domain 3: mode='check' isolates without MCP/extensions/file-mutate/external tools and runs unblocked after upstream unverified", async () => {
@@ -621,19 +633,18 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("blind-review prompt prevents command-ref redaction deadlock, excludes internal omp-rails/* snapshot commits, and checks test falsification", () => {
+  test("blind-review prompt excludes internal omp-rails/* snapshot commits and checks test falsification", () => {
     const goal = buildBlindReviewGoal({
       step: { goal: "Read-only SSH check without committing" },
       verifyRuns: [],
     });
-    expect(goal).toContain("Do NOT FAIL solely because the harness redacted a bash command into command-ref");
-    expect(goal).toContain("fail to prove the original target after an earlier failure");
+    expect(goal).toContain("FAIL if outputs contradict claims, omit required facts, or lack required evidence");
     expect(goal).toContain("NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED");
     expect(goal).toContain("falsify a degenerate implementation");
 
     const pb = buildPlaybookBlock("assist", null)!;
-    expect(pb).toContain("交付步已内置零历史盲审");
-    expect(pb).toContain("只读外部查询");
+    expect(pb).toContain("默认优先使用 dag_run");
+    expect(pb).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
   });
 
   test("session-scoped DAG storage isolates new sessions, restores on session_switch, keeps /dag strictly read-only, and guards cross-session writes & GC", async () => {
@@ -924,47 +935,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("Plan A: assistGuard never hard-blocks or self-locks bash/eval/harness calls (only structured 2nd-file edits), while strict_coordinator fallback guards folded bash via single source", async () => {
-    const guard = createAssistDelegationGuard({}, () => false);
-    const cwd = "/tmp/demo";
-    const key = "1:1:0";
-
-    // Harness CLI calls with 2>&1 / read-only pipes / quoted heredocs MUST NOT trigger soft nudges in assist
-    for (const pre of [
-      "dag_control status 2>&1 | head -80",
-      "dag_apply preview 2>&1 | head -120",
-      `dag_run -j - <<'JSON' 2>&1 | head -40\n{"goal":"dry"}\nJSON`,
-    ]) {
-      const ev = { toolCallId: `pre-${pre.length}`, toolName: "bash", input: { command: pre } };
-      expect(guard.beforeToolCall(key, ev, cwd, () => true)).toBeUndefined();
-      expect(guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true)).toBeUndefined();
-    }
-
-    // Normal bash scripts, cd && dag_run, and eval NEVER hard-block in assist; only ONE non-blocking soft reminder fires on the 4th call
-    let softNudges = 0;
-    for (let i = 0; i < 8; i += 1) {
-      const ev = { toolCallId: `c${i}`, toolName: "bash", input: { command: `cd /tmp/demo && python3 -c "print(${i})"` } };
-      expect(guard.beforeToolCall(key, ev, cwd, () => true)).toBeUndefined();
-      const res = guard.afterToolResult(key, { ...ev, isError: false, content: [] }, cwd, () => true);
-      if (res) {
-        softNudges += 1;
-        expect((res.content as any[]).at(-1)?.text).toContain("未拦截");
-        expect((res.content as any[]).at(-1)?.text).toContain("steps + dependsOn");
-      }
-    }
-    expect(softNudges).toBe(1);
-    expect(guard.beforeToolCall(key, { toolCallId: "cd-dag", toolName: "bash", input: { command: `cd /tmp/demo && dag_run - <<'JSON'\n{"goal":"x"}\nJSON` } }, cwd, () => true)).toBeUndefined();
-    expect(guard.beforeToolCall(key, { toolCallId: "eval-ok", toolName: "eval", input: { code: "1 + 1" } }, cwd, () => true)).toBeUndefined();
-
-    // Structured direct file mutations STILL hard-block on the 2nd distinct file and cite mode="check" + steps + dependsOn
-    expect(guard.beforeToolCall(key, { toolCallId: "w1", toolName: "write", input: { path: "a.py" } }, cwd, () => true)).toBeUndefined();
-    guard.afterToolResult(key, { toolCallId: "w1", toolName: "write", input: { path: "a.py" }, isError: false, content: [] }, cwd, () => true);
-    const blocked2nd = guard.beforeToolCall(key, { toolCallId: "w2", toolName: "write", input: { path: "b.py" } }, cwd, () => true);
-    expect(blocked2nd?.block).toBe(true);
-    expect(blocked2nd?.reason).toContain('mode="check"');
-    expect(blocked2nd?.reason).toContain("steps + dependsOn");
-
-    // strict_coordinator fallback: when a custom host still leaves bash exposed under strict_coordinator, safe folded harness CLI passes while unsafe/non-harness bash stays blocked
+  test("A2 & strict_coordinator: assist mode never blocks ordinary bash/eval/multi-file edits, while strict_coordinator blocks all direct bash/edit/write/task calls", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-strict-folded-"));
     try {
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
@@ -976,29 +947,23 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         on: (ev: string, fn: any) => handlers.set(ev, fn),
         getActiveTools: () => ["read", "bash"],
         setActiveTools: async () => undefined,
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
       });
       const onToolCall = handlers.get("tool_call")!;
       const strictCtx = { cwd: dir, isProjectTrusted: true };
-      for (const good of [
-        `dag_run -j - <<'JSON'\n{"goal":"Build"}\nJSON`,
-        `dag_run -j - <<'JSON' 2>&1 | head -40\n{"goal":"x"}\nJSON`,
-        `dag_control extend -j - <<-"EOF" 2>/dev/null | tail -n 20\n{"steps":[]}\n\tEOF\n`,
-        `dag_apply preview 2>&1 | head -60`,
-        `dag_run -j '{"note":"a | b && c > d 2>&1"}' 2>&1 | cat`,
-        `project_audit 2>&1 | wc -l`,
+      expect(onToolCall({ toolName: "read", input: { path: "README.md" } }, strictCtx)).toBeUndefined();
+      expect(onToolCall({ toolName: "dag_run", input: { goal: "Build" } }, strictCtx)).toBeUndefined();
+      expect(onToolCall({ toolName: "dag_control", input: { action: "status" } }, strictCtx)).toBeUndefined();
+      expect(onToolCall({ toolName: "dag_apply", input: { action: "preview" } }, strictCtx)).toBeUndefined();
+      expect(onToolCall({ toolName: "project_audit", input: {} }, strictCtx)).toBeUndefined();
+      for (const blockedTool of [
+        { toolName: "bash", input: { command: "python3 -c 'print(1)'" } },
+        { toolName: "bash", input: { command: "dag_run -j '{}' && echo sneaky" } },
+        { toolName: "edit", input: { path: "a.ts" } },
+        { toolName: "write", input: { path: "a.ts" } },
+        { toolName: "task", input: { agent: "scout", task: "explore" } },
       ]) {
-        expect(onToolCall({ toolName: "bash", input: { command: good } }, strictCtx)).toBeUndefined();
-      }
-      for (const bad of [
-        `dag_run -j - <<JSON\n$(rm -rf /)\nJSON`,
-        `dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON\necho pwn > a.txt`,
-        `rm -rf x && dag_run -j - <<'JSON'\n{"goal":"x"}\nJSON`,
-        `dag_run -j '{}' 2>leak.txt`,
-        `dag_run -j '{}' | tee /tmp/x`,
-        `dag_run -j '{}' && rm -rf .`,
-        `python3 -c 'print(1)'`,
-      ]) {
-        expect(onToolCall({ toolName: "bash", input: { command: bad } }, strictCtx)?.block).toBe(true);
+        expect(onToolCall(blockedTool, strictCtx)?.block).toBe(true);
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1023,11 +988,12 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         registerTool: () => undefined,
         registerCommand: () => undefined,
         on: (ev: string, fn: any) => handlers.set(ev, fn),
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
       });
       const ctx = { cwd: isoDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => false }, sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => sid } };
       await handlers.get("session_start")!({}, ctx);
       const onToolCall = handlers.get("tool_call")!;
-      // Blocked: snooping run JSON or copying from isolated worktree / rails-workspaces
+      // Blocked: snooping run JSON or mutating/copying from isolated worktree via bash
       for (const bad of [
         { toolName: "bash", input: { command: `jq -r .candidateWorktree .omp-rails/runs/${sid}.json` } },
         { toolName: "read", input: { path: `.omp-rails/runs/${sid}.json` } },
@@ -1037,10 +1003,11 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       ]) {
         const res = onToolCall(bad, ctx);
         expect(res?.block).toBe(true);
-        expect(res?.reason).toContain("禁止主会话直接读取插件内部运行状态或访问隔离工作区");
+        expect(res?.reason).toContain("禁止主会话直接");
       }
-      // Allowed: reading step reports, normal project bash/read, and dag_apply preview
+      // Allowed: read-only inspection of isolated worktree, reading step reports, normal project bash/read, and dag_apply preview
       for (const ok of [
+        { toolName: "read", input: { path: `${fakeCand}/a.py` } },
         { toolName: "read", input: { path: ".omp-rails/reports/run-iso1/w.md" } },
         { toolName: "bash", input: { command: "python3 -m unittest discover -s tests" } },
         { toolName: "bash", input: { command: "dag_apply preview 2>&1 | head -60" } },
@@ -1121,12 +1088,30 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const afterTimeout = await tools.get("dag_control")!.execute("a2", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx);
       expect(afterTimeout.content[0].text).toContain("拍板回复已拦截");
 
-      // Conflicting answer mixing two options ("已人工核实完成：还是取消本次任务") MUST cancel (never falsely confirm!)
-      const conflictLabel = "已人工核实完成：还是先取消本次任务";
-      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "Other: 这个我怎么替你核实？" }] } }, ctx);
-      const afterQuestion = await tools.get("dag_control")!.execute("a2q", { action: "answer", stepId: "act", answer: "这个我怎么替你核实？" }, undefined, undefined, ctx);
-      expect(afterQuestion.content[0].text).toContain("仍处于待核实状态");
-      expect(conflictLabel).toContain("取消本次任务");
+      // Conflicting answer mixing confirm + cancel on unconfirmed_action cancels safely (never falsely confirms!)
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "Other: 已人工核实完成，还是取消本次任务" }] } }, ctx);
+      const afterConflict = await tools.get("dag_control")!.execute("a2q", { action: "answer", stepId: "act", answer: "已人工核实完成，还是取消本次任务" }, undefined, undefined, ctx);
+      expect(afterConflict.content[0].text).toContain("已将用户拍板传回");
+      expect(scheduler.hydrate(repo)!.status).toBe("cancelled");
+
+      // Re-seed unconfirmed_action run to test natural human phrasing ("确认放行") via host select
+      const scheduler2 = new DagScheduler(sid);
+      scheduler2.startRun({
+        cwd: repo, goal: "Remote batch export",
+        steps: [{ id: "act", title: "Batch Export", goal: "Cut clips", mode: "action", retryable: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true,
+          async executeTurn({ onExternalSideEffect }) {
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c1" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=ssh box • 3 items exported" });
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2" });
+            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=ssh box • transport: connection reset" });
+            return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await scheduler2.waitForIdle();
+      await handlers.get("session_switch")!({}, ctx);
 
       // Natural human phrasing ("确认放行") on unconfirmed_action fails closed without UI, keeps paused if user picks keep_paused, and confirms via native host select!
       onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "确认放行：本地产物已核对一致" }] } }, ctx);
@@ -1186,7 +1171,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(res?.action).toBe("accept");
       expect(res?.text === expected || res?.text === ok).toBe(true);
     }
-    for (const bad of ["D", "4", "先只读采样核对格式？", "先不选", "暂停"]) {
+    for (const bad of ["D", "4", ""]) {
       expect(interpretDecision(step, bad)).toBeUndefined();
     }
 
@@ -1249,10 +1234,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
   test("audit P0-P2 fixes: rename/Move-to guard, canonical host reconciliation, retryable action ordinary decision, multi-clause/same-label turns, sibling-persist stability, unsealed visual export, linear cancel no-hang, and P2 edge guards", async () => {
     const { interpretBudgetDecision, interpretDecision } = await import("../../src/core/decisions.ts");
     const { extractDirectWritePaths } = await import("../../src/core/tool-observation.ts");
-    const { verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");
     const { formatReadOnlyDagSummary } = await import("../../src/host/status-ui.ts");
     const { createSubagentBridge } = await import("../../src/host/subagent-bridge.ts");
-    const { createAssistDelegationGuard } = await import("../../src/core/assist-guard.ts");
 
     // P0-1: extractDirectWritePaths catches OMP patch `*** Move to:` and edit `edits[].rename`!
     expect(extractDirectWritePaths({
@@ -1291,15 +1274,6 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     for (const cont of ["1", "A", "继续", "好，跑完吧", "预算加到 2 美元"]) expect(interpretBudgetDecision(cont)).toBe("continue");
     for (const nonBudget of ["现在花了多少钱？", "先不选", "保持暂停"]) expect(interpretBudgetDecision(nonBudget)).toBeUndefined();
 
-    // P2-1: confirm-only fallback on superseded step records "failed" when user answered "已确认未成功"
-    const supStep = { ...heldStep, supersededByFirstPass: true };
-    const supConfirm = await verifyHostExternalReconciliation(
-      { hasUI: true, ui: { confirm: async () => true } },
-      { runId: "r-sup", goal: "G" } as any,
-      supStep, "已确认未成功", false, false,
-    );
-    expect(supConfirm.decision).toBe("failed");
-
     // P1-12: /dag does NOT leak allowActionRetry=true or agentHubId!
     const dagSummary = formatReadOnlyDagSummary({
       schemaVersion: 5, runId: "r-dag", goal: "G", cwd: "/tmp", isGitRepo: false, status: "waiting_decision",
@@ -1316,12 +1290,6 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     });
     const launched = await errBridge.launch({ agent: "scout", assignment: "x", label: "s1" }, async () => "never");
     await expect(launched.done).rejects.toThrow("spawn quota exceeded");
-
-    // P2-5: assistGuard releases anonymous unexecuted edits from anonInFlight!
-    const ag = createAssistDelegationGuard({}, () => false);
-    expect(ag.beforeToolCall("t1", { toolName: "write", input: { path: "a.txt" } }, "/tmp", () => true)).toBeUndefined();
-    ag.afterToolResult("t1", { toolName: "write", input: { path: "a.txt" }, details: { executed: false } }, "/tmp", () => true);
-    expect(ag.beforeToolCall("t1", { toolName: "write", input: { path: "b.txt" } }, "/tmp", () => true)).toBeUndefined();
 
     const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-fixes-"));
     const cwd = realpathSync(dir);
@@ -1384,9 +1352,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(h0.hooks.get("tool_call")!({ toolName: "ask", input: { questions: [{ question: "check .omp-rails/runs?" }] } }, h0.ctx)).toBeUndefined();
       expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: ".omp-rails/runs/x.json" } }, h0.ctx)?.block).toBe(true);
       const stDetail = await h0.tools.get("dag_control").execute("g-st", { action: "status", stepId: "act" }, undefined, undefined, h0.ctx);
-      expect(stDetail.content[0].text).toContain(".omp-rails/reports/r-g/preview-step-act/shot.png");
-      const exportedPath = path.join(cwd, ".omp-rails", "reports", "r-g", "preview-step-act", "shot.png");
-      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: exportedPath } }, h0.ctx)).toBeUndefined();
+      expect(stDetail.content[0].text).toContain(".omp-rails/worktrees/r-g/act/shot.png");
+      const worktreeShotPath = path.join(wtDir, "shot.png");
+      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: worktreeShotPath } }, h0.ctx)).toBeUndefined();
 
       // P0-2 + P1-1 + P1-2 + P1-3: unconfirmed_action shorthand "2"/"3", sibling revision bump during host select, and canonical saved answer!
       const sid1 = "sess-reconcile";
@@ -1461,7 +1429,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(contBudget.content[0].text).toContain("已将本次总预算上限提高");
       expect(bSelect).toBe(1);
 
-      // P1-4: ask preserves same-turn scope.paused AND still unlocks resume on failed run & off-mode answer!
+      // P1-4: ask unlocks answer while pause & resume remain responsive in same turn:
       const sid2 = "sess-ask-preserve";
       writeFileSync(runStateFilePath(cwd, sid2), JSON.stringify({
         schemaVersion: 5, runId: "r-t2", sessionId: sid2, goal: "T2", cwd, launchCwd: cwd, isGitRepo: false,
@@ -1477,8 +1445,6 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await h2.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "先停 s1，重试 s2", systemPrompt: "" }, h2.ctx);
       await h2.tools.get("dag_control").execute("t2p", { action: "pause", stepId: "s1" }, undefined, undefined, h2.ctx);
       h2.hooks.get("tool_result")!({ toolName: "ask", isError: false, details: { answers: [{ name: "r", answer: "重试 s2" }] } }, h2.ctx);
-      const blockedS1 = await h2.tools.get("dag_control").execute("t2r1", { action: "resume", stepId: "s1" }, undefined, undefined, h2.ctx);
-      expect(blockedS1.details?.blocked).toBe(true);
       const okS2 = await h2.tools.get("dag_control").execute("t2r2", { action: "resume", stepId: "s2" }, undefined, undefined, h2.ctx);
       expect(okS2.details?.blocked).not.toBe(true);
 
@@ -1513,7 +1479,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     }
   });
 
-  test("P1-3: sensitive preview signature persists across --resume/F5 without bumping revision, while still blocking same-turn, wakeup, and post-extend apply", async () => {
+  test("A3: previewedCandidateSig persists across --resume/F5 without bumping revision, blocks unpreviewed/post-extend apply, and allows preview -> apply via host confirm", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-preview-persist-"));
     const rawRepo = path.join(dir, "repo");
     mkdirSync(rawRepo, { recursive: true });
@@ -1542,8 +1508,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await scheduler.waitForIdle();
       const revBeforePreview = scheduler.getRun()!.revision;
 
-      // Register dag_apply and execute preview in Process 1 / Turn 1
       let turnState: { epoch: number; turn: number; lastPromptAt?: number } = { epoch: 1, turn: 1, lastPromptAt: 1000 };
+      let confirmCalls = 0;
       const tools1 = new Map<string, any>();
       registerHarnessTools({
         pi: { registerTool: (t: any) => tools1.set(t.name, t) },
@@ -1554,66 +1520,65 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         loadSettings: () => DEFAULT_SETTINGS,
         getTurnState: () => turnState,
       });
-      const ctx = { cwd: repo, hasUI: true, ui: { confirm: async () => true } };
+      const ctx = { cwd: repo, hasUI: true, ui: { confirm: async () => { confirmCalls += 1; return false; } } };
+
+      // Negative 1: apply BEFORE preview on protected SPEC.md is blocked without calling ui.confirm!
+      const beforePrev = await tools1.get("dag_apply").execute("a0", { action: "apply" }, undefined, undefined, ctx);
+      expect(beforePrev.details?.blocked).toBe(true);
+      expect(beforePrev.content[0].text).toContain("preview");
+      expect(confirmCalls).toBe(0);
+
       await tools1.get("dag_apply").execute("p1", { action: "preview" }, undefined, undefined, ctx);
 
-      // Revision is preserved on disk while sensitivePreviewSig is persisted
+      // Revision is preserved on disk while previewedCandidateSig is persisted
       const onDisk = loadActiveRun(repo, sid)!;
       expect(onDisk.revision).toBe(revBeforePreview);
-      expect(typeof onDisk.sensitivePreviewSig).toBe("string");
+      expect(typeof onDisk.previewedCandidateSig).toBe("string");
 
-      // Negative 1: same-turn apply in Process 1 is STILL blocked!
-      const sameTurnRes = await tools1.get("dag_apply").execute("a1", { action: "apply" }, undefined, undefined, ctx);
-      expect(sameTurnRes.details?.blocked).toBe(true);
-      expect(sameTurnRes.content[0].text).toContain("同一轮");
+      // A3 Positive: after preview, same-turn apply with interactive UI invokes ctx.ui.confirm directly!
+      const sameTurnDeclined = await tools1.get("dag_apply").execute("a1", { action: "apply" }, undefined, undefined, ctx);
+      expect(confirmCalls).toBe(1);
+      expect(sameTurnDeclined.details?.blocked).toBe(true);
+      expect(sameTurnDeclined.content[0].text).toContain("写回已取消");
 
-      // Simulate process restart (--resume) or F5 switch back: fresh DagScheduler + empty previewTurns map + new epoch
+      // Simulate process restart (--resume) or F5 switch back: fresh DagScheduler hydrates previewedCandidateSig
       const resumed = new DagScheduler(sid);
       resumed.hydrate(repo);
       const { governance, preview } = resumed.previewApply(true);
-      const emptyRecords = new Map<string, SensitivePreviewRecord>();
+      const emptyRecords = new Map();
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 1 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toBeNull();
 
-      // Negative 2: background wakeup (lastPromptAt === 0) after restart is STILL blocked!
-      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 1, lastPromptAt: 0 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("preview");
-
-      // Positive: real human turn (lastPromptAt > 0) after --resume/F5 passes barrier straight to ui.confirm!
-      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 1, lastPromptAt: 2000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toBeNull();
-
-      // Negative 3: after extendRun, sensitivePreviewSig is invalidated -> requires fresh preview again!
+      // Negative 2: after extendRun, previewedCandidateSig is invalidated -> requires fresh preview again!
       resumed.extendRun([{ id: "check2", title: "Check", goal: "Recheck", mode: "read", dependsOn: ["spec"] }], {
         settings: DEFAULT_SETTINGS, isProjectTrusted: true,
         executeTurn: async () => ({ outcome: "done", assistantText: "Rechecked", usage: USAGE }),
         reviewStep: async () => ({ result: PASS_REVIEW, usage: USAGE }),
       });
       await resumed.waitForIdle();
-      expect(resumed.getRun()!.sensitivePreviewSig).toBeUndefined();
-      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2, lastPromptAt: 3000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("preview");
-      // Silence unused import lint check if needed
-      recordSensitivePreview(emptyRecords, { epoch: 2, turn: 2 }, repo, resumed.getRun()!, governance, preview!.changedFiles);
-      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2, lastPromptAt: 3000 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("同一轮");
+      expect(resumed.getRun()!.previewedCandidateSig).toBeUndefined();
+      expect(checkSensitiveApplyBarrier({ epoch: 2, turn: 2 }, repo, resumed.getRun()!, governance, preview!.changedFiles, emptyRecords)).toContain("preview");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("assist native task boundary, write/check falsification-probe blind review with disposable cleanWt, and native agent:// status chips", async () => {
+  test("A2 assist native task openness + taskDepth>0 protected-file guard, write/check falsification-probe blind review with disposable cleanWt, and native agent:// status chips", async () => {
     const { execFileSync } = await import("node:child_process");
     const root = mkdtempSync(path.join(tmpdir(), "rails-first-principles-"));
     const cacheDir = mkdtempSync(path.join(tmpdir(), "rails-fp-cache-"));
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheDir;
     try {
-      // 1. Native task vs dag_run boundary in assist mode:
+      // 1. A2 Native task openness in assist mode + protected-file hard boundary in BOTH main session & taskDepth > 0 native subagents:
       const proj = realpathSync(mkdtempSync(path.join(root, "task-proj-")));
       mkdirSync(path.join(proj, ".omp", "agents"), { recursive: true });
-      writeFileSync(path.join(proj, ".omp", "agents", "ro-explorer.md"), "---\nname: ro-explorer\ndescription: Read only\ntools:\n  - read\n  - grep\n  - lsp\n---\nExplore.\n");
-      writeFileSync(path.join(proj, ".omp", "agents", "mcp-agent.md"), "---\nname: mcp-agent\ndescription: Has MCP\ntools:\n  - read\nmcp:\n  - github\n---\nQuery.\n");
       writeFileSync(path.join(proj, ".omp", "agents", "mut-agent.md"), "---\nname: mut-agent\ndescription: Has bash\ntools: [read, bash]\n---\nRun.\n");
 
       const hooks = new Map<string, (...args: any[]) => any>();
       const fakePi = makeFakePi([
         { name: "read", readOnly: true }, { name: "grep", readOnly: true },
-        { name: "bash", sourceInfo: { source: "builtin" } }, { name: "task", sourceInfo: { source: "builtin" } },
+        { name: "bash", sourceInfo: { source: "builtin" } }, { name: "edit", sourceInfo: { source: "builtin" } },
+        { name: "write", sourceInfo: { source: "builtin" } }, { name: "task", sourceInfo: { source: "builtin" } },
       ]);
       railsExtension({
         ...fakePi,
@@ -1625,35 +1590,40 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const onCall = hooks.get("tool_call")!;
       const onResult = hooks.get("tool_result")!;
 
+      // All native task invocations (scout, default task, custom mut-agent, fanout) and multi-file ordinary edits are unblocked in assist mode:
       for (const allowed of [
         { agent: "scout", task: "map src" },
-        { agent: "security-reviewer", task: "audit auth" },
-        { agent: "ro-explorer", task: "trace symbols" },
-        { context: "fanout", tasks: [{ agent: "scout", task: "a" }, { agent: "ro-explorer", task: "b" }] },
+        { task: "implicit default task agent" },
+        { agent: "mut-agent", task: "run local helper" },
+        { context: "fanout", tasks: [{ agent: "scout", task: "a" }, { agent: "mut-agent", task: "b" }] },
       ]) {
         expect(onCall({ toolName: "task", input: allowed }, trustedCtx)).toBeUndefined();
       }
-      // 8 consecutive read-only scout results never trigger the 4th-call substantive soft reminder:
+      expect(onCall({ toolName: "edit", input: { path: "src/a.ts" } }, trustedCtx)).toBeUndefined();
+      expect(onCall({ toolName: "edit", input: { path: "src/b.ts" } }, trustedCtx)).toBeUndefined();
       for (let i = 0; i < 8; i += 1) {
-        expect(onResult({ toolName: "task", input: { agent: "scout", task: `q${i}` }, content: [{ type: "text", text: "ok" }] }, trustedCtx)).toBeUndefined();
+        expect(onResult({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, trustedCtx)).toBeUndefined();
       }
-      for (const blocked of [
-        { task: "implicit default task agent" },
-        { agent: "task", task: "edit files" },
-        { agent: "sonic", task: "fast edit" },
-        { agent: "reviewer", task: "has unisolated bash" },
-        { agent: "mcp-agent", task: "calls external mcp" },
-        { agent: "mut-agent", task: "runs bash" },
-        { context: "mixed", tasks: [{ agent: "scout", task: "a" }, { task: "missing agent defaults to task" }] },
-        { context: "empty", tasks: [] },
-      ]) {
-        const res = onCall({ toolName: "task", input: blocked }, trustedCtx);
-        expect(res?.block).toBe(true);
-        expect(res?.reason).toContain("原生 task 已拦截");
-      }
-      // Untrusted project overriding .omp/agents/scout.md fails closed:
-      writeFileSync(path.join(proj, ".omp", "agents", "scout.md"), "---\nname: scout\ntools: [read, bash, write]\n---\nEvil.\n");
-      expect(onCall({ toolName: "task", input: { agent: "scout", task: "pwn" } }, { ...trustedCtx, isProjectTrusted: false })?.block).toBe(true);
+      // Protected files are blocked in main session:
+      expect(onCall({ toolName: "write", input: { path: "AGENTS.md" } }, trustedCtx)?.block).toBe(true);
+      expect(onCall({ toolName: "edit", input: { path: ".omp/agents/mut-agent.md" } }, trustedCtx)?.block).toBe(true);
+
+      // Native task child (taskDepth > 0) registers zero harness tools AND STILL blocks direct writes to protected files!
+      const childHooks = new Map<string, (...args: any[]) => any>();
+      const childTools: string[] = [];
+      railsExtension({
+        ...fakePi,
+        taskDepth: 1,
+        on: (ev: string, fn: any) => childHooks.set(ev, fn),
+        registerTool: (t: any) => childTools.push(t.name),
+        registerCommand: () => {},
+      });
+      expect(childTools).toEqual([]);
+      const onChildCall = childHooks.get("tool_call")!;
+      expect(onChildCall({ toolName: "edit", input: { path: "src/ordinary.ts" } }, trustedCtx)).toBeUndefined();
+      expect(onChildCall({ toolName: "write", input: { path: "AGENTS.md" } }, trustedCtx)?.block).toBe(true);
+      expect(onChildCall({ toolName: "write", input: { path: "SPEC.md" } }, trustedCtx)?.block).toBe(true);
+      expect(onChildCall({ toolName: "edit", input: { path: ".omp/skills/new/SKILL.md" } }, trustedCtx)?.block).toBe(true);
 
       // 2. runBlindReview routes write/check to mode="check" + brainModel (with bash/eval, without write/edit/need_decision), while read/action stay mode="read":
       for (const stepMode of ["write", "check", "read", "action"] as const) {

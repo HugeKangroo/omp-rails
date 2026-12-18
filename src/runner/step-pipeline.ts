@@ -1,13 +1,13 @@
-import { appendFileSync, constants, copyFileSync, existsSync, mkdirSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
-import { briefVersion, changesSince, planContext, upstreamEvidence } from "./step-evidence.ts";
-import { hasSymlinkAncestor, isProtectedRepoRelPath, SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
+import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { getRigorPolicy } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
+import { briefVersion, changesSince, planContext, upstreamEvidence } from "./reports.ts";
 import { isBudgetExceeded, offloadStepSummary, requiresReconciliation } from "./run-store.ts";
 import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
 import {
@@ -33,16 +33,7 @@ export function prepareStepWorkDir(
   workspace.ensureRunWorkspaceBaseline(run);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
-    const workDir = step.worktreePath, source = workspace.resolveRunTargetDir(run);
-    if ((step.mode === "action" || step.mode === "check") && !upstreamWrites.length && step.pendingReview) {
-      for (const { path: file } of step.basis?.files ?? []) {
-        if (isProtectedRepoRelPath(file) || [source, workDir].some(dir => hasSymlinkAncestor(dir, file) || !safeLstat(path.join(dir, file))?.isFile())) {
-          throw new Error(`续审前无法核对原始材料 ${file}，请检查文件类型或位置。`);
-        }
-        copyFileSync(path.join(source, file), path.join(workDir, file), constants.COPYFILE_FICLONE);
-      }
-    }
-    return { ok: true, workDir };
+    return { ok: true, workDir: step.worktreePath };
   }
   const allowConflicts = step.mode === "write" && step.allowConflictWorktree === true;
   if (allowConflicts && upstreamWrites.length > 2) {
@@ -118,7 +109,7 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     if (idx >= 0) tools.splice(idx, 1);
     appendStepReceiptLog(run, step, `UNEXECUTED [${ev.toolName}]${tag}`);
   } else {
-    if (!isStepRetryable(step) || step.mode === "write") step.hadExternalSideEffect = true;
+    if (!isStepRetryable(step)) step.hadExternalSideEffect = true;
     if (ev.isError) {
       ledger.failedCalls.push(ev.callId ? ev.toolName + ":" + ev.callId : ev.toolName);
     } else ledger.succeededCalls++;
@@ -150,10 +141,10 @@ async function invokeWorkerTurn(
   const onExternalSideEffect = step.mode === "action" || step.mode === "write"
     ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist)
     : undefined;
-  const changes = changesSince(run, step, workDir);
-  if (!readOnlyRepair || !step.basis) step.basis = { brief: briefVersion(run), files: [] };
+  const changes = changesSince(run, step);
+  if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
   const shared = {
-    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step, workDir), changes,
+    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes,
     ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onExternalSideEffect,
@@ -165,6 +156,9 @@ async function invokeWorkerTurn(
 function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | undefined {
   if (turn.outcome === "done") return;
   if (turn.outcome === "needs_decision" && turn.decision) return { passed: false, feedback: "", needsDecision: turn.decision };
+  if (turn.truncated) {
+    return { passed: false, feedback: "上一次输出因达到长度上限截断 (stopReason=length)，请直接给出精简完整的最终结论（长细节可分段或落盘）。" };
+  }
   return { passed: false, aborted: turn.outcome === "aborted", fatal: true, feedback: turn.error ?? `Step ended with ${turn.outcome}` };
 }
 function settleGateOutcome(
@@ -233,7 +227,7 @@ export async function runStepPipeline(input: {
         readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
       );
       step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
-      if (turn.hadExternalSideEffect && !step.actionLedger) step.hadExternalSideEffect = true;
+      if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
       if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
       gate = workerInterruption(turn);
       assistantText = turn.assistantText;

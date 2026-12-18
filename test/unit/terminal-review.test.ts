@@ -57,7 +57,7 @@ for (const rigor of ["fast", "balanced", "strict"] as const) {
     }
   });
 
-  test(rigor + " keeps recovered actions subject to required review despite review:false", async () => {
+  test(rigor + " lets retryable actions succeed without freezing while non-retryable failed actions hold for reconciliation", async () => {
     const scheduler = new DagScheduler();
     const reviewed: string[] = [];
     scheduler.startRun({
@@ -79,7 +79,7 @@ for (const rigor of ["fast", "balanced", "strict"] as const) {
     });
     await scheduler.waitForIdle();
     expect(reviewed).toEqual(rigor === "fast" ? [] : ["query"]);
-    expect(scheduler.getRun()?.status).toBe(rigor === "fast" ? "waiting_decision" : "completed");
+    expect(scheduler.getRun()?.status).toBe("completed");
   });
 }
 

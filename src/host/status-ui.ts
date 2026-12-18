@@ -51,14 +51,13 @@ export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | 
 }
 
 export function needsRetryApproval(step: StepState): boolean {
-  return !step.supersededByFirstPass && (requiresExternalConfirmation(step) || requiresReconciliation(step));
+  return requiresExternalConfirmation(step) || requiresReconciliation(step);
 }
 function formatReview(status: string, unverified = 0) {
   return status + (unverified ? `(+${unverified} unverified)` : "");
 }
 export function formatPrerequisites(step: StepState): string {
-  const condition = step.join === "first_pass" ? "任一通过" : "需全部通过";
-  return `前序步骤${condition} [${step.dependsOn.join(", ")}]`;
+  return `前序步骤需全部通过 [${step.dependsOn.join(", ")}]`;
 }
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];

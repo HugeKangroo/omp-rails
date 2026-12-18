@@ -1,9 +1,8 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { safeLstat } from "./paths.ts";
 
-const MAX_ORIENTATION_CHARS = 1_200, MAX_TOP_ENTRIES = 14, MAX_DIRTY_LINES = 8, MAX_MANIFEST_READ_BYTES = 64 * 1024;
+const MAX_ORIENTATION_CHARS = 1_200, MAX_TOP_ENTRIES = 14, MAX_MANIFEST_READ_BYTES = 64 * 1024;
 const KEY_ENTRY_FILES = [
   "AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "docs/SPEC.md", "docs/spec.md", "README.md",
   "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod",
@@ -40,17 +39,13 @@ function detectPyprojectTools(raw: string | null): string | null {
   for (const m of raw.matchAll(/^\s*\[tool\.([a-zA-Z0-9_-]+)/gm)) { tools.add(m[1]!); if (tools.size >= 8) break; }
   return tools.size > 0 ? `pyproject tools: [${[...tools].join(", ")}]` : null;
 }
-function readGitQuickStatus(cwd: string): string | null {
-  if (!existsSync(path.join(cwd, ".git"))) return null;
-  try {
-    const out = execFileSync("git", ["status", "--short", "--branch"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 800 }).trimEnd();
-    if (!out) return null;
-    const [head = "", ...dirty] = out.split("\n").filter(Boolean);
-    const branch = head.replace(/^##\s*/, "").trim() || "repo";
-    if (!dirty.length) return `Git: ${branch} (clean)`;
-    const shown = dirty.slice(0, MAX_DIRTY_LINES).map((l) => l.trim());
-    return `Git: ${branch} (${dirty.length} dirty: ${shown.join(", ")}${dirty.length > shown.length ? ` (+${dirty.length - shown.length} more)` : ""})`;
-  } catch { return null; }
+function readGitQuickBranch(cwd: string): string | null {
+  const headPath = path.join(cwd, ".git", "HEAD");
+  if (!existsSync(headPath)) return null;
+  const raw = readSmallUtf8(headPath)?.trim();
+  if (!raw) return null;
+  const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(raw)?.[1];
+  return `Git: ${ref ?? raw.slice(0, 12)}`;
 }
 
 export function buildWorkspaceOrientation(cwd: string, baseline: Pick<ReadonlySet<string>, "size" | "keys" | "has">): string {
@@ -70,7 +65,7 @@ export function buildWorkspaceOrientation(cwd: string, baseline: Pick<ReadonlySe
   const keyFiles = KEY_ENTRY_FILES.filter((f) => baseline.has(f));
   const read = (name: string) => baseline.has(name) ? readSmallUtf8(path.join(cwd, name)) : null;
   const hints = [detectPackageScripts(read("package.json")), detectPyprojectTools(read("pyproject.toml")), detectMakefileTargets(read("Makefile"))];
-  const gitLine = readGitQuickStatus(cwd);
+  const gitLine = readGitQuickBranch(cwd);
   const joined = [
     `Workspace orientation (${baseline.size} files):`,
     `- Layout: ${shown.join(", ")}${combined.length > shown.length ? `, +${combined.length - shown.length} more` : ""}`,
@@ -81,19 +76,19 @@ export function buildWorkspaceOrientation(cwd: string, baseline: Pick<ReadonlySe
   ].join("\n");
   return joined.length <= MAX_ORIENTATION_CHARS ? joined : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
 }
-const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv"]);
+const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv", "venv", "data"]);
 export function buildProjectOrientation(cwd: string): string {
   const entries = new Set<string>();
   const queue: Array<{ dir: string; relBase: string; depth: number }> = [{ dir: cwd, relBase: "", depth: 0 }];
-  while (queue.length > 0 && entries.size < 400) {
+  while (queue.length > 0 && entries.size < 160) {
     const { dir, relBase, depth } = queue.shift()!;
     let items;
     try { items = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { continue; }
     for (const item of items) {
-      if (entries.size >= 400) break;
+      if (entries.size >= 160) break;
       const rel = relBase ? `${relBase}/${item.name}` : item.name;
       if (item.isFile()) entries.add(rel);
-      else if (item.isDirectory() && depth < 3 && !SCAN_SKIP_DIRS.has(item.name)) {
+      else if (item.isDirectory() && depth < 2 && !SCAN_SKIP_DIRS.has(item.name)) {
         queue.push({ dir: path.join(dir, item.name), relBase: rel, depth: depth + 1 });
       }
     }

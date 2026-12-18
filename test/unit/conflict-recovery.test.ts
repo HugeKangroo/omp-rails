@@ -103,7 +103,6 @@ test("resolving only the draft never discharges the missing final.txt obligation
   const run = scheduler.getRun()!;
   expect(run.steps[2]!.status).toBe("failed");
   expect(run.steps[2]!.verifyRuns.some((v) => v.command === "test -s final.txt" && v.exitCode !== 0)).toBe(true);
-  expect(run.steps[2]!.supersededByFirstPass).toBeFalsy();
   expect(run.status).toBe("failed");
   expect(run.candidateCommit).toBeUndefined();
   expect(scheduler.previewApply(true).preview).toBeFalsy();
@@ -138,7 +137,7 @@ test("repairs belong to their branches, including a blocked read and two indepen
   expect(scheduler.previewApply(true).preview?.changedFiles).toContain("final.txt");
 }));
 
-test("extension preserves cancellation, budget stops, first_pass exclusions and actual worker failures", () => {
+test("extension preserves cancellation, budget stops, skipped steps and actual worker failures", () => {
   const run = createInitialRunState({
     launchCwd: ".", repoRoot: ".", isGitRepo: false, settings, goal: "ship",
     steps: buildDagSteps([write("a"), write("b"), final, write("cancelled", ["final"]), write("loser", ["final"])]),
@@ -147,9 +146,9 @@ test("extension preserves cancellation, budget stops, first_pass exclusions and 
   const target = run.steps[2]!;
   Object.assign(target, { status: "failed", conflictFiles: ["draft.txt"], conflictSources: { merged: ["a"], incoming: "b" } });
   run.steps[3]!.status = "cancelled";
-  Object.assign(run.steps[4]!, { status: "skipped", supersededByFirstPass: true });
+  Object.assign(run.steps[4]!, { status: "skipped" });
   const plan = planExtendedSteps(run, [resolve]);
-  expect(plan.map((s) => s.status)).toEqual(["passed", "passed", "pending", "cancelled", "skipped", "pending"]);
+  expect(plan.map((s) => s.status)).toEqual(["passed", "passed", "pending", "cancelled", "pending", "pending"]);
   expect(target.status).toBe("failed");
   expect(planExtendedSteps({ ...run, budgetStopped: true }, [resolve])[2]!.status).toBe("failed");
   target.attempt = 1;
@@ -182,17 +181,16 @@ test("a third branch unrelated to the conflicting files cannot claim the repair"
   expect(scheduler.previewApply(true).preview?.changedFiles.sort()).toEqual(["draft.txt", "final.txt", "side.txt"]);
 }));
 
-test("a legacy candidate cannot use a false first_pass flag to hide an unresolved goal", () => {
+test("a legacy candidate with an unresolved failed terminal write cannot be marked verified on hydrate", () => {
   const legacy = createInitialRunState({
     launchCwd: ".", repoRoot: ".", isGitRepo: false, settings, goal: "ship",
     steps: buildDagSteps([write("a"), write("b"), final, resolve]),
   });
   for (const step of legacy.steps) step.status = "passed";
-  Object.assign(legacy.steps[2]!, { status: "failed", conflictFiles: ["draft.txt"], supersededByFirstPass: true });
+  Object.assign(legacy.steps[2]!, { status: "failed", conflictFiles: ["draft.txt"] });
   Object.assign(legacy, { status: "ready_to_apply", baseCommit: "base", candidateCommit: "draft", verifiedCandidateCommit: "draft", verifiedConfigHash: "hash" });
   legacy.steps[3]!.commitSha = "draft";
   const recovered = normalizeHydratedRun(legacy);
-  expect(recovered.steps[2]!.supersededByFirstPass).toBeFalsy();
   expect(isCandidateVerified(recovered)).toBe(false);
   expect(recovered.status).toBe("paused");
 });

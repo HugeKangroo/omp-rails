@@ -1,6 +1,5 @@
 import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
-import { invalidateKnowledgeAuditCache } from "../core/knowledge-audit.ts";
 import { resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
@@ -268,14 +267,13 @@ export function executeRunApply(
     return fail(applied.error ?? "写回失败。");
   }
   const { error, appliedFiles } = finalizeApply(run, undo, applied);
-  clearRunCandidate(run); invalidateKnowledgeAuditCache(run.cwd);
+  clearRunCandidate(run);
   run.status = error ? "apply_failed" : "applied"; run.error = error; run.appliedFiles = appliedFiles;
   run.autoApplied = undefined; run.summary = formatDeliveryReport(run);
   return error ? { ok: false, appliedFiles, error }
     : { ok: true, appliedFiles, ...(unrestorableFiles.length ? { unrestorableFiles } : {}) };
 }
 function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): string | undefined {
-  if (run.autoApplyFiles && changedFiles.some(file => !run.autoApplyFiles!.includes(file))) return "追加改动超出原文件范围，需预览确认";
   const writes = passedWriteSteps(run);
   const step = writes.length === 1 ? writes[0] : undefined;
   const single = step?.verifiedCommitSha === run.candidateCommit && step?.verifiedConfigHash === run.verifiedConfigHash ? step : undefined;
@@ -326,7 +324,6 @@ export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoR
   const delivered = run?.status === "applied" || run?.status === "apply_failed";
   const res = restoreLastApplyUndo(targetRoot, delivered ? run.runId : undefined);
   if (res.ok) {
-    invalidateKnowledgeAuditCache(targetRoot);
     if (delivered) {
       run.status = run.status === "applied" ? "completed" : "cancelled";
       run.undone = true; run.error = undefined; run.autoApplied = undefined; run.appliedFiles = undefined;

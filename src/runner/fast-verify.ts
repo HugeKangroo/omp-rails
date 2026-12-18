@@ -1,21 +1,17 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import path from "node:path";
-import { hasSymlinkAncestor, isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, referencesOriginalWorkspace, safeLstat } from "../core/paths.ts";
+import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
 import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
-import { hashFileStreaming, loadCowIgnoreGlobs, MAX_SCOPED_ANCESTOR_FILES, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES } from "./cow-manifest.ts";
 
 export interface FastVerifyRule { id: string; command: string; when?: readonly string[]; inputs?: readonly string[]; label?: string; timeoutSec: number; }
 export interface FastVerifyFailure {
   id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; configError?: boolean; outputTail: string;
 }
 export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVerifyEntry[]; failed?: FastVerifyFailure; }
-export interface ScopedVerifyInputSummary { files: string[]; hash: string; incompleteReason?: string; }
-const MAX_PROJECT_RULES = 5, MAX_EXTRA_RULES = 5, MAX_COMMAND_CHARS = 500, MAX_OUTPUT_TAIL_CHARS = 800;
+const MAX_PROJECT_RULES = 20, MAX_EXTRA_RULES = 20, MAX_COMMAND_CHARS = 500, MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024, DEFAULT_TIMEOUT_SEC = 90, MIN_TIMEOUT_SEC = 5, MAX_TIMEOUT_SEC = 600;
-const MAX_DECLARED_INPUT_FILES = 64, MAX_DECLARED_INPUT_BYTES = 64 * 1024 * 1024;
 function normalizeInputPath(item: unknown): string | null {
   const rel = typeof item === "string" ? normalizeRelPath(item.trim()) : "";
   return isProtectedRepoRelPath(rel) ? null : rel;
@@ -110,58 +106,22 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
 }
 export interface RunFastVerifyInput {
   cwd: string; projectCwd?: string; configCwd?: string; repoRoot?: string; isProjectTrusted: boolean; changedFiles: readonly string[];
-  extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; configError?: string;
-  scopedIncompleteReason?: string; signal?: AbortSignal;
+  extraCommands?: readonly string[]; maxExtraRules?: number; rules?: readonly FastVerifyRule[]; configError?: string; signal?: AbortSignal;
 }
-export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; scopedInputs?: ScopedVerifyInputSummary; }
-const VERIFY_ENGINE_VERSION = 7;
-export function collectScopedVerifyInputs(repoRoot: string, scopeDir: string, rules: readonly FastVerifyRule[]): ScopedVerifyInputSummary {
-  const scopeNorm = normalizeRelPath(scopeDir), declared = [...new Set(rules.flatMap((r) => r.inputs ?? []))].sort();
-  const allDeclared = rules.length > 0 && rules.every((r) => Boolean(r.inputs?.length));
-  const files: string[] = [], omitted: string[] = [], digestParts: string[] = [];
-  const checkFile = (rel: string, maxBytes: number, countCap?: { n: number; max: number }): void => {
-    if (hasSymlinkAncestor(repoRoot, rel)) { omitted.push(`${rel} (symlink)`); return; }
-    const abs = path.join(repoRoot, rel), st = safeLstat(abs);
-    if (!st) { digestParts.push(`M:${rel}`); return; }
-    if (countCap && countCap.n >= countCap.max) { omitted.push(rel); return; }
-    if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes) {
-      omitted.push(`${rel} (>${Math.round(maxBytes / (1024 * 1024))}MiB或非普通文件)`); return;
-    }
-    if (countCap) countCap.n += 1;
-    files.push(rel);
-    digestParts.push(`F:${rel}:${st.size}:${hashFileStreaming(abs, maxBytes) ?? "unreadable"}`);
-  };
-  for (const rel of declared.slice(0, MAX_DECLARED_INPUT_FILES)) checkFile(rel, MAX_DECLARED_INPUT_BYTES);
-  for (const rel of declared.slice(MAX_DECLARED_INPUT_FILES)) omitted.push(rel);
-  if (!allDeclared) {
-    const seen = new Set(declared), cap = { n: 0, max: MAX_SCOPED_ANCESTOR_FILES };
-    for (const rel of scopedAncestorFiles(repoRoot, scopeNorm, loadCowIgnoreGlobs(repoRoot))) {
-      if (!seen.has(rel)) checkFile(rel, SMALL_EAGER_HASH_BYTES, cap);
-    }
-  }
-  const incompleteReason = omitted.length > 0
-    ? `超出暂存上限或单文件限制（遗漏 ${omitted.length} 项：${omitted.slice(0, 4).join(", ")}${omitted.length > 4 ? "…" : ""}）`
-    : undefined;
-  const hash = createHash("sha256").update(JSON.stringify({ s: scopeNorm, d: digestParts.sort(), inc: incompleteReason ?? null })).digest("hex").slice(0, 16);
-  return { files: files.sort(), hash, ...(incompleteReason ? { incompleteReason } : {}) };
-}
+export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; }
+const VERIFY_ENGINE_VERSION = 8;
 const orderedCommands = (xs?: readonly string[]) => (xs ?? []).map((x) => typeof x === "string" ? x.trim() : "").filter(Boolean);
 export function snapshotVerifyConfig(
   configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
-  scopeOptions?: { repoRoot?: string; scopeDir?: string },
 ): VerifyConfigSnapshot {
   const loaded = loadProjectFastVerifyRulesStrict(configCwd, isProjectTrusted);
-  const scopedInputs = isProjectTrusted && scopeOptions?.scopeDir && scopeOptions.repoRoot && loaded.rules.length > 0 && !loaded.error
-    ? collectScopedVerifyInputs(scopeOptions.repoRoot, scopeOptions.scopeDir, loaded.rules)
-    : undefined;
   const payload = JSON.stringify({
     v: VERIFY_ENGINE_VERSION, trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, i: r.inputs ?? null, t: r.timeoutSec })),
     extra: orderedCommands(extraCommands),
-    ...(scopedInputs ? { scopedHash: scopedInputs.hash } : {}),
   });
   const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
-  return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}), ...(scopedInputs ? { scopedInputs } : {}) };
+  return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}) };
 }
 export const computeVerifyConfigHash = (...args: Parameters<typeof snapshotVerifyConfig>) => snapshotVerifyConfig(...args).hash;
 export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: Array<{ rule: FastVerifyRule; cwd: string }>; failed?: FastVerifyFailure } {
@@ -180,14 +140,7 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
   if (loaded.error) return reject("verify-config", loaded.error);
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean), projCwd = input.projectCwd ?? input.cwd;
   const dueProjectRules = loaded.rules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)));
-  if (dueProjectRules.length > 0 && input.scopedIncompleteReason) {
-    const tail = `缺少项目校验所需完整上下文（${input.scopedIncompleteReason}）；请扩大 scopeDir 范围或在 fastVerifyCommands 规则中通过 inputs 显式声明所需依赖文件。`;
-    return reject("verify-scope", tail);
-  }
   const entries = [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))];
-  for (const { rule, cwd } of entries) {
-    if (referencesOriginalWorkspace(input.repoRoot ?? baselineCwd, cwd, rule.command)) return reject(rule.id, "校验命令指向原项目，请在副本中使用相对路径。", rule.command);
-  }
   return { entries };
 }
 

@@ -182,8 +182,9 @@ test("the same sensitive file with a new alias invalidates preview, dialog and l
   const scheduler = await stage("confirm");
   const { run, preview, governance } = scheduler.previewApply(true);
   const turns = new Map();
+  expect(checkSensitiveApplyBarrier(undefined, cwd, run, governance, preview!.changedFiles, turns)).toContain("preview");
   recordSensitivePreview(turns, { epoch: 1, turn: 1 }, cwd, run, governance, preview!.changedFiles);
-  expect(checkSensitiveApplyBarrier(undefined, cwd, run, governance, preview!.changedFiles, turns)).toContain("跨轮");
+  expect(checkSensitiveApplyBarrier({ epoch: 1, turn: 1 }, cwd, run, governance, preview!.changedFiles, turns)).toBeNull();
   const gate = await confirm(scheduler);
   if (!gate.ok) throw Error(gate.message);
   const recheck = await confirm(scheduler, () => symlinkSync("doc.txt", join(cwd, "AGENTS.md")));

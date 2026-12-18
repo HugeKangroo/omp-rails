@@ -1,7 +1,7 @@
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
-import { collectRunUnverifiedNotes, isCandidateVerified, persistSensitivePreviewSig, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, isCandidateVerified, persistPreviewedCandidateSig, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
@@ -19,7 +19,7 @@ export const textResult = (text: string, details?: Record<string, unknown>) => (
 function collectPreviewVisualPaths(run: RunState): string[] {
   const out = new Set<string>();
   for (const s of run.steps) {
-    if (s.status !== "passed" || s.supersededByFirstPass || !s.artifacts?.visual?.length) continue;
+    if (s.status !== "passed" || !s.artifacts?.visual?.length) continue;
     for (const p of resolveDisplayArtifactPaths(run, s, s.artifacts.visual)) out.add(p);
   }
   return [...out];
@@ -30,12 +30,12 @@ function handleApplyPreview(
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
   const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
-  if (previewSig && run.sessionId && governance.sensitiveFiles.length > 0 && run.sensitivePreviewSig !== previewSig) persistSensitivePreviewSig(run, previewSig);
+  if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
   const lines = [deps.formatCompactStatus(run)];
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置敏感文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}，就绪后须向用户逐项说明并结束本轮，待用户下一轮明确同意后再 apply。`);
+    lines.push(`⚠️ 重要提示：本次改动包含规范或配置受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。请向用户说明改动要点；在交互终端中可直接调用 dag_apply(action="apply") 唤起宿主确认弹窗由用户拍板写回。`);
   } else if (run.status === "ready_to_apply" && preview?.changedFiles.length) {
     lines.push("提示：本次仅含普通文件，核对差异与未核验项无误后，可直接调用 dag_apply(action=\"apply\") 唤起宿主确认弹窗一步写回。");
   }

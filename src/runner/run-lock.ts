@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { normalizeSessionId, resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
+import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeSessionId, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
@@ -9,7 +9,8 @@ import { isAllowedCowCacheDir } from "./native-cow.ts";
 import { inspectGitRepo } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
-const LOCK_WAIT_MS = 1_500, MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const LOCK_WAIT_MS = 1_500, STALE_MALFORMED_LOCK_MS = 2_000;
+const MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
 export { normalizeSessionId, SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
@@ -39,19 +40,6 @@ const runLockFilePath = (repoRoot: string, sessionId?: string): string => {
 };
 
 const safeUnlink = (filePath: string): void => { try { unlinkSync(filePath); } catch (err) { void err; } };
-const interruptedLock = (file: string) => new StaleRunStateError(
-  `无法确认项目锁的完整性（${file}）。已暂停写入。请先只读检查，关闭所有访问本项目的会话并确认无写入进程后再人工移走该锁文件。`,
-);
-function readStaleLockPayload(lockFile: string): string | null {
-  const st = safeLstat(lockFile);
-  if (!st) return null;
-  if (!st.isFile()) throw interruptedLock(lockFile);
-  let raw: string;
-  try { raw = readFileSync(lockFile, "utf8"); } catch (err: any) { if (err?.code === "ENOENT") return null; throw interruptedLock(lockFile); }
-  const holderPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(raw.trim())?.[1]);
-  if (!Number.isSafeInteger(holderPid) || holderPid > 0x7fffffff) throw interruptedLock(lockFile);
-  return !isPidAlive(holderPid) ? raw : null;
-}
 function tryCreateLockFile(lockFile: string, payload: string): boolean {
   const tmp = `${lockFile}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   try { writeFileSync(tmp, payload, { encoding: "utf8", mode: 0o600, flag: "wx" }); linkSync(tmp, lockFile); return true; }
@@ -61,30 +49,36 @@ function tryCreateLockFile(lockFile: string, payload: string): boolean {
 function releaseOwnedLock(lockFile: string, payload: string): void {
   try { if (readFileSync(lockFile, "utf8").trim() === payload) unlinkSync(lockFile); } catch (err) { void err; }
 }
-function compareAndDeleteLock(lockFile: string, expectedRaw: string): boolean {
-  const tomb = `${lockFile}.tomb-${process.pid}-${randomUUID().slice(0, 8)}`;
-  try { renameSync(lockFile, tomb); } catch (err: any) { if (err?.code === "ENOENT") return false; throw err; }
-  try {
-    const matches = readFileSync(tomb, "utf8") === expectedRaw;
-    if (!matches) linkSync(tomb, lockFile);
-    safeUnlink(tomb);
-    return matches;
-  } catch (err: any) {
-    throw new StaleRunStateError(`状态锁回收核验或还原失败，请检查 ${path.basename(tomb)}。${err?.message ?? String(err)}`);
+function evictStaleLockIfDead(lockFile: string): void {
+  const st = safeLstat(lockFile);
+  if (!st) return;
+  if (!st.isFile()) {
+    if (Date.now() - st.mtimeMs >= STALE_MALFORMED_LOCK_MS) { try { rmSync(lockFile, { recursive: true, force: true }); } catch (err) { void err; } }
+    return;
   }
+  let raw = "";
+  try { raw = readFileSync(lockFile, "utf8"); } catch (err: any) { if (err?.code === "ENOENT") return; }
+  const holderPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(raw.trim())?.[1]);
+  const validPid = Number.isSafeInteger(holderPid) && holderPid <= 0x7fffffff;
+  if (validPid && isPidAlive(holderPid)) return;
+  if (!validPid && Date.now() - st.mtimeMs < STALE_MALFORMED_LOCK_MS) {
+    throw new StaleRunStateError("当前项目状态锁格式异常，请稍后重试。");
+  }
+  const tomb = `${lockFile}.evict-${process.pid}-${randomUUID().slice(0, 8)}`;
+  try { renameSync(lockFile, tomb); } catch (err) { void err; return; }
+  try {
+    const movedRaw = readFileSync(tomb, "utf8");
+    const movedPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(movedRaw.trim())?.[1]);
+    if (Number.isSafeInteger(movedPid) && movedPid <= 0x7fffffff && isPidAlive(movedPid)) {
+      try { linkSync(tomb, lockFile); } catch (err) { void err; }
+    }
+  } catch (err) { void err; }
+  finally { safeUnlink(tomb); }
 }
 function tryAcquire(lockFile: string, payload: string): boolean {
-  const reapFile = `${lockFile}.reap`;
-  if (!safeLstat(reapFile) && tryCreateLockFile(lockFile, payload)) {
-    if (!safeLstat(reapFile)) return true;
-    releaseOwnedLock(lockFile, payload);
-  }
-  if (readStaleLockPayload(reapFile)) throw interruptedLock(reapFile);
-  if (!readStaleLockPayload(lockFile) || !tryCreateLockFile(reapFile, payload)) return false;
-  try {
-    const staleLock = readStaleLockPayload(lockFile);
-    return staleLock !== null && compareAndDeleteLock(lockFile, staleLock) && tryCreateLockFile(lockFile, payload);
-  } finally { releaseOwnedLock(reapFile, payload); }
+  if (tryCreateLockFile(lockFile, payload)) return true;
+  evictStaleLockIfDead(lockFile);
+  return tryCreateLockFile(lockFile, payload);
 }
 export function withRunLock<T>(repoRoot: string, fn: () => T, sessionId?: string): T {
   const lockFile = path.resolve(runLockFilePath(repoRoot, sessionId)), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
@@ -92,16 +86,21 @@ export function withRunLock<T>(repoRoot: string, fn: () => T, sessionId?: string
   const key = path.join(safeRealpath(path.dirname(lockFile)), path.basename(lockFile));
   if (HELD_LOCKS.has(key)) return fn();
   const deadline = Date.now() + LOCK_WAIT_MS;
+  let waitMs = 1;
   while (!tryAcquire(lockFile, payload)) {
     if (Date.now() >= deadline) throw new StaleRunStateError("当前项目状态锁被另一会话占用，请稍后重试。");
-    Atomics.wait(SLEEP_BUF, 0, 0, 15);
+    Atomics.wait(SLEEP_BUF, 0, 0, waitMs);
+    if (waitMs < 12) waitMs = Math.min(12, waitMs * 2);
   }
   HELD_LOCKS.add(key);
   try { return fn(); } finally { HELD_LOCKS.delete(key); releaseOwnedLock(lockFile, payload); }
 }
 
 function hasValidPersistedWorkspace(parsed: RunState): boolean {
-  if (parsed.scopeDir !== undefined && (typeof parsed.scopeDir !== "string" || !resolveSafeScopeDir(parsed.cwd, parsed.scopeDir))) return false;
+  if (parsed.scopeDir !== undefined) {
+    if (typeof parsed.scopeDir !== "string" || isProtectedRepoRelPath(parsed.scopeDir)) return false;
+    if (hasSymlinkAncestor(parsed.cwd, parsed.scopeDir) || resolveSafeTargetRealpath(parsed.cwd, parsed.scopeDir).escapesWorkspace) return false;
+  }
   const checkPathIn = (raw: string | undefined, prefix: string): boolean => !raw || (path.isAbsolute(raw) && safeRealpath(raw).startsWith(prefix));
   if (parsed.workspaceCacheDir !== undefined) {
     if (typeof parsed.workspaceCacheDir !== "string" || !isAllowedCowCacheDir(parsed.workspaceCacheDir)) return false;
@@ -155,15 +154,15 @@ export function saveActiveRun(run: RunState, options?: { replaceExisting?: boole
     writeFileAtomic(file, JSON.stringify(run, null, 2));
   }, sid);
 }
-export function persistSensitivePreviewSig(run: RunState, sig: string): void {
+export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
   const sid = normalizeSessionId(run.sessionId);
   withRunLock(run.cwd, () => {
     const file = runStateFilePath(run.cwd, sid);
     const disk = readJsonRecord(file) as RunState | null;
     if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
-    run.sensitivePreviewSig = sig;
-    if (disk.sensitivePreviewSig === sig) return;
-    disk.sensitivePreviewSig = sig;
+    run.previewedCandidateSig = sig;
+    if (disk.previewedCandidateSig === sig) return;
+    disk.previewedCandidateSig = sig;
     writeFileAtomic(file, JSON.stringify(disk, null, 2));
   }, sid);
 }

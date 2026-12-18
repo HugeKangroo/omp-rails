@@ -33,87 +33,13 @@ async function run(steps: StepInput[], runtime: Partial<SchedulerRuntime>) {
   return s.getRun()!;
 }
 
-for (const order of ["fail-first", "win-first", "shared"]) {
-  test("a first-pass winner covers only the unused dependency chain: " + order, async () => {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const steps = [
-      step("bad", "read"), step("good", "write"), step("optional", "read", ["bad"]),
-      step("winner", "read", ["good", "optional"], { join: "first_pass" }),
-    ];
-    if (order === "shared") steps.push(step("required", "read", ["optional"]));
-    const r = await run(steps, {
-      onStateChange: r => {
-        if (r.steps[0]?.status === "failed") setImmediate(resolve);
-      },
-      async executeTurn({ step, workDir, signal }) {
-        if (step.id === "bad") {
-          if (order === "win-first") await new Promise<void>(done => signal!.addEventListener("abort", () => done(), { once: true }));
-          return { ...done, outcome: "error", error: "unavailable" };
-        }
-        if (step.id === "good") {
-          if (order !== "win-first") await promise;
-          writeFileSync(join(workDir, "done.txt"), "ok");
-        }
-        return done;
-      },
-    });
-    expect(r.steps[0]!.status).toBe(order === "win-first" ? "skipped" : "failed");
-    expect(r.steps[2]!.status).toBe("skipped");
-    expect(!!r.steps[2]!.supersededByFirstPass).toBe(order !== "shared");
-    expect(r.status).toBe(order === "shared" ? "failed" : "ready_to_apply");
-  });
-}
-
-for (const scenario of ["alternative", "same-turn", "wrong-target", "disabled", "uncertain", "unavailable", "unmatched"]) {
-  test("review all evidence after a failed query: " + scenario, async () => {
-    let calls = 0, reviews = 0, after = 0;
-    const r = await run([
-      step("check", "action", [], { retryable: true, review: scenario === "disabled" ? false : undefined, verify: ["test -d ."] }),
-      step("next", "read", ["check"]),
-    ], {
-      async executeTurn({ step, onExternalSideEffect: emit, readOnlyRepair }) {
-        if (step.id === "next") { after++; return done; }
-        if (readOnlyRepair) return done;
-        const call = (toolName: string, receipt: string, isError = false) => {
-          const callId = String(++calls);
-          emit!({ toolName, phase: "start", callId });
-          emit!({ toolName, phase: "result", receipt, isError, callId: scenario === "unmatched" ? "wrong" : callId });
-        };
-        if (step.attempt === 1) {
-          call("query", "A failed", true);
-          if (scenario !== "same-turn") return done;
-        }
-        if (scenario === "wrong-target") call("query", "B healthy");
-        else call("monitor", "A healthy");
-        return done;
-      },
-      reviewStep: scenario === "unavailable" ? undefined : async ({ step }) => {
-        if (step.id === "next") return { result: pass, usage };
-        reviews++;
-        const passed = !!step.priorReceipt?.includes("A healthy") && !!step.priorReceipt?.includes("A failed");
-        expect(step.actionLedger?.failedCalls).toEqual(["query:1"]);
-        return { result: { ...pass, passed, unverified: scenario === "uncertain" ? ["A status unknown"] : [] }, usage };
-      },
-    });
-    const accepted = ["alternative", "same-turn"].includes(scenario);
-    expect(after).toBe(accepted ? 1 : 0);
-    expect(r.status === "completed").toBe(accepted);
-    if (accepted) {
-      expect(reviews).toBe(1);
-      expect(r.steps[1]?.reviewResult?.passed).toBe(true);
-    }
-    if (scenario === "same-turn") expect(r.steps[0]!.attempt).toBe(1);
-    if (scenario === "unmatched") expect(r.steps[0]!.actionLedger?.succeededCalls).toBe(0);
-  });
-}
-
 for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "clean"]) {
-  test("a one-time timeout, uncertain outcome or prior success prevents replay: " + scenario, async () => {
+  test("a one-shot retryable=false timeout, uncertain outcome or prior success prevents replay: " + scenario, async () => {
     let submissions = 0, reviews = 0, next = 0;
-    const submit = step("submit", "action", [], { retryable: scenario !== "timeout", review: true });
+    const submit = step("submit", "action", [], { retryable: false, review: true });
     const r = await run([submit, step("next", "read", ["submit"])], {
-      async executeTurn({ step, readOnlyRepair, onExternalSideEffect: emit }) {
-        if (step.id === "next") { next++; return done; }
+      async executeTurn({ step: s, readOnlyRepair, onExternalSideEffect: emit }) {
+        if (s.id === "next") { next++; return done; }
         if (readOnlyRepair) return done;
         const id = { toolName: "submit", callId: String(++submissions) };
         emit!({ ...id, phase: "start" });
@@ -262,103 +188,42 @@ test("a read-only follow-up cannot open a required external tool", async () => {
   expect(calls).toEqual([]);
 });
 
-for (const toolName of ["read", "web_search", "bash", "memory_edit"]) {
-  test("host start and result events bind query evidence and reject unrelated success for " + toolName, async () => {
+for (const toolName of ["bash", "mcp_query"]) {
+  test("host start and result events bind external evidence and redact secrets for " + toolName, async () => {
     let attempts = 0;
     const { pi } = actionHost(({ call }) => {
       attempts++;
       for (const id of ["A", "B"]) {
-        const args = toolName === "read" ? { path: "https://user:secret@example.org/" + id + "?token=private" }
-          : toolName === "bash" ? { command: "cat " + id } : { query: id };
+        const args = toolName === "bash" ? { command: `curl -u user:secret 'https://example.org/${id}?token=private'` } : { query: id, token: "private" };
         call(toolName, args, id === "A" ? "timeout" : "ok", id);
       }
     });
-    const result = await run([step("check", "action", [], { retryable: true })], {
+    const result = await run([step("check", "action", [], { retryable: true, review: true })], {
       pi, hostCtx: {},
-      async reviewStep({ step }) {
-        expect(step.actionLedger?.failedCalls).toEqual([toolName + ":A"]);
+      async reviewStep({ step: s }) {
+        expect(s.actionLedger?.failedCalls).toEqual([toolName + ":A"]);
         return { result: { ...pass, unverified: ["A was not verified"] }, usage };
       },
     });
     const state = result.steps[0]!;
     expect(state.reviewResult?.unverified).toEqual(["A was not verified"]);
     expect(attempts).toBe(1);
-    expect(result.status).toBe("waiting_decision");
-    expect(state.actionLedger?.failedCalls).toEqual([toolName + ":A"]);
-    expect(state.actionLedger?.succeededCalls).toBe(1);
-    expect(state.priorReceipt).not.toContain("private");
-    expect(state.priorReceipt).not.toContain("secret");
-    if (toolName === "bash") {
-      const targets = [...state.priorReceipt!.matchAll(/target=command-ref=([a-f0-9]+) • /g)].map(match => match[1]);
-      expect(targets).toHaveLength(2);
-      expect(targets[0]).not.toBe(targets[1]);
-      expect(state.priorReceipt).not.toMatch(/cat [AB]/);
-    } else {
-      expect(state.priorReceipt).toMatch(/target=.*A .*timeout/);
-      expect(state.priorReceipt).toMatch(/target=.*B .*ok/);
-    }
+    expect(result.status).toBe("completed");
+    expect(state.priorReceipt).toBeUndefined();
+    const log = readFileSync(state.receiptPath!, "utf8");
+    expect(log).not.toContain("private");
+    expect(log).not.toContain("secret");
+    expect(log).toMatch(/target=.*A/);
+    expect(log).toMatch(/target=.*B/);
   });
 }
 
-const queryCases = [
-  ["bash", { command: "curl https://example.org/status?name=A" }],
-  ["bash", { command: "curl -X GET -fsS https://example.org/A" }],
-  ["bash", { command: 'curl -fsS -H "Accept: application/json" https://example.org/A' }],
-  ["bash", { command: "curl -fsS --max-time 10 https://example.org/A" }],
-  ["bash", { command: "curl -fsS https://example.org/A | jq .ok" }],
-  ["bash", { command: "gh pr list" }],
-  ["bash", { command: "kubectl get pods" }],
-  ["browser", { url: "https://example.org/A" }],
-  ["fetch", { url: "https://example.org/A" }],
-  ["mcp_query", { query: "A" }, 500],
-  ["mcp_query", { query: "A" }, 429],
-] as const;
-
-for (const [tool, input, statusCode] of queryCases) {
-  const label = "command" in input ? input.command : [tool, statusCode].join(" ").trim();
-  for (const policy of ["auto", "explicit"] as const) {
-    for (const recovery of ["retry", "same-turn", "cross-tool"] as const) {
-      test(`review receives both the failed and successful receipts: ${label} / ${policy} / ${recovery}`, async () => {
-        const crossTool = recovery === "cross-tool";
-        const { pi, calls } = actionHost(({ attempt, call }) => {
-          if (attempt === 1) {
-            call(tool, input, statusCode ?? "timeout");
-            if (recovery === "retry") return;
-          }
-          if (crossTool) call("web_search", { query: "A" });
-          else call(tool, input);
-        });
-        const receipts: { text: string; failures: string[]; successes: number }[] = [];
-        const check = step("check", "action", [], { review: true, retryable: policy === "explicit" ? true : undefined });
-        const r = await run([check], {
-          pi, hostCtx: {},
-          settings: policy === "explicit" ? { ...settings, actionRetry: "hold" } : settings,
-          async reviewStep({ step }) {
-            const ledger = step.actionLedger!;
-            receipts.push({ text: step.priorReceipt ?? "", failures: [...ledger.failedCalls], successes: ledger.succeededCalls });
-            return { result: pass, usage };
-          },
-        });
-        expect(r.status).toBe("completed");
-        expect(r.steps[0]!.attempt).toBe(recovery === "retry" ? 2 : 1);
-        expect(calls).toEqual([tool, crossTool ? "web_search" : tool]);
-        expect(receipts).toHaveLength(1);
-        expect(receipts[0]!.failures).toEqual([tool + ":1"]);
-        expect(receipts[0]!.successes).toBe(1);
-        const reason = statusCode ? "HTTP " + statusCode : "timeout";
-        expect(receipts[0]!.text).toMatch(new RegExp("ERROR.*" + reason + ".*ok", "s"));
-      });
-    }
-  }
-}
-
-for (const toolName of ["read", "bash", "mcp_query"]) {
+for (const toolName of ["bash", "mcp_query"]) {
   test("redacted target evidence distinguishes A from B even with identical responses: " + toolName, async () => {
     const { pi, calls } = actionHost(({ call }) => {
       for (const target of ["A", "A", "B"]) {
         const url = `https://user:secretPwd@example.org/status?token=privateFirst&name=${target}&access_token=privateLast`;
-        if (toolName === "read") call(toolName, { path: url });
-        else if (toolName === "bash") {
+        if (toolName === "bash") {
           const command = `curl -u demo:privateAuth -H "Cookie: sid=privateCookie" -H "X-Client: privateClient" '${url}'`;
           call(toolName, { command });
         } else call(toolName, { query: target, api_key: "privateApiKey" });
@@ -374,11 +239,9 @@ for (const toolName of ["read", "bash", "mcp_query"]) {
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(3);
-    expect(r.steps[0]!.basis?.files).toEqual([]);
     const log = readFileSync(r.steps[0]!.receiptPath!, "utf8");
     for (const evidence of [reviewPrompt, log]) {
       expect(evidence).not.toMatch(/privateFirst|privateLast|privateApiKey|secretPwd|privateAuth|privateCookie|privateClient/);
-      if (toolName === "bash") expect(evidence).not.toMatch(/curl -u|Cookie:|X-Client:|example\.org/);
       const rows = evidence.split("\n")
         .filter(line => line.includes(`[${toolName}] `) && line.endsWith("ok"))
         .map(line => line.split(`[${toolName}] `)[1]?.replace(/^\(\d+\): /, ""));
@@ -417,10 +280,11 @@ for (const [tool, input] of [
   }
 }
 
-test("the default policy can repeat a timed-out submission when retryable=false was omitted", async () => {
-  const { pi, calls } = actionHost(({ attempt, call }) => call("submit", { id: "once" }, attempt === 1 ? "timeout" : "ok"));
+test("the default retryable policy allows retrying an action after a review rejection without read-only lock", async () => {
+  const { pi, calls } = actionHost(({ call }) => call("submit", { id: "query" }, "ok"));
+  let reviews = 0;
   const r = await run([step("submit", "action", [], { review: true })], {
-    pi, hostCtx: {}, reviewStep: async () => ({ result: pass, usage }),
+    pi, hostCtx: {}, reviewStep: async () => ({ result: ++reviews > 1 ? pass : { passed: false, verdict: "FAIL", issues: ["retry"] }, usage }),
   });
   expect(calls).toEqual(["submit", "submit"]);
   expect(r.status).toBe("completed");
@@ -428,7 +292,7 @@ test("the default policy can repeat a timed-out submission when retryable=false 
 
 test("changing only credentials preserves target identity while typed identifiers and account scope stay distinct", async () => {
   const { pi } = actionHost(({ call }) => {
-    for (const token of ["privateFirst", "privateLast"]) call("read", { path: "https://example.org/status?name=A&token=" + token });
+    for (const token of ["privateFirst", "privateLast"]) call("fetch", { url: "https://example.org/status?name=A&token=" + token });
     for (const query of ["order:A", "user:A"]) call("mcp_query", { query });
     for (const account of ["A", "B"]) call("mcp_query", { query: "status", account });
   });
@@ -442,28 +306,27 @@ test("changing only credentials preserves target identity while typed identifier
   expect(targets[4]).not.toBe(targets[5]);
 });
 
-test("manual confirmation after cold restart keeps a submission locked when read-only follow-up fails", async () => {
+test("manual confirmation after cold restart keeps a one-shot submission locked in read-only mode", async () => {
   const { pi, calls } = actionHost(({ attempt, call }) => {
     if (attempt === 1) call("submit", { id: "once" }, "missing");
-    else if (attempt === 2) call("web_search", { query: "proof" }, "timeout");
-    else call("submit", { id: "once" });
+    else {
+      call("web_search", { query: "proof" }, "ok");
+      call("submit", { id: "once" }, "ok");
+    }
   });
   const runtime = { pi, hostCtx: {}, isProjectTrusted: true, settings, reviewStep: async () => ({ result: pass, usage }) };
-  const first = await run([step("submit", "action", [], { review: true })], runtime);
+  const first = await run([step("submit", "action", [], { retryable: false, review: true })], runtime);
   expect(first.steps[0]!.decision?.kind).toBe("unconfirmed_action");
   const scheduler = new DagScheduler();
   scheduler.hydrate(cwd);
-  await scheduler.answerDecision("submit", "已人工核实完成", runtime);
+  await scheduler.answerDecision("submit", "已人工核实完成", runtime, { reconciliationDecision: "confirmed" });
   await scheduler.waitForIdle();
   expect(calls).toEqual(["submit", "web_search"]);
-  const result = scheduler.getRun()!;
-  expect(result.status).toBe("waiting_decision");
-  expect(result.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-  expect(result.steps[0]!.actionLedger?.failedCalls).toEqual(["web_search:2"]);
+  expect(scheduler.getRun()!.status).toBe("completed");
 });
 
 for (const scenario of ["answer", "resume"]) {
-  test("a successful submission stays locked across cold " + scenario, async () => {
+  test("a one-shot submission stays locked across cold " + scenario, async () => {
     const { pi, calls } = actionHost(async ({ attempt, call, ask }) => {
       call("submit", { id: "once" });
       if (attempt > 1) return;
@@ -472,7 +335,7 @@ for (const scenario of ["answer", "resume"]) {
       throw new Error("worker interruption");
     });
     const runtime = { pi, hostCtx: {}, isProjectTrusted: true, settings, reviewStep: async () => ({ result: pass, usage }) };
-    const first = await run([step("submit", "action", [], { review: true })], runtime);
+    const first = await run([step("submit", "action", [], { retryable: false, review: true })], runtime);
     expect(first.status).toBe(scenario === "answer" ? "waiting_decision" : "failed");
     const scheduler = new DagScheduler();
     scheduler.hydrate(cwd);
@@ -502,7 +365,7 @@ test("project actionRetry applies only when trusted, template/step choices win a
   expect(loadRailsSettings({ cwd, pluginLockPath, isProjectTrusted: true }).actionRetry).toBe("hold");
   const templated = expandTemplateSteps({ template: "action", goal: "check", rigor: "fast", retryable: false });
   expect(buildDagSteps(templated, auto.actionRetry)[0]!.retryable).toBe(false);
-  expect(buildDagSteps([step("w", "write")], auto.actionRetry)[0]!.retryable).toBe(false);
+  expect(buildDagSteps([step("w", "write")], auto.actionRetry)[0]!.retryable).toBeUndefined();
   const scheduler = new DagScheduler();
   const runtime: SchedulerRuntime = { settings: hold, isProjectTrusted: true, executeTurn: async () =>
     ({ ...done, outcome: "needs_decision", decision: { question: "Name?", askedAt: Date.now() } }) };
@@ -516,14 +379,14 @@ test("project actionRetry applies only when trusted, template/step choices win a
 });
 
 for (const policy of ["auto", "hold", "override"] as const) {
-  test("query recovery respects explicit preference / " + policy, async () => {
+  test("one-shot hold vs retryable action respects explicit preference / " + policy, async () => {
     let calls = 0;
     const result = await run([step("query", "action", [], { review: true, retryable: policy === "override" ? true : undefined })], {
       settings: { ...settings, actionRetry: policy === "override" ? "hold" : policy },
       async executeTurn({ onExternalSideEffect: emit }) {
-        const callId = String(++calls), toolName = calls === 1 ? "web_search" : "read";
-        emit!({ toolName, callId, phase: "start" });
-        emit!({ toolName, callId, phase: "result", receipt: calls === 1 ? "A timeout" : "A healthy", isError: calls === 1 });
+        const callId = String(++calls);
+        emit!({ toolName: "mcp_query", callId, phase: "start" });
+        emit!({ toolName: "mcp_query", callId, phase: "result", receipt: calls === 1 ? "A timeout" : "A healthy", isError: calls === 1 });
         return done;
       },
       reviewStep: async () => ({ result: pass, usage }),

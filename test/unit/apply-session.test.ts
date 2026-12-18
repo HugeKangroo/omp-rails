@@ -112,7 +112,7 @@ for (const change of ["same", "new-file", "new-goal", "confirm", "no-link", "rev
     const runtime: SchedulerRuntime = {
       settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true, canAutoApply: () => valid,
       async executeTurn({ step, workDir }) {
-        writeFileSync(join(workDir, "note"), step.id);
+        writeFileSync(join(workDir, step.id === "fix" && change === "no-link" ? "other" : "note"), step.id);
         if (step.id === "fix" && change === "new-file") writeFileSync(join(workDir, "extra"), "new");
         return done;
       },
@@ -133,14 +133,17 @@ for (const change of ["same", "new-file", "new-goal", "confirm", "no-link", "rev
     }], runtime, change === "confirm" ? "confirm" : undefined);
     await scheduler.waitForIdle();
     const state = loadActiveRun(cwd)!;
-    if (change === "same") {
+    const shouldAutoApply = ["same", "new-file", "new-goal", "no-link"].includes(change);
+    if (shouldAutoApply) {
       expect(state.status).toBe("applied");
       expect(reviews).toBeGreaterThan(0);
-    } else if (change === "new-file") {
+    } else if (change === "revoked") {
       expect(state.status).toBe("ready_to_apply");
-      expect(state.autoApplyHoldReason).toContain("超出原文件范围");
-    } else expect(state.applyMode).toBe("confirm");
-    expect(existsSync(join(cwd, "note"))).toBe(change === "same");
-    expect(existsSync(join(cwd, "extra"))).toBe(false);
+    } else {
+      expect(state.applyMode).toBe("confirm");
+      expect(state.status).toBe("ready_to_apply");
+    }
+    expect(existsSync(join(cwd, "note"))).toBe(shouldAutoApply);
+    expect(existsSync(join(cwd, "extra"))).toBe(change === "new-file");
   });
 }

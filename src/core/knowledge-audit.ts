@@ -197,6 +197,15 @@ function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: numb
   if (lines > limit) push("warn", "doc_oversized", relDoc, `${relDoc} has ${lines} lines (lean 2-layer budget ${limit}).`, hint);
 }
 
+function resolveDocLinkTarget(cwd: string, docDir: string, cleanTarget: string): { abs: string; safe: SafeRealpathResult } | null {
+  const baseAbs = cleanTarget.startsWith("/") ? path.resolve(cwd, `.${cleanTarget}`) : path.resolve(docDir, cleanTarget);
+  for (const candidate of [baseAbs, `${baseAbs}.md`, path.join(baseAbs, "index.md"), path.join(baseAbs, "README.md")]) {
+    const safe = resolveSafeTargetRealpath(cwd, candidate);
+    if (!safe.escapesWorkspace && existsSync(candidate)) return { abs: candidate, safe };
+  }
+  return null;
+}
+
 function auditMarkdownDocs(cwd: string, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn) {
   const { docs, addIfNew } = collectLivingDocs(cwd);
   let broken = 0;
@@ -204,12 +213,11 @@ function auditMarkdownDocs(cwd: string, limits: { spec: number; entry: number; d
     const docDir = path.dirname(path.join(cwd, relDoc));
     const expand = origin === "root" || origin === "direct";
     for (const [cleanTarget, raw] of extractRelativeTargets(text)) {
-      const follow = expand && docs.size < MAX_DOCS_SCAN && cleanTarget.toLowerCase().endsWith(".md");
+      const hit = resolveDocLinkTarget(cwd, docDir, cleanTarget);
+      const follow = expand && docs.size < MAX_DOCS_SCAN && Boolean(hit?.abs.toLowerCase().endsWith(".md"));
       if (!follow && broken >= MAX_LINK_FINDINGS) continue;
-      const absTarget = path.resolve(docDir, cleanTarget);
-      const safe = resolveSafeTargetRealpath(cwd, absTarget);
-      if (!safe.escapesWorkspace && existsSync(absTarget)) {
-        if (follow) addIfNew(safe, origin === "root" ? "direct" : "indirect");
+      if (hit) {
+        if (follow) addIfNew(hit.safe, origin === "root" ? "direct" : "indirect");
       } else if (broken < MAX_LINK_FINDINGS) {
         broken++;
         push("error", "broken_doc_link", relDoc, `Broken or out-of-workspace link "${raw}" in ${relDoc}.`, "Update or remove the stale reference so agents do not chase missing paths.");
@@ -279,28 +287,4 @@ export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string
   if (report.findings.length > 20) lines.push(`  … 其余 ${report.findings.length - 20} 条发现已省略`);
   lines.push("提示: 可按需发起带真人确认的最小 diff 文档治理（优先脚本与单一真源文档，不自动生成 Skill 或 Agent）。");
   return lines.join("\n");
-}
-
-const knowledgeAuditCache = new Map<string, { atMs: number; report: KnowledgeAuditReport }>();
-
-export function auditProjectKnowledgeCached(cwd: string, ttlMs = 30_000): KnowledgeAuditReport {
-  const key = path.resolve(cwd), now = Date.now(), hit = knowledgeAuditCache.get(key);
-  if (hit && now - hit.atMs < ttlMs) return hit.report;
-  const report = auditProjectKnowledge(key);
-  if (knowledgeAuditCache.size >= 32) knowledgeAuditCache.clear();
-  knowledgeAuditCache.set(key, { atMs: now, report });
-  return report;
-}
-
-export function invalidateKnowledgeAuditCache(cwd?: string): void {
-  if (!cwd) knowledgeAuditCache.clear(); else knowledgeAuditCache.delete(path.resolve(cwd));
-}
-
-export function summarizeKnowledgeMaintenanceHint(report: KnowledgeAuditReport, opts: { includeMissingAgents?: boolean } = {}): string | null {
-  const actionable = report.findings.filter((f) => f.severity === "error" || f.severity === "warn" || (opts.includeMissingAgents === true && f.code === "missing_agents_md" && report.checkedDocs >= 2));
-  if (actionable.length === 0) return null;
-  const counts = new Map<KnowledgeAuditCode, number>();
-  for (const f of actionable) counts.set(f.code, (counts.get(f.code) ?? 0) + 1);
-  const sample = actionable[0]!;
-  return `${[...counts.entries()].map(([code, n]) => `${code}(${n})`).join(", ")} [e.g. ${`${sample.path}: ${sample.message}`.slice(0, 140)}]`;
 }

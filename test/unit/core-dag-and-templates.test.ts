@@ -8,7 +8,6 @@ import {
   collectUpstreamWriteSteps,
   extendDagSteps,
   findReadySteps,
-  findSupersededSiblings,
   isLinearPlan,
   projectRunStatus,
 } from "../../src/core/dag-graph.ts";
@@ -49,25 +48,26 @@ describe("core/templates & dag-graph", () => {
     expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
     expect(swarm[3]!.acceptance).toEqual(["Same dataset benchmark", "Zero data loss on restart"]);
 
-    // extendDagSteps must enforce MAX_FANOUT_PER_WAVE across different passed-ancestor depths:
+    // extendDagSteps accepts >4 parallel steps cleanly (runtime scheduler throttles concurrency to MAX_CONCURRENT_LANES=4):
     const chain = buildDagSteps([
       { id: "p1", title: "P1", goal: "P1", mode: "read" },
       { id: "p2", title: "P2", goal: "P2", mode: "read", dependsOn: ["p1"] },
     ]);
     chain[0]!.status = "passed";
     chain[1]!.status = "passed";
-    expect(() => extendDagSteps(chain, [
+    const wideExtended = extendDagSteps(chain, [
       { id: "a1", title: "A1", goal: "A1", mode: "read", dependsOn: ["p1"] },
       { id: "a2", title: "A2", goal: "A2", mode: "read", dependsOn: ["p1"] },
       { id: "a3", title: "A3", goal: "A3", mode: "read", dependsOn: ["p1"] },
       { id: "b1", title: "B1", goal: "B1", mode: "read", dependsOn: ["p2"] },
       { id: "b2", title: "B2", goal: "B2", mode: "read", dependsOn: ["p2"] },
-    ])).toThrow(/limit 4/i);
+    ]);
+    expect(wideExtended.length).toBe(7);
     expect(isLinearPlan(swarm)).toBe(false);
     expect(findReadySteps(swarm).map((s) => s.id)).toEqual(["explore-1", "explore-2", "explore-3"]);
   });
 
-  test("rejects cycles, duplicate IDs, unknown dependencies, and oversized fanout", () => {
+  test("rejects cycles, duplicate IDs, unknown dependencies, and >24 total steps while allowing >4 parallel fanout", () => {
     expect(() => buildDagSteps([
       { id: "a", title: "A", goal: "A", mode: "read", dependsOn: ["b"] },
       { id: "b", title: "B", goal: "B", mode: "read", dependsOn: ["a"] },
@@ -82,13 +82,14 @@ describe("core/templates & dag-graph", () => {
       { id: "a", title: "A", goal: "A", mode: "read", dependsOn: ["missing"] },
     ])).toThrow(/unknown/i);
 
-    expect(() => buildDagSteps([
-      { id: "s1", title: "1", goal: "1", mode: "read" },
-      { id: "s2", title: "2", goal: "2", mode: "read" },
-      { id: "s3", title: "3", goal: "3", mode: "read" },
-      { id: "s4", title: "4", goal: "4", mode: "read" },
-      { id: "s5", title: "5", goal: "5", mode: "read" },
-    ])).toThrow(/limit 4/i);
+    const sixWide = buildDagSteps(Array.from({ length: 6 }, (_, i) => ({
+      id: `s${i + 1}`, title: `${i + 1}`, goal: `${i + 1}`, mode: "read" as const,
+    })));
+    expect(sixWide.length).toBe(6);
+
+    expect(() => buildDagSteps(Array.from({ length: 25 }, (_, i) => ({
+      id: `s${i + 1}`, title: `${i + 1}`, goal: `${i + 1}`, mode: "read" as const,
+    })))).toThrow(/24/);
   });
 
   test("enforces append-only extend without overwriting existing steps", () => {
@@ -107,20 +108,22 @@ describe("core/templates & dag-graph", () => {
     expect(findReadySteps(extended).map((s) => s.id)).toEqual(["fix-a", "fix-b"]);
   });
 
-  test("supports join='first_pass' winner detection and superseded sibling lookup", () => {
+  test("supports join='all' readiness only after all prerequisites pass", () => {
     const steps = buildDagSteps([
       { id: "try-1", title: "Try 1", goal: "Approach 1", mode: "write" },
       { id: "try-2", title: "Try 2", goal: "Approach 2", mode: "write" },
-      { id: "pick", title: "Pick", goal: "Finalize", mode: "read", dependsOn: ["try-1", "try-2"], join: "first_pass" },
+      { id: "join", title: "Join", goal: "Finalize", mode: "read", dependsOn: ["try-1", "try-2"], join: "all" },
     ]);
     steps[0]!.status = "passed";
     steps[0]!.commitSha = "aaa111";
     steps[1]!.status = "running";
+    expect(findReadySteps(steps)).toEqual([]);
 
+    steps[1]!.status = "passed";
+    steps[1]!.commitSha = "bbb222";
     const ready = findReadySteps(steps);
-    expect(ready.map((s) => s.id)).toEqual(["pick"]);
-    expect(findSupersededSiblings(ready[0]!, steps).map((s) => s.id)).toEqual(["try-2"]);
-    expect(collectUpstreamWriteSteps(ready[0]!, steps).map((s) => s.id)).toEqual(["try-1"]);
+    expect(ready.map((s) => s.id)).toEqual(["join"]);
+    expect(collectUpstreamWriteSteps(ready[0]!, steps).map((s) => s.id)).toEqual(["try-1", "try-2"]);
   });
 
   test("collects upstream writes through read steps and computes terminal writes & run status", () => {
@@ -174,50 +177,7 @@ describe("core/templates & dag-graph", () => {
     ]);
     expect(extended.length).toBe(5);
 
-    // first_pass superseded sibling is excluded from terminal writes even if both passed:
-    const raced = buildDagSteps([
-      { id: "a", title: "A", goal: "A", mode: "write" },
-      { id: "b", title: "B", goal: "B", mode: "write" },
-      { id: "j", title: "J", goal: "J", mode: "read", dependsOn: ["a", "b"], join: "first_pass" },
-    ]);
-    raced[0]!.status = "passed";
-    raced[0]!.commitSha = "sha-a";
-    raced[1]!.status = "passed";
-    raced[1]!.commitSha = "sha-b";
-    raced[1]!.supersededByFirstPass = true;
-    raced[2]!.status = "passed";
-    raced[2]!.winnerStepId = "a";
-    expect(collectTerminalWriteSteps(raced).map((s) => s.id)).toEqual(["a"]);
-
-    // Multi-hop first_pass excludes losing branch's upstream write step (b1 -> b2):
-    const multiHop = buildDagSteps([
-      { id: "a1", title: "A1", goal: "A1", mode: "write" },
-      { id: "a2", title: "A2", goal: "A2", mode: "read", dependsOn: ["a1"] },
-      { id: "b1", title: "B1", goal: "B1", mode: "write" },
-      { id: "b2", title: "B2", goal: "B2", mode: "read", dependsOn: ["b1"] },
-      { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a2", "b2"], join: "first_pass" },
-    ]);
-    multiHop[0]!.status = "passed"; multiHop[0]!.commitSha = "sha-a1";
-    multiHop[1]!.status = "passed";
-    multiHop[2]!.status = "passed"; multiHop[2]!.commitSha = "sha-b1";
-    multiHop[3]!.status = "running";
-    expect(findSupersededSiblings(multiHop[4]!, multiHop).map((s) => s.id).sort()).toEqual(["b1", "b2"]);
-    multiHop[3]!.status = "skipped";
-    multiHop[4]!.status = "passed"; multiHop[4]!.winnerStepId = "a2";
-    expect(collectTerminalWriteSteps(multiHop).map((s) => s.id)).toEqual(["a1"]);
-
-    // S01: first_pass winner MUST NOT supersede a sibling still required by another active consumer:
-    const shared = buildDagSteps([
-      { id: "fast", title: "Fast", goal: "Fast read", mode: "read" },
-      { id: "slow", title: "Slow", goal: "Slow read", mode: "read" },
-      { id: "pick", title: "Pick", goal: "First pass", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
-      { id: "required", title: "Required", goal: "Needs slow", mode: "write", dependsOn: ["slow"] },
-    ]);
-    shared[0]!.status = "passed"; shared[0]!.finishedAt = 10;
-    shared[1]!.status = "running";
-    expect(findSupersededSiblings(shared[2]!, shared)).toEqual([]);
-
-    // D07 & V05: Reject case-colliding step IDs (on case-insensitive volumes) & >5 verify commands:
+    // D07 & V05: Reject case-colliding step IDs (on case-insensitive volumes) & >20 verify commands:
     expect(() => buildDagSteps([
       { id: "A", title: "Upper", goal: "g1", mode: "write" },
       { id: "a", title: "Lower", goal: "g2", mode: "write" },
@@ -226,8 +186,8 @@ describe("core/templates & dag-graph", () => {
     expect(() => extendDagSteps(single, [{ id: "alpha", title: "Lower", goal: "g2", mode: "write" }])).toThrow(/case-collide/i);
     expect(() => buildDagSteps([{
       id: "too-many", title: "Too many", goal: "g", mode: "write",
-      verify: ["true", "true", "true", "true", "true", "false"],
-    }])).toThrow(/max 5/);
+      verify: Array.from({ length: 21 }, () => "true"),
+    }])).toThrow(/max 20/);
   });
 
   test("extracts deterministic Markdown TOC, classifies multimodal artifacts safely & supports domain-neutral swarm_explore branchMode", () => {
@@ -325,10 +285,15 @@ describe("core/templates & dag-graph", () => {
     expect(actionSwarm[4]!.goal).toContain("中立对照");
     expect(actionSwarm[4]!.goal).toContain("事前验尸");
 
-    // R6 & R7: Reject 1 or >4 branches, reject verify on read-only templates/steps, preserve literal %20 filenames & 13+ visual artifacts (R8):
+    // R6 & R7: Reject 1 or >4 branches, allow investigate in mode="check" with verify when workspace is isolatable, fall back to mode="read" when non-isolatable, preserve literal %20 filenames & 13+ visual artifacts (R8):
     expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "One", rigor: "balanced", branches: ["Only one"] })).toThrow(/至少需提供 2 路/);
     expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "Five", rigor: "balanced", branches: ["1", "2", "3", "4", "5"] })).toThrow(/最多支持 4 路/);
-    expect(() => expandTemplateSteps({ template: "investigate", goal: "Read", rigor: "balanced", verify: ["true"] })).toThrow(/不支持 verify/);
+    const checkInv = expandTemplateSteps({ template: "investigate", goal: "Run repro", rigor: "balanced", verify: ["true"], canWrite: true });
+    expect(checkInv[0]!.mode).toBe("check");
+    expect(checkInv[0]!.verify).toEqual(["true"]);
+    const roInv = expandTemplateSteps({ template: "investigate", goal: "Static inspect", rigor: "balanced", canWrite: false });
+    expect(roInv[0]!.mode).toBe("read");
+    expect(() => expandTemplateSteps({ template: "investigate", goal: "Read", rigor: "balanced", verify: ["true"], canWrite: false })).toThrow(/不支持 verify/);
     expect(() => expandTemplateSteps({ template: "swarm_explore", goal: "Read", rigor: "balanced", verify: ["true"] })).toThrow(/branchMode="action"/);
     expect(() => buildDagSteps([{ id: "ro", title: "RO", goal: "Read", mode: "read", verify: ["true"] }])).toThrow(/Read-only step/);
 
@@ -346,18 +311,16 @@ describe("core/templates & dag-graph", () => {
       rmSync(litDir, { recursive: true, force: true });
     }
 
-    // G07 & R1: extendDagSteps rejects depending on failed, cancelled, skipped, or first_pass-superseded steps:
+    // G07 & R1: extendDagSteps rejects depending on failed, cancelled, or skipped steps:
     const fpDone = buildDagSteps([
       { id: "win", title: "Win", goal: "W", mode: "read" },
       { id: "lose", title: "Lose", goal: "L", mode: "read" },
     ]);
     fpDone[0]!.status = "passed";
     fpDone[1]!.status = "skipped";
-    fpDone[1]!.supersededByFirstPass = true;
-    expect(() => extendDagSteps(fpDone, [{ id: "bad-dep", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied\/superseded/);
+    expect(() => extendDagSteps(fpDone, [{ id: "bad-dep", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied/);
     fpDone[1]!.status = "failed";
-    fpDone[1]!.supersededByFirstPass = false;
-    expect(() => extendDagSteps(fpDone, [{ id: "bad-fail", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied\/superseded/);
+    expect(() => extendDagSteps(fpDone, [{ id: "bad-fail", title: "Bad", goal: "B", mode: "read", dependsOn: ["lose"] }])).toThrow(/unsatisfied/);
 
     // N6a: normalizeCustomPlanSteps attaches top-level verify ONLY to terminal executable frontier steps:
     const { normalizeCustomPlanSteps } = require("../../src/core/templates.ts");

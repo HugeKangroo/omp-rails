@@ -4,7 +4,7 @@ import type { RailsSettings, RunState, StepReviewResult, StepState } from "../co
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isBudgetExceeded, offloadMarkdownReport } from "./run-store.ts";
-import { executeVerification, remainingReviewAttempts, runScopeOptions, type SchedulerRuntime } from "./step-verify.ts";
+import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 
 export interface IntegratedVerifyResult {
@@ -14,7 +14,7 @@ export interface IntegratedVerifyResult {
 export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
   settings?: RailsSettings; signal?: AbortSignal;
 }
-export const passedWriteSteps = (run: RunState) => run.steps.filter((s) => s.mode === "write" && s.status === "passed" && !s.supersededByFirstPass);
+export const passedWriteSteps = (run: RunState) => run.steps.filter((s) => s.mode === "write" && s.status === "passed");
 export function integratedVerifyPlan(run: RunState, writes: readonly StepState[] = passedWriteSteps(run)) {
   const plan = run.verify ?? [];
   const commands = writes.flatMap(s => (writes.length === 1 ? stepCommands(s) : s.verify) ?? []);
@@ -22,7 +22,7 @@ export function integratedVerifyPlan(run: RunState, writes: readonly StepState[]
   return { extraCommands, maxExtraRules: Math.max(25, writes.length * 5) };
 }
 export function computeRunVerifyConfigHash(run: RunState, isProjectTrusted: boolean): string {
-  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedVerifyPlan(run).extraCommands, runScopeOptions(run));
+  return computeVerifyConfigHash(run.launchCwd ?? run.cwd, isProjectTrusted, run.rigor, integratedVerifyPlan(run).extraCommands);
 }
 function coversPlan(run: RunState, step: StepState, hash: string): boolean {
   if (run.rigor !== "fast" && !step.reviewResult?.passed) return false;
@@ -32,17 +32,26 @@ function coversPlan(run: RunState, step: StepState, hash: string): boolean {
 export function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[], currentHash: string): boolean {
   if (!run.baseCommit) return false;
   const passedWrites = passedWriteSteps(run);
-  if (passedWrites.length !== 1) return false;
-  const only = passedWrites[0]!;
-  if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit || only.baseCommit !== run.baseCommit) return false;
-  if (!only.verifiedConfigHash || only.verifiedConfigHash !== currentHash) return false;
-  if (!coversPlan(run, only, currentHash)) return false;
-  return only.changedFiles.length === fullChanged.length && only.changedFiles.every((f, i) => f === fullChanged[i]);
+  const terminalWrites = collectTerminalWriteSteps(run.steps);
+  if (terminalWrites.length !== 1) return false;
+  const only = terminalWrites[0]!;
+  if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit) return false;
+  if (!only.verifiedConfigHash || only.verifiedConfigHash !== currentHash || !coversPlan(run, only, currentHash)) return false;
+  if (only.changedFiles.length !== fullChanged.length || !only.changedFiles.every((f, i) => f === fullChanged[i])) return false;
+  if (passedWrites.length === 1) return only.baseCommit === run.baseCommit;
+  return passedWrites.every((w) => Boolean(w.reviewResult?.passed && w.verifiedCommitSha === w.commitSha && w.verifiedConfigHash));
 }
 export function hasPendingPlanLevelChecks(run: RunState, passedWrites: readonly StepState[], isProjectTrusted: boolean): boolean {
   if (passedWrites.length === 0) return false;
   if (!run.verify?.length && !run.acceptance?.length && run.rigor === "fast") return false;
-  return passedWrites.length !== 1 || !coversPlan(run, passedWrites[0]!, computeRunVerifyConfigHash(run, isProjectTrusted));
+  const terminalWrites = collectTerminalWriteSteps(run.steps);
+  const candidate = terminalWrites.length === 1
+    ? terminalWrites[0]
+    : (terminalWrites.length === 0 && passedWrites.length === 1 ? passedWrites[0] : undefined);
+  if (!candidate) return true;
+  const hash = computeRunVerifyConfigHash(run, isProjectTrusted);
+  if (passedWrites.length > 1 && !passedWrites.every((w) => Boolean(w.reviewResult?.passed))) return true;
+  return !coversPlan(run, candidate, hash);
 }
 function shouldTriggerIntegratedReview(
   run: RunState, passedWrites: readonly StepState[], verifyDir: string, changedFiles: readonly string[],
@@ -71,7 +80,7 @@ async function maybeReviewIntegratedCandidate(
   const acceptance = [...new Set([...(run.acceptance ?? []), ...passedWrites.flatMap((s) => s.acceptance ?? [])])];
   const termWrites = collectTerminalWriteSteps(run.steps);
   const depIds = (termWrites.length > 0 ? termWrites : passedWrites).map((s) => s.id);
-  const decisionHistory = run.steps.filter((s) => s.status === "passed" && !s.supersededByFirstPass).flatMap((s) => s.decisionHistory ?? []);
+  const decisionHistory = run.steps.filter((s) => s.status === "passed").flatMap((s) => s.decisionHistory ?? []);
   const synthStep: StepState = {
     id: "_integrate", title: "集成复核", goal: run.goal, mode: "write", dependsOn: depIds, join: "all",
     ...(allOptedOut ? { review: false } : {}),
@@ -87,7 +96,7 @@ async function maybeReviewIntegratedCandidate(
     .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`).join("\n\n");
   const offloaded = offloadMarkdownReport(run.cwd, run.runId, "_integrate", workerOutput, MAX_INLINE_WORKER_OUTPUT_CHARS);
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
-  const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput);
+  const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true);
   const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
   const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {
     step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
@@ -108,11 +117,11 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const configCwd = run.launchCwd ?? run.cwd;
-  const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands, runScopeOptions(run));
+  const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
   const pending = run.pendingIntegratedReview;
   const reuseVerify = Boolean(pending?.verified && pending.commitSha === run.candidateCommit && pending.verifiedConfigHash === verifySnap.hash);
   const maxReviewAttempts = remainingReviewAttempts(reuseVerify ? pending?.retriesUsed : 0);
-  const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit, undefined, verifySnap.scopedInputs?.files);
+  const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit);
   const verifyDir = tempWt.worktreePath;
   try {
     let verifyRuns: FastVerifyOutcome["ran"] = reuseVerify ? (pending?.verifyRuns ?? []) : [];

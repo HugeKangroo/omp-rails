@@ -1,25 +1,24 @@
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
-export { interpretBudgetDecision, isConfirmedFailed, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
-import { externalIssue, externalWarning, releasedByReceipt, syncReceiptQuestions } from "../core/receipts.ts";
+export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
+import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
-import { applyUserBrief, cleanupReports, retainReportInputs } from "./reports.ts";
+import { applyUserBrief, cleanupReports } from "./reports.ts";
 export { applyUserBrief, offloadMarkdownReport, offloadStepSummary, trimSummary } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import path from "node:path";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
-  collectTerminalWriteSteps, findSupersededSiblings, stepCommands,
-  isStepActive, isStepRetired, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
+  collectTerminalWriteSteps, stepCommands,
+  isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, listWorkspaceChangedFiles, removeWorkspaceHandle, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, removeWorkspaceHandle, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
-  persistSensitivePreviewSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
+  persistPreviewedCandidateSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
 export const MAX_BUDGET_CAP_USD = 1_000;
 export interface BudgetAnswerOptions {
@@ -40,20 +39,20 @@ export const isCandidateVerified = (run: RunState, expectedConfigHash?: string):
 export function projectSafeRunStatus(run: RunState, phase: "status" | "integrate" = "status"): RunStatus {
   const projected = projectRunStatus(run.steps, run.budgetPaused === true);
   if (projected === "cancelled" && run.budgetStopped) run.error = "已按你的要求停止。任务未完成，未交付的隔离改动不会写回。可用的报告和回执见上方记录。";
-  if (projected === "failed" && !run.steps.some(s => s.status === "failed" && !s.supersededByFirstPass)) {
+  if (projected === "failed" && !run.steps.some(s => s.status === "failed")) {
     run.error ??= "任务有未完成的步骤，已保留隔离成果。请核对未完成项，不能直接写回部分改动。";
   }
   if (phase === "status" && projected === "ready_to_apply" && !isCandidateVerified(run)) return "paused";
   return projected;
 }
-export function cleanupPriorRunArtifacts(prior: RunState | null, next?: RunState): void {
+export function cleanupPriorRunArtifacts(prior: RunState | null, keepRecentCompleted = false): void {
   if (!prior || !SAFE_RUN_ID_RE.test(prior.runId) || !prior.cwd) return;
   cleanupRunWorkspaces(prior, collectRunBranches(prior));
-  cleanupReports(prior, next);
+  cleanupReports(prior, keepRecentCompleted);
 }
 export function cleanupAfterRunStart(prior: RunState | null, next: RunState): void {
-  cleanupPriorRunArtifacts(prior, next);
-  pruneStaleSessionRuns(next.cwd, next.sessionId, (stale) => cleanupPriorRunArtifacts(stale));
+  cleanupPriorRunArtifacts(prior, true);
+  pruneStaleSessionRuns(next.cwd, next.sessionId, (stale) => cleanupPriorRunArtifacts(stale, false));
 }
 export function collectRunBranches(run: RunState): string[] {
   const set = new Set<string>([`omp-rails/${run.runId}/_integrate`, `omp-rails/${run.runId}/_verify`]);
@@ -70,21 +69,14 @@ export function computeSuggestedBudgetCap(run: RunState): number {
 }
 function normalizeLegacySteps(steps: StepState[]): void {
   for (const step of steps) {
-    if (step.mode === "write" && !Array.isArray(step.omittedFiles) && (step.attempt || step.pendingReview || step.status === "passed")) {
-      step.incompleteSeal = true;
-    }
-    if ((step.mode === "action" || step.mode === "write") && step.retryable === undefined) {
+    if (step.mode === "action" && step.retryable === undefined) {
       step.retryable = false;
       if (step.actionLedger || step.receiptPath || externalIssue(step) || step.decision?.kind === "unconfirmed_action") step.hadExternalSideEffect = true;
     }
-    if (!step.supersededByFirstPass || step.status !== "failed" || !step.conflictFiles?.length || step.conflictSources) continue;
-    step.supersededByFirstPass = false;
-    step.supersededByFirstPass = steps.some((race) => race.winnerStepId && findSupersededSiblings(race, steps).includes(step));
   }
 }
 export function normalizeHydratedRun(loaded: RunState): RunState {
   normalizeLegacySteps(loaded.steps);
-  syncReceiptQuestions(loaded);
   const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
   if (loaded.status === "completed" && loaded.budgetStopped && hasUnfinishedWork(loaded)) {
     loaded.status = projectSafeRunStatus(loaded);
@@ -99,10 +91,7 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   }
   let dirty = false;
   for (const s of loaded.steps) {
-    if (s.supersededByFirstPass && isStepActive(s) && isRunActive(loaded)) Object.assign(s, skippedStepOutcome(s, loaded.updatedAt));
-    else if (s.status === "running") Object.assign(s, { status: "paused", pausedByBudget: undefined });
-    else continue;
-    dirty = true;
+    if (s.status === "running") { Object.assign(s, { status: "paused", pausedByBudget: undefined }); dirty = true; }
   }
   if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded; }
   if (dirty || loaded.status === "running") { const p = projectSafeRunStatus(loaded); loaded.status = p === "running" ? "paused" : p; }
@@ -114,7 +103,7 @@ export function createInitialRunState(params: {
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
   steps: StepState[]; settings: RailsSettings;
-}, prior: RunState | null = null): RunState {
+}): RunState {
   const now = Date.now(), sid = normalizeSessionId(params.sessionId);
   const planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   const run: RunState = {
@@ -128,14 +117,12 @@ export function createInitialRunState(params: {
     status: "running", steps: params.steps, spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
-  if (prior) retainReportInputs(prior, run, params.humanPrompts);
   applyUserBrief(run, params.humanPrompts);
   return run;
 }
 export function resumeTargets(run: RunState, retryFailed: boolean, stepId?: string): StepState[] {
-  const byId = new Map(run.steps.map(s => [s.id, s]));
-  return targetSteps(run, stepId).filter(step => !isStepRetired(step, byId) &&
-    (step.status === "paused" || (retryFailed && (step.status === "failed" || step.status === "skipped"))));
+  return targetSteps(run, stepId).filter(step =>
+    step.status === "paused" || (retryFailed && (step.status === "failed" || step.status === "skipped")));
 }
 export function resumeStep(step: StepState): void {
   if (step.status === "failed" && !step.allowConflictWorktree) step.conflictFiles = undefined;
@@ -171,22 +158,10 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   for (const s of run.steps) if (s.status === "running" && (!scope || scope.has(s.id))) { s.status = "failed"; s.error = message; s.finishedAt = Date.now(); }
   if (!scope) run.error = message;
 }
-function restrictExtendedWrites(run: RunState, writes: readonly StepInput[]): void {
-  if (run.applyMode !== "auto") return;
-  const prior = collectTerminalWriteSteps(run.steps);
-  const sameGoal = writes.every(w => prior.some(p => w.dependsOn?.includes(p.id) && w.goal.trim() === p.goal));
-  if (!sameGoal || run.status !== "ready_to_apply" || !run.baseCommit || !run.candidateCommit) {
-    run.applyMode = "confirm";
-    return;
-  }
-  const files = listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
-  run.autoApplyFiles ??= toProjectRelPaths(run, files);
-}
 export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry): void {
   const steps = planExtendedSteps(run, additions, retry);
   if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run);
   const writes = additions.filter(s => s.mode === "write");
-  if (writes.length) restrictExtendedWrites(run, writes);
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
     if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
@@ -223,7 +198,7 @@ function invalidateCandidateVerification(run: RunState): void {
   run.verifiedCandidateCommit = undefined;
   run.verifiedConfigHash = undefined;
   run.autoApplyHoldReason = undefined;
-  run.sensitivePreviewSig = undefined;
+  run.previewedCandidateSig = undefined;
 }
 export function clearRunCandidate(run: RunState): void {
   invalidateCandidateVerification(run);
@@ -247,7 +222,7 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
 }
 export function applyStepDecisionAnswer(
   run: RunState, target: StepState, answer: string, allowActionRetry?: boolean, verified?: ReconciliationDecision,
-): "resumed" | "cancelled" | "cancel_run" | "still_waiting" | "recorded" {
+): "resumed" | "cancelled" | "cancel_run" | "still_waiting" {
   const reply = interpretDecision(target, answer, allowActionRetry, verified);
   if (!reply) {
     target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
@@ -262,23 +237,15 @@ export function applyStepDecisionAnswer(
     markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
     return "cancelled";
   }
-  if (target.supersededByFirstPass) {
-    target.receiptResolution = reply.failed ? "failed" : "completed";
-  } else {
-    target.answer = reply.text;
-    target.status = "pending";
-    if (reply.held || allowActionRetry) {
-      target.externalOutcomeUnconfirmed = false;
-      target.lastExternalFailed = undefined;
-      target.actionLedger = undefined;
-      target.hadExternalSideEffect = !allowActionRetry || reply.confirmed;
-    }
+  target.answer = reply.text;
+  target.status = "pending";
+  if (reply.held || allowActionRetry) {
+    target.externalOutcomeUnconfirmed = false;
+    target.lastExternalFailed = undefined;
+    target.actionLedger = undefined;
+    target.hadExternalSideEffect = !allowActionRetry || reply.confirmed;
   }
   const released = resumeTargets(run, true).filter(s => releasedByReceipt(run.steps, s, target));
-  if (target.supersededByFirstPass && !released.length) {
-    run.summary = formatDeliveryReport(run);
-    return "recorded";
-  }
   released.forEach(resumeStep);
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
@@ -290,7 +257,7 @@ export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfi
 };
 function stepUnverifiedNotes(step: StepState): string[] {
   const risk = externalWarning(step);
-  const notes = step.status === "passed" && !step.supersededByFirstPass ? deliveryGaps(step) : [];
+  const notes = step.status === "passed" ? deliveryGaps(step) : [];
   return risk ? [risk, ...notes] : notes;
 }
 export function collectRunUnverifiedNotes(run: RunState): string[] {
@@ -349,7 +316,7 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区，尚未写回${why}。先用 dag_apply(action="preview") 核对差异；若含受保护文件须向用户说明并等下一轮同意，若仅普通文件核对无误后可直接 dag_apply(action="apply") 唤起宿主弹窗确认或放弃。`;
+    return `改动暂存于隔离区，尚未写回${why}。请先用 dag_apply(action="preview") 查看差异与范围说明，随后可调用 dag_apply(action="apply") 唤起宿主弹窗由用户确认写回，或用 discard 放弃。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
@@ -367,10 +334,9 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   const out = [`- ${s.title} [${s.status}${files}${rep}]${note}`];
   const review = stepReviewStatus(s);
   if (review) out.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
-  if (s.receiptResolution) out.push(s.receiptResolution === "completed" ? "  已人工核实完成，未重放。" : "  已确认未成功，未重放。");
   const notes = stepUnverifiedNotes(s);
   if (notes.length) out.push(`  待人工目检/未核验项：${notes.join("；")}`);
-  if (s.status !== "passed" || s.supersededByFirstPass) return out;
+  if (s.status !== "passed") return out;
   if (s.verifyRuns?.length) out.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
   else if (s.mode === "write") out.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
   const clean = s.summary?.trim() ?? "";

@@ -2,14 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createAssistDelegationGuard, isReadOnlyAssistCall } from "../../src/core/assist-guard.ts";
 import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
-import { auditProjectKnowledge, summarizeKnowledgeMaintenanceHint } from "../../src/core/knowledge-audit.ts";
-import { isReadOnlyInspectionBash, StageLoopGuard } from "../../src/core/loop-guard.ts";
+import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../../src/core/knowledge-audit.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy, listHostModels, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
 
-describe("core/settings, governance, knowledge-audit & loop-guard", () => {
+describe("core/settings, governance & knowledge-audit", () => {
   test("model discovery snapshots the host once and preserves its precedence over registry fallback", () => {
     let calls = 0;
     const first = { provider: "p", id: "model", input: ["image"] };
@@ -96,33 +94,27 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("assist reports scheduler state, never infers a launch from CLI success or help text", () => {
-    const cwd = process.cwd(), writable = () => true;
-    const handoff = (event: object, pending = false) => {
-      const guard = createAssistDelegationGuard({}, () => pending);
-      guard.afterToolResult("t", { toolName: "edit", input: { path: "a" } }, cwd, writable);
-      guard.afterToolResult("t", event, cwd, writable);
-      return guard.beforeToolCall("t", { toolName: "write", input: { path: "b" } }, cwd, writable)?.reason;
-    };
-    const command = (text: string) => ({ toolName: "bash", input: { command: text } });
-    expect(handoff(command("dag_control --action resume"), true)).toContain("已有待处理");
-    expect(handoff(command("dag_run --help"))).toContain("没有待处理");
-    expect(handoff({ ...command("dag_run -j '{}'"), content: "started" })).toContain("没有待处理");
-    expect(handoff({ toolName: "dag_run", details: { blocked: true } })).toContain("没有待处理");
-    expect(handoff(command("dag_run && pwd"))).toContain("没有待处理");
-    expect(handoff(command("dag_control --action status"))).toContain("先核对已有编辑");
-    expect(isReadOnlyAssistCall({}, "bash", command("rg 'foo|bar' foo\\ bar | head"))).toBe(true);
-    expect(isReadOnlyAssistCall({}, "bash", command("ls x\\ || pwd"))).toBe(false);
-    expect(isReadOnlyAssistCall({}, "bash", command("find . -'del'ete"))).toBe(false);
-    expect(isReadOnlyAssistCall({}, "bash", command("uniq '' out.txt"))).toBe(false);
+  test("resolves extensionless markdown links (VitePress/Docusaurus style) while still flagging missing targets", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-audit-extless-"));
+    try {
+      mkdirSync(path.join(dir, "docs", "guide"), { recursive: true });
+      mkdirSync(path.join(dir, "docs", "api"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "guide", "intro.md"), "# Intro\n");
+      writeFileSync(path.join(dir, "docs", "api", "index.md"), "# API\n");
+      writeFileSync(path.join(dir, "README.md"), "# Docs\n[Intro](./docs/guide/intro#setup)\n[API](docs/api)\n[Ghost](docs/guide/nonexistent)\n");
+      const report = auditProjectKnowledge(dir);
+      const broken = report.findings.filter((f) => f.code === "broken_doc_link");
+      expect(broken).toHaveLength(1);
+      expect(broken[0]?.message).toContain("docs/guide/nonexistent");
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
-  test("defaults to assist mode + balanced rigor, respects trust boundary & legacy keys", () => {
+  test("defaults to assist mode + balanced rigor, respects trust boundary & mtime-invalidated settings cache", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-set-"));
     try {
       const lockFile = path.join(dir, "lock.json");
       writeFileSync(lockFile, JSON.stringify({
-        settings: { "omp-rails": { mode: "strict_coordinator", rigor: "strict", flowMaxCostUsd: 2.5 } },
+        settings: { "omp-rails": { mode: "strict_coordinator", rigor: "strict", maxCostUsd: 2.5 } },
       }));
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
@@ -262,82 +254,6 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     }
   });
 
-  test("OMP edits track failures and recovery by the actual file set", () => {
-    const guard = new StageLoopGuard({ strict: true });
-    const edit = (files: string[], isError = true) => guard.observeToolResult({
-      toolName: "edit",
-      input: { input: files.map(file => `@@:open ${file}\n@@:find\nx\n@@:rep\ny\n`).join("") },
-      isError,
-    });
-    for (const file of ["a", "b", "c", "d", "e"]) expect(edit([file]).severity).toBe("none");
-    expect(edit(["a"]).target).toBe("a");
-    edit(["b"], false);
-    expect(edit(["b"]).severity).toBe("none");
-    expect(edit(["a"]).severity).toBe("escalate");
-    edit(["a"], false);
-    expect(edit(["a"]).severity).toBe("none");
-
-    guard.reset();
-    expect(edit(["a", "b"]).severity).toBe("none");
-    expect(edit(["b", "a"]).severity).toBe("nudge");
-    edit(["b", "a"], false);
-    expect(edit(["a", "b"]).severity).toBe("none");
-    expect(edit(["a", "b"]).severity).toBe("nudge");
-    expect(edit(["a", "b"]).severity).toBe("escalate");
-    expect(edit(["a", "b"]).severity).toBe("escalate");
-    expect(edit(["a", "b"]).severity).toBe("stop");
-  });
-
-  test("StageLoopGuard escalates repeated edit failures, honors repeatThreshold, and blocks chained bash", () => {
-    const guard = new StageLoopGuard({ repeatThreshold: 2 });
-    // Strict repeatThreshold=2 nudges on 2nd identical read and escalates on 3rd:
-    expect(guard.observeToolResult({ toolName: "read", input: { path: "a.ts" }, isError: false, content: "x" }).severity).toBe("none");
-    expect(guard.observeToolResult({ toolName: "read", input: { path: "a.ts" }, isError: false, content: "x" }).severity).toBe("nudge");
-    expect(guard.observeToolResult({ toolName: "read", input: { path: "a.ts" }, isError: false, content: "x" }).severity).toBe("escalate");
-
-    // Read-only lsp or passing git status must NOT wipe unrelated edit errorHistory:
-    const g2 = new StageLoopGuard({ repeatThreshold: 2 });
-    const d1 = g2.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
-    g2.observeToolResult({ toolName: "lsp", input: { path: "src/a.ts" }, isError: false, content: "ok" });
-    g2.observeToolResult({ toolName: "bash", input: { command: "git status" }, isError: false, content: "clean" });
-    const d2 = g2.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
-    const d3 = g2.observeToolResult({ toolName: "edit", input: { path: "src/a.ts" }, isError: true, content: "target not found" });
-    expect(d1.severity).toBe("none");
-    expect(d2.severity).toBe("nudge");
-    expect(d3.severity).toBe("escalate");
-
-    expect(isReadOnlyInspectionBash("bash", { command: "git status" })).toBe(true);
-    expect(isReadOnlyInspectionBash("bash", { command: 'rg "foo|bar" src/' })).toBe(true);
-    expect(isReadOnlyInspectionBash("bash", { command: "git branch new-feature" })).toBe(false);
-    expect(isReadOnlyInspectionBash("bash", { command: "git branch -D main" })).toBe(false);
-    expect(isReadOnlyInspectionBash("bash", { command: "git status\nrm -rf /" })).toBe(false);
-    expect(isReadOnlyInspectionBash("bash", { command: "git status & echo hi" })).toBe(false);
-
-    // Passing unrelated bash command must NOT wipe prior bash test failure streak,
-    // and distinct test failures sharing a generic footer must NOT false-trigger loop guard:
-    const g3 = new StageLoopGuard({ strict: true });
-    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "FAIL auth.test.ts\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
-    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun run typecheck" }, details: { exitCode: 0 }, content: "ok" }).severity).toBe("none");
-    expect(g3.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "FAIL auth.test.ts\nerror: script \"test\" exited with code 1" }).severity).toBe("nudge");
-    const g4 = new StageLoopGuard({ strict: true });
-    expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: auth failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
-    expect(g4.observeToolResult({ toolName: "bash", input: { command: "bun test" }, details: { exitCode: 1 }, content: "AssertionError: billing failed\nerror: script \"test\" exited with code 1" }).severity).toBe("none");
-
-    // Generic high-tool-churn convergence nudge & escalation (tool- and domain-agnostic, never falsely stops varied progress):
-    const g5 = new StageLoopGuard({ convergenceNudgeAt: 5 });
-    const results = Array.from({ length: 26 }, (_, idx) =>
-      g5.observeToolResult({ toolName: "eval", input: { code: `step_${idx}` }, isError: false, content: `ok_${idx}` }),
-    );
-    expect(results[3]!.severity).toBe("none");
-    expect(results[4]!.severity).toBe("nudge");
-    expect(results[4]!.kind).toBe("high_tool_churn");
-    expect(results[24]!.severity).toBe("escalate");
-    expect(results[24]!.kind).toBe("high_tool_churn");
-    expect(results.every((r) => r.severity !== "stop")).toBe(true);
-    g5.reset();
-    expect(g5.observeToolResult({ toolName: "eval", input: { code: "fresh" }, isError: false, content: "ok" }).severity).toBe("none");
-  });
-
   test("resolves @role models via ompSettings.getModelRole without hostCtx.models.resolve, enforces direct docSyncRules requireApproval & catches inline-code broken links", async () => {
     const { resolveModelSpec } = await import("../../src/core/settings.ts");
     const fallback = { provider: "deepseek", id: "deepseek-flash" };
@@ -384,12 +300,12 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       expect(isGovernanceSensitivePath("docs/SPEC.md")).toBe(true);
       expect(isGovernanceSensitivePath("docs/spec/v1.md")).toBe(true);
 
-      // No SPEC yet: 2 code files stays quiet; >=3 code files gives gentle starter-spec nudge:
+      // No SPEC yet: never emits unsolicited starter-spec nag even when >=3 code files change:
       expect(findProjectSpecPath(dir)).toBeNull();
       const small = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts", "src/b.ts"], isProjectTrusted: true });
       expect(small.specHint).toBeUndefined();
       const bigger = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"], isProjectTrusted: true });
-      expect(bigger.specHint).toContain("尚无 SPEC.md / docs/SPEC.md");
+      expect(bigger.specHint).toBeUndefined();
 
       // Symlink escaping workspace must be ignored by findProjectSpecPath:
       const outsideSpec = path.join(outside, "SPEC.md");
@@ -435,7 +351,7 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       expect(audit.findings.some((f) => f.code === "broken_doc_link" && f.path === "SPEC.md")).toBe(true);
       const oversized = audit.findings.filter((f) => f.code === "doc_oversized").map((f) => f.path).sort();
       expect(oversized).toEqual(["README.md", "SPEC.md", "docs/guide.md", "docs/spec/auth.md"]);
-      expect(summarizeKnowledgeMaintenanceHint(audit)).toContain("doc_oversized(4)");
+      expect(formatKnowledgeAuditReport(audit)).toContain("doc_oversized");
 
       // Regression fixes: (1) >256KB giant SPEC still flags doc_oversized; (2) 65 archived/dated docs cannot starve docs/SPEC.md;
       // (3) lowercase spec.md returns real on-disk case & appears in orientation; (4) internal symlink SPEC.md -> docs/SPEC.md is not double-audited:
@@ -581,7 +497,7 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
     }
   });
 
-  test("detects model image capability, scopes starter specHint to source-code files & guards identical eval/MCP loops", () => {
+  test("detects model image capability, emits specHint only when SPEC exists & resolves comma-separated role fallbacks", () => {
     expect(modelSupportsImage({ id: "v", input: ["text", "image"] })).toBe(true);
     expect(modelSupportsImage({ id: "t", input: ["text"] })).toBe(false);
     expect(modelSupportsImage({ id: "u" })).toBeUndefined();
@@ -596,57 +512,22 @@ describe("core/settings, governance, knowledge-audit & loop-guard", () => {
       });
       expect(nonCodeGov.specHint).toBeUndefined();
 
-      const codeGov = inspectChangedGovernance({
+      const codeWithoutSpec = inspectChangedGovernance({
         cwd: dir,
         changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
         isProjectTrusted: true,
       });
-      expect(codeGov.specHint).toBeDefined();
+      expect(codeWithoutSpec.specHint).toBeUndefined();
+
+      writeFileSync(path.join(dir, "SPEC.md"), "# Spec\n");
+      const codeWithSpec = inspectChangedGovernance({
+        cwd: dir,
+        changedFiles: ["src/a.ts", "src/b.ts", "src/c.ts"],
+        isProjectTrusted: true,
+      });
+      expect(codeWithSpec.specHint).toContain("SPEC.md");
     } finally {
       rmSync(dir, { recursive: true, force: true });
-    }
-
-    const evalGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    expect(evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" }).severity).toBe("none");
-    expect(evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" }).severity).toBe("none");
-    const evalNudge = evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" });
-    expect(evalNudge.severity).toBe("nudge");
-    expect(evalNudge.kind).toBe("redundant_read_loop");
-    const evalEsc = evalGuard.observeToolResult({ toolName: "eval", input: { code: "1+1" }, content: "2" });
-    expect(evalEsc.severity).toBe("escalate");
-    expect(evalEsc.kind).toBe("redundant_read_loop");
-
-    // Varied args on eval and repeated wait calls do NOT trip redundant_read_loop:
-    const variedGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    for (let i = 0; i < 4; i += 1) {
-      expect(variedGuard.observeToolResult({ toolName: "eval", input: { code: `step(${i})` }, content: "ok" }).severity).toBe("none");
-    }
-    for (let i = 0; i < 5; i += 1) {
-      expect(variedGuard.observeToolResult({ toolName: "wait", input: { ms: 1000 }, content: "ok" }).severity).toBe("none");
-    }
-
-    // Identical MCP tool calls also trigger redundant_read_loop:
-    const mcpGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    expect(mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" }).severity).toBe("none");
-    expect(mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" }).severity).toBe("none");
-    const mcpNudge = mcpGuard.observeToolResult({ toolName: "mcp_blender_scene", input: { id: "main" }, content: "{}" });
-    expect(mcpNudge.severity).toBe("nudge");
-    expect(mcpNudge.kind).toBe("redundant_read_loop");
-
-    // P1-5: Long scripts sharing >=160-char preamble do NOT collide, stateful pagination with changing output does NOT false-trip, and patch/notebook_edit reset read loops:
-    const longGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    const preamble = "import bpy\n" + "# setup camera lighting scene material pipeline ".repeat(4);
-    for (let i = 0; i < 4; i += 1) {
-      expect(longGuard.observeToolResult({ toolName: "eval", input: { code: `${preamble}\nrender(${i})` }, content: "ok" }).severity).toBe("none");
-    }
-    const pageGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    for (let p = 1; p <= 5; p += 1) {
-      expect(pageGuard.observeToolResult({ toolName: "browser_click", input: { selector: ".next" }, content: `navigated page ${p}` }).severity).toBe("none");
-      expect(pageGuard.observeToolResult({ toolName: "browser_screenshot", input: {}, content: `shot-${p}.png` }).severity).toBe("none");
-    }
-    const patchGuard = new StageLoopGuard({ repeatThreshold: 3 });
-    for (let i = 0; i < 4; i += 1) {
-      expect(patchGuard.observeToolResult({ toolName: "patch", input: { path: "a.ts", patch: "@@..." }, content: "patched" }).severity).toBe("none");
     }
 
     // P1-10: Comma-separated role fallback lists try subsequent available entries:

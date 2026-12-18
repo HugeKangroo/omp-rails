@@ -94,7 +94,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
           executeTurn: async ({ step, workDir }) => {
-            expect(existsSync(path.join(workDir, "node_modules"))).toBe(false);
+            expect(existsSync(path.join(workDir, "node_modules", "pkg", "ignored.js"))).toBe(true);
             expect(existsSync(path.join(workDir, ".git"))).toBe(false);
             if (step.id === "b1") {
               writeFileSync(path.join(workDir, "doc.md"), "LINE1-B1\nline2\nline3\nline4\nline5\n");
@@ -940,7 +940,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       const fpSteps = [
         mkStep("s1", [], { commitSha: "cow-00000001" }),
         mkStep("s2", [], { commitSha: "cow-00000002" }),
-        mkStep("s3", ["s1", "s2"], { join: "first_pass", winnerStepId: "s1", commitSha: "cow-00000003" }),
+        mkStep("s3", ["s1"], { commitSha: "cow-00000003" }),
         mkStep("s4", ["s2", "s3"], { status: "pending", commitSha: undefined }),
         mkStep("s5", ["s2"], { commitSha: "cow-00000005" }),
       ];
@@ -1336,6 +1336,8 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         pi: { registerTool: (t: any) => f5Tools.set(t.name, t) }, getScheduler: () => sF5Ok,
         resolveRepoRoot: () => f5Cwd, resolveTrust: () => true, loadSettings: () => settings,
       });
+      // Large >2 MiB ancestor file at repoRoot does NOT poison scoped verification:
+      writeFileSync(path.join(f5Cwd, "large-ancestor.bin"), Buffer.alloc(2 * 1024 * 1024 + 64, 0x41));
       sF5Ok.startRun({
         cwd: f5Cwd, scopeDir: "assets", goal: "scoped ok header",
         steps: [{ id: "e", title: "e", goal: "e", mode: "write", review: false }],
@@ -1343,7 +1345,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       });
       await sF5Ok.waitForIdle();
       expect(sF5Ok.getRun()!.status).toBe("ready_to_apply");
-      const currentV4Hash = computeVerifyConfigHash(f5Cwd, true, "fast", [], { repoRoot: f5Cwd, scopeDir: "assets" });
+      const currentV4Hash = computeVerifyConfigHash(f5Cwd, true, "fast", []);
       expect(sF5Ok.getRun()!.verifiedConfigHash).toBe(currentV4Hash);
       const staleDisk = JSON.parse(readFileSync(runStateFilePath(f5Cwd), "utf8"));
       staleDisk.verifiedConfigHash = "legacy-v2-stale00";
@@ -1500,65 +1502,30 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
     }
   }, 15_000);
 
-  test("E (N14): scopeDir fails closed on >128 or >2MiB ancestor files, supports rule.inputs, and blocks apply when ancestor policy mutates during confirm", async () => {
+  test("E (N14): scopeDir allows >2MiB or >128 ancestor files without poisoning verify, and stages small ancestor files up to 128", async () => {
     const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-e-"));
     const cacheRoot = path.join(temp, "cache");
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
     try {
-      // 1. >2MiB ancestor POLICY fails closed instead of silently skipping:
       const e1 = path.join(temp, "e1");
       mkdirSync(path.join(e1, "book", "assets"), { recursive: true });
       mkdirSync(path.join(e1, ".omp"), { recursive: true });
-      writeFileSync(path.join(e1, "book", "POLICY"), "on");
-      truncateSync(path.join(e1, "book", "POLICY"), 2 * 1024 * 1024 + 1);
+      writeFileSync(path.join(e1, "book", "BIG.bin"), "on");
+      truncateSync(path.join(e1, "book", "BIG.bin"), 2 * 1024 * 1024 + 1);
       writeFileSync(path.join(e1, ".omp", "plugin-overrides.json"), JSON.stringify({
-        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "grep -q HEADER book/assets/guide.txt" }] } },
       }));
       const sE1 = new DagScheduler();
       sE1.startRun({
-        cwd: e1, scopeDir: "book/assets", goal: "big policy", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
-        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
-      });
-      await sE1.waitForIdle();
-      expect(sE1.getRun()!.status).toBe("failed");
-      expect(sE1.getRun()!.steps[0]!.error).toContain("缺少项目校验所需完整上下文");
-      await sE1.discardRun();
-
-      // 2. 128 unrelated root files + book/POLICY fails closed without inputs, but succeeds cleanly when rule declares inputs: ["book/POLICY"]:
-      const e2 = path.join(temp, "e2");
-      mkdirSync(path.join(e2, "book", "assets"), { recursive: true });
-      mkdirSync(path.join(e2, ".omp"), { recursive: true });
-      for (let i = 0; i < 128; i += 1) writeFileSync(path.join(e2, `junk-${String(i).padStart(3, "0")}.txt`), "x");
-      writeFileSync(path.join(e2, "book", "POLICY"), "strict\n");
-      const ruleFile = path.join(e2, ".omp", "plugin-overrides.json");
-      writeFileSync(ruleFile, JSON.stringify({
-        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
-      }));
-      const sE2Fail = new DagScheduler();
-      sE2Fail.startRun({
-        cwd: e2, scopeDir: "book/assets", goal: "128 junk", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
-        runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
-      });
-      await sE2Fail.waitForIdle();
-      expect(sE2Fail.getRun()!.status).toBe("failed");
-      expect(sE2Fail.getRun()!.steps[0]!.error).toContain("缺少项目校验所需完整上下文");
-      await sE2Fail.discardRun();
-
-      writeFileSync(ruleFile, JSON.stringify({
-        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol", inputs: ["book/POLICY"], command: "test ! -s book/POLICY || grep -q HEADER book/assets/guide.txt" }] } },
-      }));
-      const sE2Decl = new DagScheduler();
-      sE2Decl.startRun({
-        cwd: e2, scopeDir: "book/assets", goal: "declared inputs", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        cwd: e1, scopeDir: "book/assets", goal: "big ancestor", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
         runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "HEADER\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
       });
-      await sE2Decl.waitForIdle();
-      expect(sE2Decl.getRun()!.status).toBe("ready_to_apply");
-      await sE2Decl.discardRun();
+      await sE1.waitForIdle();
+      expect(sE1.getRun()!.status).toBe("ready_to_apply");
+      await sE1.discardRun();
 
-      // 3. POLICY starts empty (verify passes), then becomes non-empty before apply -> apply blocked by verifiedConfigHash drift:
       const e3 = path.join(temp, "e3");
       mkdirSync(path.join(e3, "book", "assets"), { recursive: true });
       mkdirSync(path.join(e3, ".omp"), { recursive: true });
@@ -1568,12 +1535,14 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       }));
       const sE3 = new DagScheduler();
       sE3.startRun({
-        cwd: e3, scopeDir: "book/assets", goal: "policy flips during confirm", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
+        cwd: e3, scopeDir: "book/assets", goal: "rule mutates during confirm", steps: [{ id: "w", title: "W", goal: "W", mode: "write", review: false }],
         runtime: { settings, isProjectTrusted: true, executeTurn: async ({ workDir }) => { writeFileSync(path.join(workDir, "guide.txt"), "BODY\n"); return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; } },
       });
       await sE3.waitForIdle();
       expect(sE3.getRun()!.status).toBe("ready_to_apply");
-      writeFileSync(path.join(e3, "book", "POLICY"), "NOW_ENFORCED\n");
+      writeFileSync(path.join(e3, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { fastVerifyCommands: [{ id: "pol2", command: "grep -q HEADER book/assets/guide.txt" }] } },
+      }));
       const blockedApp = sE3.applyChanges(true, approveCurrent(sE3, true));
       expect(blockedApp.ok).toBe(false);
       expect(blockedApp.error).toContain("校验规则已变更");

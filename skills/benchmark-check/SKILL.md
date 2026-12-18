@@ -16,7 +16,7 @@ Use whenever measuring or reporting a speedup, regression, throughput/latency de
 2. **Was every side tuned?**: Run production-equivalent builds, flags, batching, indices, and realistic cold/warm cache states on identical data and versions — don't compare an untuned default against a tuned candidate.
 3. **Did it break physical/Amdahl limits?**: Sanity-check against bandwidth, cores, and the fraction of runtime actually touched (removing a 10% stage yields at most ~11% total speedup). Numbers past limits mean you measured a cache hit, no-op, or bug.
 4. **Did it error or alter output?**: Count failures/timeouts and assert exact output/metric correctness — fast errors look like speedups.
-5. **Does it reproduce?**: Run at least **5 alternating trials** (`A, B, A, B, ...`) and report **median + min–max range**. A gap inside run-to-run variance is `no measurable difference`.
+5. **Does it reproduce?**: Scale trial counts to runtime: run at least **5 alternating trials** (`A, B, A, B, ...`) for fast (`< 5s`) checks, or **2–3 alternating runs** plus per-stage timing breakdown for multi-minute pipelines; report **median + min–max range**. A gap inside run-to-run variance is `no measurable difference`.
 6. **Does it matter end-to-end?**: Pair any micro-benchmark with end-to-end impact at realistic data size and concurrency.
 7. **Did the work actually happen?**: Confirm results were materialized, consumed, written, or served inside the timed window (beware lazy iterators, unawaited promises, dead-code elimination, or cached hits).
 

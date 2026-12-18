@@ -14,13 +14,13 @@
 
 1. **自然对话优先，拒绝黑话自造词。** 用户只需在 OMP 主会话说自然语言，不强迫背 `/命令`；前台总 Agent 对用户禁吐 DAG / worktree / commit hash / rigor 等内部术语。
 2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp`（`>= 19.4.9`）原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
-3. **由代码保证隔离、审核和交付。** 计划只允许追加步骤。主会话纯读可直接答复，插件不自动补派或覆写回复。`assist` 多文件转派、命令校验、重试及授权规则见[运行架构](docs/architecture.md)。
-   - **隔离**。有提交且工作区无未提交改动（含未跟踪非忽略新文件）的整仓 Git 任务用 `git worktree`，其余用 CoW 或受控复制。无法隔离时立即拒绝新建或追加的 `write`、`action`、`check`。文本三路合并，二进制冲突须拦截。工作区隔离不提供系统级沙箱。
-   - **盲审**。后台 `balanced` 必审最终交付（含只读、本地核验、外部操作与写入，并行写可合并复核），`strict` 每步必审。内建及可信项目自定义保护文件始终必审。`review: false` 不能跳过必审项。
+3. **由代码保证隔离、审核和交付。** 计划只允许追加步骤。主会话纯读可直接答复，插件不自动补派或覆写回复。`assist` 分流、命令校验、重试及授权规则见[运行架构](docs/architecture.md)。
+   - **隔离**。有提交且工作区无未提交改动（含未跟踪非忽略新文件）的整仓 Git 任务用 `git worktree`，其余用 CoW 或受控复制；两者均自动桥接 `.gitignore` 本地数据、环境变量与虚拟环境/依赖且不污染交付差异。无法隔离时立即拒绝新建或追加的 `write`、`action`、`check`（`investigate` 自动退化为纯静态 `read`）。文本三路合并，二进制冲突须拦截。工作区隔离不提供系统级沙箱。
+   - **盲审**。后台 `balanced` 必审最终交付（含只读、本地核验、外部操作与写入，多步写入合并单次复核），`strict` 每步必审（线性串行已逐段通过时不重复集成重审）。内建及可信项目自定义保护文件始终必审。`review: false` 不能跳过必审项。
    - **写回**。可信交互会话中的普通文件默认自动写回，须交付完整、校验和独立盲审通过、无未核验项、基线未变且已完整备份。叠加到启动前未提交改动时须预览并确认。基线变化须重新验证。无 UI 不写回。撤回前后核对文件指纹。
-   - **外部操作**。不可逆操作须独立成步并设 `retryable: false`。回执缺失、错配或部分成功后再失败时暂停核实。不得自动重放已成功的操作。
-4. **零热会话复用，主会话零污染，完整继承 OMP 执行能力。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills 与其他已启用扩展；零历史盲审、本地核验 `check` 与不可信项目保持精简隔离，其中 `check` 禁用写文件、MCP、浏览器与扩展发现，仅保留只读与本地计算/检验工具；所有子步骤通过原生 `createSubagentSettings` / `overlay` 强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 自身）；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
-5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止自动写回。即使用户已点名要求修改，也必须先用 `dag_apply(action="preview")` 高亮并逐项说明，等待用户下一轮明确同意，再调用 `dag_apply(action="apply")` 经宿主确认写回。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
+   - **外部操作**。一次性不可逆外部操作须独立成步并设 `retryable: false`（或 `actionRetry: "hold"`）；此类操作在回执缺失或调用异常时暂停人工核实，不得自动重放已执行的操作。默认可重试查询/探针与本地 `write` 步骤不触发外部重放锁。
+4. **零热会话复用，主会话零污染，完整继承 OMP 执行能力。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills、原生 `toolCallLoopGuard` 与其他已启用扩展；零历史盲审、本地核验 `check` 与不可信项目保持精简隔离，其中 `check` 禁用写文件、MCP、浏览器与扩展发现，仅保留只读与本地计算/检验工具；所有子步骤通过原生 `createSubagentSettings` / `overlay` 强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 后台调度器）；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
+5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止直接覆写（含原生 `task` 子代理）与自动写回。必须经 `dag_run` 隔离修改后先调用 `dag_apply(action="preview")` 展示差异并说明，再调用 `dag_apply(action="apply")` 唤起宿主确认弹窗由真人确认写回（无 UI 环境自动阻断）。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
 6. **面向用户的设置只留极简 6 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
 
 ## 2. 开发纪律与投入重心（硬性红线）

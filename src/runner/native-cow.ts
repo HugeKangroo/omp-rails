@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync,
-  readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
@@ -10,9 +10,9 @@ import {
   pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic,
 } from "../core/paths.ts";
 import {
-  captureCowManifest, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
-  cowListIgnoredFiles, cowSnapshotExists, cowSnapshotManifestPath, cowSnapshotTreePath,
-  diffCowManifests, ensureManifestEntryHash, hashFileStreaming, loadCowIgnoreGlobs,
+  bridgeIgnoredEntries, captureCowManifest, collectIgnoredRootEntries, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
+  cowSnapshotExists, cowSnapshotManifestPath, cowSnapshotTreePath,
+  diffCowManifests, ensureManifestEntryHash, hashFileStreaming, isIgnoredCowPath, loadCowIgnoreGlobs,
   MAX_SCOPED_ANCESTOR_FILES, MAX_VERIFIED_HASH_BYTES, readCowSnapshotManifest, resolveCowTargetRoot, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES,
   type CowLimits, type CowManifest, type CowManifestDiff, type CowManifestEntry,
 } from "./cow-manifest.ts";
@@ -177,9 +177,17 @@ function stageAncestorRegularFiles(
     if (count >= MAX_SCOPED_ANCESTOR_FILES) break;
   }
 }
+function collectTrackedDirs(manifest: CowManifest): Set<string> {
+  const dirs = new Set<string>();
+  for (const rel of Object.keys(manifest.entries)) {
+    let cur = path.posix.dirname(rel);
+    while (cur && cur !== ".") { dirs.add(cur); cur = path.posix.dirname(cur); }
+  }
+  return dirs;
+}
 export function cowCreateWorkspace(input: {
   cacheDir: string; kind: "step" | "clean" | "verify" | "integrate"; id: string; baseRef: string;
-  scopeRel?: string; repoRoot?: string; stageFiles?: readonly string[];
+  scopeRel?: string; repoRoot?: string;
 }): WorktreeHandle {
   assertAllowedCowCacheDir(input.cacheDir);
   const srcTree = cowSnapshotTreePath(input.cacheDir, input.baseRef);
@@ -192,17 +200,42 @@ export function cowCreateWorkspace(input: {
   const worktreePath = scopedStage ? path.join(rawBase, input.scopeRel!) : rawBase;
   if (input.kind === "step" && safeLstat(worktreePath)) { rmSync(worktreePath, { recursive: true, force: true }); rmSync(unmergedPath(worktreePath), { force: true }); }
   const meta = readRunMeta(input.cacheDir);
-  if (scopedStage && input.repoRoot) stageAncestorRegularFiles(input.repoRoot, rawBase, input.scopeRel!, meta.ignoreGlobs, input.stageFiles);
+  const baseManifest = readCowSnapshotManifest(input.cacheDir, input.baseRef);
+  if (scopedStage && input.repoRoot) {
+    const rootIgnore = loadCowIgnoreGlobs(input.repoRoot);
+    stageAncestorRegularFiles(input.repoRoot, rawBase, input.scopeRel!, rootIgnore);
+    bridgeIgnoredEntries(input.repoRoot, rawBase, collectIgnoredRootEntries(input.repoRoot, rootIgnore));
+  }
   cpSync(srcTree, worktreePath, CLONE_TREE);
-  if (input.kind === "step") captureStepBigFileStats(worktreePath, input.baseRef, readCowSnapshotManifest(input.cacheDir, input.baseRef));
+  if (meta.targetRoot && existsSync(meta.targetRoot) && input.kind !== "integrate") {
+    const ignoredRels = collectIgnoredRootEntries(meta.targetRoot, meta.ignoreGlobs, collectTrackedDirs(baseManifest));
+    bridgeIgnoredEntries(meta.targetRoot, worktreePath, ignoredRels);
+  }
+  if (input.kind === "step") captureStepBigFileStats(worktreePath, input.baseRef, baseManifest);
   return {
     worktreePath, ...(scopedStage ? { stageRoot: rawBase } : {}),
     branchName: input.kind === "step" ? "" : `/_internal/${input.kind}/${safeId}`, baseCommit: input.baseRef,
   };
 }
-export function cowListIgnoredInWorkspace(cacheDir: string, workDir: string): string[] {
+export function cowListIgnoredInWorkspace(cacheDir: string, workDir: string, maxFiles = 2048): string[] {
   if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return [];
-  return cowListIgnoredFiles(workDir, readRunMeta(cacheDir).ignoreGlobs);
+  const ignoreGlobs = readRunMeta(cacheDir).ignoreGlobs, out: string[] = [];
+  const walk = (absDir: string, relDir: string, underIgnored: boolean): void => {
+    if (out.length >= maxFiles) return;
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch (err) { void err; return; }
+    for (const ent of ents) {
+      if (out.length >= maxFiles) break;
+      const low = ent.name.toLowerCase();
+      if (!underIgnored && (low === ".git" || low === ".omp-rails" || low === "node_modules")) continue;
+      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name);
+      const ignored = underIgnored || isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs);
+      if (ent.isDirectory()) walk(path.join(absDir, ent.name), rel, ignored);
+      else if (ignored) out.push(rel);
+    }
+  };
+  if (existsSync(workDir)) walk(workDir, "", false);
+  return out;
 }
 export function cowSealStepChanges(cacheDir: string, workDir: string, baseRef: string, isMerge = false): CommitStepResult {
   assertAllowedCowCacheDir(cacheDir);

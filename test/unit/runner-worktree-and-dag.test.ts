@@ -387,29 +387,16 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("supports append-only extend and Swarm join='first_pass' cancelling slower sibling", async () => {
+  test("supports parallel join='all' merge and append-only extend after settle", async () => {
     const repo = initTempGitRepo("rails-v2-swarm-");
     try {
       const scheduler = new DagScheduler();
-      let slowAborted = false;
       const runtime = {
         isProjectTrusted: true,
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
-        executeTurn: async ({ step, workDir, signal }: any) => {
-          if (step.id === "fast") {
-            writeFileSync(path.join(workDir, "winner.txt"), "fast\n");
-            return { outcome: "done" as const, assistantText: "Fast done", usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.01 } };
-          }
-          if (step.id === "slow") {
-            await new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, 2_000);
-              signal?.addEventListener("abort", () => {
-                slowAborted = true;
-                clearTimeout(t);
-                resolve();
-              }, { once: true });
-            });
-            return { outcome: (signal?.aborted ? "aborted" : "done") as "aborted" | "done", assistantText: "", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "fast" || step.id === "slow") {
+            writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
           }
           return { outcome: "done" as const, assistantText: `Finished ${step.id}`, usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.01 } };
         },
@@ -417,21 +404,19 @@ describe("runner/dag-scheduler & real git worktrees", () => {
 
       scheduler.startRun({
         cwd: repo,
-        goal: "Swarm race",
+        goal: "Parallel join",
         steps: [
           { id: "fast", title: "Fast", goal: "Fast path", mode: "write", review: false },
           { id: "slow", title: "Slow", goal: "Slow path", mode: "write", review: false },
-          { id: "pick", title: "Pick", goal: "Accept winner", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+          { id: "pick", title: "Pick", goal: "Summarize both", mode: "read", dependsOn: ["fast", "slow"], join: "all" },
         ],
         runtime,
       });
       await scheduler.waitForIdle();
-      expect(slowAborted).toBe(true);
-      expect(scheduler.getRun()!.steps.find((s) => s.id === "slow")?.status).toBe("skipped");
       expect(scheduler.getRun()!.status).toBe("ready_to_apply");
 
       // Append-only extend after settle:
-      scheduler.extendRun([{ id: "followup", title: "Follow-up", goal: "Read winner", mode: "read", dependsOn: ["pick"] }], runtime);
+      scheduler.extendRun([{ id: "followup", title: "Follow-up", goal: "Read result", mode: "read", dependsOn: ["pick"] }], runtime);
       await scheduler.waitForIdle();
       expect(scheduler.getRun()!.steps.length).toBe(4);
       expect(scheduler.getRun()!.steps[3]!.status).toBe("passed");
@@ -929,13 +914,13 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(r1.steps[0]!.summary).toContain(`[完整报告: ${absReport}]`);
       expect(readFileSync(absReport, "utf8")).toContain("TAIL_SENTINEL");
 
-      // Starting a subsequent run cleans up the prior run's offloaded reports:
+      // Recent completed run reports remain available across immediate follow-up runs (pruned by retention cap), while cancelled runs delete immediately:
       s.startRun({ cwd: dir, goal: "Short follow-up", steps: [{ id: "inv2", title: "Inv2", goal: "Read", mode: "read" }], runtime: {
         ...rt,
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "short", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
       } });
       await s.waitForIdle();
-      expect(existsSync(absReport)).toBe(false);
+      expect(existsSync(absReport)).toBe(true);
 
       // Capability-delegated child tool scoping (zero tool-name enumeration):
       const hostRoSet = new Set(["read", "glob", "grep", "future_ro_search"]);
@@ -1062,7 +1047,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const merged = capturedCreateOpts.systemPrompt(["Native OMP"]);
       expect(Array.isArray(merged)).toBe(true);
       expect(merged[0]).toBe("Native OMP");
-      expect(merged[1]).toContain("explicitly instructs you to run relevant verification");
+      expect(merged[1]).toContain("run relevant verification checks where applicable");
 
       // Timeout failure message explicitly distinguishes timeout from code assertion failure:
       const timeoutMsg = formatFastVerifyFailure({ id: "v1", command: "bun test", exitCode: 124, timedOut: true, timeoutSec: 90, outputTail: "" });
@@ -1217,30 +1202,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       writeFileSync(runStateFilePath(repo), JSON.stringify({ runId: "run-1234", cwd: "/tmp/other-dir", steps: [] }));
       expect(loadActiveRun(repo)).toBeNull();
 
-      // P1-2: first_pass race still reaches ready_to_apply even when losing sibling failed:
-      const sRace = new DagScheduler();
-      sRace.startRun({
-        cwd: repo,
-        goal: "Race with loser failure",
-        steps: [
-          { id: "bad", title: "Bad", goal: "Fail", mode: "write", review: false },
-          { id: "good", title: "Good", goal: "Pass", mode: "write", review: false },
-          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["bad", "good"], join: "first_pass" },
-        ],
-        runtime: {
-          isProjectTrusted: true,
-          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async ({ step, workDir }) => {
-            if (step.id === "bad") return { outcome: "error", assistantText: "", error: "boom", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-            if (step.id === "good") writeFileSync(path.join(workDir, "good.txt"), "ok\n");
-            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-          },
-        },
-      });
-      await sRace.waitForIdle();
-      expect(sRace.getRun()!.status).toBe("ready_to_apply");
-      await sRace.cancelRun();
-
       // P1-8: parseBlindReviewVerdict rejects quoted PASS followed by FAIL & accepts bold PASS:
       expect(parseBlindReviewVerdict("Format: VERDICT: PASS\nActual:\nVERDICT: FAIL\n- Missing null check").passed).toBe(false);
       expect(parseBlindReviewVerdict("**VERDICT**: PASS (no bug found)").passed).toBe(true);
@@ -1298,10 +1259,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(truncRes.outcome).toBe("error");
       expect(truncRes.error).toContain("stopReason=length");
 
-      // V05: runFastVerifyChecks rejects >5 extra commands explicitly instead of silently skipping #6:
+      // V05: runFastVerifyChecks rejects >25 extra commands explicitly instead of silently skipping:
       const overCap = await runFastVerifyChecks({
         cwd: repo, isProjectTrusted: true, changedFiles: ["README.md"],
-        extraCommands: ["true", "true", "true", "true", "true", "exit 17"],
+        extraCommands: [...Array.from({ length: 25 }, () => "true"), "exit 17"],
       });
       expect(overCap.ok).toBe(false);
       expect(overCap.failed?.id).toBe("verify-limit");
@@ -1497,23 +1458,20 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   test("enforces Phase 3 concurrency, crash recovery & handoff invariants (S01/S03-S08/V09/H03/H05/H06)", async () => {
     const repo = initTempGitRepo("rails-v2-p3-");
     try {
-      // S01: fast wins first_pass pick, slow is STILL required by independent write step -> slow & required complete cleanly:
+      // S01: Shared sibling dependency with slower branch completes cleanly under join='all':
       const s01 = new DagScheduler();
-      let releaseSlow!: () => void;
-      const slowGate = new Promise<void>((r) => { releaseSlow = r; });
       s01.startRun({
-        cwd: repo, goal: "Shared sibling preserved across first_pass",
+        cwd: repo, goal: "Shared sibling preserved",
         steps: [
           { id: "fast", title: "Fast", goal: "Fast", mode: "read" },
           { id: "slow", title: "Slow", goal: "Slow", mode: "read" },
-          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["fast", "slow"], join: "all" },
           { id: "req", title: "Req", goal: "Needs slow", mode: "write", dependsOn: ["slow"], review: false },
         ],
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
           executeTurn: async ({ step, workDir }) => {
-            if (step.id === "slow") await slowGate;
-            if (step.id === "pick") releaseSlow();
+            if (step.id === "slow") await new Promise((r) => setTimeout(r, 20));
             if (step.id === "req") writeFileSync(path.join(workDir, "req.txt"), "from-slow\n");
             return { outcome: "done", assistantText: `done-${step.id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
@@ -2016,17 +1974,17 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces Batch 2 invariants: N08 first_pass failure propagation, N09 conflict resume/partial/branch1", async () => {
+  test("enforces Batch 2 invariants: N08 shared branch failure propagation, N09 conflict resume/partial/branch1", async () => {
     const repo = initTempGitRepo("rails-v2-batch2-branches-");
     try {
-      // N08: first_pass winner does NOT mask failure of shared slow branch required by another mandatory node:
+      // N08: shared slow branch failure propagates to failed run & skips downstream consumers:
       const sN08 = new DagScheduler();
       sN08.startRun({
         cwd: repo, goal: "N08 shared branch failure",
         steps: [
           { id: "fast", title: "Fast", goal: "Fast", mode: "read" },
           { id: "slow", title: "Slow", goal: "Slow fails", mode: "read" },
-          { id: "pick", title: "Pick", goal: "Pick one", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
+          { id: "pick", title: "Pick", goal: "Pick all", mode: "read", dependsOn: ["fast", "slow"], join: "all" },
           { id: "required", title: "Required", goal: "Needs slow", mode: "write", dependsOn: ["slow"], review: false },
         ],
         runtime: {
@@ -2107,10 +2065,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const { mkdirSync } = await import("node:fs");
       const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
-      // N10: Project fastVerifyCommands > 5 fails explicitly (no silent slice), while 2 branches x 3 valid commands (6 combined) pass integration:
+      // N10: Project fastVerifyCommands > 20 fails explicitly (no silent slice), while 2 branches x 3 valid commands (6 combined) pass integration:
       mkdirSync(path.join(repo, ".omp"), { recursive: true });
       writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), JSON.stringify({
-        settings: { "omp-rails": { fastVerifyCommands: ["true", "true", "true", "true", "true", "exit 17"] } },
+        settings: { "omp-rails": { fastVerifyCommands: [...Array.from({ length: 20 }, () => "true"), "exit 17"] } },
       }));
       const projOver = await runFastVerifyChecks({ cwd: repo, configCwd: repo, isProjectTrusted: true, changedFiles: ["README.md"] });
       expect(projOver.ok).toBe(false);
@@ -3369,37 +3327,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       sExtFail.extendRun([{ id: "other", title: "Other", goal: "List files", mode: "read" }], extRt);
       await sExtFail.waitForIdle();
       expect(sExtFail.getRun()!.status).toBe("failed");
-      expect(sExtFail.getRun()!.steps.find((s) => s.id === "qa")!.supersededByFirstPass).toBeUndefined();
       await sExtFail.discardRun();
 
       // R5: Single-step cancelRun on a discarded (cancelled) run or already-passed step MUST throw and NEVER reopen candidate:
       await expect(sExtFail.cancelRun("draft")).rejects.toThrow(/终态/);
       expect(sExtFail.getRun()!.status).toBe("cancelled");
-
-      // P2-4: first_pass with shared sibling feeds ONLY winnerStepId into upstreamSummaries:
-      let pickUpstreamIds: string[] = [];
-      const sFp = new DagScheduler();
-      sFp.startRun({
-        cwd: repo,
-        goal: "Shared first_pass",
-        steps: [
-          { id: "fast", title: "Fast", goal: "Fast", mode: "read" },
-          { id: "slow", title: "Slow", goal: "Slow", mode: "read" },
-          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["fast", "slow"], join: "first_pass" },
-          { id: "keepSlow", title: "KeepSlow", goal: "Needs slow", mode: "read", dependsOn: ["slow"] },
-        ],
-        runtime: {
-          isProjectTrusted: true,
-          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async ({ step, upstreamSummaries }) => {
-            if (step.id === "slow") await new Promise((r) => setTimeout(r, 30));
-            if (step.id === "pick") pickUpstreamIds = upstreamSummaries.map((u) => u.id);
-            return { outcome: "done", assistantText: `${step.id} done`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-          },
-        },
-      });
-      await sFp.waitForIdle();
-      expect(pickUpstreamIds).toEqual(["fast"]);
 
       // R4, R8 (unread visual), R9 (FAIL：no-space), R10 (report offload fail), R11 (missing discoverAgents / zero tool match) & Sec 2 handoff:
       const staleRes = classifyTurnOutcome([
@@ -3758,7 +3690,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sN3.waitForIdle();
       expect(sN3.getRun()!.status).toBe("failed");
-      expect(() => sN3.extendRun([{ id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a", "qa"], join: "first_pass" }], n3Rt)).toThrow(/unsatisfied\/superseded/);
+      expect(() => sN3.extendRun([{ id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a", "qa"] }], n3Rt)).toThrow(/unsatisfied/);
       await sN3.discardRun();
 
       reviewedIds.length = 0;
@@ -3769,11 +3701,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sN3.waitForIdle();
       expect(sN3.getRun()!.status).toBe("ready_to_apply");
-      expect(() => sN3.extendRun([{ id: "race", title: "Race", goal: "Race", mode: "read", dependsOn: ["a"], join: "first_pass" }], n3Rt)).toThrow(/cannot retroactively race/);
       sN3.extendRun([{ id: "edit", title: "Edit", goal: "Overwrite a", mode: "write", dependsOn: ["a"], review: false }], n3Rt);
       await sN3.waitForIdle();
       expect(sN3.getRun()!.status).toBe("failed");
-      expect(reviewedIds).toContain("edit");
       expect(reviewedIds).toContain("_integrate");
       await sN3.discardRun();
     } finally {
@@ -4155,32 +4085,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sD3.getRun()!.steps[0]!.priorReceipt).toContain("NOTE_A");
       expect(sD3.getRun()!.steps[0]!.priorReceipt).toContain("outcome unconfirmed");
       await sD3.cancelRun();
-
-      // D6: Effective ancestor traversal excludes losing first_pass branch B even when another branch depends on B:
-      const sD6 = new DagScheduler();
-      let lastUpstreamIds: string[] = [];
-      sD6.startRun({
-        cwd: d4Dir, goal: "D6 effective ancestors",
-        steps: [
-          { id: "a", title: "A", goal: "A", mode: "read" },
-          { id: "b", title: "B", goal: "B", mode: "read" },
-          { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["a", "b"], join: "first_pass" },
-          { id: "other", title: "Other", goal: "Other", mode: "read", dependsOn: ["b"] },
-          { id: "last", title: "Last", goal: "Last", mode: "read", dependsOn: ["pick"] },
-        ],
-        runtime: {
-          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-          executeTurn: async ({ step, upstreamSummaries }) => {
-            if (step.id === "b") await Bun.sleep(40);
-            if (step.id === "pick") await Bun.sleep(80);
-            if (step.id === "last") lastUpstreamIds = upstreamSummaries.map((u) => u.id);
-            return { outcome: "done", assistantText: `out-${step.id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-          },
-        },
-      });
-      await sD6.waitForIdle();
-      expect(lastUpstreamIds).toContain("a");
-      expect(lastUpstreamIds).not.toContain("b");
     } finally {
       rmSync(d4Dir, { recursive: true, force: true });
     }
@@ -4247,11 +4151,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         runtime: d5Rt,
       });
       await sD5.waitForIdle();
-      expect(() => sD5.extendRun([
-        { id: "ra", title: "RA", goal: "RA", mode: "read", dependsOn: ["a"] },
-        { id: "rb", title: "RB", goal: "RB", mode: "read", dependsOn: ["b"] },
-        { id: "pick", title: "Pick", goal: "Pick", mode: "read", dependsOn: ["ra", "rb"], join: "first_pass" },
-      ], d5Rt)).toThrow(/indirectly supersede/);
       const wtCount = () => execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: d1Repo, encoding: "utf8" }).match(/^worktree /gm)!.length;
       const beforeWt = wtCount();
       sD5.extendRun([{ id: "r1", title: "R1", goal: "R1", mode: "read" }], d5Rt);
@@ -4327,7 +4226,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sRetry.waitForIdle();
       expect(sRetry.getRun()!.status).toBe("completed");
-      expect(retryFlags).toEqual([undefined, true]);
+      expect(retryFlags).toEqual([undefined, undefined]);
       expect(retryReceipts[0]).toContain("[bash] python3 harness.py");
 
       // 2. Non-retryable action step stays locked on repair, but explicit allowActionRetry=true in answerDecision unlocks next attempt:
@@ -4618,8 +4517,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sP14.getRun()!.status).toBe("completed");
       expect(sP14.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
       expect(sP14.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
-      expect(secondAttemptReadOnly).toBe(true);
-      expect(secondAttemptPrompt).toContain("READ-ONLY REPAIR MODE");
+      expect(secondAttemptReadOnly).toBeUndefined();
+      expect(secondAttemptPrompt).not.toContain("READ-ONLY REPAIR MODE");
       expect(capturedReviewReceipt).toContain("[web_fetch] HTTP 200 $99");
 
       // P2-4: Concurrent external tools (start A, start B, result A, abort before result B) keep externalOutcomeUnconfirmed=true:
@@ -4821,7 +4720,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       });
       await sT13.waitForIdle();
       expect(sT13.getRun()!.status).toBe("completed");
-      expect(repairModes).toEqual([undefined, undefined, true]);
+      expect(repairModes).toEqual([undefined, undefined, undefined]);
       expect(rev2Receipt).toContain("ERROR: RECEIPT_1");
       expect(rev2Receipt).toContain("RECEIPT_2");
 
@@ -5398,22 +5297,21 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(readFileSync(lockFile, "utf8")).toBe(livePayload);
       rmSync(lockFile, { force: true });
 
-      // 1b-2. Only a valid record whose owner has exited can be reclaimed.
+      // 1b-2. Dead-PID lock and aged (>2s) malformed crash lock self-heal cleanly without .reap/.tomb residue, while fresh (<2s) partial lock is respected:
       const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
       const deadPid = Number(deadChild.stdout.trim());
       expect(Number.isFinite(deadPid) && deadPid > 0).toBe(true);
       writeFileSync(lockFile, `${deadPid}:dead-token:1`, "utf8");
       expect(withRunLock(dir, () => "reaped-dead")).toBe("reaped-dead");
       expect(existsSync(lockFile)).toBe(false);
-      expect(existsSync(`${lockFile}.reap`)).toBe(false);
 
       for (const raw of ["", "invalid", "0:invalid:1", "123.4:invalid:1", `${deadPid}:truncated`]) {
         writeFileSync(lockFile, raw, "utf8");
+        expect(() => withRunLock(dir, () => "unexpected-fresh")).toThrow(StaleRunStateError);
         utimesSync(lockFile, oldDate, oldDate);
-        expect(() => withRunLock(dir, () => "unexpected")).toThrow(/无法确认.*active-run\.lock/);
-        expect(readFileSync(lockFile, "utf8")).toBe(raw);
+        expect(withRunLock(dir, () => "self-healed")).toBe("self-healed");
+        expect(existsSync(lockFile)).toBe(false);
       }
-      rmSync(lockFile);
       const { realpathSync, symlinkSync } = await import("node:fs");
       const alias = path.join(dir, "alias");
       symlinkSync(dir, alias, "dir");
@@ -5465,15 +5363,13 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces mutual exclusion across init pause, reap pause, interrupted recovery & compare-and-delete mismatch (E02)", async () => {
+  test("enforces mutual exclusion across atomic link init, self-healing dead-PID recovery & compare-and-delete release (E02)", async () => {
     const base = mkdtempSync(path.join(tmpdir(), "rails-v2-e02-"));
     const runLockPath = path.resolve(import.meta.dir, "../../src/runner/run-lock.ts");
     const helperPath = path.join(base, "lock-worker.ts");
     writeFileSync(helperPath, `
 import * as fs from "node:fs";
-import { mock } from "bun:test";
 import path from "node:path";
-
 const [root, sigDir, mode] = process.argv.slice(2);
 const lockFile = path.join(root, ".omp-rails", "active-run.lock");
 const guardFile = path.join(sigDir, "guard");
@@ -5485,101 +5381,33 @@ const waitFor = (name: string, timeoutMs = 8000) => {
     Bun.sleepSync(5);
   }
 };
-
+const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
 if (mode === "crash") {
-  const { withRunLock } = await import(${JSON.stringify(runLockPath)});
   withRunLock(root, () => { process.exit(0); });
-} else if (mode === "retry") {
-  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
-  try {
-    withRunLock(root, () => touch("entered"));
-  } catch (err) {
-    if (!(err instanceof StaleRunStateError)) throw err;
-    touch("blocked-" + process.pid, err.message);
-  }
-} else if (mode === "second") {
-  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
+} else if (mode === "hold") {
+  withRunLock(root, () => {
+    if (fs.existsSync(guardFile)) touch("overlap", fs.readFileSync(guardFile, "utf8"));
+    fs.writeFileSync(guardFile, String(process.pid));
+    touch("p1-inside");
+    waitFor("p1-leave");
+    fs.unlinkSync(guardFile);
+  });
+  touch("p1-done");
+} else if (mode === "compete") {
   try {
     withRunLock(root, () => {
-      if (fs.existsSync(guardFile)) touch("overlap", "second-saw:" + fs.readFileSync(guardFile, "utf8"));
-      fs.writeFileSync(guardFile, String(process.pid));
-      touch("p2-inside");
-      waitFor("p2-leave");
-      fs.unlinkSync(guardFile);
+      if (fs.existsSync(guardFile)) touch("overlap", fs.readFileSync(guardFile, "utf8"));
+      touch("p2-entered");
     });
-    touch("p2-done");
   } catch (err) {
     if (err instanceof StaleRunStateError) { touch("p2-blocked", err.message); process.exit(0); }
     throw err;
   }
-} else {
-  const origOpen = fs.openSync, origLink = fs.linkSync, origRm = fs.rmSync, origRename = fs.renameSync;
-  let pausedOnce = false;
-  let replacedOnce = false;
-  mock.module("node:fs", () => ({
-    ...fs,
-    openSync: (...args: any[]) => {
-      const fd = (origOpen as any)(...args);
-      if (mode === "init" && !pausedOnce && args[0] === lockFile && args[1] === "wx") {
-        pausedOnce = true;
-        touch("p1-paused");
-        waitFor("p1-resume");
-      }
-      return fd;
-    },
-    linkSync: (...args: any[]) => {
-      if (mode === "init" && !pausedOnce && args[1] === lockFile) {
-        pausedOnce = true;
-        touch("p1-paused");
-        waitFor("p1-resume");
-        try { return (origLink as any)(...args); }
-        catch (err: any) {
-          if (err?.code === "EEXIST") touch("p1-rejected");
-          throw err;
-        }
-      }
-      if (mode === "linkback-fail" && args[1] === lockFile && String(args[0]).includes(".tomb-")) {
-        fs.writeFileSync(lockFile, process.pid + ":competitor:2", "utf8");
-      }
-      return (origLink as any)(...args);
-    },
-    rmSync: (...args: any[]) => {
-      if (mode === "reap" && !pausedOnce && args[0] === lockFile) {
-        pausedOnce = true;
-        touch("p1-paused");
-        waitFor("p1-resume");
-      }
-      return (origRm as any)(...args);
-    },
-    renameSync: (...args: any[]) => {
-      if (mode.startsWith("crash-reap") && args[0] === lockFile) {
-        if (mode === "crash-reap-after") (origRename as any)(...args);
-        process.exit(0);
-      }
-      if (mode === "reap" && !pausedOnce && args[0] === lockFile) {
-        pausedOnce = true;
-        touch("p1-paused");
-        waitFor("p1-resume");
-      }
-      if ((mode === "mismatch" || mode === "linkback-fail") && !replacedOnce && args[0] === lockFile) {
-        replacedOnce = true;
-        fs.writeFileSync(lockFile, process.pid + ":live-replacement:1", "utf8");
-      }
-      return (origRename as any)(...args);
-    },
-  }));
-  const { withRunLock, StaleRunStateError } = await import(${JSON.stringify(runLockPath)});
-  try {
-    withRunLock(root, () => {
-      if (fs.existsSync(guardFile)) touch("overlap", "first-saw:" + fs.readFileSync(guardFile, "utf8"));
-      fs.writeFileSync(guardFile, String(process.pid));
-      touch("p1-entered");
-      fs.unlinkSync(guardFile);
-    });
-  } catch (err) {
-    if (err instanceof StaleRunStateError) { touch("p1-stale-err", err.message); process.exit(0); }
-    throw err;
-  }
+} else if (mode === "release-mismatch") {
+  withRunLock(root, () => {
+    fs.writeFileSync(lockFile, process.pid + ":replacement:99", "utf8");
+    touch("p1-mutated");
+  });
 }
 `, "utf8");
 
@@ -5600,122 +5428,34 @@ if (mode === "crash") {
     });
 
     try {
-      // 1. Init window: pause right after temp write / before link (or after openSync on legacy), let P2 enter, wake P1:
-      const initRoot = path.join(base, "init-root"), initSig = path.join(base, "init-sig");
-      mkdirSync(initRoot, { recursive: true }); mkdirSync(initSig, { recursive: true });
-      const initLock = path.join(initRoot, ".omp-rails", "active-run.lock");
-      const p1Init = runChild(initRoot, initSig, "init");
-      const p1InitExit = waitExit(p1Init);
-      waitAny(initSig, ["p1-paused"]);
-      if (existsSync(initLock)) {
-        const old = new Date(Date.now() - 2_000);
-        utimesSync(initLock, old, old);
-      }
-      const p2Init = runChild(initRoot, initSig, "second");
-      const p2InitExit = waitExit(p2Init);
-      waitAny(initSig, ["p2-inside"]);
-      writeFileSync(path.join(initSig, "p1-resume"), "go");
-      const initEvent = waitAny(initSig, ["p1-rejected", "overlap", "p1-entered"]);
-      writeFileSync(path.join(initSig, "p2-leave"), "leave");
-      const [r1Init, r2Init] = await Promise.all([p1InitExit, p2InitExit]);
-      expect(existsSync(path.join(initSig, "overlap"))).toBe(false);
-      expect(r1Init.stderr).toBe("");
-      expect(r2Init.stderr).toBe("");
-      expect(r1Init.code).toBe(0);
-      expect(r2Init.code).toBe(0);
-      expect(initEvent).toBe("p1-rejected");
-      expect(existsSync(path.join(initSig, "p1-entered"))).toBe(true);
-      expect(existsSync(initLock)).toBe(false);
+      // 1. Live holder prevents competing entry without overlap:
+      const holdRoot = path.join(base, "hold-root"), holdSig = path.join(base, "hold-sig");
+      mkdirSync(holdRoot, { recursive: true }); mkdirSync(holdSig, { recursive: true });
+      const p1 = runChild(holdRoot, holdSig, "hold");
+      const p1Exit = waitExit(p1);
+      waitAny(holdSig, ["p1-inside"]);
+      const p2Res = await waitExit(runChild(holdRoot, holdSig, "compete"));
+      expect(p2Res).toEqual({ code: 0, stderr: "" });
+      expect(existsSync(path.join(holdSig, "p2-blocked"))).toBe(true);
+      expect(existsSync(path.join(holdSig, "overlap"))).toBe(false);
+      writeFileSync(path.join(holdSig, "p1-leave"), "go");
+      expect(await p1Exit).toEqual({ code: 0, stderr: "" });
+      expect(existsSync(path.join(holdRoot, ".omp-rails", "active-run.lock"))).toBe(false);
 
-      // 2. Reap window: crash leaves dead lock, P1 acquires .reap & pauses before removing dead lock, .reap is aged >2s, P2 must NOT evict live .reap:
-      const reapRoot = path.join(base, "reap-root"), reapSig = path.join(base, "reap-sig");
-      mkdirSync(reapRoot, { recursive: true }); mkdirSync(reapSig, { recursive: true });
-      const reapLock = path.join(reapRoot, ".omp-rails", "active-run.lock");
-      const crashRes = await waitExit(runChild(reapRoot, reapSig, "crash"));
-      expect(crashRes.code).toBe(0);
-      expect(existsSync(reapLock)).toBe(true);
+      // 2. Crash leaving dead-PID lock self-heals immediately on next caller without leaving any .reap/.tomb residue:
+      const crashRoot = path.join(base, "crash-root"), crashSig = path.join(base, "crash-sig");
+      mkdirSync(crashRoot, { recursive: true }); mkdirSync(crashSig, { recursive: true });
+      expect((await waitExit(runChild(crashRoot, crashSig, "crash"))).code).toBe(0);
+      expect(existsSync(path.join(crashRoot, ".omp-rails", "active-run.lock"))).toBe(true);
+      expect(await waitExit(runChild(crashRoot, crashSig, "compete"))).toEqual({ code: 0, stderr: "" });
+      expect(existsSync(path.join(crashSig, "p2-entered"))).toBe(true);
+      expect(readdirSync(path.join(crashRoot, ".omp-rails"))).toEqual([]);
 
-      const p1Reap = runChild(reapRoot, reapSig, "reap");
-      const p1ReapExit = waitExit(p1Reap);
-      waitAny(reapSig, ["p1-paused"]);
-      const reapFile = `${reapLock}.reap`;
-      expect(existsSync(reapFile)).toBe(true);
-      const agedReap = new Date(Date.now() - 10_000);
-      utimesSync(reapFile, agedReap, agedReap);
-
-      const p2Reap = runChild(reapRoot, reapSig, "second");
-      const p2ReapExit = waitExit(p2Reap);
-      const p2ReapEvent = waitAny(reapSig, ["p2-blocked", "p2-inside"]);
-      writeFileSync(path.join(reapSig, "p1-resume"), "go");
-      if (p2ReapEvent === "p2-inside") writeFileSync(path.join(reapSig, "p2-leave"), "leave");
-      const [r1Reap, r2Reap] = await Promise.all([p1ReapExit, p2ReapExit]);
-      expect(r1Reap.stderr).toBe("");
-      expect(r2Reap.stderr).toBe("");
-      expect(r1Reap.code).toBe(0);
-      expect(r2Reap.code).toBe(0);
-      expect(existsSync(path.join(reapSig, "overlap"))).toBe(false);
-      expect(p2ReapEvent).toBe("p2-blocked");
-      expect(existsSync(path.join(reapSig, "p1-entered"))).toBe(true);
-      expect(existsSync(reapLock)).toBe(false);
-      expect(existsSync(reapFile)).toBe(false);
-
-      // 3. Crash the writer and then the reaper before or after the main lock moves.
-      for (const when of ["before", "after"]) {
-        const dir = path.join(base, "dead-reap-" + when), sig = dir + "-signals";
-        const lockDir = path.join(dir, ".omp-rails"), main = path.join(lockDir, "active-run.lock");
-        mkdirSync(sig, { recursive: true });
-        expect((await waitExit(runChild(dir, sig, "crash"))).code).toBe(0);
-        const startedEarlier = waitExit(runChild(dir, sig, "init"));
-        waitAny(sig, ["p1-paused"]);
-        expect((await waitExit(runChild(dir, sig, "crash-reap-" + when))).code).toBe(0);
-        expect(existsSync(main)).toBe(when === "before");
-        const original = () => readdirSync(lockDir).filter(name => !name.includes(".tmp-")).sort()
-          .map(name => [name, readFileSync(path.join(lockDir, name), "utf8")]);
-        const files = original();
-        expect(existsSync(main + ".reap")).toBe(true);
-        writeFileSync(path.join(sig, "p1-resume"), "go");
-        expect(await startedEarlier).toEqual({ code: 0, stderr: "" });
-        expect(existsSync(path.join(sig, "p1-entered"))).toBe(false);
-        expect(readFileSync(path.join(sig, "p1-stale-err"), "utf8")).toContain("active-run.lock.reap");
-        const results = await Promise.all(Array.from({ length: 4 }, () => waitExit(runChild(dir, sig, "retry"))));
-        for (const result of results) expect(result).toEqual({ code: 0, stderr: "" });
-        expect(existsSync(path.join(sig, "entered"))).toBe(false);
-        const notices = readdirSync(sig).filter(name => name.startsWith("blocked-"));
-        expect(notices).toHaveLength(4);
-        for (const name of notices) expect(readFileSync(path.join(sig, name), "utf8")).toMatch(/active-run\.lock\.reap.*人工/);
-        expect(original()).toEqual(files);
-        expect(withRunLock(path.join(base, "other-project"), () => true)).toBe(true);
-      }
-
-      // 4. Compare-and-delete mismatch links live replacement lock back and refuses to steal:
-      const deadChild = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" });
-      const deadPid = Number(deadChild.stdout.trim());
+      // 3. Compare-and-delete on release never unlinks a replacement lock payload:
       const misRoot = path.join(base, "mis-root"), misSig = path.join(base, "mis-sig");
-      mkdirSync(path.join(misRoot, ".omp-rails"), { recursive: true }); mkdirSync(misSig, { recursive: true });
-      const misLock = path.join(misRoot, ".omp-rails", "active-run.lock");
-      writeFileSync(misLock, `${deadPid}:dead-old:1`, "utf8");
-      const misRes = await waitExit(runChild(misRoot, misSig, "mismatch"));
-      expect(misRes.code).toBe(0);
-      expect(misRes.stderr).toBe("");
-      expect(existsSync(path.join(misSig, "p1-entered"))).toBe(false);
-      expect(existsSync(path.join(misSig, "p1-stale-err"))).toBe(true);
-      expect(readFileSync(misLock, "utf8")).toContain(":live-replacement:1");
-      expect(readdirSync(path.dirname(misLock)).filter((f) => f.includes(".tomb-"))).toEqual([]);
-
-      // 5. Compare-and-delete link-back failure leaves tombstone on disk and throws StaleRunStateError:
-      const lbfRoot = path.join(base, "lbf-root"), lbfSig = path.join(base, "lbf-sig");
-      mkdirSync(path.join(lbfRoot, ".omp-rails"), { recursive: true }); mkdirSync(lbfSig, { recursive: true });
-      const lbfLock = path.join(lbfRoot, ".omp-rails", "active-run.lock");
-      writeFileSync(lbfLock, `${deadPid}:dead-old:1`, "utf8");
-      const lbfRes = await waitExit(runChild(lbfRoot, lbfSig, "linkback-fail"));
-      expect(lbfRes.code).toBe(0);
-      expect(lbfRes.stderr).toBe("");
-      expect(existsSync(path.join(lbfSig, "p1-entered"))).toBe(false);
-      expect(existsSync(path.join(lbfSig, "p1-stale-err"))).toBe(true);
-      expect(readFileSync(lbfLock, "utf8")).toContain(":competitor:2");
-      const tombs = readdirSync(path.dirname(lbfLock)).filter((f) => f.includes(".tomb-"));
-      expect(tombs.length).toBe(1);
-      expect(readFileSync(path.join(path.dirname(lbfLock), tombs[0]!), "utf8")).toContain(":live-replacement:1");
+      mkdirSync(misRoot, { recursive: true }); mkdirSync(misSig, { recursive: true });
+      expect(await waitExit(runChild(misRoot, misSig, "release-mismatch"))).toEqual({ code: 0, stderr: "" });
+      expect(readFileSync(path.join(misRoot, ".omp-rails", "active-run.lock"), "utf8")).toContain(":replacement:99");
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

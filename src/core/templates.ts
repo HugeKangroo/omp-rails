@@ -1,4 +1,4 @@
-import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds, isStepRetired } from "./dag-graph.ts";
+import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
 const EXEC_MODES = new Set(["check", "action", "write"]);
@@ -37,7 +37,7 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
   }
   matchRepair(run.conflictSources);
   for (const [i, step] of run.steps.entries()) {
-    if (step.status !== "failed" || step.attempt || step.supersededByFirstPass || !step.conflictFiles?.length) continue;
+    if (step.status !== "failed" || step.attempt || !step.conflictFiles?.length) continue;
     const repair = matchRepair(step.conflictSources);
     if (!repair) continue;
     intermediate.add(repair.id);
@@ -53,15 +53,14 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
     step.acceptance = normalized[i]!.acceptance;
     step.verify = normalized[i]!.verify;
   }
-  assertAcyclicAndBounded(steps, true);
+  assertAcyclicAndBounded(steps);
   return steps;
 }
 
 export function restoreSkippedDependents(steps: StepState[], restored: Set<string>, status: "pending" | "paused"): void {
-  const byId = new Map(steps.map(step => [step.id, step]));
   for (const parent of restored) {
     for (const [i, step] of steps.entries()) {
-      if (step.status !== "skipped" || !step.dependsOn.includes(parent) || isStepRetired(step, byId)) continue;
+      if (step.status !== "skipped" || !step.dependsOn.includes(parent)) continue;
       steps[i] = { ...step, status, finishedAt: undefined };
       restored.add(step.id);
     }
@@ -70,7 +69,8 @@ export function restoreSkippedDependents(steps: StepState[], restored: Set<strin
 
 export interface ExpandTemplateInput {
   template: TemplateName; goal: string; context?: string; rigor: RigorMode;
-  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action"; retryable?: boolean;
+  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action";
+  retryable?: boolean; canWrite?: boolean;
 }
 
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
@@ -78,10 +78,14 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   const review = input.rigor === "strict" ? true : undefined;
   const retryOpt = typeof input.retryable === "boolean" ? { retryable: input.retryable } : {};
   if (input.template === "investigate") {
-    if (input.verify?.length) throw new Error('template="investigate" 为严格只读模式，不支持 verify 命令；本地隔离跑测/脚本请改用 steps 的 mode="check"，外部工具用 template="action"，改文件用 template="implement"。');
+    const mode = input.canWrite === false ? "read" : "check";
+    if (mode === "read" && input.verify?.length) {
+      throw new Error('当前目录无法建立隔离工作区，template="investigate" 退化为纯只读模式，暂不支持 verify 命令。');
+    }
     return [{
-      id: "investigate", title: "深度调研与事实核验", mode: "read", acceptance: input.acceptance, review,
-      goal: `围绕目标做只读调研与交叉核验，核对原始文档/源码/数据与关键数值；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），直接写给用户，遵守原文格式、语言与篇幅；交付前复查引用位置与步骤可行性，勿追加无关说明。\n\n目标：${fullGoal}`,
+      id: "investigate", title: "深度调研与事实核验", mode, acceptance: input.acceptance,
+      ...(mode === "check" && input.verify?.length ? { verify: input.verify } : {}), review,
+      goal: `围绕目标做深度调研与交叉核验，可按需运行本地只读探针/脚本验证原始文档、源码、数据与关键数值（严禁改写目标交付文件）；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），直接写给用户，遵守原文格式、语言与篇幅；交付前复查引用位置与步骤可行性，勿追加无关说明。\n\n目标：${fullGoal}`,
     }];
   }
   if (input.template === "action") {

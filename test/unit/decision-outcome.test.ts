@@ -29,9 +29,9 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-test("old v4 omitted retry policy and explicit retryable still respect pending confirmation on restart", async () => {
-  for (const scenario of ["legacy", "retryable", "ordinary", "approved", "decision-only"]) {
-    const policy = scenario === "legacy" || scenario === "approved" ? undefined : scenario === "retryable" || scenario === "decision-only";
+test("legacy omitted retry policy and explicit retryable=false respect pending confirmation on restart", async () => {
+  for (const scenario of ["legacy", "approved", "decision-only"]) {
+    const policy = scenario === "decision-only" ? true : undefined;
     const cwd = project(), file = runStateFilePath(cwd), trace: string[] = [];
     const runtime: SchedulerRuntime = {
       settings, isProjectTrusted: true,
@@ -52,9 +52,7 @@ test("old v4 omitted retry policy and explicit retryable still respect pending c
     await initial.waitForIdle();
     const old: RunState = JSON.parse(readFileSync(file, "utf8"));
     expect(old.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-    expect(old.steps[0]!.retryable).toBe(false);
     old.steps[0]!.retryable = policy;
-    if (policy !== false) delete old.steps[0]!.hadExternalSideEffect;
     if (scenario === "decision-only") {
       delete old.steps[0]!.lastExternalFailed;
       delete old.steps[0]!.actionLedger;
@@ -63,140 +61,96 @@ test("old v4 omitted retry policy and explicit retryable still respect pending c
     const next = new DagScheduler();
     next.hydrate(cwd);
     expect(next.getRun()!.steps[0]!.retryable).toBe(policy === true);
-    await next.answerDecision("first", "2", runtime, { allowActionRetry: true });
+    await next.answerDecision("first", "2", runtime);
     await next.waitForIdle();
     expect(next.getRun()!.status).toBe("waiting_decision");
-    if (scenario !== "decision-only") expect(next.getRun()!.steps[0]!.actionLedger?.failedCalls).toEqual(["register:1"]);
     expect(trace).toEqual(["register"]);
     const approve = scenario === "approved";
-    await next.answerDecision("first", approve ? "允许重新登记" : "1", runtime, { allowActionRetry: approve || scenario === "retryable" });
+    await next.answerDecision("first", approve ? "允许重新登记" : "1", runtime, {
+      allowActionRetry: approve,
+      reconciliationDecision: approve ? "retry" : "confirmed",
+    });
     await next.waitForIdle();
     expect(trace).toEqual(approve ? ["register", "register", "notify"] : ["register", "notify"]);
   }
 });
 
-test("a failure flag alone cannot authorize a retry without a matched failure receipt", () => {
-  const step = buildDagSteps([{ id: "query", title: "query", goal: "check", mode: "action", retryable: true }])[0]!;
-  step.lastExternalFailed = true;
-  step.actionLedger = { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 1 };
-  expect(externalIssue(step)).toBe("hold");
-  expect(requiresReconciliation(step)).toBe(true);
-  step.actionLedger.failedCalls.push("query:1");
-  expect(externalIssue(step)).toBe("retry");
-  expect(requiresReconciliation(step)).toBe(false);
+test("externalIssue and requiresReconciliation apply strictly to non-retryable action steps", () => {
+  const retryableStep = buildDagSteps([{ id: "query", title: "query", goal: "check", mode: "action", retryable: true }])[0]!;
+  retryableStep.lastExternalFailed = true;
+  retryableStep.actionLedger = { inFlight: [], failedCalls: ["query:1"], succeededCalls: 0, seq: 1 };
+  expect(externalIssue(retryableStep)).toBeUndefined();
+  expect(requiresReconciliation(retryableStep)).toBe(false);
+
+  const oneShot = buildDagSteps([{ id: "submit", title: "submit", goal: "post", mode: "action", retryable: false }])[0]!;
+  oneShot.lastExternalFailed = true;
+  oneShot.actionLedger = { inFlight: [], failedCalls: ["submit:1"], succeededCalls: 0, seq: 1 };
+  expect(externalIssue(oneShot)).toBe("hold");
+  expect(requiresReconciliation(oneShot)).toBe(true);
 });
 
-test("ordinary questions distinguish stopping from pausing, asking, and choosing a pause option", async () => {
+test("ordinary questions accept natural language answers, reject out-of-range indices and counter-questions, and honor explicit cancel commands", async () => {
   const answerUrl = "https://example.invalid/catalog?query=two";
-  for (const reply of ["取消", "停止", "stop", "cancel", answerUrl]) {
+  for (const reply of ["取消", "停止", "stop", "cancel", "请先查一下第 2 页", answerUrl]) {
     const cwd = project(), s = new DagScheduler(), trace: string[] = [];
     const runtime: SchedulerRuntime = {
       settings, isProjectTrusted: true,
       async executeTurn({ step }) {
         trace.push(step.id);
         return step.id === "first" && step.attempt === 1
-          ? { ...done, outcome: "needs_decision", decision: { question: "下一步？", options: ["稍后再查", "取消本次任务"], askedAt: Date.now() } }
+          ? { ...done, outcome: "needs_decision", decision: { question: "下一步？", options: ["方案 A", "取消本次任务"], askedAt: Date.now() } }
           : done;
       },
     };
     s.startRun({ cwd, goal: "wait", runtime, steps: [{ id: "first", title: "first", goal: "ask", mode: "read" }, after] });
     await s.waitForIdle();
-    for (const ask of ["1", "暂停，等我回来", "请先暂停", "能否取消本次任务？", "能否取消本次任务", "cancel?"]) {
-      await s.answerDecision("first", ask, runtime);
-      await s.waitForIdle();
+    for (const nonAnswer of ["9", "能否取消本次任务？", "cancel?"]) {
+      await s.answerDecision("first", nonAnswer, runtime);
       expect(s.getRun()!.status).toBe("waiting_decision");
-      expect(trace).toEqual(["first"]);
     }
     await s.answerDecision("first", reply, runtime);
     await s.waitForIdle();
-    const proceed = reply === answerUrl;
-    expect(s.getRun()!.status).toBe(proceed ? "completed" : "cancelled");
-    expect(trace).toEqual(proceed ? ["first", "first", "after"] : ["first"]);
+    const isCancel = ["取消", "停止", "stop", "cancel"].includes(reply);
+    expect(s.getRun()!.status).toBe(isCancel ? "cancelled" : "completed");
+    expect(trace).toEqual(isCancel ? ["first"] : ["first", "first", "after"]);
   }
 });
 
-test("a one-time action error, external write error or missing receipt blocks delivery despite a passing file check", async () => {
-  for (const mode of ["write", "action"] as const) {
-    for (const [result, retryable] of [
-      ["error", false], ["missing", undefined], ["missing", true], ["ok", undefined],
-      ...(mode === "write" ? [["error", true] as const] : []),
-    ] as const) {
-      const cwd = project(), s = new DagScheduler(), trace: string[] = [];
-      const runtime: SchedulerRuntime = {
-        settings, isProjectTrusted: true,
-        async executeTurn({ step, workDir, readOnlyRepair, onExternalSideEffect }) {
-          if (step.id === "after") trace.push("notify");
-          else if (!readOnlyRepair) {
-            if (mode === "write") writeFileSync(join(workDir, "draft.txt"), "ready");
-            trace.push("register");
-            onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1" });
-            if (result !== "missing") onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: result === "error" });
-          }
-          return done;
-        },
-        async reviewStep() { return { result: { passed: true, verdict: "PASS", issues: [] }, usage }; },
-      };
-      s.startRun({ cwd, goal: "notify only after registration", runtime, steps: [
-        { id: "first", title: "first", goal: "register", mode, verify: ["test -d ."], retryable },
-        after,
-      ] });
-      await s.waitForIdle();
-      expect(s.getRun()!.steps[0]!.retryable).toBe(retryable ?? (mode === "action"));
-      if (result !== "ok") {
-        expect(trace).toEqual(["register"]);
-        expect(s.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-        await s.answerDecision("first", "2", runtime);
-        expect(s.getRun()!.status).toBe("waiting_decision");
-        await s.answerDecision("first", "已人工核实完成", runtime);
-        await s.waitForIdle();
-      }
-      expect(trace).toEqual(["register", "notify"]);
-      expect(s.getRun()!.status).toBe(mode === "write" ? "ready_to_apply" : "completed");
-    }
-  }
-});
-
-test("a generic successful command cannot resolve an external failure without reviewed evidence", async () => {
-  for (const outcome of ["corrected", "twice", "orphan", "wrongTool", "log", "empty"]) {
-    const s = new DagScheduler(), trace: string[] = [];
+test("one-shot action errors or missing receipts pause for reconciliation while write steps never freeze on local commands", async () => {
+  for (const [result, expectedHold] of [["error", true], ["missing", true], ["ok", false]] as const) {
+    const cwd = project(), s = new DagScheduler(), trace: string[] = [];
     const runtime: SchedulerRuntime = {
       settings, isProjectTrusted: true,
-      async executeTurn({ step, onExternalSideEffect: emit }) {
-        if (step.id === "after") { trace.push("notify"); return done; }
-        const call = (toolName: string, isError = false) => {
-          const callId = toolName + step.attempt;
-          trace.push(toolName);
-          emit?.({ phase: "start", toolName, callId });
-          emit?.({ phase: "result", toolName, callId, isError, receipt: toolName + (isError ? " failed" : " completed") });
-        };
-        if (step.attempt === 1) call("query", true);
-        else if (outcome === "twice") call("query", step.attempt === 2);
-        else if (outcome === "wrongTool") {
-          emit?.({ phase: "start", toolName: "log", callId: "same" });
-          emit?.({ phase: "result", toolName: "query", callId: "same" });
-        } else if (outcome === "orphan") emit?.({ phase: "result", toolName: "query", callId: "orphan" });
-        else if (outcome !== "empty") call(outcome === "corrected" ? "query" : "log");
+      async executeTurn({ step, readOnlyRepair, onExternalSideEffect }) {
+        if (step.id === "after") trace.push("notify");
+        else if (!readOnlyRepair) {
+          trace.push("register");
+          onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1" });
+          if (result !== "missing") onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: result === "error" });
+        }
         return done;
       },
-      async reviewStep({ step }) {
-        const passed = step.id === "after" || !!step.priorReceipt?.includes("query completed");
-        return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["No evidence for query"] }, usage };
-      },
+      async reviewStep() { return { result: { passed: true, verdict: "PASS", issues: [] }, usage }; },
     };
-    s.startRun({ cwd: project(), goal: "run diagnostics", runtime, steps: [
-      { id: "first", title: "first", goal: "query", mode: "action", retryable: true, verify: ["test -d ."] }, after,
+    s.startRun({ cwd, goal: "notify only after registration", runtime, steps: [
+      { id: "first", title: "first", goal: "register", mode: "action", verify: ["test -d ."], retryable: false },
+      after,
     ] });
     await s.waitForIdle();
-    if (outcome === "corrected") expect(trace).toEqual(["query", "query", "notify"]);
-    else if (outcome === "twice") expect(trace).toEqual(["query", "query", "query", "notify"]);
-    else {
-      expect(trace).not.toContain("notify");
-      expect(s.getRun()!.steps[0]!.actionLedger?.failedCalls).toContain("query:query1");
+    if (expectedHold) {
+      expect(trace).toEqual(["register"]);
+      expect(s.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      await s.answerDecision("first", "2", runtime);
+      expect(s.getRun()!.status).toBe("waiting_decision");
+      await s.answerDecision("first", "已人工核实完成", runtime, { reconciliationDecision: "confirmed" });
+      await s.waitForIdle();
     }
+    expect(trace).toEqual(["register", "notify"]);
+    expect(s.getRun()!.status).toBe("completed");
   }
 });
 
-test("default action repairs its report without repeating a successful submission after a blind review failure", async () => {
+test("one-shot action repairs its report without repeating a successful submission after a blind review failure", async () => {
   const cwd = project(), s = new DagScheduler(), trace: string[] = [];
   const runtime: SchedulerRuntime = {
     settings, isProjectTrusted: true,
@@ -216,7 +170,7 @@ test("default action repairs its report without repeating a successful submissio
     },
   };
   s.startRun({ cwd, goal: "prepare and review", runtime, steps: [
-    { id: "first", title: "first", goal: "submit once", mode: "action", review: true }, after,
+    { id: "first", title: "first", goal: "submit once", mode: "action", retryable: false, review: true }, after,
   ] });
   await s.waitForIdle();
   expect(s.getRun()!.status).toBe("completed");

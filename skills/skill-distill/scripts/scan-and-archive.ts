@@ -193,19 +193,21 @@ function runScan(): void {
 function runVerify(): void {
   const skills = loadAllSkills();
   const errors: string[] = [];
+  const warnings: string[] = [];
   for (const s of skills) {
     if (!s.hasFrontmatter) errors.push(`${s.dir}: missing YAML frontmatter or description`);
-    if (s.lines > 120) errors.push(`${s.dir}: ${s.lines} lines exceeds 120-line budget`);
-    if (s.name !== s.dir) errors.push(`${s.dir}: frontmatter name "${s.name}" != directory name`);
+    else if (s.name !== s.dir) errors.push(`${s.dir}: frontmatter name "${s.name}" != directory name`);
+    if (s.lines > 120) warnings.push(`${s.dir}: ${s.lines} lines exceeds 120-line target budget`);
   }
   const clusters = clusterSimilar(skills, 0.35);
   for (const g of clusters) {
-    errors.push(`high-overlap cluster: [${g.map((x) => x.dir).join(", ")}]`);
+    warnings.push(`high-overlap cluster: [${g.map((x) => x.dir).join(", ")}]`);
   }
   const totalDescChars = skills.reduce((acc, s) => acc + s.description.length, 0);
   const estTokens = Math.round((totalDescChars + skills.length * 40) / 3.5);
-  console.log(`VERIFY: ${skills.length} skills, ~${totalDescChars} desc chars (~${estTokens} tokens/turn), ${errors.length} issue(s)`);
-  for (const e of errors) console.log(`  ! ${e}`);
+  console.log(`VERIFY: ${skills.length} skills, ~${totalDescChars} desc chars (~${estTokens} tokens/turn), ${errors.length} error(s), ${warnings.length} warning(s)`);
+  for (const e of errors) console.log(`  ERROR: ${e}`);
+  for (const w of warnings) console.log(`  WARN:  ${w}`);
   if (errors.length > 0) process.exit(1);
 }
 

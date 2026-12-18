@@ -5,18 +5,17 @@ import { formatBudgetPauseQuestion, formatDeliveryOutcome } from "../runner/run-
 export const PLAYBOOK_OPEN_TAG = "<omp-rails-playbook>";
 export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 
-export { HARNESS_TOOL_NAMES } from "../core/assist-guard.ts";
+export { HARNESS_TOOL_NAMES } from "../core/tool-observation.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
 const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（在运行步骤可用原生 `agent://<id>` 状态胶囊指代）。"
   + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”还原。";
 
-const ASSIST_MODE_GUIDE = "伴随模式（默认优先走 dag_run，允许轻量场景跳过）：\n"
-  + "- 为减少幻觉与误改，凡需产出成果、改文件、本地核验或外部操作的任务，默认推荐使用 dag_run"
-  + "（隔离、并行合并、客观校验、零历史盲审与一键撤回；Git 与非 Git 均支持；"
-  + "普通文件验过自动写回，要先看传 applyMode=\"confirm\"，AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件预览确认再落盘）。\n"
-  + "- 仅在纯问答、轻量只读摸底（可复用原生 scout，如 task 指定 agent=\"scout\"/\"security-reviewer\"），或无需复核的单文件微改时允许直接处理"
-  + "（直接修改不纳入后台撤回；改文件子代理、同轮改第 2 个文件或受保护文件均拦下转 dag_run）。";
+const ASSIST_MODE_GUIDE = "伴随模式（默认优先走 dag_run，轻量场景可直接使用原生工具）：\n"
+  + "- 涉及多步/多模块改动、需要客观校验与零历史盲审、并行合并或希望保留一键撤回的任务，默认优先使用 dag_run"
+  + "（隔离工作区自动桥接 .gitignore 数据与虚拟环境；普通文件验过自动写回，要先看传 applyMode=\"confirm\"）。\n"
+  + "- 纯问答、只读摸底、原生 task 子代理（含 .omp/agents/*.md 专员）与简单直接的本地微改可直接在主会话完成（直接修改不纳入后台撤回）；"
+  + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 等受保护文件始终拦截直写，须走 dag_run 隔离修改、preview 展示差异并经宿主确认框写回。";
 
 const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
   + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
@@ -28,7 +27,7 @@ const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
   + "重要自拟方案交付前可派单步只读核对原件（列已证实/不符/未核实，不重做原件）；超大目录用 scopeDir，体检用 project_audit。\n"
   + "- 优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns（默认最多 6 条原话）；折叠进 bash 的命令（如 dag_control）可用 `-j - <<'JSON'`（参数见 `--help`）。";
 
-const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取舍或不可逆操作前，先独立核查代码与日志/样本（查影响与历史先读 `skill://interrogate`，模糊想法用 sharpen，指标用 benchmark-check），"
+const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取舍或不可逆操作前，先独立核查代码与日志/样本，"
   + "用样例与事前验尸视角对齐首要风险、验收标准（区分实测与目检）和不可逆边界；只问查不到且影响选择的事（合并 1–3 问并给推荐项）。未授权的发送/扣款/删库只做准备。";
 
 function formatRunPhaseGuide(run: RunState): string | null {
@@ -37,17 +36,16 @@ function formatRunPhaseGuide(run: RunState): string | null {
     return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
       + "所有待拍板问题（含普通拍板、外部核实与预算暂停）均须等用户回复（或普通拍板经原生 ask 点选）后才可调用 dag_control(action=\"answer\")，唤醒回合不可自答；"
       + "普通步骤拍板支持用户自然语言回复，取消或暂缓可直接用 dag_control(action=\"cancel\"/\"pause\") 或保持等待；"
-      + "外部核实暂停（unconfirmed_action）与预算暂停先在聊天按回执日志说清具体失败操作与核对标准（勿编造「凡外部操作必确认」，也勿叠一次冗余 ask），等用户回复后调用 dag_control(action=\"answer\") 由宿主弹窗直接确认；"
-      + "缺回执、成功后又失败或已人工核实完成的外部操作不自动重放，仅在用户明确要求重跑外部操作时传 allowActionRetry=true；答复扩大范围或用户要求先看时传 applyMode=\"confirm\"；预算暂停省略 stepId。";
+      + "一次性外部核实暂停（unconfirmed_action）与预算暂停先按回执日志说清具体异常与核对标准，等用户回复后调用 dag_control(action=\"answer\") 由宿主弹窗确认；"
+      + "缺回执或已人工核实完成的一次性外部操作不自动重放，仅在用户明确要求重跑外部操作时传 allowActionRetry=true；预算暂停省略 stepId。";
   }
   if (run.status === "running" || run.status === "verifying") {
-    return "当前阶段规程（运行中）：简报进展并结束本轮等待自动唤醒，禁用 wait、dag_control(status) 或 proc:// 轮询。"
+    return "当前阶段规程（运行中）：简报进展并结束本轮等待自动唤醒，禁用 wait 或 dag_control(status) 轮询后台任务。"
       + "需求或范围变化先按 stepId 暂停旧去向，再 dag_control(action=\"extend\") 追加下游步骤，只重做受影响部分。";
   }
   if (run.status === "ready_to_apply") {
-    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
-      + "若含受保护/敏感文件，须向用户逐项说明原因、选项与推荐项并结束本轮，等用户下一轮明确同意后再 dag_apply(action=\"apply\")（绝不同轮偷跑，也勿先叠 ask 再弹确认框）；"
-      + "若仅普通文件，核对差异无误后可直接调用 dag_apply(action=\"apply\") 由宿主弹窗一步确认（不必先在聊天里重复确认两遍）。"
+    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项；"
+      + "核对无误后可直接调用 dag_apply(action=\"apply\") 唤起宿主确认弹窗由用户拍板写回（受保护文件必须先执行过当前版本的 preview，弹窗会逐项高亮受保护路径，无需叠问额外聊天回合）。"
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {

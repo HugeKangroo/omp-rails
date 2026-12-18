@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { hasConflictMarkers, safeRealpath } from "../core/paths.ts";
+import { bridgeIgnoredEntries, type CandidatePreview } from "./cow-manifest.ts";
+
+export type { CandidatePreview };
 
 const GIT_ENV = {
   ...process.env,
@@ -58,11 +61,17 @@ export function ensureWorktreeExcluded(repoRoot: string): void {
 
 export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; stageRoot?: string; }
 
+function listGitIgnoredRoots(repoRoot: string): string[] {
+  const res = runGitBuffer(repoRoot, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
+  return res.ok ? res.stdout.toString("utf8").split("\0").filter(Boolean) : [];
+}
+
 function addGitWorktree(repoRoot: string, branchName: string, worktreePath: string, baseCommit: string, label: string): WorktreeHandle {
   mkdirSync(path.dirname(worktreePath), { recursive: true });
   runGit(repoRoot, ["worktree", "prune"]);
   const add = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, baseCommit]);
   if (!add.ok) throw new Error(`Failed to create ${label}: ${add.stderr.trim()}`);
+  bridgeIgnoredEntries(repoRoot, worktreePath, listGitIgnoredRoots(repoRoot));
   return { worktreePath, branchName, baseCommit };
 }
 
@@ -140,7 +149,6 @@ export function commitStepChanges(worktreePath: string, stepId: string, title: s
   return { commitSha: headSha || undefined, changedFiles: stagedFiles, ...(isMergeCommit ? { isMergeCommit: true } : {}) };
 }
 
-const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
 function resolveConflictMarkerSize(worktreePath: string, rel: string): number {
   const m = /conflict-marker-size:\s*(\d+)/.exec(runGit(worktreePath, ["check-attr", "conflict-marker-size", "--", rel]).stdout);
   const n = m ? Number(m[1]) : 7;
@@ -174,6 +182,8 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
   return st.ok && st.stdout.trim() === "";
 }
 
+const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
+
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
   return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard")
     .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p.slice(0, -1) || f.startsWith(p)));
@@ -185,8 +195,6 @@ export function commitExists(repoRoot: string, sha: string): boolean {
 
 export const listChangedFilesBetween = (cwd: string, baseCommit: string, headCommit: string): string[] =>
   listGitPaths(cwd, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
-
-export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 
 export function buildCandidatePreview(repoRoot: string, baseCommit: string, candidateCommit: string): CandidatePreview {
   const changedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);

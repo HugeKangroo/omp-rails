@@ -56,7 +56,7 @@ function fixture(...replies: string[]) {
     discoveries: () => discoveries, dispose() { rmSync(cwd, { recursive: true, force: true }); } };
 }
 
-test("a specialist keeps its adopted method across retries while a fresh assignment upgrades", async () => {
+test("a specialist resolves fresh agent and skill definitions per turn without caching full skill markdown in RunState", async () => {
   const f = fixture();
   try {
     const fresh = structuredClone(f.input.step);
@@ -70,8 +70,8 @@ test("a specialist keeps its adopted method across retries while a fresh assignm
     f.upgrade();
     const restored = JSON.parse(JSON.stringify(f.input.step));
     expect((await executeStepTurn({ ...f.input, step: restored })).outcome).toBe("done");
-    expect(f.sessions[1].calls[0]).toBe(first.calls[0]);
-    expect(f.sessions[1].options.systemPrompt("")).toContain("Cutter V1");
+    expect(f.sessions[1].calls[0]).toBe("new strategy");
+    expect(f.sessions[1].options.systemPrompt("")).toContain("Cutter V2");
     expect((await executeStepTurn({ ...f.input, step: fresh })).outcome).toBe("done");
     expect(f.sessions[2].calls[0]).toBe("new strategy");
     expect(f.sessions[2].options.systemPrompt("")).toContain("Cutter V2");
@@ -81,7 +81,7 @@ test("a specialist keeps its adopted method across retries while a fresh assignm
   } finally { f.dispose(); }
 });
 
-test("a new scheduler resumes the same method after the main session answers a question", async () => {
+test("a new scheduler resumes the specialist method after the main session answers a question", async () => {
   const f = fixture();
   try {
     const { pi, hostCtx, repoRoot: cwd, isProjectTrusted, settings } = f.input;
@@ -101,21 +101,20 @@ test("a new scheduler resumes the same method after the main session answers a q
     expect(first.getRun()?.status).toBe("waiting_decision");
     f.upgrade();
     const next = new DagScheduler();
-    expect(next.hydrate(cwd)?.steps[0]?.method?.profile).toBe("Cutter V1");
+    expect(next.hydrate(cwd)?.steps[0]?.method?.source).toBe("cutter.md");
     await next.answerDecision(sketch.id, "frames", runtime);
     await next.waitForIdle();
     expect(next.getRun()?.status).toBe("completed");
     expect(f.sessions).toHaveLength(3);
     expect(next.getRun()?.steps[0]?.reviewResult?.passed).toBe(true);
-    expect(f.sessions[1].calls[0]).toBe("test flash using adjacent frames");
+    expect(f.sessions[1].calls[0]).toBe("new strategy");
     expect(f.sessions[1].calls[1]).toContain("Human answer: frames");
-    expect(f.sessions[1].options.systemPrompt("")).toContain("Cutter V1");
+    expect(f.sessions[1].options.systemPrompt("")).toContain("Cutter V2");
   } finally { f.dispose(); }
 });
 
-test("OMP validates the adopted schema on retry and only the corrected JSON reaches review and handoff", async () => {
+test("OMP validates the specialist schema on retry and only the corrected JSON reaches review and handoff", async () => {
   const schema = { properties: { data: { elements: { type: "uint32" } }, frameCount: { type: "uint32" } } };
-  const updated = { properties: { seconds: { type: "float64" } } };
   const invalid = { data: [99] }, valid = { data: [5, 8], frameCount: 10 };
   const f = fixture(JSON.stringify(invalid), JSON.stringify(valid));
   try {
@@ -127,8 +126,7 @@ test("OMP validates the adopted schema on retry and only the corrected JSON reac
     pi.pi.finalizeSubprocessOutput = ({ rawOutput, outputSchema, outputSchemaMode }: any) => {
       const { data } = JSON.parse(rawOutput);
       checked.push({ data, outputSchema, outputSchemaMode });
-      agent.output = updated;
-      return data.frameCount === undefined ? { exitCode: 1 } : { structuredOutput: { status: "valid", data } };
+      return data.frameCount === undefined ? { exitCode: 1 } : { structuredOutput: { status: "valid", data: { frameCount: data.frameCount, data: data.data } } };
     };
     const scheduler = new DagScheduler();
     scheduler.startRun({
@@ -149,8 +147,6 @@ test("OMP validates the adopted schema on retry and only the corrected JSON reac
       expect(receiver.calls.at(-1)).toContain(JSON.stringify(valid));
       expect(receiver.calls.at(-1)).not.toContain(JSON.stringify(invalid));
     }
-    await executeStepTurn(f.input);
-    expect(f.sessions.at(-1).options.systemPrompt("")).toContain(JSON.stringify(updated));
   } finally { f.dispose(); }
 });
 
@@ -208,10 +204,10 @@ test("a required command behind bash remains usable without enabling disabled to
     getAllToolNames: () => [...enabled, "disabled"],
     setActiveToolsByName: (names: string[]) => { enabled = names; },
   };
-  await applyChildToolScope(child, {}, "action", null, true, false, [command]);
-  expect(enabled).toEqual(["bash", "read", command]);
-  await expect(applyChildToolScope(child, {}, "action", null, true, false, ["disabled"])).rejects.toThrow("disabled");
-});
+    await applyChildToolScope(child, {}, "action", null, true, false, [command]);
+    expect(enabled).toEqual(["bash", "read", command]);
+    await expect(applyChildToolScope(child, {}, "action", null, true, false, ["disabled"])).rejects.toThrow("disabled");
+  });
 
 test("cancelling during method loading does not start a model turn", async () => {
   const f = fixture();
@@ -242,14 +238,15 @@ test("an untrusted project cannot preload methods, including from a prior attemp
   } finally { f.dispose(); }
 });
 
-test("manual methods stay manual and an inline choice cannot widen a specialist's scope", async () => {
+test("explicit step.useSkills can preload manual or extra skills while unknown skills still fail cleanly", async () => {
   const f = fixture();
   try {
     for (const name of ["manual", "private"]) {
       f.input.step = buildDagSteps([{ ...sketch, agent: name === "manual" ? undefined : "cutter", useSkills: [name] }])[0]!;
-      expect((await executeStepTurn(f.input)).error).toContain(name);
+      expect((await executeStepTurn(f.input)).outcome).toBe("done");
     }
-    expect(f.sessions.flatMap(s => s.calls)).toEqual([]);
+    f.input.step = buildDagSteps([{ ...sketch, useSkills: ["nonexistent"] }])[0]!;
+    expect((await executeStepTurn(f.input)).error).toContain("nonexistent");
   } finally { f.dispose(); }
 });
 

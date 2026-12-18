@@ -1,21 +1,19 @@
 import path from "node:path";
 import { outputMismatch } from "./agent-method.ts";
-import { changesSince, sourceChanges } from "./step-evidence.ts";
-import { safeLstat } from "../core/paths.ts";
-import { endedWithoutPassing, findTerminalModeIds, stepCommands } from "../core/dag-graph.ts";
+import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { safeLstat } from "../core/paths.ts";
 import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
+import { changesSince } from "./reports.ts";
 import { externalIssue, isBudgetExceeded, offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
-const WRITE_MODE_SET = new Set(["write"]);
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
-  const active = run.steps.filter((s) => !s.supersededByFirstPass);
-  const isTerminalStep = !active.some(other => other.dependsOn.includes(step.id));
-  const deferToIntegratedReview = step.mode === "write" && findTerminalModeIds(active, WRITE_MODE_SET).size >= 2;
+  const isTerminalStep = !run.steps.some(other => other.dependsOn.includes(step.id));
+  const deferToIntegratedReview = step.mode === "write" && run.steps.filter(s => s.mode === "write").length >= 2;
   return { isTerminalStep, deferToIntegratedReview };
 }
 export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
@@ -69,8 +67,9 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   const pause = (attempts: number): StepGateOutcome => ({
     passed: false, feedback: "",
     pendingReview: {
-      output: workerOutput, commitSha: step.commitSha, baseCommit: step.baseCommit, newIgnored: step.omittedFiles,
+      output: workerOutput, commitSha: step.commitSha, baseCommit: step.baseCommit,
       verified: Boolean(input.verifiedConfigHash), verifiedConfigHash: input.verifiedConfigHash,
+      ...(step.mode === "write" ? { newIgnored: step.omittedFiles ?? [] } : {}),
       verifyRuns: step.verifyRuns, retriesUsed: retriesUsed + attempts,
     },
   });
@@ -81,7 +80,7 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   }
   lane?.setActivity(`${step.title}: 独立盲审中`);
   const rev = await invokeBlindReviewWithBilling(run, runtime, effectiveSettings, remainingReviewAttempts(retriesUsed), {
-    step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step, workDir),
+    step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step),
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
@@ -89,7 +88,6 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   if (rev.budgetPaused) return pause(rev.attemptsUsed ?? 1);
   if (rev.infraError) return { passed: false, feedback: `独立复核未完成：${rev.result.issues.join("\n")}`, fatal: true };
   step.reviewResult = rev.result;
-  if (step.actionLedger?.failedCalls.length && rev.result.unverified?.length) return unconfirmedGate("补证仍有未核验项，请核实原始目标。");
   if (rev.result.passed) return { passed: true, feedback: "" };
   return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
 }
@@ -100,14 +98,14 @@ export function executeVerification(
   if (runtime.verifyStep) return runtime.verifyStep(request);
   return runFastVerifyChecks({
     ...request, isProjectTrusted: runtime.isProjectTrusted, projectCwd, maxExtraRules,
-    rules: snapshot?.rules ?? [], configError: snapshot?.error, scopedIncompleteReason: snapshot?.scopedInputs?.incompleteReason,
+    rules: snapshot?.rules ?? [], configError: snapshot?.error,
   });
 }
 async function runStepVerifyPhase(
   { run, runtime, step, workDir, signal, lane, pending }: VerifyAttempt, snapshot: VerifyConfigSnapshot,
   project?: { changedFiles: readonly string[]; projectCwd?: string; cleanRef?: string; missing?: readonly string[] },
 ): Promise<StepGateOutcome | null> {
-  if (pending?.verified && pending.verifiedConfigHash === snapshot.hash && pending.verifyRuns && !sourceChanges(step, workDir).length) {
+  if (pending?.verified && pending.verifiedConfigHash === snapshot.hash && pending.verifyRuns) {
     step.verifyRuns = pending.verifyRuns;
     return null;
   }
@@ -147,21 +145,23 @@ function describeExternalHold(step: StepState, base: string): string {
 }
 function checkWorkerOutcome({ step, runtime, workerOutput }: VerifyAttempt): StepGateOutcome | null {
   const issue = externalIssue(step);
-  if (!issue || issue === "review") {
+  if (!issue) {
+    if (step.mode === "action" && step.lastExternalFailed) {
+      return { passed: false, feedback: "上一次外部工具调用返回错误，请根据回执调整参数或改用备用方式重试。" };
+    }
     const feedback = outputMismatch(runtime.pi, step.method?.output, workerOutput);
     return feedback ? { passed: false, feedback } : null;
   }
-  if (issue === "unknown") return unconfirmedGate(describeExternalHold(step, "上一次外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。"));
-  if (issue === "retry") return { passed: false, feedback: "只重试失败的查询或改用其他来源补证。不能重复提交。" };
-  return unconfirmedGate(describeExternalHold(step, "外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。"));
+  if (issue === "unknown") return unconfirmedGate(describeExternalHold(step, "上一次一次性外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。"));
+  return unconfirmedGate(describeExternalHold(step, "一次性外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。"));
 }
 
 async function withCleanStepWorkspace<T>(
-  run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean, scopedFiles: readonly string[] | undefined,
+  run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean,
   fn: (cleanWt: ReturnType<typeof workspace.createInternalWorkspace> | null) => Promise<T>,
 ): Promise<T> {
   const hasDriver = Boolean(run.isGitRepo || workspace.isCowRun(run));
-  const cleanWt = enabled && hasDriver && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, stepId, scopedFiles) : null;
+  const cleanWt = enabled && hasDriver && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, stepId) : null;
   try { return await fn(cleanWt); }
   finally { if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName); }
 }
@@ -172,11 +172,9 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
   if (!workerOutput.trim()) return { passed: false, feedback: "步骤返回了空内容，未产出有效结论。", fatal: true };
   const issue = checkWorkerOutcome(input);
   const verifySnap = step.mode !== "read" && commands?.length ? snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, commands) : undefined;
-  const recovering = externalIssue(step) === "review";
   const hasReviewer = Boolean(runtime.reviewStep || runtime.pi);
-  const review = !issue && shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], ...getStepReviewTopology(run, step) });
-  const needReview = !issue && hasReviewer && (recovering || review);
-  return withCleanStepWorkspace(run, step.id, step.baseCommit, step.mode === "check" && (Boolean(verifySnap) || needReview), undefined, async (cleanWt) => {
+  const needReview = !issue && hasReviewer && shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], ...getStepReviewTopology(run, step) });
+  return withCleanStepWorkspace(run, step.id, step.baseCommit, step.mode === "check" && (Boolean(verifySnap) || needReview), async (cleanWt) => {
     const target = cleanWt ? { ...input, workDir: cleanWt.worktreePath } : input;
     if (verifySnap) {
       const failed = await runStepVerifyPhase(target, verifySnap);
@@ -185,27 +183,24 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
     }
     if (issue) return issue;
     step.artifacts = classifyDeliverableArtifacts(workDir, [], workerOutput);
-    if (recovering && (!hasReviewer || (!review && step.review === false))) return unconfirmedGate("查询失败后取得替代回执，但缺少独立评审。请核实原始目标。");
     return needReview ? runStepBlindReviewGate({ ...target, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash }) : { passed: true, feedback: "" };
   });
 }
-export const runScopeOptions = (run: RunState): { repoRoot: string; scopeDir: string } | undefined =>
-  run.scopeDir ? { repoRoot: run.cwd, scopeDir: run.scopeDir } : undefined;
 async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: string): Promise<StepGateOutcome> {
   const { run, runtime, effectiveSettings, step, workDir, workerOutput, pending } = input;
-  const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, stepCommands(step), runScopeOptions(run));
+  const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, stepCommands(step));
   const projectChangedFiles = workspace.toProjectRelPaths(run, step.changedFiles);
   const needsCleanWt = Boolean(step.commitSha || runtime.reviewStep || runtime.pi || (run.scopeDir && verifySnap.rules.length > 0));
-  return withCleanStepWorkspace(run, step.id, cleanRef, needsCleanWt, verifySnap.scopedInputs?.files, async (cleanWt) => {
+  return withCleanStepWorkspace(run, step.id, cleanRef, needsCleanWt, async (cleanWt) => {
     const verifyDir = cleanWt?.worktreePath ?? workDir;
     const changed = new Set(step.changedFiles);
-    const missing = step.omittedFiles!.filter(file => !cleanWt || !changed.has(file) || !safeLstat(path.join(verifyDir, file))?.isFile());
+    const missing = (step.omittedFiles ?? []).filter(file => !cleanWt || !changed.has(file) || !safeLstat(path.join(verifyDir, file))?.isFile());
     const sealed = { ...input, workDir: verifyDir };
     const failed = await runStepVerifyPhase(sealed, verifySnap, {
       changedFiles: projectChangedFiles, projectCwd: cleanWt?.stageRoot, cleanRef, missing: cleanWt ? missing : undefined,
     });
     if (failed) return failed;
-    if (!pending) step.artifacts = classifyDeliverableArtifacts(verifyDir, step.changedFiles, workerOutput);
+    if (!pending) step.artifacts = classifyDeliverableArtifacts(verifyDir, step.changedFiles, workerOutput, true);
     const needReview = Boolean(pending) || (Boolean(runtime.reviewStep || runtime.pi) && shouldTriggerBlindReview({
       settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir,
       repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, ...getStepReviewTopology(run, step),
@@ -232,7 +227,7 @@ export async function verifyAndReviewWriteStep(
   if (issue) return issue;
   if (pending) {
     if (!pending.verified || !Array.isArray(pending.newIgnored)) {
-      return { passed: false, fatal: true, feedback: "预算暂停前缺少完整的封存记录，无法确认被忽略的文件。请重新执行该步骤并核对交付物。" };
+      return { passed: false, fatal: true, feedback: "预算暂停前缺少完整的校验封存记录，请重新执行该步骤并核对交付物。" };
     }
     const expectedRef = pending.commitSha ?? pending.baseCommit ?? step.baseCommit;
     if (!expectedRef) return { passed: false, fatal: true, feedback: "预算暂停前缺少已核验快照或基线引用，无法续审；请重新执行步骤。" };

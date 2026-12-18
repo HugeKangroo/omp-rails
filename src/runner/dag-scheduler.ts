@@ -1,7 +1,7 @@
-import { buildDagSteps, findReadySteps, isLinearPlan, isStepActive, markFirstPassSuperseded, skippedStepOutcome } from "../core/dag-graph.ts";
-import { blockingReceipt, syncReceiptQuestions } from "../core/receipts.ts";
+import { buildDagSteps, findReadySteps, isLinearPlan, isStepActive, MAX_CONCURRENT_LANES, skippedStepOutcome } from "../core/dag-graph.ts";
+import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
-import type { ApplyMode, RunState, StepInput, StepState, TemplateName } from "../core/types.ts";
+import type { RunState, StepInput, StepState } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import * as delivery from "./run-delivery.ts";
 import * as store from "./run-store.ts";
@@ -49,7 +49,6 @@ export class DagScheduler {
   private persist(options?: { replaceExisting?: boolean; background?: boolean }): boolean {
     if (!this.run) return false;
     if (this.run.applyMode === "auto" && !this.runtime?.canAutoApply?.(this.run)) this.run.applyMode = "confirm";
-    syncReceiptQuestions(this.run);
     this.run.updatedAt = Date.now();
     try { store.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
     catch (err) { if (options?.background && err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
@@ -74,7 +73,7 @@ export class DagScheduler {
       const created = store.createInitialRunState({
         ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
         scopeDir: probe.scopeRel, settings: input.runtime.settings,
-      }, prior);
+      });
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
@@ -200,7 +199,6 @@ export class DagScheduler {
     store.applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
-    run.applyMode = "confirm";
     run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false;
     run.status = "running";
     if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
@@ -281,7 +279,6 @@ export class DagScheduler {
   }
   private readySteps(run: RunState): StepState[] {
     store.markUnsatisfiableRunSteps(run);
-    this.skipActiveSteps(markFirstPassSuperseded(run.steps));
     const ready = findReadySteps(run.steps).filter(step => {
       const blocker = blockingReceipt(run.steps, step);
       return !blocker || !this.controllers.has(blocker.id);
@@ -296,8 +293,13 @@ export class DagScheduler {
     try {
       const ready = this.readySteps(run);
       if (ready.length) {
-        const linear = this.activeTasks.size === 0 && ready.length === 1 && isLinearPlan(run.steps);
-        for (const step of ready) if (step.status === "pending" && this.run === run) this.launchLane(run, step, linear);
+        const running = run.steps.filter((s) => s.status === "running").length;
+        const availableSlots = Math.max(0, MAX_CONCURRENT_LANES - running);
+        if (availableSlots === 0) return;
+        const linear = this.activeTasks.size === 0 && running === 0 && ready.length === 1 && isLinearPlan(run.steps);
+        for (const step of ready.slice(0, availableSlots)) {
+          if (step.status === "pending" && this.run === run) this.launchLane(run, step, linear);
+        }
         return;
       }
     } finally { this.scheduling = false; }
@@ -309,15 +311,14 @@ export class DagScheduler {
     if (!linear || !first.startedAt) first.startedAt = Date.now();
     if (!this.persist({ background: true })) return;
     const laneWork = async (lane?: AgentLaneCallbacks): Promise<string> => {
+      let current: StepState | undefined = first.status === "running" ? first : undefined;
       try {
-        if (lane && this.run === run) this.skipActiveSteps(markFirstPassSuperseded(run.steps));
-        let current: StepState | undefined = first.status === "running" ? first : undefined;
         while (this.run === run && current) {
           await this.executeStep(current, lane);
           if (!linear || current.status !== "passed" || !isLinearPlan(run.steps)) break;
           current = this.readySteps(run)[0];
         }
-      } finally { await this.kickSchedule(run); }
+      } finally { if (this.run === run) await this.kickSchedule(run); }
       return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
     const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
@@ -349,8 +350,7 @@ export class DagScheduler {
         }
       } finally {
         if (cancelFn) for (const k of laneKeys) if (this.laneCancels.get(k) === cancelFn) this.laneCancels.delete(k);
-        this.activeTasks.delete(task);
-        this.syncLiveOwner();
+        this.activeTasks.delete(task); this.syncLiveOwner();
       }
     })();
     this.activeTasks.set(task, { runningId: laneKeys[0], laneKeys });
@@ -397,7 +397,7 @@ export class DagScheduler {
   }
 
   private async runIntegrateAndVerify(run: RunState): Promise<void> {
-    const isTrusted = this.runtime?.isProjectTrusted ?? false;
+    await Promise.resolve(); const isTrusted = this.runtime?.isProjectTrusted ?? false;
     delivery.integrateSettledRun(run, isTrusted);
     if (!this.persist({ background: true }) || this.run !== run) return;
     if (run.status === "verifying" && run.candidateCommit && this.runtime) {

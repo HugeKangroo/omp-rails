@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { collectEffectiveAncestorIds, effectiveDepsOf, isStepReady } from "./dag-graph.ts";
+import { collectAncestorDistances, isStepReady } from "./dag-graph.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
 import { sanitizeReceiptText } from "./tool-observation.ts";
@@ -31,8 +31,8 @@ export function runProgress({ steps }: RunState) {
   const counts = { passed: 0, running: 0, pending: 0, waiting_decision: 0, paused: 0, failed: 0, cancelled: 0, skipped: 0 };
   for (const step of steps) counts[step.status]++;
   const { running } = counts;
-  const waiting = steps.filter(s => s.decision && (s.status === "waiting_decision" || s.supersededByFirstPass));
-  const blocked = steps.filter(s => s.status === "pending" && s.join === "all")
+  const waiting = steps.filter(s => s.decision && s.status === "waiting_decision");
+  const blocked = steps.filter(s => s.status === "pending")
     .map(s => s.dependsOn.filter(id => byId.get(id)?.status !== "passed"));
   const due = running ? waiting.filter(s => s.decision?.timing === "now"
     || blocked.some(ids => ids.length === 1 && ids[0] === s.id)) : waiting;
@@ -88,15 +88,19 @@ function cleanCandidatePath(raw: string, decodePercent = false): string {
   return normalizeRelPath(target);
 }
 
-export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText = ""): StepArtifacts | undefined {
+export function classifyDeliverableArtifacts(
+  cwd: string, changedFiles: readonly string[], reportText = "", changedOnly = false,
+): StepArtifacts | undefined {
   const candidates = new Set(changedFiles);
-  for (const pattern of [BACKTICK_PATH_RE, BARE_MEDIA_PATH_RE]) {
-    for (const match of reportText.matchAll(pattern)) candidates.add(match[1]!);
-  }
-  for (const match of reportText.matchAll(MD_LINK_PATH_RE)) {
-    const raw = match[1]!.trim();
-    const target = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
-    candidates.add(cleanCandidatePath(target, true));
+  if (!changedOnly) {
+    for (const pattern of [BACKTICK_PATH_RE, BARE_MEDIA_PATH_RE]) {
+      for (const match of reportText.matchAll(pattern)) candidates.add(match[1]!);
+    }
+    for (const match of reportText.matchAll(MD_LINK_PATH_RE)) {
+      const raw = match[1]!.trim();
+      const target = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
+      candidates.add(cleanCandidatePath(target, true));
+    }
   }
   const visual = new Set<string>(), media3d = new Set<string>();
   for (const raw of candidates) {
@@ -140,8 +144,6 @@ export function formatUpstreamDeliverable(u: UpstreamDeliverable): string {
 
 export function deliveryGaps(step: StepState): string[] {
   const notes = new Set(step.reviewResult?.unverified);
-  if (step.incompleteSeal) notes.add("旧版写步骤缺少封存记录，请按原要求重新核对完整交付物，普通重试不能补回历史。");
-  if (step.omittedFiles?.length) notes.add(`工作区新增被忽略且不会随写回交付的文件：${step.omittedFiles.join(", ")}`);
   if (step.mode === "write" && !step.commitSha && !step.changedFiles.length && !step.verifyRuns.length && !step.reviewResult) {
     notes.add("写步骤未产生文件改动且未执行校验或独立复核，请核对目标产物是否已真实满足要求");
   }
@@ -150,13 +152,13 @@ export function deliveryGaps(step: StepState): string[] {
 
 export function collectUpstreamDeliverables(run: RunState, step: StepState, changes?: (source: StepState) => string[]): UpstreamDeliverable[] {
   const byId = new Map(run.steps.map(s => [s.id, s]));
-  const distance = collectEffectiveAncestorIds(effectiveDepsOf(step), byId);
+  const distance = collectAncestorDistances(step.dependsOn, byId);
   const nearestFirst = [...distance].sort(([a, da], [b, db]) => da - db || (da ? a.localeCompare(b) : 0));
   const direct: UpstreamDeliverable[] = [], ancestors: UpstreamDeliverable[] = [];
   let summaries = 0;
   for (const [id, depth] of nearestFirst) {
     const source = byId.get(id);
-    if (!source || id === step.id || source.status !== "passed" || source.supersededByFirstPass) continue;
+    if (!source || id === step.id || source.status !== "passed") continue;
     const { title, summary, reportPath, reportToc, receiptPath, artifacts, decisionHistory } = source;
     const unverified = deliveryGaps(source);
     const evidence = unverified.length || decisionHistory?.length || reportPath || receiptPath;

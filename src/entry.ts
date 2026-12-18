@@ -1,22 +1,17 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { createAssistDelegationGuard, isHarnessToolCall } from "./core/assist-guard.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
-import {
-  auditProjectKnowledge, auditProjectKnowledgeCached, formatKnowledgeAuditReport,
-  summarizeKnowledgeMaintenanceHint,
-} from "./core/knowledge-audit.ts";
+import { auditProjectKnowledge, formatKnowledgeAuditReport } from "./core/knowledge-audit.ts";
 import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
 import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
-import { extractDirectWritePaths, isUnexecutedToolResult } from "./core/tool-observation.ts";
+import { extractDirectWritePaths, isHarnessToolCall, isUnexecutedToolResult } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
 import { budgetKey, formatReadOnlyDagSummary, questionKey, syncHostStatusUi } from "./host/status-ui.ts";
 import { registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
-import { isRecursiveExtensionReentry } from "./runner/step-executor.ts";
-import { probeWorkspace } from "./runner/workspace-driver.ts";
+import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { inspectGitRepo } from "./runner/worktree.ts";
 
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
@@ -50,7 +45,7 @@ function guardDirectWrite(ev: any, cwd: string, repoRoot: string, trusted: boole
   if (!sensitive.size) return;
   return {
     block: true,
-    reason: `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须用 dag_run 隔离修改，预览并经用户确认后写回。若工具折叠到 bash，可用 dag_run -j '{"goal":"...","template":"implement"}'，勿直接覆写。`,
+    reason: `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须由主会话通过 dag_run 隔离修改，预览并经用户确认后写回，勿直接覆写。`,
   };
 }
 
@@ -104,7 +99,8 @@ function registerDiagnosticCommands(deps: ToolBindingDeps): void {
     (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
 }
 
-const INTERNAL_STATE_PATH_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/(?:runs|worktrees|active-run\.json)|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
+const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
+const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
 const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
 const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep"]);
 const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
@@ -128,23 +124,31 @@ function extractIsolationProbeText(ev: any): string {
   return typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
 }
 
-function guardInternalIsolationAccess(ev: any, run: RunState | null): { block: true; reason: string } | undefined {
+function guardInternalIsolationAccess(pi: any, ev: any, run: RunState | null): { block: true; reason: string } | undefined {
   if (!run || !runNeedsDeliveryTools(run)) return undefined;
   const raw = extractIsolationProbeText(ev);
   if (!raw) return undefined;
-  if (!INTERNAL_STATE_PATH_RE.test(raw) && !collectRunIsolationRoots(run).some((dir) => raw.includes(dir))) return undefined;
+  if (INTERNAL_RUN_STATE_RE.test(raw)) {
+    return {
+      block: true,
+      reason: "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。",
+    };
+  }
+  const name = String(ev?.toolName ?? "");
+  if (name && isHostReadOnlyTool(pi, name)) return undefined;
+  if (!INTERNAL_WORKSPACE_RE.test(raw) && !collectRunIsolationRoots(run).some((dir) => raw.includes(dir))) return undefined;
   return {
     block: true,
-    reason: "本次操作已拦截，未执行。禁止主会话直接读取插件内部运行状态或访问隔离工作区；"
-      + "查看状态与差异请用 dag_control / dag_apply preview，写回必须经 dag_apply apply 取得用户确认，不可手工复制绕过。",
+    reason: "本次操作已拦截，未执行。禁止主会话直接改写或通过命令复制隔离工作区文件；写回必须经 dag_apply 取得确认。",
   };
 }
 
-function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler): { block: true; reason: string } | undefined {
+function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler, mode: RailsSettings["mode"]): { block: true; reason: string } | undefined {
   if (String(ev?.toolName ?? "").toLowerCase() !== "wait" || !scheduler.hasOwnedActiveRun()) return undefined;
   const run = scheduler.getRun(), runId = run?.runId ?? "";
   const hubIds = new Set<string>(run ? run.steps.flatMap((s) => (s.agentHubId ? [s.agentHubId] : [])) : []);
   const ids = Array.isArray(ev?.input?.ids) ? ev.input.ids : (Array.isArray(ev?.input?.jobs) ? ev.input.jobs : []);
+  if (ids.length === 0 && mode === "assist") return undefined;
   if (ids.length > 0 && !ids.some((id: unknown) => typeof id === "string" && (hubIds.has(id) || (Boolean(runId) && id.includes(runId))))) return undefined;
   return {
     block: true,
@@ -187,18 +191,19 @@ function extractAskHumanAnswers(ev: any): string[] {
   return out;
 }
 
-function buildReplyScope(run: RunState | null, original: string | undefined, prev?: ReplyScope): ReplyScope | undefined {
-  if (!run || !original) return undefined;
-  const keep = prev && prev.runId === run.runId;
+function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
+  if (!run || !hasHumanInput) return undefined;
   return {
-    runId: run.runId, questions: new Set(runProgress(run).waiting.map(questionKey)), budget: budgetKey(run),
-    original, paused: keep ? new Set(prev.paused) : new Set(),
-    ...(keep && prev.restrictionFailed ? { restrictionFailed: true } : {}),
+    runId: run.runId,
+    questions: new Set(runProgress(run).waiting.map(questionKey)),
+    budget: budgetKey(run),
+    paused: prior?.runId === run.runId ? new Set(prior.paused) : new Set(),
+    failedControl: prior?.runId === run.runId ? prior.failedControl : undefined,
   };
 }
 
 function createTurnTracker(pi: any) {
-  let turn = 0, wakeup = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
+  let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
   let reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined;
   let handoff: { cwd: string; runId: string; texts: string[] } | undefined;
@@ -234,24 +239,20 @@ function createTurnTracker(pi: any) {
     beforeAgentStart(ev: any, ctx: any, run: RunState | null) {
       if (handoff && (handoff.cwd !== ctx?.cwd || handoff.runId !== run?.runId || run.status === "completed" || run.status === "applied")) handoff = undefined;
       if (ev?.reason !== "prompt") {
-        wakeup++;
         lastPromptAt = 0;
         prompt = undefined;
       } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
-      const original = prompt?.cwd === ctx.cwd ? prompt?.texts.at(-1) : undefined;
-      reply = lastPromptAt ? buildReplyScope(run, original) : undefined;
+      reply = buildReplyScope(run, Boolean(lastPromptAt));
     },
     recordAskReply(answers: readonly string[], cwd = process.cwd(), run: RunState | null = null) {
       const cleaned = answers.map((a) => a.trim()).filter(Boolean);
       if (!cleaned.length) return;
-      const text = cleaned.join("\n");
-      markHumanTurn(text, cwd, false);
-      reply = buildReplyScope(run, text, reply);
+      markHumanTurn(cleaned.join("\n"), cwd, false);
+      reply = buildReplyScope(run, true, reply);
     },
     currentReply: () => reply,
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
-    assistTurnKey: () => `${epoch}:${turn}:${wakeup}`,
     currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | null) {
       const pending = prompt?.cwd === cwd ? prompt.texts : [];
       const count = pending.length;
@@ -274,14 +275,7 @@ function createTurnTracker(pi: any) {
 
 function createExtensionRuntimeCaches() {
   const schedulers = new Map<string, DagScheduler>();
-  const shownMaintenanceHints = new Map<string, string>();
   const gitRootCache = new Map<string, string>();
-  const canWriteCache = new Map<string, boolean>();
-  const canWriteInDir = (cwd: string): boolean => {
-    const abs = path.resolve(cwd);
-    if (!canWriteCache.has(abs)) canWriteCache.set(abs, probeWorkspace(abs).canWrite);
-    return canWriteCache.get(abs)!;
-  };
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
     const cached = gitRootCache.get(abs);
@@ -300,33 +294,40 @@ function createExtensionRuntimeCaches() {
     if (!inst) { inst = new DagScheduler(sid); schedulers.set(key, inst); }
     return inst;
   };
-  return { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, scopeKeyOf, getScheduler };
+  return { schedulers, resolveRepoKey, getScheduler };
 }
 
 export default function railsExtension(pi: any): void {
-  if (isRecursiveExtensionReentry(pi)) return;
+  if (isRailsManagedChild(pi)) return;
+  const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
+  const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
-  const { schedulers, shownMaintenanceHints, canWriteInDir, resolveRepoKey, scopeKeyOf, getScheduler } = createExtensionRuntimeCaches();
+  if (isRecursiveExtensionReentry(pi)) {
+    pi.on("tool_call", (ev: any, ctx: any) => {
+      const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
+      const trusted = resolveProjectTrust(ctx, cwd);
+      if (loadSettings(ctx, cwd, trusted).mode === "off") return undefined;
+      const name = ev?.toolName;
+      if (!name || isHostReadOnlyTool(pi, name)) return undefined;
+      return guardDirectWrite(ev, cwd, repoRoot, trusted);
+    });
+    return;
+  }
+
   const toolSurface = createToolSurfaceManager(pi);
   const turns = createTurnTracker(pi);
 
-  const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
-
-  const syncSessionSurface = async (ctx: any, resetHint: boolean) => {
-    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd), scopeKey = scopeKeyOf(cwd, ctx);
-    if (resetHint) {
-      shownMaintenanceHints.delete(scopeKey);
-      turns.reset();
-    }
+  const syncSessionSurface = async (ctx: any, resetTurn: boolean) => {
+    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
+    if (resetTurn) turns.reset();
     const settings = loadSettings(ctx, cwd);
     const scheduler = getScheduler(cwd, ctx);
     const run = scheduler.hydrate(cwd);
     syncHostStatusUi(ctx, settings.mode, run);
     await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx);
-    return { cwd, repoKey, scopeKey, settings, run };
+    return { cwd, repoKey, settings, run };
   };
 
-  const assistGuard = createAssistDelegationGuard(pi, (cwd, ctx) => runNeedsDeliveryTools(getScheduler(cwd, ctx).getRun()));
   const bindings = {
     pi, getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId, resolveTrust: resolveProjectTrust, loadSettings,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
@@ -344,42 +345,40 @@ export default function railsExtension(pi: any): void {
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) turns.recordAskReply(askAnswers, cwd, getScheduler(cwd, ctx).getRun());
-      if (settings.mode === "assist") return assistGuard.afterToolResult(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx, repoRoot, trusted);
       return;
     }
     if (settings.mode === "off") return undefined;
     const scheduler = getScheduler(cwd, ctx);
-    const waitBlock = guardActiveRunWaitPoll(ev, scheduler);
+    const waitBlock = guardActiveRunWaitPoll(ev, scheduler, settings.mode);
     if (waitBlock) return waitBlock;
     const name = ev?.toolName;
     const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
     if (!harnessCall) {
-      const isoBlock = guardInternalIsolationAccess(ev, scheduler.getRun());
+      const isoBlock = guardInternalIsolationAccess(pi, ev, scheduler.getRun());
       if (isoBlock) return isoBlock;
     }
     const readOnly = !name || name === "wait" || harnessCall || isHostReadOnlyTool(pi, name);
     if (!readOnly) {
       const blocked = guardDirectWrite(ev, cwd, repoRoot, trusted);
       if (blocked) return blocked;
-      if (settings.mode === "strict_coordinator") return { block: true, reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。` };
+      if (settings.mode === "strict_coordinator") {
+        return {
+          block: true,
+          reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`,
+        };
+      }
     }
-    if (settings.mode !== "assist") return;
-    return assistGuard.beforeToolCall(turns.assistTurnKey(), ev, cwd, () => canWriteInDir(cwd), ctx, repoRoot, trusted);
+    return undefined;
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    const { repoKey, scopeKey, settings, run } = await syncSessionSurface(ctx, false);
+    const { repoKey, settings, run } = await syncSessionSurface(ctx, false);
     turns.beforeAgentStart(ev, ctx, run);
     if (settings.mode === "off") {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
     }
-    let onceHint: string | null = null;
-    try {
-      const rawHint = summarizeKnowledgeMaintenanceHint(auditProjectKnowledgeCached(repoKey), { includeMissingAgents: false });
-      if (rawHint && shownMaintenanceHints.get(scopeKey) !== rawHint) { shownMaintenanceHints.set(scopeKey, rawHint); onceHint = rawHint; }
-    } catch (err) { void err; }
-    const block = buildPlaybookBlock(settings.mode, run, onceHint, findProjectSpecPath(repoKey));
+    const block = buildPlaybookBlock(settings.mode, run, null, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });

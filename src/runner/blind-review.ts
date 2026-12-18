@@ -1,17 +1,17 @@
 import path from "node:path";
-import { isBudgetExceeded } from "./run-store.ts";
-import { planContext, upstreamEvidence } from "./step-evidence.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
-import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
+import { planContext, upstreamEvidence } from "./reports.ts";
+import { isBudgetExceeded } from "./run-store.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
+import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 export const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
 const UNVERIFIED_NONE_RE = /^(?:none(?: required)?|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\s*(?:[(（](.+)[)）]|[;；—–-]\s*(.+))?[.。]?$/i;
-const ZERO_FAILURES_RE = /\b(?:0|no|zero)\s+fail\b/gi;
-const INLINE_FAILURE_RE = /(?:结论|判定|裁决)\s*[:：]\s*(?:未通过|不通过|失败|驳回)|\bfail\b(?!-\w)|\b[1-9]\d*\s+fail(?:ed|ures?|s)\b/i;
+const ZERO_FAILURES_RE = /\b(?:0|no|zero)\s+fail(?:ed|ures?|s)?\b/gi;
+const INLINE_FAILURE_RE = /(?:VERDICT|结论|判定|裁决)\s*[:：]\s*(?:FAIL|未通过|不通过|失败|驳回)|(?:\/|\||\()\s*FAIL\b|\bFAIL\s*[:：]|\b[1-9]\d*\s+fail(?:ed|ures?|s)?\b/i;
 const SECTION_RESET_RE = /^(?:VERDICT|ISSUES?|DEFECTS?|FINDINGS?|SUMMARY|NOTES?|PASS|FAIL)\s*[:：]/i;
 export function shouldTriggerBlindReview(input: {
   settings: RailsSettings; step: StepState; changedFiles: readonly string[];
@@ -54,10 +54,11 @@ export function parseBlindReviewVerdict(rawText: string): StepReviewResult {
   const rejected = verdicts.find(line => /^(?:VERDICT\s*[:：]\s*FAIL\b|FAIL(?:$|[.。!！:：—–]|-\s|\s+[:：—–-]))/i.test(line));
   const accepted = verdicts.filter(line => /^(?:VERDICT\s*[:：]\s*PASS\b|PASS$)/i.test(line));
   const decision = rejected ?? accepted.at(-1);
-  const verdict = rejected && accepted.length ? "盲审结论存在矛盾 (PASS/FAIL)" : decision ?? "盲审未输出明确结论";
   const passed = !rejected && accepted.length > 0 && accepted.every(line =>
     /^(?:VERDICT\s*[:：]\s*)?PASS(?:\s*[.。!！]?|\s*[—–-]\s+.*|\s*\([^)]*\))$/i.test(line)
     && !INLINE_FAILURE_RE.test(line.replace(ZERO_FAILURES_RE, "")));
+  const contradicted = Boolean((rejected && accepted.length) || (!passed && !rejected && accepted.length));
+  const verdict = contradicted ? "盲审结论存在矛盾 (PASS/FAIL)" : decision ?? "盲审未输出明确结论";
   const issues: string[] = [];
   const unverified: string[] = [];
   let inUnverified = false;
@@ -117,10 +118,10 @@ interface ReviewHost { pi?: any; hostCtx?: any; reviewStep?: ReviewStepCallback;
 export async function invokeBlindReviewWithBilling(
   run: RunState, host: ReviewHost, settings: RailsSettings, maxReviewAttempts: number, input: Omit<ReviewWithDiff, "repoRoot">,
 ): Promise<BlindReviewExecutorResult> {
-  const { step, workDir } = input;
+  const { step } = input;
   const request = {
     ...planContext(run), ...input, repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
-    upstreamDeliverables: upstreamEvidence(run, step, workDir),
+    upstreamDeliverables: upstreamEvidence(run, step),
   };
   const onUsage = (usage: UsageSummary) => {
     run.spentUsd += usage.costUsd;
@@ -213,11 +214,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe });
   sections.push(
-    "A URL ref or command-ref is a harness redaction fingerprint of hidden parameters/commands and does not by itself prove which target or flags were passed. "
-      + "When verifying recovery after a failed call or checking claims against receipts, verify the original target, timeframe, and figures from actual tool outputs "
-      + "(FAIL if outputs contradict claims, omit required facts, or fail to prove the original target after an earlier failure). "
-      + "Do NOT FAIL solely because the harness redacted a bash command into command-ref when no call failed and the captured tool outputs substantiate the report.",
-    "Require evidence for the original target, timeframe and mandatory method. A successful call alone cannot resolve an earlier failure. Missing required evidence means FAIL.",
+    "When checking claims against external execution receipts, verify the original target, timeframe, and figures from actual tool outputs (FAIL if outputs contradict claims, omit required facts, or lack required evidence).",
     "Use UNVERIFIED only for optional human or media checks, never for required facts. Report missing mandatory inputs as blockers, not completed deliverables.",
     "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. "
       + "For no-commit requests, check only actual user-branch or worker-created commits — NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED.",
@@ -263,7 +260,9 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
 
 export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindReviewExecutorResult> {
   const { specPath, localSpecPath } = resolveReviewSpecPaths(input.workDir, input.repoRoot);
-  const reviewerSpec = await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", projectOnly: true });
+  const reviewerSpec = await resolveNativeAgentSpec({
+    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", customOnly: true,
+  });
   const rawCustomModel = reviewerSpec && reviewerSpec.source !== "bundled" ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model) : undefined;
   const routing = selectBlindReviewModelSpec({
     hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,

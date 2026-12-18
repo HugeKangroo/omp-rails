@@ -5,21 +5,26 @@
  * Scenarios verified against real OMP (version detected dynamically):
  *   1. mode="off" zero intrusion (no <omp-rails-playbook> injection, harness tools hidden).
  *   2. Template `implement`: real ctx.startAgent -> isolated git worktree -> real fastVerify ->
- *      zero-history blind-review -> AGENTS.md hold + preview + same-turn barrier +
- *      declined/approved confirm (A01) + drift-safe undo (D02) -> named AGENTS.md still needs explicit final confirmation.
+ *      zero-history blind-review -> AGENTS.md hold + unpreviewed apply barrier + preview -> same-turn/next-turn
+ *      declined/approved confirm (A01/A3) + drift-safe undo (D02) -> named AGENTS.md still needs explicit final confirmation.
  *   3. Parallel Git edits -> integrated review -> silent default auto-apply + undo -> same edit with explicit review-first confirmation.
- *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after read step -> confirmed apply.
+ *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after investigate (check) step -> confirmed apply.
  *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume -> retain automatic delivery within the original scope.
  *   6. Native persistent `.omp/agents/custom-checker.md` loading + `project_audit` tool.
  *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
  *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
  *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
- *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `NativeCowDriver` (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`action` R2 single-shot read-only repair + blind review.
+ *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `NativeCowDriver` (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`check`/`action` R2 single-shot read-only repair + blind review.
  *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
- *  11. Route A deterministic hard cut-off in `assist` mode (1st file allowed, 2nd file blocked at `tool_call` forcing `dag_run` in non-Git dir).
+ *  11. A2 `assist` mode openness & protected-file boundary (multi-file ordinary direct edits allowed, direct write to protected `AGENTS.md` blocked -> pivots to `dag_run` in non-Git dir).
  *  12. Interactive local cut markers: urgent input during independent work, batched choices, verification and reviewed delivery.
  *  13. Project agent applies its preloaded Skill to local samples, keeping manual methods and the independent check separate.
  *  14. Resolve retries from local logs using on-demand Skill discovery, then select the upgraded method in a fresh task.
+ *  15. Real OMP pre-execution hook/schema rollback, write eval isolation, and mode=check after upstream unverified.
+ *  16. Heavy `strict` mode (`mode="strict_coordinator"` + `rigor="strict"`) end-to-end harness stress suite:
+ *      bridged `.gitignore` dataset + `.venv` scripts (excluding `.env` & `.ompignore`), `investigate` (`mode="check"`) probe,
+ *      parallel `write` branches + `strict` falsification-probe repair + `check` + merged `_integrate` review + auto-apply/undo,
+ *      protected `SPEC.md` hold + A3 `preview -> apply` confirm, and retryable vs one-shot `mode="action"` reconciliation.
  *
  * Run: `bun run check:e2e`
  */
@@ -369,7 +374,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let sawReview = false;
   let sawWakeupExcerpt = false;
   let previewText = "";
-  let blockedSameTurnApply = false;
+  let blockedUnpreviewedApply = false;
   let blockedDeclinedApply = false;
   let blockedDriftUndo = false;
   let allowConfirm = false;
@@ -433,12 +438,12 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       if (last?.role === "tool") {
         const txt = msgText(last);
         if (txt.includes("改动文件")) previewText = txt;
-        if (txt.includes("写回已拦截")) blockedSameTurnApply = true;
+        if (txt.includes("写回已拦截")) blockedUnpreviewedApply = true;
         if (txt.includes("写回已取消")) blockedDeclinedApply = true;
         if (txt.includes("撤回已中止")) blockedDriftUndo = true;
         if (previewTurnNeedsSameTurnApply) {
           previewTurnNeedsSameTurnApply = false;
-          return sseToolCall("m-apply-blocked", "dag_apply", { action: "apply" });
+          return sseToolCall("m-apply-sameturn", "dag_apply", { action: "apply" });
         }
         return sseText("已处理。");
       }
@@ -449,6 +454,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           goal: "Write result.txt and update AGENTS.md",
           verify: ["grep -q '^ok$' result.txt"],
         });
+      }
+      if (prompt.includes("不预览直接写回")) {
+        return sseToolCall("m-apply-unpreviewed", "dag_apply", { action: "apply" });
       }
       if (prompt.includes("预览并应用改动")) {
         previewTurnNeedsSameTurnApply = true;
@@ -518,20 +526,21 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       }
       assert.equal(reviewProbeSawOk, true, "write blind review must execute real bash falsification probe against sealed snapshot");
 
-      const previewSettled = waitForNext((e) => e.type === "session_settled", "preview-blocked settled");
-      await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
-      await previewSettled;
-      assert.equal(blockedSameTurnApply, true, "same-turn apply after preview on AGENTS.md must be blocked");
-      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked same-turn apply must not touch workspace");
-      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
-      assert.ok(!previewText.includes(".blind-probe.tmp"), "blind review scratch probe file must never enter candidate preview");
+      const unpreviewedSettled = waitForNext((e) => e.type === "session_settled", "unpreviewed-blocked settled");
+      await send({ type: "prompt", id: "p-unpreviewed", message: "不预览直接写回" });
+      await unpreviewedSettled;
+      assert.equal(blockedUnpreviewedApply, true, "apply before preview on AGENTS.md must be blocked");
+      assert.equal(confirmCalls, 0, "unpreviewed apply on AGENTS.md must not open host confirm modal");
+      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked unpreviewed apply must not touch workspace");
 
       allowConfirm = false;
-      const declineSettled = waitForNext((e) => e.type === "session_settled", "decline-apply settled");
-      await send({ type: "prompt", id: "p-decline", message: "不同意，先别写入，请解释 AGENTS.md 的内容" });
-      await declineSettled;
-      assert.equal(confirmCalls, 1, "declined apply must trigger host UI confirm dialog");
-      assert.equal(blockedDeclinedApply, true, "declined host confirm must block apply even if model calls dag_apply(apply)");
+      const previewDeclineSettled = waitForNext((e) => e.type === "session_settled", "preview-and-decline settled");
+      await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
+      await previewDeclineSettled;
+      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
+      assert.ok(!previewText.includes(".blind-probe.tmp"), "blind review scratch probe file must never enter candidate preview");
+      assert.equal(confirmCalls, 1, "A3: preview followed by apply in interactive UI must open host confirm dialog");
+      assert.equal(blockedDeclinedApply, true, "declined host confirm must block apply");
       assert.equal(existsSync(path.join(cwd, "result.txt")), false, "declined apply must not write result.txt");
       assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "declined apply must not write AGENTS.md");
 
@@ -808,7 +817,7 @@ async function scenario4DynamicExtend(): Promise<void> {
       if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nFollow-up matches the requested output.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Extended step finished.");
-        if (msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
+        if (msgText(msgs[0] ?? {}).includes("mode: check") || msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
         const all = msgs.map(msgText).join("\n");
         if (all.includes("先调研") && all.includes("Follow-up user input") && all.includes("追加实现步骤")) {
           extendedSawFollowUpBrief = true;
@@ -1328,9 +1337,10 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           }
           if (allText.includes("Update PDF attachment")) return sseText("VERDICT: PASS\nAttachment bytes updated.");
           if (allText.includes("Read-only non-git survey")) {
-            const roTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
-            for (const mut of ["bash", "eval", "edit", "write"]) assert.ok(!roTools.includes(mut), `read blind review must exclude ${mut}`);
-            return sseText("VERDICT: PASS\nRead-only survey verified cleanly.");
+            const invRevTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
+            for (const probe of ["bash", "eval"]) assert.ok(invRevTools.includes(probe), `investigate (check) blind review must expose ${probe}`);
+            for (const mut of ["edit", "write"]) assert.ok(!invRevTools.includes(mut), `investigate (check) blind review must exclude ${mut}`);
+            return sseText("VERDICT: PASS\nNon-Git investigate (mode=check) survey verified cleanly.");
           }
           const actRevTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           for (const mut of ["bash", "eval", "edit", "write"]) assert.ok(!actRevTools.includes(mut), `action blind review must exclude ${mut}`);
@@ -1399,6 +1409,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       if (prompt.includes("外部检查一下")) {
         return sseToolCall("m-ng-a", "dag_run", {
           template: "action",
+          retryable: false,
           goal: "External non-git check",
           acceptance: ["Use English/Pinyin format"],
         });
@@ -1499,7 +1510,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         }, "non-git action completed after blind-review repair"),
       ]);
       const finalActionState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(finalActionState.steps[0]?.retryable, true, "default actionRetry=auto must persist on the action step");
+      assert.equal(finalActionState.steps[0]?.retryable, false, "explicit retryable=false must persist on one-shot action step");
       assert.equal(actionReviewCount, 2, `action deliverable blind review must catch attempt 1 and pass attempt 2, got ${actionReviewCount}`);
       assert.equal(finalActionState.steps?.[0]?.reviewResult?.passed, true, "action step must persist passed reviewResult");
       assert.ok(
@@ -1533,7 +1544,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   } finally {
     rmSync(sideEffectCounterPath, { force: true });
   }
-  console.log("  ✓ Scenario 9: headless blocks apply (V08), non-Git NativeCoW text+binary auto-apply/undo, unverified PDF hold/confirm/undo, zero .git, default actionRetry=auto with a single external execution across report repair");
+  console.log("  ✓ Scenario 9: headless blocks apply (V08), non-Git NativeCoW text+binary auto-apply/undo, unverified PDF hold/confirm/undo, zero .git, and retryable=false one-shot external execution locked across report repair");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).
@@ -1763,69 +1774,71 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
   console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
 }
 
-// Scenario 11: Route A deterministic hard cut-off in assist mode (1st file allowed, 2nd file blocked -> dag_run via NativeCowDriver).
-async function scenario11AssistRouteAHardCutOff(): Promise<void> {
-  let secondWriteBlocked = false;
+// Scenario 11: A2 assist mode allows multi-file ordinary direct edits while hard-blocking protected files (AGENTS.md -> dag_run via NativeCowDriver).
+async function scenario11AssistProtectedBoundary(): Promise<void> {
+  let protectedWriteBlocked = false;
   let stepN = 0;
   await runOmpScenario({
-    name: "s11-route-a",
+    name: "s11-assist-a2",
     mode: "assist",
     rigor: "fast",
     initGit: false,
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nProtected AGENTS.md verified.");
       if (isChildSession(msgs)) {
-        if (last?.role === "tool") return sseText("Updated b.md in CoW workspace.");
-        return sseToolCall("c-s11-b", "write", { path: "b.md", content: "from-dag\n" });
+        if (last?.role === "tool") return sseText("Updated AGENTS.md in CoW workspace.");
+        return sseToolCall("c-s11-ag", "write", { path: "AGENTS.md", content: "# Managed Rules\n" });
       }
       if (isBgWakeup(last)) return sseText("收到后台任务完成通知。");
       if (last?.role === "tool") {
         const txt = msgText(last);
         if (stepN === 1) {
           stepN = 2;
-          return sseToolCall("m-s11-help", "bash", { command: "dag_run --help" });
-        }
-        if (stepN === 2) {
-          assert.ok(txt.includes("dag_run"), "OMP must expose CLI usage");
-          stepN = 3;
           return sseToolCall("m-s11-w2", "write", { path: "b.md", content: "direct-b\n" });
         }
-        if (stepN === 3 && txt.includes("[omp-rails coordinator]") && txt.includes("dag_run")) {
-          secondWriteBlocked = txt.includes("没有待处理的后台计划");
+        if (stepN === 2) {
+          stepN = 3;
+          return sseToolCall("m-s11-ag-direct", "write", { path: "AGENTS.md", content: "direct-hijack\n" });
+        }
+        if (stepN === 3 && txt.includes("受保护文件") && txt.includes("dag_run")) {
+          protectedWriteBlocked = true;
           stepN = 4;
           return sseToolCall("m-s11-dag", "dag_run", {
-            goal: "Update b.md via isolated pipeline",
-            steps: [{ id: "wb", title: "Write b", goal: "Write b.md", mode: "write", review: false }],
+            goal: "Update AGENTS.md via isolated pipeline",
+            steps: [{ id: "wag", title: "Write AGENTS.md", goal: "Write AGENTS.md", mode: "write", review: false }],
           });
         }
         return sseText("已转入后台流水线。");
       }
-      if (msgText(last ?? {}).includes("先改 a.md 再改 b.md")) {
+      if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
         stepN = 1;
         return sseToolCall("m-s11-w1", "write", { path: "a.md", content: "direct-a\n" });
       }
       return sseText("收到。");
     },
     async drive({ send, waitForNext, waitForState, cwd }) {
-      const s1 = waitForNext((e) => e.type === "session_settled", "route-a cut-off settled");
-      await send({ type: "prompt", id: "p-s11", message: "先改 a.md 再改 b.md" });
+      const s1 = waitForNext((e) => e.type === "session_settled", "assist a2 settled");
+      await send({ type: "prompt", id: "p-s11", message: "先改 a.md 和 b.md，再更新 AGENTS.md" });
       await Promise.all([
         s1,
         waitForState(() => {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
-        }, "route-a pivoted to dag_run ready_to_apply"),
+        }, "protected AGENTS.md pivoted to dag_run ready_to_apply"),
       ]);
-      assert.equal(secondWriteBlocked, true, "Route A must hard-block 2nd distinct direct local file write in assist mode");
-      assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st direct file write must remain fast & allowed");
-      assert.equal(existsSync(path.join(cwd, "b.md")), false, "blocked 2nd file must NOT be written directly to host before apply");
+      assert.equal(protectedWriteBlocked, true, "A2 must hard-block direct protected-file write in assist mode");
+      assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed");
+      assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed under A2");
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "blocked protected file must NOT be written directly to host before apply");
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(st.applyMode, "confirm", "headless writes without an explicit delivery preference stay pending");
+      assert.equal(st.applyMode, "confirm", "headless writes stay pending confirmation");
       assert.equal(st.workspaceDriver, "native_cow", "pivoted non-Git dag_run must execute via NativeCowDriver");
+      assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
-  console.log("  ✓ Scenario 11: assist Route A allows 1st file edit, hard-blocks 2nd direct file edit & pivots cleanly into non-Git NativeCoW dag_run");
+  console.log("  ✓ Scenario 11: A2 assist mode allows multi-file ordinary direct edits while hard-blocking direct AGENTS.md writes & pivoting to NativeCoW dag_run");
 }
 
 async function expectMainReply({ events, waitFor }: ScenarioDriver, input: string, expected: string, role: "custom" | "user" = "custom"): Promise<void> {
@@ -2104,7 +2117,7 @@ async function scenario13SpecialistSkill(): Promise<void> {
       assert.deepEqual(reads, ["inspect-frames", "review-frames"]);
       assert.equal(run.status, "completed");
       assert.equal(run.steps[0].summary, "cuts=[5,8]");
-      assert.ok(run.steps[0].basis?.files.some((f: any) => f.path === "frames.json" && f.sha256?.length === 64), "track real input, without copying frames");
+      assert.equal(run.steps[0].method?.source, path.join(cwd, ".omp", "agents", "cut-sampler.md"));
       assert.equal(run.steps[0].reviewResult?.passed, true);
     },
   });
@@ -2175,7 +2188,6 @@ async function scenario14MethodReuse(): Promise<void> {
           assert.equal(firstPrompt.includes(rule), reuse, "only explicit reuse should preload the current body");
           assert.ok(!reviewPrompt.includes(rule), "the reviewer should not inherit the method");
           assert.deepEqual(reads, reuse ? ["worker-log", "review-log"] : ["discover", "worker-log", "review-log"]);
-          assert.deepEqual(run.steps[0].basis.files.map((source: any) => source.path), [file], "Skill URIs are not local input files");
           if (reuse) {
             assert.deepEqual(run.steps[0].useSkills, ["job-status"]);
             assert.doesNotMatch(firstPrompt, /从 trial\.log|oldB|Failure code = ERR/);
@@ -2274,9 +2286,9 @@ async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
       const last = msgs.at(-1);
       if (isChildSession(msgs)) {
         actionStage += 1;
-        if (actionStage === 1) return sseToolCall("act-blocked", "bash", { command: `ls ${capturedCwd}` });
-        if (actionStage === 2) return sseToolCall("act-ok", "bash", { command: "echo real-exec-ok" });
-        return sseText("Action finished cleanly after pre-execution hook block.");
+        if (actionStage === 1) return sseToolCall("act-blocked", "bash", {});
+        if (actionStage === 2) return sseToolCall("act-ok", "bash", { command: `ls "${capturedCwd}"` });
+        return sseText("Action finished cleanly after pre-execution schema rollback and cross-path read.");
       }
       if (isBgWakeup(last) || last?.role === "tool") return sseText("收到。");
       return sseToolCall("m-s15-act", "dag_run", {
@@ -2301,6 +2313,321 @@ async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
   console.log("  ✓ Scenario 15: real OMP pre-execution hook rollback, write eval isolation, and mode=check after upstream unverified");
 }
 
+async function scenario16StrictModeHeavyHarness(): Promise<void> {
+  let mainExposedTools: string[] = [];
+  let invWorkerSawCsvAndVenv = false;
+  let invWorkerConfirmedSecretsHidden = false;
+  let invReviewerProbedCsv = false;
+  let engineWorkerAttempt = 0;
+  let engineReviewerFalsifiedBug = false;
+  let integratedReviewRan = false;
+  let checkStepVerifiedBoth = false;
+  let blockedUnpreviewedSpecApply = false;
+  let confirmModals = 0;
+  let selectModals = 0;
+  let retryableActionAttempts = 0;
+  let oneShotExecutions = 0;
+  let sameTurnApplyAfterPreview = false;
+
+  await runOmpScenario({
+    name: "s16-strict-heavy-harness",
+    mode: "strict_coordinator",
+    rigor: "strict",
+    withUI: true,
+    setupProject(cwd) {
+      writeFileSync(path.join(cwd, ".gitignore"), "data/\n.venv/\n.env\n", "utf8");
+      writeFileSync(path.join(cwd, ".ompignore"), "private_service_keys.txt\n", "utf8");
+      writeFileSync(path.join(cwd, "SPEC.md"), "# Telemetry Aggregation Spec v1\n- Rank tickers by momentum.\n", "utf8");
+      execFileSync("git", ["add", ".gitignore", ".ompignore", "SPEC.md"], { cwd, env: GIT_ENV });
+      execFileSync("git", ["commit", "-m", "add quant spec and ignores"], { cwd, env: GIT_ENV });
+
+      mkdirSync(path.join(cwd, "data"), { recursive: true });
+      writeFileSync(path.join(cwd, "data", "sample_metrics.csv"), "svc_a,140\nsvc_b,225\nsvc_c,430\n", "utf8");
+      mkdirSync(path.join(cwd, ".venv", "bin"), { recursive: true });
+      writeFileSync(
+        path.join(cwd, ".venv", "bin", "factor_calc.sh"),
+        "#!/bin/sh\nwc -l < \"$1\" | tr -d ' '\n",
+        { mode: 0o755 },
+      );
+      writeFileSync(path.join(cwd, ".env"), "API_SECRET=live_secret_do_not_bridge\n", "utf8");
+      writeFileSync(path.join(cwd, "private_service_keys.txt"), "OMPIGNORE_SECRET\n", "utf8");
+    },
+    onUiRequest(ev) {
+      if (ev.method === "confirm") {
+        confirmModals += 1;
+        return { confirmed: true };
+      }
+      if (ev.method === "select") {
+        selectModals += 1;
+        const first = Array.isArray(ev.options) ? ev.options[0] : undefined;
+        return { value: typeof first === "string" ? first : "已核实外部生效：按已完成继续（不重跑外部操作）" };
+      }
+      return null;
+    },
+    onRequest(body) {
+      const msgs = body.messages ?? [];
+      const last = msgs.at(-1);
+      const sys = msgText(msgs[0] ?? {});
+      const all = msgs.map(msgText).join("\n");
+
+      if (isBlindReviewSession(msgs)) {
+        if (all.includes("Audit gitignored factor dataset")) {
+          if (last?.role !== "tool") {
+            return sseToolCall("s16-rev-inv", "bash", { command: "sh .venv/bin/factor_calc.sh data/sample_metrics.csv" });
+          }
+          if (msgText(last).trim() === "3") invReviewerProbedCsv = true;
+          return sseText("VERDICT: PASS\nVerified 3 tickers in bridged gitignored dataset via .venv script.");
+        }
+        if (all.includes("Build factor_engine.sh")) {
+          if (last?.role !== "tool") {
+            return sseToolCall("s16-rev-eng", "bash", { command: "sh factor_engine.sh --empty-check" });
+          }
+          if (msgText(last).includes("DIV_ZERO")) {
+            engineReviewerFalsifiedBug = true;
+            return sseText("VERDICT: FAIL\n- Empty input triggers DIV_ZERO; handle empty input cleanly with exit 0 and EMPTY_OK.");
+          }
+          return sseText("VERDICT: PASS\nEmpty input falsification probe passed cleanly.");
+        }
+        if (all.includes("Generate backtest_summary.md")) {
+          return sseText("VERDICT: PASS\nSummary matches 3 tickers.");
+        }
+        if (all.includes("Cross-check merged quant outputs")) {
+          return sseText("VERDICT: PASS\nIndependent check step verified.");
+        }
+        if (all.includes("集成复核") || (all.includes("factor_engine.sh") && all.includes("backtest_summary.md"))) {
+          integratedReviewRan = true;
+          return sseText("VERDICT: PASS\nIntegrated parallel deliverables verified.");
+        }
+        if (all.includes("Update SPEC.md v2")) {
+          return sseText("VERDICT: PASS\nSPEC.md v2 matches empty-input rule.");
+        }
+        if (all.includes("Retryable market ping")) {
+          return all.includes("MARKET_PING_OK")
+            ? sseText("VERDICT: PASS\nPing receipt MARKET_PING_OK verified.")
+            : sseText("VERDICT: FAIL\n- Receipt shows transient_502 without MARKET_PING_OK; retry the market ping.");
+        }
+        return sseText("VERDICT: PASS\nAction deliverable verified.");
+      }
+
+      if (isChildSession(msgs)) {
+        if (all.includes("Audit gitignored factor dataset")) {
+          const toolCount = msgs.filter((m) => m.role === "tool").length;
+          if (toolCount === 0) {
+            return sseToolCall("s16-inv-b1", "bash", {
+              command: "test ! -e .env && test ! -e private_service_keys.txt && printf SECRETS_HIDDEN_OK && sh .venv/bin/factor_calc.sh data/sample_metrics.csv",
+            });
+          }
+          const out = msgText(last ?? {});
+          if (out.includes("SECRETS_HIDDEN_OK")) invWorkerConfirmedSecretsHidden = true;
+          if (out.includes("3")) invWorkerSawCsvAndVenv = true;
+          return sseText("Dataset contains 3 service records (svc_a, svc_b, svc_c); .venv factor_calc verified.");
+        }
+        if (all.includes("Build factor_engine.sh")) {
+          if (last?.role === "tool") return sseText(`factor_engine.sh ready (attempt ${engineWorkerAttempt}).`);
+          engineWorkerAttempt += 1;
+          const script = engineWorkerAttempt === 1
+            ? "#!/bin/sh\nif [ \"$1\" = \"--empty-check\" ]; then echo DIV_ZERO; exit 1; fi\nwc -l < \"$1\" | tr -d ' '\n"
+            : "#!/bin/sh\nif [ \"$1\" = \"--empty-check\" ]; then echo EMPTY_OK; exit 0; fi\nwc -l < \"$1\" | tr -d ' '\n";
+          return sseToolCall(`s16-eng-w-${engineWorkerAttempt}`, "write", { path: "factor_engine.sh", content: script });
+        }
+        if (all.includes("Generate backtest_summary.md")) {
+          const toolCount = msgs.filter((m) => m.role === "tool").length;
+          if (toolCount === 0) {
+            return sseToolCall("s16-sum-scratch", "bash", { command: "printf scratch > data/ephemeral.tmp && cat data/sample_metrics.csv" });
+          }
+          if (toolCount === 1) {
+            return sseToolCall("s16-sum-w", "write", { path: "backtest_summary.md", content: "# Backtest\nTickers: 3 (svc_a, svc_b, svc_c)\n" });
+          }
+          return sseText("Wrote backtest_summary.md.");
+        }
+        if (sys.includes("(mode: check)") && all.includes("Cross-check merged quant outputs")) {
+          if (last?.role !== "tool") {
+            return sseToolCall("s16-chk-run", "bash", { command: "sh factor_engine.sh data/sample_metrics.csv && grep -q 'Tickers: 3' backtest_summary.md" });
+          }
+          if (msgText(last ?? {}).trim() === "3") checkStepVerifiedBoth = true;
+          return sseText("Merged factor_engine.sh and backtest_summary.md verified against data/sample_metrics.csv.");
+        }
+        if (all.includes("Update SPEC.md v2")) {
+          if (last?.role === "tool") return sseText("Updated SPEC.md to v2.");
+          return sseToolCall("s16-spec-w", "write", {
+            path: "SPEC.md",
+            content: "# Telemetry Aggregation Spec v2\n- Rank tickers by momentum.\n- Empty ticker list returns EMPTY_OK.\n",
+          });
+        }
+        if (all.includes("Retryable market ping")) {
+          if (last?.role === "tool") return sseText(`Ping attempt ${retryableActionAttempts} finished.`);
+          retryableActionAttempts += 1;
+          const cmd = retryableActionAttempts === 1 ? "echo transient_502 >&2; exit 1" : "echo MARKET_PING_OK";
+          return sseToolCall(`s16-ping-${retryableActionAttempts}`, "bash", { command: cmd });
+        }
+        if (all.includes("One-shot webhook notify")) {
+          if (sys.includes("READ-ONLY repair/reconciliation mode") || sys.includes("(mode: read)")) {
+            return sseText("Reconciled one-shot webhook notification without replaying.");
+          }
+          if (last?.role === "tool") return sseText("Webhook returned ambiguous timeout after send.");
+          oneShotExecutions += 1;
+          return sseToolCall("s16-oneshot", "bash", { command: "echo WEBHOOK_TIMEOUT >&2; exit 1" });
+        }
+      }
+
+      if (!mainExposedTools.length) {
+        mainExposedTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "").filter(Boolean);
+      }
+      if (isBgWakeup(last)) return sseText("严格模式后台阶段状态已同步。");
+      if (last?.role === "tool") {
+        const txt = msgText(last);
+        if (txt.includes("写回已拦截")) blockedUnpreviewedSpecApply = true;
+        if (sameTurnApplyAfterPreview) {
+          sameTurnApplyAfterPreview = false;
+          return sseToolCall("m-s16-spec-apply-sameturn", "dag_apply", { action: "apply" });
+        }
+        return sseText("已执行。");
+      }
+
+      const prompt = msgText(last ?? {});
+      if (prompt.includes("第1步：隔离核查数据集")) {
+        return sseToolCall("m-s16-inv", "dag_run", {
+          template: "investigate",
+          goal: "Audit gitignored factor dataset",
+          verify: ["test -f data/sample_metrics.csv && test -f .venv/bin/factor_calc.sh"],
+        });
+      }
+      if (prompt.includes("第2步：并行构建量化脚本与回测报告")) {
+        return sseToolCall("m-s16-par", "dag_run", {
+          goal: "Parallel strict quant build and check",
+          verify: ["sh factor_engine.sh --empty-check && test -f backtest_summary.md"],
+          steps: [
+            { id: "engine", title: "Factor Engine", goal: "Build factor_engine.sh", mode: "write" },
+            { id: "summary", title: "Backtest Summary", goal: "Generate backtest_summary.md", mode: "write" },
+            { id: "chk", title: "Quant Check", goal: "Cross-check merged quant outputs", mode: "check", dependsOn: ["engine", "summary"], verify: ["sh factor_engine.sh data/sample_metrics.csv"] },
+          ],
+        });
+      }
+      if (prompt.includes("撤回量化改动")) return sseToolCall("m-s16-undo", "dag_apply", { action: "undo" });
+      if (prompt.includes("第3步：更新 SPEC.md")) {
+        return sseToolCall("m-s16-spec", "dag_run", {
+          goal: "Update SPEC.md v2",
+          steps: [{ id: "spec", title: "Spec v2", goal: "Update SPEC.md v2", mode: "write" }],
+        });
+      }
+      if (prompt.includes("跳过预览直接写回 SPEC")) return sseToolCall("m-s16-spec-unprev", "dag_apply", { action: "apply" });
+      if (prompt.includes("预览并确认写回 SPEC")) {
+        sameTurnApplyAfterPreview = true;
+        return sseToolCall("m-s16-spec-prev", "dag_apply", { action: "preview" });
+      }
+      if (prompt.includes("第4步：测试可重试与一次性外部操作")) {
+        return sseToolCall("m-s16-act", "dag_run", {
+          goal: "Strict action retryable vs one-shot",
+          steps: [
+            { id: "ping", title: "Ping", goal: "Retryable market ping", mode: "action" },
+            { id: "hook", title: "Webhook", goal: "One-shot webhook notify", mode: "action", dependsOn: ["ping"], retryable: false },
+          ],
+        });
+      }
+      if (prompt.includes("我在后台核实过了，通知已生效")) {
+        return sseToolCall("m-s16-ans", "dag_control", { action: "answer", stepId: "hook", answer: "我在后台核实过了，通知已生效" });
+      }
+      return sseText("收到。");
+    },
+    async drive({ send, waitForNext, waitForState, cwd }) {
+      // Stage 1: strict_coordinator tool surface + template="investigate" (mode="check") with bridged .gitignore data/ & .venv/
+      const s1 = waitForNext((e) => e.type === "session_settled", "s16 stage1 settled");
+      await send({ type: "prompt", id: "p-s16-1", message: "第1步：隔离核查数据集" });
+      await Promise.all([
+        s1,
+        waitForState(() => existsSync(path.join(cwd, ".omp-rails", "active-run.json")) && readRun(cwd).status === "completed", "s16 investigate completed"),
+      ]);
+      for (const hidden of ["write", "edit", "bash", "eval", "task", "wait"]) {
+        assert.ok(!mainExposedTools.includes(hidden), `strict_coordinator main session must hide ${hidden}`);
+      }
+      assert.equal(readRun(cwd).steps[0]?.mode, "check", "investigate in isolatable repo must run in mode=check");
+      assert.equal(invWorkerSawCsvAndVenv, true, "mode=check worker must read gitignored data/sample_metrics.csv and run .venv script");
+      assert.equal(invWorkerConfirmedSecretsHidden, true, ".env and .ompignore files must NOT be bridged into worker workspace");
+      assert.equal(invReviewerProbedCsv, true, "strict blind reviewer on mode=check must probe bridged dataset");
+
+      // Stage 2: Parallel write branches + strict blind-review falsification FAIL -> repair -> check step -> _integrate review -> auto-apply -> 1-click undo
+      const s2 = waitForNext((e) => e.type === "session_settled", "s16 stage2 settled");
+      await send({ type: "prompt", id: "p-s16-2", message: "第2步：并行构建量化脚本与回测报告" });
+      await Promise.all([
+        s2,
+        waitForState(() => {
+          const st = readRun(cwd);
+          return st.steps.length === 3 && st.status === "applied" && st.autoApplied === true;
+        }, "s16 parallel strict build auto-applied"),
+      ]);
+      const parRun = readRun(cwd);
+      assert.equal(engineReviewerFalsifiedBug, true, "strict step-level blind review must catch attempt-1 empty-input bug via bash probe");
+      assert.equal(engineWorkerAttempt, 2, "engine write step must auto-repair and pass on attempt 2");
+      assert.equal(checkStepVerifiedBoth, true, "downstream mode=check step must verify merged deliverables against bridged gitignored data");
+      assert.equal(integratedReviewRan, true, "parallel write branches under strict rigor must run merged _integrate blind review");
+      assert.equal(parRun.steps.every((st: any) => st.reviewResult?.passed === true), true, "every step under strict rigor must have a passed blind review");
+      assert.equal(existsSync(path.join(cwd, "factor_engine.sh")), true);
+      assert.equal(existsSync(path.join(cwd, "backtest_summary.md")), true);
+      assert.equal(existsSync(path.join(cwd, "data", "ephemeral.tmp")), false, "scratch writes inside bridged gitignored data/ must never leak to host");
+      assert.equal(confirmModals, 0, "ordinary files must auto-apply silently even under strict rigor");
+
+      const s2u = waitForNext((e) => e.type === "session_settled", "s16 undo settled");
+      await send({ type: "prompt", id: "p-s16-2u", message: "撤回量化改动" });
+      await Promise.all([
+        s2u,
+        waitForState(() => !existsSync(path.join(cwd, "factor_engine.sh")) && !existsSync(path.join(cwd, "backtest_summary.md")), "s16 undo restored workspace"),
+      ]);
+
+      // Stage 3: Protected SPEC.md under strict rigor -> held -> unpreviewed apply blocked -> A3 same-turn preview -> apply via host confirm
+      const s3 = waitForNext((e) => e.type === "session_settled", "s16 spec held settled");
+      await send({ type: "prompt", id: "p-s16-3", message: "第3步：更新 SPEC.md" });
+      await Promise.all([
+        s3,
+        waitForState(() => {
+          const st = readRun(cwd);
+          return st.goal === "Update SPEC.md v2" && st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("SPEC.md");
+        }, "s16 SPEC.md held for confirmation"),
+      ]);
+      assert.ok(readFileSync(path.join(cwd, "SPEC.md"), "utf8").includes("v1"), "SPEC.md must remain v1 before preview & confirm");
+
+      const s3Block = waitForNext((e) => e.type === "session_settled", "s16 unpreviewed spec blocked");
+      await send({ type: "prompt", id: "p-s16-3b", message: "跳过预览直接写回 SPEC" });
+      await s3Block;
+      assert.equal(blockedUnpreviewedSpecApply, true, "unpreviewed apply on SPEC.md must be blocked");
+      assert.equal(confirmModals, 0);
+
+      const s3Apply = waitForNext((e) => e.type === "session_settled", "s16 preview+apply settled");
+      await send({ type: "prompt", id: "p-s16-3c", message: "预览并确认写回 SPEC" });
+      await Promise.all([
+        s3Apply,
+        waitForState(() => readFileSync(path.join(cwd, "SPEC.md"), "utf8").includes("v2"), "s16 SPEC.md v2 applied"),
+      ]);
+      assert.equal(confirmModals, 1, "A3 same-turn preview -> apply on SPEC.md must invoke exactly 1 host confirm modal");
+
+      // Stage 4: Strict mode="action" retryable transient recovery vs retryable:false one-shot reconciliation via host select
+      const s4 = waitForNext((e) => e.type === "session_settled", "s16 action waiting_decision settled");
+      await send({ type: "prompt", id: "p-s16-4", message: "第4步：测试可重试与一次性外部操作" });
+      await Promise.all([
+        s4,
+        waitForState(() => {
+          const st = readRun(cwd);
+          return st.goal === "Strict action retryable vs one-shot" && st.status === "waiting_decision" && st.steps[1]?.decision?.kind === "unconfirmed_action";
+        }, "s16 one-shot action paused after retryable step passed"),
+      ]);
+      assert.equal(retryableActionAttempts, 2, "default retryable action must recover unattended from transient error without freezing");
+      assert.equal(readRun(cwd).steps[0]?.status, "passed");
+      assert.equal(readRun(cwd).steps[0]?.reviewResult?.passed, true);
+      assert.equal(oneShotExecutions, 1);
+
+      const s4Ans = waitForNext((e) => e.type === "session_settled", "s16 one-shot reconciled settled");
+      await send({ type: "prompt", id: "p-s16-4a", message: "我在后台核实过了，通知已生效" });
+      await Promise.all([
+        s4Ans,
+        waitForState(() => readRun(cwd).status === "completed", "s16 one-shot action completed without replay"),
+      ]);
+      assert.equal(selectModals, 1, "unconfirmed_action reconciliation must invoke native host select modal");
+      assert.equal(oneShotExecutions, 1, "confirmed one-shot external action must NEVER replay during strict blind-review completion");
+      assert.equal(readRun(cwd).steps[1]?.reviewResult?.passed, true);
+    },
+  });
+  console.log("  ✓ Scenario 16: heavy strict mode (strict_coordinator + rigor=strict) end-to-end stress suite (.gitignore data/.venv bridging, probe repair, parallel merge, A3 SPEC confirm & action reconciliation)");
+}
+
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
 for (const rigor of ["fast", "balanced", "strict"] as const) await scenario1OffZeroIntrusion(rigor);
 await scenario2TemplateImplementAndApply();
@@ -2312,10 +2639,11 @@ await scenario7CleanRoomPackaging();
 await scenario8StrictCoordinator();
 await scenario9HeadlessAndNonGitFailClosed();
 await scenario10IntegrationVerifyAndCrashRecovery();
-await scenario11AssistRouteAHardCutOff();
+await scenario11AssistProtectedBoundary();
 await scenario12ParallelDecisions();
 await scenario12ParallelDecisions(true);
 await scenario13SpecialistSkill();
 await scenario14MethodReuse();
 await scenario15DomainsLifecycleAndCheckMode();
-console.log(`ALL 15 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+await scenario16StrictModeHeavyHarness();
+console.log(`ALL 16 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);

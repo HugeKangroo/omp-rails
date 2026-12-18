@@ -6,13 +6,13 @@ export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor",
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "check" | "action" | "write";
 export type WorkspaceDriverKind = "git" | "native_cow";
-export type JoinPolicy = "all" | "first_pass";
+export type JoinPolicy = "all";
 export type ApplyMode = "auto" | "confirm";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 export type ActionRetry = "auto" | "hold";
 export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
-export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; loopGuardRepeatThreshold: number; }
+export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
   id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
@@ -29,27 +29,25 @@ export interface StepReviewResult { passed: boolean; verdict: string; issues: st
 export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
 export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
-  newIgnored?: readonly string[];
-  verifyRuns?: StepVerifyEntry[]; retriesUsed: number; verified?: boolean;
+  verifyRuns?: StepVerifyEntry[]; newIgnored?: string[]; retriesUsed: number; verified?: boolean;
 }
 export interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }
 export interface StepState extends StepInput {
   dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number;
-  method?: { source?: string; profile: string; output?: unknown; skills: { name: string; path: string; message: string }[] };
-  basis?: { brief: string; files: { path: string; sha256?: string }[] };
+  basisBrief?: string;
+  method?: { source?: string; output?: unknown; skills: Array<{ name: string; path: string }> };
   repair?: { feedback: string; round: number; draft?: string };
   worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
-  summary?: string; reportPath?: string; reportSha256?: string; reportToc?: string[]; artifacts?: StepArtifacts;
+  baselineIgnoredFiles?: string[]; omittedFiles?: string[];
+  summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
   conflictSources?: ConflictSources; originalDependsOn?: string[];
-  error?: string; conflictFiles?: string[]; baselineIgnoredFiles?: string[];
-  omittedFiles?: string[]; incompleteSeal?: boolean;
-  receiptResolution?: "completed" | "failed";
+  error?: string; conflictFiles?: string[];
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
-  supersededByFirstPass?: boolean; winnerStepId?: string; allowConflictWorktree?: boolean;
+  allowConflictWorktree?: boolean;
   pausedByBudget?: boolean; pendingReview?: PendingReviewState; priorReceipt?: string;
   receiptPath?: string; actionLedger?: ActionCallLedger; blockedByReceipt?: string;
   hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean; lastExternalFailed?: boolean;
@@ -58,9 +56,9 @@ export interface StepState extends StepInput {
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number; sessionId?: string;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
-  reportInputs?: Record<string, string>;
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
+  inputEdits?: string[];
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
   conflictSources?: ConflictSources;
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
@@ -68,6 +66,6 @@ export interface RunState {
   spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
-  applyMode?: ApplyMode; autoApplySession?: string; autoApplyFiles?: string[]; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
-  sensitivePreviewSig?: string;
+  applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
+  previewedCandidateSig?: string;
 }

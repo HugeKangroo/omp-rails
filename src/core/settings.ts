@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
@@ -12,9 +12,9 @@ export const PLUGIN_NAME = "omp-rails";
 export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "", maxCostUsd: 0 };
 
 export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
-  fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2, loopGuardRepeatThreshold: 3 },
-  balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2, loopGuardRepeatThreshold: 3 },
-  strict: { maxRepairRounds: 3, blindReviewMode: "always", escalateAfterFailures: 1, loopGuardRepeatThreshold: 2 },
+  fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
+  balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2 },
+  strict: { maxRepairRounds: 3, blindReviewMode: "always", escalateAfterFailures: 1 },
 };
 
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
@@ -101,13 +101,13 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const rec = raw as Record<string, unknown>;
   if (rec.actionRetry === "auto" || rec.actionRetry === "hold") target.actionRetry = rec.actionRetry;
-  const modeVal = parseModeValue(rec.mode !== undefined ? rec.mode : rec.defaultRole);
+  const modeVal = parseModeValue(rec.mode);
   if (modeVal !== undefined) target.mode = modeVal;
   if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
   const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel);
   if (brainVal !== undefined) target.brainModel = brainVal;
   if (workerVal !== undefined) target.workerModel = workerVal;
-  const costVal = parseNonNegNumber(rec.maxCostUsd !== undefined ? rec.maxCostUsd : rec.flowMaxCostUsd, 1_000);
+  const costVal = parseNonNegNumber(rec.maxCostUsd, 1_000);
   if (costVal !== undefined) target.maxCostUsd = costVal;
 }
 
@@ -129,14 +129,35 @@ export function forEachProjectOverride(
   }
 }
 
+const settingsCache = new Map<string, { sig: string; value: RailsSettings }>();
+
+function settingsFileSig(files: readonly string[]): string {
+  return files.map((f) => {
+    const st = statSync(f, { bigint: true, throwIfNoEntry: false });
+    return st ? `${f}:${st.mtimeNs}:${st.size}` : `${f}:0`;
+  }).join("|");
+}
+
 export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
-  const effective: RailsSettings = { ...DEFAULT_SETTINGS };
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
+  const trusted = options.isProjectTrusted === true;
+  const useCache = !options.onWarning;
+  const sig = useCache ? settingsFileSig([lockPath, ...(trusted ? collectProjectOverrideFiles(options.cwd) : [])]) : "";
+  const cacheKey = useCache ? `${path.resolve(options.cwd)}::${trusted}::${lockPath}` : "";
+  if (useCache) {
+    const hit = settingsCache.get(cacheKey);
+    if (hit && hit.sig === sig) return { ...hit.value };
+  }
+  const effective: RailsSettings = { ...DEFAULT_SETTINGS };
   const lock = readJsonRecord(lockPath, options.onWarning);
   applyRawSettings(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
-  forEachProjectOverride(options.cwd, options.isProjectTrusted === true, "settings", options.onWarning, (file) => {
+  forEachProjectOverride(options.cwd, trusted, "settings", options.onWarning, (file) => {
     applyRawSettings(effective, (readJsonRecord(file, options.onWarning)?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
   });
+  if (useCache) {
+    if (settingsCache.size >= 32) settingsCache.clear();
+    settingsCache.set(cacheKey, { sig, value: { ...effective } });
+  }
   return effective;
 }
 

@@ -68,12 +68,12 @@ export const createStepWorkspace = (run: RunState, stepId: string, baseRef: stri
   isCowRun(run) ? snapshots.cowCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
     : worktrees.createStepWorktree({ repoRoot: run.cwd, runId: run.runId, stepId, baseCommit: baseRef });
 export const createInternalWorkspace = (
-  run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string, stageFiles?: readonly string[],
+  run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string,
 ): worktrees.WorktreeHandle =>
   isCowRun(run)
     ? snapshots.cowCreateWorkspace({
         cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef,
-        ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd, ...(stageFiles ? { stageFiles } : {}) } : {}),
+        ...(run.scopeDir ? { scopeRel: run.scopeDir, repoRoot: run.cwd } : {}),
       })
     : worktrees.createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
 export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): worktrees.MergeResult =>
@@ -158,13 +158,11 @@ function exportPreviewFile(cwd: string, out: string, source: string | Buffer): S
     return { path: out };
   } catch { return { unavailableReason: "预览导出失败" }; }
 }
-export function resolveWorkDirArtifactDetail(run: RunState, step: StepState, baseDir: string, rel: string): SealedArtifactResolution | null {
+export function resolveWorkDirArtifactDetail(run: RunState, _step: StepState, baseDir: string, rel: string): SealedArtifactResolution | null {
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId) || hasSymlinkAncestor(baseDir, rel)) return null;
   const abs = path.join(baseDir, rel), st = safeLstat(abs);
   if (!st || !st.isFile()) return null;
-  if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
-  const safeId = step.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24) || "step";
-  return exportPreviewFile(run.cwd, path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-step-${safeId}`, rel), abs);
+  return { path: abs };
 }
 export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel: string): SealedArtifactResolution | null {
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;

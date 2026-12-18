@@ -12,8 +12,7 @@ Read relevant local files, schemas, or tests first — especially `SPEC.md` or `
 
 ## 2. Lens A · Concept Reframe (When Vocabulary or Framing Is Blurry)
 - If the rough description could point to 2–3 different underlying problems, list them with one concrete distinguishing sign for each and pick the likeliest before going deeper.
-- Compress the problem into one sentence and surface 3–5 load-bearing assumptions (mark which, if false, collapses the plan).
-- Offer 4–8 high-leverage expert terms (both in-domain and borrowed from 2–3 neighboring fields solving the same structural problem), explaining each in plain language, what hidden boundary it exposes (e.g., idempotency, retries/timeouts/concurrency, rollback), and **where each analogy breaks**.
+- Compress the problem into one sentence and surface 3–5 load-bearing assumptions (mark which, if false, collapses the plan), calling out hidden operational boundaries such as idempotency, retries/timeouts/concurrency, and rollback in plain language.
 - Compare 2–3 distinct framings (Direct / Inversion-Subtraction / Upstream Root-Cause) and recommend one with a cheap discriminating probe + pivot rule.
 
 ## 3. Lens B · Focused Decision Interview (When Design Trade-Offs Remain)

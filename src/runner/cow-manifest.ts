@@ -1,13 +1,17 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync,
+  readdirSync, readFileSync, readlinkSync, readSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
   everyDescendant, findBlockingNonDirAncestor, hasConflictMarkers, hasSymlinkAncestor, matchesGlobList,
   normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath,
 } from "../core/paths.ts";
-import type { CandidatePreview } from "./worktree.ts";
+
+export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 
 export const COW_MAX_FILES = 50_000;
 export const COPY_MAX_FILES = 10_000;
@@ -79,6 +83,86 @@ export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, 
   if (!ignoreGlobs.length) return false;
   return matchesGlobList(relPath, ignoreGlobs) || (isDir && matchesGlobList(`${relPath}/`, ignoreGlobs));
 }
+const SKIP_BRIDGE_NAMES = new Set([
+  ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
+  ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage",
+]);
+const NON_COW_SMALL_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_BRIDGE_ENTRIES = 128;
+
+function tryClonePathCow(srcAbs: string, dstAbs: string): boolean {
+  if (process.env.OMP_RAILS_FORCE_NON_COW === "1") return false;
+  if (process.platform === "darwin") {
+    const res = spawnSync("cp", ["-cRP", srcAbs, dstAbs]);
+    return res.status === 0 && !res.error;
+  }
+  if (process.platform === "linux") {
+    const res = spawnSync("cp", ["-a", "--reflink=always", srcAbs, dstAbs]);
+    return res.status === 0 && !res.error;
+  }
+  return false;
+}
+
+const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;
+
+export function bridgeIgnoredEntries(srcRoot: string, dstRoot: string, rawRels: Iterable<string>): void {
+  const ompGlobs = loadCowIgnoreGlobs(srcRoot, [".ompignore"]);
+  let count = 0;
+  for (const raw of rawRels) {
+    if (count >= MAX_BRIDGE_ENTRIES) break;
+    const rel = normalizeRelPath(raw.replace(/\/+$/, ""));
+    if (!rel || rel.split("/").some((p) => SKIP_BRIDGE_NAMES.has(p)) || SECRET_BRIDGE_RE.test(rel)) continue;
+    if (ompGlobs.length && (matchesGlobList(rel, ompGlobs) || matchesGlobList(`${rel}/`, ompGlobs))) continue;
+    if (hasSymlinkAncestor(srcRoot, rel) || hasSymlinkAncestor(dstRoot, rel)) continue;
+    const srcAbs = path.join(srcRoot, rel), dstAbs = path.join(dstRoot, rel);
+    const st = safeLstat(srcAbs);
+    if (!st || safeLstat(dstAbs)) continue;
+    count += 1;
+    try {
+      mkdirSync(path.dirname(dstAbs), { recursive: true });
+      if (tryClonePathCow(srcAbs, dstAbs)) continue;
+      if (st.isSymbolicLink()) {
+        symlinkSync(normalizeInRootSymlink(srcRoot, rel, readlinkSync(srcAbs)), dstAbs);
+      } else if (st.isFile()) {
+        if (st.size <= NON_COW_SMALL_FILE_BYTES) copyFileSync(srcAbs, dstAbs, constants.COPYFILE_FICLONE);
+        else symlinkSync(srcAbs, dstAbs);
+      } else if (st.isDirectory()) {
+        mkdirSync(dstAbs, { recursive: true });
+        for (const child of readdirSync(srcAbs, { withFileTypes: true }).slice(0, 512)) {
+          if (SKIP_BRIDGE_NAMES.has(child.name)) continue;
+          const childDst = path.join(dstAbs, child.name);
+          if (!safeLstat(childDst)) symlinkSync(path.join(srcAbs, child.name), childDst);
+        }
+      }
+    } catch (err) { void err; }
+  }
+}
+
+export function collectIgnoredRootEntries(
+  rootDir: string, ignoreGlobs: readonly string[], trackedDirs?: ReadonlySet<string>, maxEntries = MAX_BRIDGE_ENTRIES,
+): string[] {
+  const out: string[] = [];
+  const walk = (absDir: string, relDir: string, depth: number): void => {
+    if (out.length >= maxEntries || depth > 4) return;
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
+    catch (err) { void err; return; }
+    for (const ent of ents) {
+      if (out.length >= maxEntries) break;
+      if (SKIP_BRIDGE_NAMES.has(ent.name)) continue;
+      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name);
+      const isDir = ent.isDirectory();
+      if (isIgnoredCowPath(rel, ent.name, isDir, ignoreGlobs)) {
+        if (!(isDir && trackedDirs?.has(rel))) out.push(isDir ? `${rel}/` : rel);
+      } else if (isDir) {
+        walk(path.join(absDir, ent.name), rel, depth + 1);
+      }
+    }
+  };
+  if (existsSync(rootDir)) walk(rootDir, "", 0);
+  return out;
+}
+
 export function* scopedAncestorFiles(repoRoot: string, scopeRel: string, ignoreGlobs: readonly string[]): Generator<string> {
   const parts = normalizeRelPath(scopeRel).split("/").filter(Boolean);
   do {
@@ -295,25 +379,6 @@ function isBaselineDirSafeToReplace(targetRoot: string, dirRel: string, baseEntr
   if (!Object.keys(baseEntries).some((k) => k.startsWith(`${dirRel}/`))) return false;
   return everyDescendant(targetRoot, dirRel, (rel, entry) =>
     !isIgnoredCowPath(rel, entry.name, entry.isDirectory(), []) && (entry.isDirectory() || Boolean(baseEntries[rel] && plannedFiles.has(rel))));
-}
-export function cowListIgnoredFiles(workDir: string, ignoreGlobs: readonly string[], maxFiles = 64): string[] {
-  const out: string[] = [];
-  const walk = (absDir: string, relDir: string, underIgnored: boolean): void => {
-    if (out.length >= maxFiles) return;
-    let ents;
-    try { ents = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { return; }
-    for (const ent of ents) {
-      if (out.length >= maxFiles) return;
-      const low = ent.name.toLowerCase();
-      if (!underIgnored && (low === ".git" || low === ".omp-rails" || low === "node_modules")) continue;
-      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name), abs = path.join(absDir, ent.name);
-      const ignored = underIgnored || isIgnoredCowPath(rel, ent.name, ent.isDirectory(), ignoreGlobs);
-      if (ent.isDirectory()) walk(abs, rel, ignored);
-      else if (ignored) out.push(rel);
-    }
-  };
-  if (existsSync(workDir)) walk(workDir, "", false);
-  return out.sort();
 }
 export function cowCheckBaselineDrift(targetRoot: string, cacheDir: string, baseRef: string, files: readonly string[]): string[] {
   if (!cowSnapshotExists(cacheDir, baseRef)) return [...files];

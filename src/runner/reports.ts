@@ -1,16 +1,14 @@
-import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { extractMarkdownToc } from "../core/deliverable.ts";
-import { shortHash } from "../core/loop-guard.ts";
-import { hasSymlinkAncestor, normalizeRelPath, pruneEmptyParents, SAFE_RUN_ID_RE, safeLstat, writeFileAtomic } from "../core/paths.ts";
+import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
+import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, writeFileAtomic } from "../core/paths.ts";
+import { shortHash } from "../core/tool-observation.ts";
 import type { RunState, StepState } from "../core/types.ts";
-import { captureWorkspaceFingerprint } from "./fs-diff.ts";
 
 const REPORT_DIR = ".omp-rails/reports";
-const REPORT_REFERENCE = /(?<![\w./-])(?:\.\/)?\.omp-rails\/reports\/[\w-]+\/[\w.-]+\.md(?![\w/-]|\.[\w-])/g;
-const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200;
+const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200, MAX_RETAINED_REPORT_DIRS = 6;
 export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
+
 export function offloadMarkdownReport(
   cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,
 ): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
@@ -25,11 +23,12 @@ export function offloadMarkdownReport(
     return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
   } catch (err) { return { offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` }; }
 }
+
 export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]): void {
   const fresh = (humanPrompts ?? []).map((p) => p.trim()).filter(Boolean);
   if (fresh.length === 0) return;
   const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
-  const prev = run.userBriefPath ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
+  const prev = run.userBriefPath && existsSync(run.userBriefPath) ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
   const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
   const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_CHARS);
   if (off.offloadError) throw new Error(off.offloadError);
@@ -38,53 +37,53 @@ export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]):
     ? `${combined.slice(0, 600)}\n…(omitted ${combined.length - MAX_USER_BRIEF_CHARS} chars; read full verbatim file above)…\n${combined.slice(-600)}`
     : combined;
 }
+
 export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
   const off = offloadMarkdownReport(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), text);
   step.reportPath = off.reportPath;
   step.reportToc = off.reportToc;
-  step.reportSha256 = off.reportPath ? createHash("sha256").update(text).digest("hex") : undefined;
   const summary = trimSummary(text);
   if (off.reportPath) return { summary: `${summary}\n[完整报告: ${off.reportPath}]` };
   return { summary, ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
 }
 
-export function citedReportPaths(run: RunState) {
-  return Object.entries(run.reportInputs ?? {}).map(([rel, hash]) => {
-    if (!hash || rel.match(REPORT_REFERENCE)?.[0] !== rel || captureWorkspaceFingerprint(run.cwd, rel).sha256 !== hash) {
-      throw new Error(`无法核对已完成报告的原件，请先检查引用或内容是否已变更。${rel}`);
-    }
-    return path.join(run.cwd, rel);
-  });
-}
-export function retainReportInputs(prior: RunState, next: RunState, prompts?: readonly string[]): void {
-  const completed = prior.status === "completed" || prior.status === "applied";
-  const plan = [next.goal, next.context, prompts, next.acceptance,
-    ...next.steps.flatMap(s => [s.goal, s.instructions, s.acceptance, s.handoff?.acceptance])];
-  const text = plan.flat().join("\n").replaceAll("\\", "/").replaceAll(`${normalizeRelPath(prior.cwd)}/${REPORT_DIR}/`, `${REPORT_DIR}/`);
-  for (const match of text.match(REPORT_REFERENCE) ?? []) {
-    const rel = normalizeRelPath(match);
-    if (prior.reportInputs?.[rel]) throw new Error(`该报告仅保留至本次复核结束，请先另存所需材料。${rel}`);
-    if (!rel.startsWith(`${REPORT_DIR}/${prior.runId}/`)) continue;
-    const step = prior.steps.find(s => s.reportPath === path.join(prior.cwd, rel) && s.status === "passed");
-    if (!completed || !step?.reportSha256) throw new Error(`没有可复核的已完成报告。${rel}`);
-    next.reportInputs ??= {};
-    next.reportInputs[rel] = step.reportSha256;
+export const briefVersion = (run: RunState): string => run.userBriefPath ?? shortHash(run.userBrief ?? "");
+
+export function changesSince(run: RunState, step: StepState): string[] {
+  if (step.basisBrief && step.basisBrief !== briefVersion(run)) {
+    return ["New user input since this attempt. Compare with the original request and keep unaffected work."];
   }
-  citedReportPaths(next);
+  return [];
 }
-export function cleanupReports(prior: RunState, next?: RunState): void {
+
+export function planContext(run: RunState) {
+  return {
+    runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify,
+    userBrief: run.userBrief, userBriefPath: run.userBriefPath,
+  };
+}
+
+export function upstreamEvidence(run: RunState, step: StepState) {
+  return collectUpstreamDeliverables(run, step, (source) => changesSince(run, source));
+}
+
+export function cleanupReports(prior: RunState, keepRecentCompleted = false): void {
   const { cwd } = prior;
-  const dir = `${REPORT_DIR}/${prior.runId}`;
-  if (hasSymlinkAncestor(cwd, dir) || safeLstat(path.join(cwd, dir))?.isSymbolicLink()) return;
-  if (next?.reportInputs) {
-    for (const entry of readdirSync(path.join(cwd, dir))) {
-      if (!next.reportInputs[`${dir}/${entry}`]) rmSync(path.join(cwd, dir, entry), { recursive: true, force: true });
-    }
-  } else rmSync(path.join(cwd, dir), { recursive: true, force: true });
-  if (!next) return;
-  for (const [rel, hash] of Object.entries(prior.reportInputs ?? {})) {
-    if (rel.match(REPORT_REFERENCE)?.[0] !== rel || !hash || captureWorkspaceFingerprint(cwd, rel).sha256 !== hash) continue;
-    rmSync(path.join(cwd, rel), { force: true });
-    pruneEmptyParents(cwd, rel, REPORT_DIR);
+  const dirRel = `${REPORT_DIR}/${prior.runId}`;
+  if (hasSymlinkAncestor(cwd, dirRel) || safeLstat(path.join(cwd, dirRel))?.isSymbolicLink()) return;
+  if (!keepRecentCompleted || (prior.status !== "completed" && prior.status !== "applied")) {
+    rmSync(path.join(cwd, dirRel), { recursive: true, force: true });
+    return;
   }
+  const rootAbs = path.join(cwd, REPORT_DIR);
+  if (!safeLstat(rootAbs)?.isDirectory()) return;
+  try {
+    const dirs = readdirSync(rootAbs, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.isSymbolicLink() && SAFE_RUN_ID_RE.test(e.name))
+      .map((e) => ({ name: e.name, mtimeMs: safeLstat(path.join(rootAbs, e.name))?.mtimeMs ?? 0 }))
+      .sort((a, b) => b.mtimeMs - a.mtimeMs);
+    for (const old of dirs.slice(MAX_RETAINED_REPORT_DIRS)) {
+      rmSync(path.join(rootAbs, old.name), { recursive: true, force: true });
+    }
+  } catch (err) { void err; }
 }

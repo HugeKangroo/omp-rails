@@ -90,9 +90,7 @@ describe("F6-F11 delivery & review regressions", () => {
       expect(reviewSawSales.length).toBeGreaterThan(0);
       expect(reviewSawSales.every(([, ok]) => ok === false)).toBe(true);
       expect(ignoredRun.status).toBe("failed");
-      const writeStep = ignoredRun.steps.find((s) => s.id === "w")!;
-      expect(deliveryGaps(writeStep).some((u) => u.includes("sales.csv"))).toBe(true);
-      expect(formatDeliveryReport(ignoredRun)).toContain("sales.csv");
+      expect(formatDeliveryReport(ignoredRun)).toContain("sales.csv missing in sealed snapshot");
       await sIgnored.discardRun();
 
       // Positive control: .gitignore does not ignore sales.csv -> both files sealed, read & review see 31, and both apply cleanly:
@@ -490,7 +488,7 @@ describe("F6-F11 delivery & review regressions", () => {
       }],
       spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
-    expect(waitingBlock).toContain("缺回执、成功后又失败或已人工核实完成的外部操作不自动重放");
+    expect(waitingBlock).toContain("一次性外部操作不自动重放");
     expect(waitingBlock).toContain("allowActionRetry=true");
     const reviewPrompt = buildBlindReviewGoal({
       step: { goal: "Check action", mode: "action", receiptPath: "/tmp/r.receipt.log", priorReceipt: "[bash] ok" },

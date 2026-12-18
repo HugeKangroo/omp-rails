@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.4.8",
+  "version": "0.5.0",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -20,7 +20,7 @@
           "strict_coordinator"
         ],
         "default": "assist",
-        "description": "assist (default: native OMP + 4 harness tools, structured guard on multi-file/protected edits & objective DAG guidance), off (no new plans, existing plans retain delivery controls), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated, verified delivery)"
+        "description": "assist (default: native OMP + 4 harness tools, protected-file direct-write guard & objective DAG guidance), off (no new plans, existing plans retain delivery controls), or strict_coordinator (read-only main session; external/browser work via mode='action', file edits via isolated, verified delivery)"
       },
       "rigor": {
         "type": "enum",
@@ -30,7 +30,7 @@
           "strict"
         ],
         "default": "balanced",
-        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, mandatory deliverable blind review), or strict (3 repairs, mandatory step-by-step blind review, tighter loop-guard)"
+        "description": "Verification rigor: fast (1 auto-repair), balanced (default: 2 repairs, mandatory deliverable blind review), or strict (3 repairs, mandatory step-by-step blind review)"
       },
       "brainModel": {
         "type": "enum",
@@ -66,7 +66,7 @@
         "type": "enum",
         "values": ["auto", "hold"],
         "default": "auto",
-        "description": "Retry actions with only matched failure receipts (auto) or pause (hold). Replacement evidence requires independent review. Set retryable=false for one-time submissions to avoid retrying after timeouts."
+        "description": "Default retry policy for mode='action': 'auto' (default: retryable queries/probes recover automatically without replay lock) or 'hold' (pause on external errors or missing receipts for human reconciliation). Set retryable=false on one-time irreversible submissions."
       },
       "maxCostUsd": {
         "type": "number",

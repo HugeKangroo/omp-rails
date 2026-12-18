@@ -142,6 +142,6 @@ test("re-accepting the same protected candidate requires a fresh cross-turn prev
   expect(scheduler.getRun()?.status).toBe("ready_to_apply");
   expect(block(2)).toContain("preview");
   preview(2);
-  expect(block(2)).toContain("同一轮");
+  expect(block(2)).toBeNull();
   expect(block(3)).toBeNull();
 });

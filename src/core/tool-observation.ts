@@ -1,14 +1,85 @@
+import { createHash } from "node:crypto";
 import { isHostReadOnlyTool } from "./settings.ts";
 import type { StepMode } from "./types.ts";
 
-export interface ToolResultObservationInput {
-  toolName: string;
-  input?: unknown;
-  content?: unknown;
-  details?: unknown;
-  isError?: boolean;
+export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
+const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
+const HARNESS_PIPE_SINKS = new Set(["head", "tail", "cat", "wc", "grep"]);
+const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=$|[\s|])/;
+const SAFE_STDERR_RE = /^(?:2>&1|2>\/dev\/null)(?=$|[\s|])/;
+
+export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+
+function readSafeQuote(cmd: string, start: number, quote: "'" | '"'): { text: string; end: number } | null {
+  let out = "";
+  for (let i = start + 1; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (quote === "'") { if (ch === "'") return { text: out, end: i }; out += ch; continue; }
+    if (ch === "$" || ch === "`") return null;
+    if (ch === "\\") { if (++i >= cmd.length) return null; out += cmd[i]!; continue; }
+    if (ch === '"') return { text: out, end: i };
+    out += ch;
+  }
+  return null;
 }
 
+function stripQuotedHeredoc(command: string): string | undefined {
+  const nl = command.indexOf("\n");
+  if (nl < 0) return undefined;
+  const first = command.slice(0, nl).replace(/\r$/, ""), rest = command.slice(nl + 1);
+  for (let i = 0; i < first.length; i += 1) {
+    const ch = first[i]!;
+    if (ch === "\\") { i += 1; continue; }
+    if (ch === "'" || ch === '"') { const span = readSafeQuote(first, i, ch); if (!span) return undefined; i = span.end; continue; }
+    if (ch !== "<" || first[i + 1] !== "<") continue;
+    const m = HEREDOC_OP_RE.exec(first.slice(i));
+    if (!m) return undefined;
+    const stripTabs = m[1] === "-", delim = m[2] ?? m[3] ?? m[4]!, lines = rest.split(/\r?\n/);
+    const endIdx = lines.findIndex((line) => (stripTabs ? line.replace(/^\t+/, "") : line) === delim);
+    if (endIdx < 0 || lines.slice(endIdx + 1).some((line) => line.trim() !== "")) return undefined;
+    return `${first.slice(0, i)} ${first.slice(i + m[0].length)}`;
+  }
+  return undefined;
+}
+
+function tokenizeHarnessHeader(cmd: string): string[][] {
+  const segments: string[][] = [];
+  let args: string[] = [], token: string | undefined;
+  const flush = () => { if (token !== undefined) { args.push(token); token = undefined; } };
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i]!;
+    if (/[\n\r;&<>`$]/.test(ch)) return [];
+    if (token === undefined && ch === "2") { const m = SAFE_STDERR_RE.exec(cmd.slice(i)); if (m) { i += m[0].length - 1; continue; } }
+    if (/\s/.test(ch)) { flush(); continue; }
+    if (ch === "|") { flush(); if (cmd[i + 1] === "|" || !args.length) return []; segments.push(args); args = []; continue; }
+    if (ch === "'" || ch === '"') { const span = readSafeQuote(cmd, i, ch); if (!span) return []; token = (token ?? "") + span.text; i = span.end; continue; }
+    if (ch === "\\") { if (++i >= cmd.length) return []; token = (token ?? "") + cmd[i]!; continue; }
+    token = (token ?? "") + ch;
+  }
+  flush();
+  if (!args.length) return [];
+  segments.push(args);
+  return segments;
+}
+
+export function extractSafeHarnessCommand(command: string, allowed: ReadonlySet<string> = HARNESS_TOOL_SET): string | undefined {
+  const trimmed = command.trim();
+  const check = (header: string): string | undefined => {
+    const segs = tokenizeHarnessHeader(header), head = segs[0]?.[0];
+    return head && allowed.has(head) && segs.slice(1).every(([c]) => Boolean(c && HARNESS_PIPE_SINKS.has(c))) ? head : undefined;
+  };
+  return check(trimmed) ?? (stripQuotedHeredoc(trimmed) ? check(stripQuotedHeredoc(trimmed)!) : undefined);
+}
+
+export function isHarnessToolCall(toolName: string, ev: any): boolean {
+  if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
+  const command = ev?.input?.command;
+  return typeof command === "string" && Boolean(extractSafeHarnessCommand(command, HARNESS_TOOL_SET));
+}
+
+export interface ToolResultObservationInput {
+  toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
+}
 export type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 
 export const LOCAL_FILE_MUTATE_TOOLS = new Set([
@@ -39,25 +110,23 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   return "external";
 }
 
-export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, lockWriteExternal = false): boolean {
+export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, readOnlyRepair = false): boolean {
   if (rawName === "manage_skill") return false;
   const cls = classifyToolCapability(pi, rawName);
   if (cls === "control") return false;
   if (mode === "read") return cls === "read_only";
   if (mode === "check") return cls === "read_only" || cls === "local_compute";
-  if (mode === "action") return cls !== "local_file_mutate";
-  return !lockWriteExternal || cls !== "external";
+  if (mode === "action") return readOnlyRepair ? cls === "read_only" : cls !== "local_file_mutate";
+  return readOnlyRepair ? cls !== "external" : true;
 }
 
-export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string, input?: any): boolean {
-  const cls = classifyToolCapability(pi, rawName);
-  if (cls === "control") return false;
-  if (mode === "write") return cls === "external";
-  if (mode !== "action") return false;
+export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string): boolean {
+  if (mode === "read" || mode === "check") return false;
   const low = rawName.trim().toLowerCase();
-  if (low === "read") return /^https?:\/\//i.test(String(input?.path ?? input?.file_path ?? "").trim());
-  if (cls === "read_only") return low === "web_search";
-  return cls !== "local_file_mutate";
+  if (low === "lsp") return false;
+  const cls = classifyToolCapability(pi, rawName);
+  if (mode === "write") return cls === "external";
+  return cls === "external" || cls === "local_compute";
 }
 
 export function extractDirectWritePaths(ev: ToolResultObservationInput): string[] {
@@ -95,18 +164,20 @@ export function isUnexecutedToolResult(details?: Record<string, unknown>): boole
   return details?.__synthetic === true || details?.executed === false;
 }
 
-export function appendToolNotice(content: unknown, notice: string, marker: string): unknown[] | undefined {
-  const parts = typeof content === "string" ? [{ type: "text", text: content }] : content;
-  if (!Array.isArray(parts)) return;
-  const last = parts.at(-1)?.text;
-  if (typeof last === "string" && last.includes(marker)) return;
-  return [...parts, { type: "text", text: notice }];
-}
-
-const RECEIPT_SECRET_RE = /((?:authorization\s*:\s*bearer\s+|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)\s*[:=]\s*["']?))[^\s"',;}{]+/gi;
-const RECEIPT_JSON_SECRET_RE = /("(?:api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password|passwd|token)"\s*:\s*")[^"]*(")/gi;
+const SECRET_KEY_ALT = "(?:api[_-]?key|(?:[a-z0-9]+[_-])?token|secret|password|passwd|cookie)";
+const RECEIPT_SECRET_RE = new RegExp(`((?:authorization\\s*:\\s*(?:bearer|basic)\\s+|${SECRET_KEY_ALT}\\s*[:=]\\s*["']?))[^\\s"'&,;}{]+`, "gi");
+const RECEIPT_JSON_SECRET_RE = new RegExp(`("${SECRET_KEY_ALT}"\\s*:\\s*")[^"]*(")`, "gi");
+const URL_BASIC_AUTH_RE = /(\bhttps?:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi;
+const CLI_USER_AUTH_RE = /((?:^|\s)(?:-u|--user)\s+["']?[^:\s"']+:)[^\s"']+/gi;
+const CLI_HEADER_VALUE_RE = /((?:^|\s)(?:-H|--header)\s+["'][^:"']+:\s*)[^"']+(["'])/gi;
 export function sanitizeReceiptText(raw: string, maxChars = 600): string {
-  const cleaned = cleanToolResultText(raw).replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2").replace(RECEIPT_SECRET_RE, "$1[REDACTED]").trim();
+  const cleaned = cleanToolResultText(raw)
+    .replace(URL_BASIC_AUTH_RE, "$1[REDACTED]$2")
+    .replace(CLI_USER_AUTH_RE, "$1[REDACTED]")
+    .replace(CLI_HEADER_VALUE_RE, "$1[REDACTED]$2")
+    .replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2")
+    .replace(RECEIPT_SECRET_RE, "$1[REDACTED]")
+    .trim();
   if (cleaned.length <= maxChars) return cleaned;
   const tailLen = Math.min(1_000, Math.floor(maxChars * 0.35)), headLen = Math.max(0, maxChars - tailLen - 24);
   const omitted = Math.max(1, cleaned.length - headLen - tailLen);

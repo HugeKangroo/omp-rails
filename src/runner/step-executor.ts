@@ -1,15 +1,14 @@
 import path from "node:path";
 import { prepareMethod } from "./agent-method.ts";
-import { recordSource } from "./step-evidence.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { LOOP_GUARD_MARKER, shortHash, StageLoopGuard } from "../core/loop-guard.ts";
-import { referencesOriginalWorkspace, resolveSafeTargetRealpath } from "../core/paths.ts";
-import { getRigorPolicy, normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
+import { requiresReconciliation } from "../core/receipts.ts";
+import { resolveSafeTargetRealpath } from "../core/paths.ts";
+import { normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
 import {
-  appendToolNotice, classifyToolCapability, extractDirectWritePaths, isToolAllowedInMode,
-  isUnexecutedToolResult, sanitizeReceiptText, shouldObserveToolSideEffect,
+  classifyToolCapability, extractDirectWritePaths, isToolAllowedInMode,
+  isUnexecutedToolResult, sanitizeReceiptText, shortHash, shouldObserveToolSideEffect,
 } from "../core/tool-observation.ts";
-import type { RailsSettings, StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
+import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
@@ -22,10 +21,13 @@ export {
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 let activeChildCreates = 0;
 let savedChildReentryEnv: string | undefined;
-export function isRecursiveExtensionReentry(rawPi: any): boolean {
-  if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1" || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0)) return true;
+export function isRailsManagedChild(rawPi: any): boolean {
+  if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
   const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
   return agentId.startsWith("rails-v2-");
+}
+export function isRecursiveExtensionReentry(rawPi: any): boolean {
+  return isRailsManagedChild(rawPi) || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0);
 }
 async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
@@ -38,13 +40,16 @@ async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-export async function resolveNativeAgentSpec(input: { pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean }): Promise<DiscoveredAgentSpec | null> {
+export async function resolveNativeAgentSpec(input: {
+  pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean;
+}): Promise<DiscoveredAgentSpec | null> {
   if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
   try {
     const discovered = await input.pi.pi.discoverAgents(input.cwd);
     const list: DiscoveredAgentSpec[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
     const target = input.agentName.trim().toLowerCase(), match = list.find((a) => a?.name?.toLowerCase() === target);
     if (input.projectOnly) return match && match.source === "project" && input.isProjectTrusted ? match : null;
+    if (input.customOnly) return match && match.source !== "bundled" && (match.source !== "project" || input.isProjectTrusted) ? match : null;
     if (!match) return null;
     if (!input.isProjectTrusted && match.source === "project") {
       const rawBundled = input.pi?.pi?.BUNDLED_AGENTS;
@@ -87,8 +92,8 @@ function sumSessionUsage(messages: readonly any[]): UsageSummary {
 }
 
 export async function applyChildToolScope(
-  childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null, allowDecision = mode !== "read", lockWriteExternal = false,
-  requiredTools?: readonly string[],
+  childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null, allowDecision = mode !== "read", fallbackOnEmpty = false,
+  requiredTools?: readonly string[], readOnlyRepair = false,
 ): Promise<string[] | null> {
   if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") {
     if (requiredTools?.length) throw new Error(`宿主无法核对必要工具 ${requiredTools.join(", ")}。`);
@@ -99,9 +104,10 @@ export async function applyChildToolScope(
   const allMounted = new Set<string>(childSession.getAllToolNames?.() ?? enabled);
   const declaredRaw = agentSpec?.tools;
   const available = declaredRaw?.length ? declaredRaw.filter(t => allMounted.has(t)) : enabled;
-  const scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, lockWriteExternal));
+  let scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair));
   if (declaredRaw?.length && !scoped.length) {
-    throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
+    if (fallbackOnEmpty) scoped = enabled.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair));
+    else throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
   }
   if (allowDecision && allMounted.has("need_decision") && !scoped.includes("need_decision")) scoped.push("need_decision");
   await childSession.setActiveToolsByName(scoped);
@@ -132,15 +138,9 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
     },
   };
 }
-const ELIDED_READ_RE = /\b\d+\s*ln\s+elided\b|\[\s*\d+\s+lines?\s+(?:omitted|elided|truncated)\s*\]|\.\.\.\s*\(truncated\)|\btruncated\s+to\s+\d+\s+chars?\b/i;
 function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
-}
-function isFullCurrentRead(ev: any): boolean {
-  const inp = ev?.input;
-  if (inp && (inp.rev !== undefined || inp.offset !== undefined || inp.limit !== undefined)) return false;
-  return !ELIDED_READ_RE.test(extractRawContentText(ev?.content));
 }
 interface ToolLifecycleTracker {
   onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
@@ -164,18 +164,18 @@ function createToolLifecycleTracker(
     return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
   };
   return {
-    onStart(toolName, callId, input) {
-      if (!shouldObserveToolSideEffect(pi, mode, toolName, input)) return;
+    onStart(toolName, callId) {
+      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
       pending.push({ toolName, callId });
       emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
     },
-    onResult(toolName, callId, input, details, build) {
+    onResult(toolName, callId, _input, details, build) {
       if (isUnexecutedToolResult(details)) {
         const tracked = take(toolName, callId);
         if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
         return;
       }
-      if (!shouldObserveToolSideEffect(pi, mode, toolName, input)) return;
+      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
       take(toolName, callId);
       executed = true;
       emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
@@ -192,7 +192,7 @@ const normalizeCallId = (raw: unknown): string | undefined =>
   typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
 function queryHint(input: any): string {
-  if (typeof input?.command === "string") return "command-ref=" + shortHash(input.command);
+  if (typeof input?.command === "string") return sanitizeReceiptText(input.command.trim().replace(/\s+/g, " "), 240);
   const target = input?.url ?? input?.path ?? input?.file_path ?? input?.query ?? input?.pattern;
   if (typeof target !== "string" || !target) return "";
   if (/^https?:\/\//i.test(target)) {
@@ -210,27 +210,27 @@ function observeChildToolSideEffects(
 ): void {
   const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
   const callId = normalizeCallId(ev?.toolCallId);
-  if (onReadPath && !isUnexecutedToolResult(details) && ev?.isError !== true && low === "read" && isFullCurrentRead(ev)) {
+  if (onReadPath && !isUnexecutedToolResult(details) && ev?.isError !== true && low === "read" && !ev?.input?.rev) {
+    const body = extractRawContentText(ev.content);
+    const partial = /\b\d+ln elided\b|lines truncated to \d+ chars/i.test(body);
     const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
-    if (rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
+    if (!partial && rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
       const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
       if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
     }
   }
   tracker.onResult(rawName, callId, ev?.input, details, () => {
-    const hint = sanitizeReceiptText(queryHint(ev.input), 200);
+    const hint = sanitizeReceiptText(queryHint(ev.input), 260);
     const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
     const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
     return { ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}) };
   });
 }
-function buildLoopGuardExtension(
-  pi: any, rigor: RailsSettings["rigor"], mode: StepMode, workDir: string, repoRoot: string, readOnlyRepair: boolean,
-  onStop: (reason: string) => void, onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
+function buildChildModeGuardExtension(
+  pi: any, mode: StepMode, workDir: string, readOnlyRepair: boolean,
+  onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
 ) {
-  const policy = getRigorPolicy(rigor);
-  const loopGuard = new StageLoopGuard({ strict: rigor === "strict", repeatThreshold: policy.loopGuardRepeatThreshold });
   return (childPi: any) => {
     if (mode !== "read") {
       childPi.on("tool_call", (ev: any) => {
@@ -243,29 +243,19 @@ function buildLoopGuardExtension(
           if (extractDirectWritePaths(ev).some(file => resolveSafeTargetRealpath(workDir, file).escapesWorkspace)) {
             return { block: true, reason: "请使用当前副本内的文件路径，交付由主会话处理。" };
           }
-        } else {
-          if (mode === "check" && cls === "external") {
-            return { block: true, reason: `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。` };
-          }
-          if (referencesOriginalWorkspace(repoRoot, workDir, ev?.input)) {
-            return { block: true, reason: "请在当前副本中用相对路径执行，禁止操作原项目。请将写回交给主会话。" };
-          }
+        } else if (mode === "check" && cls === "external") {
+          return { block: true, reason: `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。` };
         }
         if (!readOnlyRepair || (mode === "write" && cls !== "external")) return;
-        const reason = mode === "write"
-          ? `上一轮已执行过外部工具，为防重复提交外部副作用，本返修轮次已锁定外部工具 ${rawName}（仅可修改本地文件、运行本地工具或补充说明）；如需重放请调用 need_decision。`
-          : `上一轮已执行过外部工具，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`;
-        return { block: true, reason };
+        return {
+          block: true,
+          reason: `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`,
+        };
       });
     }
     childPi.on("tool_result", (ev: any) => {
       const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
       observeChildToolSideEffects(workDir, ev, details, onReadPath, tracker);
-      const res = loopGuard.observeToolResult({ toolName: String(ev?.toolName ?? ""), input: ev?.input, content: ev?.content, details, isError: Boolean(ev?.isError) });
-      if (res.severity === "stop") { onStop(res.reason ?? "loop guard stopped repeated thrashing"); return undefined; }
-      if ((res.severity === "nudge" || res.severity === "escalate") && res.notice) {
-        const nextContent = appendToolNotice(ev?.content, res.notice, LOOP_GUARD_MARKER); if (nextContent) return { content: nextContent };
-      }
       return undefined;
     });
   };
@@ -292,16 +282,17 @@ export function classifyTurnOutcome(
     const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim() ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
     return { outcome: "error", assistantText, error: errMsg, usage, ...meta };
   }
-  if (lastAssistant?.stopReason === "length") return { outcome: "error", assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
+  if (lastAssistant?.stopReason === "length") {
+    return { outcome: "error", truncated: true, assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
+  }
   if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
   return { outcome: "done", assistantText, usage, ...meta };
 }
 const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 function resolveRepairLock(input: ExecuteStepTurnInput) {
-  const lockWriteExternal = input.step.mode === "write" && (input.readOnlyRepair === true || (input.step.hadExternalSideEffect === true && !isStepRetryable(input.step)));
-  const repairLock = input.readOnlyRepair === true || lockWriteExternal;
+  const repairLock = (input.step.mode === "action" || input.step.mode === "write") && (input.readOnlyRepair === true || requiresReconciliation(input.step));
   const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
-  return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode, lockWriteExternal };
+  return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode };
 }
 function subscribeChildSession(
   childSession: any, stepTitle: string, tracker: ToolLifecycleTracker,
@@ -352,18 +343,16 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
     };
   }
-  let decision: StepDecisionRequest | undefined, loopStopReason: string | undefined, childSession: any = null;
-  const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode, lockWriteExternal } = resolveRepairLock(input);
+  let decision: StepDecisionRequest | undefined, childSession: any = null;
+  const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
   const enableLsp = fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp"));
   const { model, thinkingLevel } = resolveChildModelAndThinking(input, agentSpec);
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
-  const guardExtension = buildLoopGuardExtension(
-    input.pi, input.settings.rigor, input.step.mode, input.workDir, input.repoRoot, repairLock,
-    (reason) => { loopStopReason = reason; safeAbortChild(); },
-    (rel) => { readPaths.add(rel); recordSource(input.step, input.workDir, rel); }, tracker,
+  const guardExtension = buildChildModeGuardExtension(
+    input.pi, input.step.mode, input.workDir, repairLock, (rel) => { readPaths.add(rel); }, tracker,
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });
@@ -385,7 +374,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     }));
     childSession = created.session;
     if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-    await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, lockWriteExternal, repairLock ? undefined : input.step.requiredTools);
+    await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock);
     await method.load?.(childSession);
     if (input.signal?.aborted) return finish();
     const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, input.onActivity, input.onMessage);
@@ -403,7 +392,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
   function finish(thrownErr?: unknown) {
     const messages = Array.isArray(childSession?.messages) ? childSession.messages : [];
     return classifyTurnOutcome(messages, {
-      decision, loopStopReason, externalAborted: Boolean(input.signal?.aborted), thrownErr,
+      decision, externalAborted: Boolean(input.signal?.aborted), thrownErr,
       readPaths: [...readPaths], hadExternalSideEffect: tracker.hadExternalSideEffect(),
     });
   }

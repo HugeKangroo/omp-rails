@@ -9,24 +9,25 @@ import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { isRunActive, resolveDisplayArtifactPaths, resolveWaitingDecisionStep } from "../runner/run-store.ts";
+import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
 import { budgetKey, formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
-  runId: string; questions: Set<string>; original: string; paused: Set<string | undefined>;
-  budget?: string; answering?: boolean; restrictionFailed?: boolean;
+  runId: string; questions: Set<string>; budget?: string; answering?: boolean;
+  paused: Set<string | undefined>; failedControl?: boolean;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Run isolated, verified work with zero-history blind review and auto-apply/undo (SHOULD be preferred by default).\n\n"
+  "Run isolated, verified work with zero-history blind review and auto-apply/undo (recommended default for multi-step, multi-file, or verification-backed deliverables).\n\n"
   + "# Quick Start\n"
-  + "- Single goal (including 1-file docs/tables/code): `dag_run({ goal: \"...\" })`. Omit optional fields unless needed.\n"
+  + "- Single goal: `dag_run({ goal: \"...\" })`. Omit optional fields unless needed.\n"
   + "- Parallel or staged work: pass `steps` + `dependsOn` in ONE call (steps without `dependsOn` run concurrently in isolated workspaces and auto-merge; dependent steps run after prerequisites pass). Never serialize independent work across turns.\n"
-  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
-  + "- Lifecycle: returns immediately after launch — give a brief status and end your turn to wait for automatic wakeup (never poll with `wait` or `dag_control status`). Verified ordinary files auto-apply with 1-click undo; protected files (`AGENTS.md`, `SPEC.md`, `.omp/**`) hold for preview & user confirmation.";
+  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
+  + "- Lifecycle: returns immediately after launch — give a brief status and end your turn to wait for automatic wakeup (never poll with `wait` or `dag_control status`). Verified ordinary files auto-apply with 1-click undo; protected files (`AGENTS.md`, `SPEC.md`, `.omp/**`) hold for preview & host confirmation.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -61,7 +62,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     verify: kit.arr(kit.str(), "Optional shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
     retryable: kit.bool("Optional (action only): omit to follow actionRetry setting (default auto); set false for irreversible one-time submissions (send/pay/delete). Ignored on write steps."),
-    join: kit.en(["all", "first_pass"], "Advanced: 'all' (default) or 'first_pass' when dependsOn has multiple steps."),
+    join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
     useSkills: kit.arr(kit.str(), "Advanced: preload selected visible OMP skill names (fixed on retry)."),
@@ -179,7 +180,7 @@ function buildDagRunTool(
         const template = opt.template ?? "implement";
         const steps = opt.customSteps
           ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
-          : expandTemplateSteps({ ...opt, template, rigor: settings.rigor });
+          : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite: probeWorkspace(cwd, opt.scopeDir).canWrite });
         const scheduler = deps.getScheduler(cwd, ctx);
         const brief = deps.currentPrompts?.(cwd, params, scheduler.hydrate(cwd));
         const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
@@ -218,7 +219,6 @@ interface PlanControl {
 async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
 ): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
-  if (waitTarget.supersededByFirstPass && params.allowActionRetry) return { direct: textResult("此操作只能核实结果，不可重做。", { blocked: true }) };
   const priorKey = questionKey(waitTarget), priorOpts = waitTarget.decision?.options;
   const isUnconfirmed = requiresExternalConfirmation(waitTarget);
   const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
@@ -241,7 +241,7 @@ async function answerWaitingStep(
     }
   } else {
     if (!interpretDecision(waitTarget, ans, allowActionRetry)) {
-      return { direct: textResult("拍板回复已拦截：请核对本题与完整答复，尚未明确时保持等待。", { blocked: true }) };
+      return { direct: textResult("拍板回复已拦截：请核对本题选项编号与用户答复。", { blocked: true }) };
     }
     if (allowActionRetry) {
       const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
@@ -263,7 +263,9 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   const curRun = scheduler.getRun();
   if (!curRun) return textResult("当前项目没有任务计划。");
   const budget = curRun.budgetPaused && !stepId;
-  if (deps.currentReply && !scope) return textResult("拍板回复已拦截：需要主会话中新的用户答复。", { blocked: true });
+  if (deps.currentReply && !scope) {
+    return textResult("拍板回复已拦截：尚未收到用户答复（请先用 ask 或在对话中向用户提问，收到用户回复后再调用 answer）。", { blocked: true });
+  }
   const waitTarget = budget ? undefined : resolveWaitingDecisionStep(curRun, stepId ?? "");
   const blocked = checkReply(scope, curRun, waitTarget, deps.getTurnState?.().lastPromptAt);
   if (blocked) return textResult("拍板回复已拦截：" + blocked, { blocked: true });
@@ -275,6 +277,9 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
     if ("direct" in out) return out.direct;
     result = out;
   } else {
+    if (scope?.failedControl) {
+      return textResult("拍板回复已拦截：本轮前序步骤控制操作未生效，请先核实步骤名称后再放开预算。", { blocked: true });
+    }
     if (!interpretBudgetDecision(ans)) {
       return textResult("拍板回复已拦截：预算答复尚未明确（提问或暂缓不能充当预算决定），请先回应用户并保持暂停。", { blocked: true });
     }
@@ -342,12 +347,11 @@ function buildDagControlTool(
         if (action === "pause" || action === "cancel") {
           const pending = deps.currentPrompts?.(cwd);
           const run = action === "pause" ? scheduler.pauseRun(stepId) : await scheduler.cancelRun(stepId);
-          if (action === "pause") scope?.paused.add(stepId);
+          if (action === "pause" && scope) scope.paused.add(stepId);
           if (!isRunActive(run)) pending?.consume(run.runId);
           const verb = action === "pause" ? "暂停" : "取消";
           return controlResult(ctx, settings, run, `已${verb}${stepId ? `步骤 ${stepId}` : "当前计划"}。`, scope);
         }
-        if (scope?.restrictionFailed) return textResult("本轮限制未落实，请先核对涉及的步骤，待用户确认后再继续。", { blocked: true });
         if (action !== "resume" && action !== "extend" && action !== "answer") return textResult(`未知 action "${action}"。`);
         const request = { scheduler, runtime, params, stepId, scope, brief: deps.currentPrompts?.(cwd, params) };
         if (action !== "answer") return await continuePlan(deps, request);
@@ -356,7 +360,7 @@ function buildDagControlTool(
         try { return await handleControlAnswer(deps, request); }
         finally { if (scope) scope.answering = false; }
       } catch (err) {
-        if (scope && (action === "pause" || action === "cancel")) scope.restrictionFailed = true;
+        if ((action === "pause" || action === "cancel") && scope) scope.failedControl = true;
         return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },

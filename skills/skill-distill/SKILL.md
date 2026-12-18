@@ -17,9 +17,9 @@ Use this workflow when `~/.omp/agent/managed-skills/` has accumulated duplicate,
 ## Protocol
 
 ### Step 1 · Deterministic Backup & Scan
-Run the bundled helper script located at `scripts/scan-and-archive.ts` inside this skill's directory (typically `~/.omp/plugins/node_modules/omp-rails/skills/skill-distill/scripts/scan-and-archive.ts`; do NOT manually count skills):
+Resolve `scripts/scan-and-archive.ts` relative to **this `SKILL.md` file's directory** (`<this-skill-dir>/scripts/scan-and-archive.ts`; do NOT manually count skills):
 ```sh
-bun ~/.omp/plugins/node_modules/omp-rails/skills/skill-distill/scripts/scan-and-archive.ts --backup --scan
+bun "<this-skill-dir>/scripts/scan-and-archive.ts" --backup --scan
 ```
 
 ### Step 2 · Classify Every Skill into 4 Buckets
@@ -37,6 +37,6 @@ Present a compact summary table (before/after counts, merge groups, kept global 
 2. Move superseded, project-scoped, and one-off skill directories out of `~/.omp/agent/managed-skills/` into `~/.omp/agent/managed-skills-archive/<stamp>-*/` (preserving full contents) and write `~/.omp/agent/managed-skills-archive/<stamp>-INDEX.md`.
 3. Run deterministic verification:
 ```sh
-bun ~/.omp/plugins/node_modules/omp-rails/skills/skill-distill/scripts/scan-and-archive.ts --verify --scan
+bun "<this-skill-dir>/scripts/scan-and-archive.ts" --verify --scan
 ```
 4. Report exact **before vs after** counts, estimated per-turn token savings, the list of kept/merged global skills, the archive index path, and the one-line clean rollback command (`rm -rf ~/.omp/agent/managed-skills && cp -a <backup> ~/.omp/agent/managed-skills`).
