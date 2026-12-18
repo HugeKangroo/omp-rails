@@ -21,7 +21,7 @@
    - **外部操作**。一次性不可逆外部操作须独立成步并设 `retryable: false`（或 `actionRetry: "hold"`）；此类操作在回执缺失或调用异常时暂停人工核实，不得自动重放已执行的操作。默认可重试查询/探针与本地 `write` 步骤不触发外部重放锁。
 4. **零热会话复用，主会话零污染，完整继承 OMP 执行能力。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills、原生 `toolCallLoopGuard` 与其他已启用扩展；零历史盲审、本地核验 `check` 与不可信项目保持精简隔离，其中 `check` 禁用写文件、MCP、浏览器与扩展发现，仅保留只读与本地计算/检验工具；所有子步骤通过原生 `createSubagentSettings` / `overlay` 强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 后台调度器）；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
 5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止直接覆写（含原生 `task` 子代理）与自动写回。必须经 `dag_run` 隔离修改后先调用 `dag_apply(action="preview")` 展示差异并说明，再调用 `dag_apply(action="apply")` 唤起宿主确认弹窗由真人确认写回（无 UI 环境自动阻断）。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
-6. **面向用户的设置只留极简 6 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
+6. **面向用户的设置只留极简 5 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
 
 ## 2. 开发纪律与投入重心（硬性红线）
 

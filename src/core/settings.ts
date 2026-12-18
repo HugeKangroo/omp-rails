@@ -9,7 +9,7 @@ import {
 
 export const PLUGIN_NAME = "omp-rails";
 
-export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "", maxCostUsd: 0 };
+export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "" };
 
 export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
@@ -85,11 +85,6 @@ function parseModeValue(raw: unknown): RailsMode | undefined {
   return low === "false" || low === "none" || low === "disabled" ? "off" : undefined;
 }
 
-function parseNonNegNumber(raw: unknown, max: number): number | undefined {
-  const num = typeof raw === "number" ? raw : (typeof raw === "string" && /^\d+(?:\.\d+)?$/.test(raw.trim()) ? Number(raw.trim()) : NaN);
-  return Number.isFinite(num) && num >= 0 ? Math.min(max, num) : undefined;
-}
-
 function parseModelSetting(raw: unknown): string | undefined {
   if (raw === null) return "";
   if (typeof raw !== "string") return undefined;
@@ -107,8 +102,6 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel);
   if (brainVal !== undefined) target.brainModel = brainVal;
   if (workerVal !== undefined) target.workerModel = workerVal;
-  const costVal = parseNonNegNumber(rec.maxCostUsd, 1_000);
-  if (costVal !== undefined) target.maxCostUsd = costVal;
 }
 
 export interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
@@ -260,6 +253,47 @@ export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
 export function modelSupportsImage(model: unknown): boolean | undefined {
   const input = model && typeof model === "object" ? (model as { input?: unknown }).input : undefined;
   return Array.isArray(input) ? input.some((m) => typeof m === "string" && m.toLowerCase() === "image") : undefined;
+}
+
+export function modelIdentity(model: unknown): string {
+  if (!model || typeof model !== "object") return "";
+  const m = model as { provider?: unknown; id?: unknown };
+  const id = typeof m.id === "string" ? m.id.trim() : "";
+  if (!id) return "";
+  const provider = typeof m.provider === "string" && m.provider.trim() ? m.provider.trim() : "";
+  return provider ? `${provider}/${id}` : id;
+}
+
+const MODEL_INFRA_ERROR_RE = new RegExp([
+  "usage_limit_reached", "usage limit has been reached", "insufficient_quota", "quota[_\\s-]exceeded",
+  "exceeded your current quota", "billing_hard_limit", "credit balance is too low", "insufficient balance",
+  "rate[_\\s-]limit", "too many requests", "overloaded_error", "server_error", "internal server error",
+  "service[_\\s-]unavailable", "bad gateway", "gateway timeout", "temporarily unavailable",
+  "authentication_error", "invalid[_\\s-]api[_\\s-]key", "api key not found", "no api key",
+  "model_not_found", "model not found", "does not exist or you do not have access",
+  "econnreset", "econnrefused", "etimedout", "enotfound", "ehostunreach", "enetunreach",
+  "fetch failed", "network error", "socket hang up", "connection reset", "tls handshake",
+  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403|408|429|500|502|503|504|529)\\b",
+].join("|"), "i");
+
+export function isModelInfraError(raw: string | undefined): boolean {
+  return Boolean(raw && MODEL_INFRA_ERROR_RE.test(raw));
+}
+
+const MODEL_COOLDOWN_MS = 60_000;
+const unavailableModels = new Map<string, number>();
+export function resetModelAvailabilityCache(): void { unavailableModels.clear(); }
+export function isModelCoolingDown(id: string): boolean {
+  const until = id ? unavailableModels.get(id) : undefined;
+  if (!until) return false;
+  if (Date.now() < until) return true;
+  unavailableModels.delete(id);
+  return false;
+}
+export function markModelUnavailable(id: string): void {
+  if (!id) return;
+  if (unavailableModels.size >= 32) unavailableModels.clear();
+  unavailableModels.set(id, Date.now() + MODEL_COOLDOWN_MS);
 }
 
 export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);

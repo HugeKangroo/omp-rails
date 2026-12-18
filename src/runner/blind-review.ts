@@ -5,7 +5,6 @@ import { safeRealpath } from "../core/paths.ts";
 import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { planContext, upstreamEvidence } from "./reports.ts";
-import { isBudgetExceeded } from "./run-store.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 export const MAX_INLINE_WORKER_OUTPUT_CHARS = 8_000;
@@ -96,7 +95,7 @@ export const EMPTY_REVIEW_DIFF = {
   truncated: false,
 } as const;
 export interface BlindReviewExecutorResult {
-  result: StepReviewResult; usage: UsageSummary; infraError?: boolean; budgetPaused?: boolean; attemptsUsed?: number;
+  result: StepReviewResult; usage: UsageSummary; infraError?: boolean; attemptsUsed?: number; modelFallbackNote?: string;
 }
 interface ReviewMaterials extends PlanContext {
   diffStat?: string; diffPatch?: string; truncated?: boolean;
@@ -109,7 +108,7 @@ interface ReviewRequest extends ReviewMaterials {
 }
 export interface RunBlindReviewInput extends ReviewRequest {
   pi: any; hostCtx: any; settings: RailsSettings; launchCwd?: string; isProjectTrusted: boolean;
-  verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; remainingBudgetUsd?: number; isBudgetExhausted?: () => boolean;
+  verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number;
   onUsage?: (usage: UsageSummary) => void;
 }
 type ReviewWithDiff = ReviewRequest & { diffStat: string; diffPatch: string };
@@ -129,7 +128,7 @@ export async function invokeBlindReviewWithBilling(
   };
   if (!host.reviewStep) return runBlindReview({
     ...request, pi: host.pi, hostCtx: host.hostCtx, isProjectTrusted: host.isProjectTrusted, settings, launchCwd: run.launchCwd,
-    verifyRuns: step.verifyRuns, maxReviewAttempts, isBudgetExhausted: () => isBudgetExceeded(run), onUsage,
+    verifyRuns: step.verifyRuns, maxReviewAttempts, onUsage,
   });
   const review = await host.reviewStep(request);
   onUsage(review.usage);
@@ -281,6 +280,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
   };
   const usage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   const maxAttempts = (input.maxReviewAttempts ?? 2) > 1 ? 2 : 1;
+  let modelFallbackNote: string | undefined;
   for (let attemptsUsed = 1; ; attemptsUsed++) {
     const turn = await executeStepTurn({
       pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
@@ -288,22 +288,27 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
       noContextFiles: true, reviewerSpec, upstreamSummaries: [],
       signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
     });
+    if (turn.modelFallbackNote) modelFallbackNote = turn.modelFallbackNote;
     usage.inputTokens += turn.usage.inputTokens;
     usage.outputTokens += turn.usage.outputTokens;
     usage.costUsd += turn.usage.costUsd;
     input.onUsage?.(turn.usage);
     if (turn.outcome !== "done") {
       const verdict = `独立复核${attemptsUsed > 1 ? "重试" : ""}未完成 (${turn.outcome})`;
-      return { result: { passed: false, verdict, issues: [turn.error ?? verdict] }, usage, infraError: true, attemptsUsed };
+      return {
+        result: { passed: false, verdict, issues: [turn.error ?? verdict] }, usage, infraError: true, attemptsUsed,
+        ...(modelFallbackNote ? { modelFallbackNote } : {}),
+      };
     }
     const result = parseBlindReviewVerdict(turn.assistantText);
     if (!isMalformedReviewVerdict(result)) {
-      appendUninspectedArtifactNotes(result, input.artifacts, routing.visionCapable, turn.readPaths);
-      return { result, usage, attemptsUsed };
+      const effectiveVision = turn.modelFallbackNote ? modelSupportsImage(input.hostCtx?.model) : routing.visionCapable;
+      appendUninspectedArtifactNotes(result, input.artifacts, effectiveVision, turn.readPaths);
+      return { result, usage, attemptsUsed, ...(modelFallbackNote ? { modelFallbackNote } : {}) };
     }
-    if (attemptsUsed >= maxAttempts || input.signal?.aborted) return { result, usage, infraError: true, attemptsUsed };
-    const exhausted = input.isBudgetExhausted?.() ?? (input.remainingBudgetUsd !== undefined && usage.costUsd >= input.remainingBudgetUsd);
-    if (exhausted) return { result, usage, budgetPaused: true, attemptsUsed };
+    if (attemptsUsed >= maxAttempts || input.signal?.aborted) {
+      return { result, usage, infraError: true, attemptsUsed, ...(modelFallbackNote ? { modelFallbackNote } : {}) };
+    }
     reviewStep.goal += '\n\nIMPORTANT: Your previous verdict was missing, contradictory or in the wrong format. Do not translate field names. Output exactly one clean verdict starting with "VERDICT: PASS" or "VERDICT: FAIL".';
   }
 }

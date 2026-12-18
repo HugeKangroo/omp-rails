@@ -64,7 +64,7 @@ export const endedWithoutPassing = (step: StepState) => step.status === "failed"
 export const isUnfinishedStep = (step: StepState) => endedWithoutPassing(step);
 export const skippedStepOutcome = (step: StepState, finishedAt: number): Partial<StepState> => ({
   status: step.status === "waiting_decision" ? "cancelled" : "skipped",
-  decision: undefined, pausedByBudget: undefined, finishedAt,
+  decision: undefined, finishedAt,
 });
 export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): boolean =>
   step.mode === "action" && step.retryable !== false;
@@ -204,9 +204,9 @@ export function isLinearPlan(steps: readonly StepState[]): boolean {
     && parents.length === steps.length - 1 && new Set(parents).size === parents.length;
 }
 
-export function projectRunStatus(steps: readonly StepState[], budgetPaused = false): RunStatus {
+export function projectRunStatus(steps: readonly StepState[]): RunStatus {
   if (steps.some((s) => s.status === "running")) return "running";
-  if (budgetPaused || steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
+  if (steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
   if (steps.some((s) => s.status === "paused")) return "paused";
   if (steps.some((s) => s.status === "pending")) return "running";
   const incomplete = steps.filter(isUnfinishedStep);

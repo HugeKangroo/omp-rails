@@ -1,4 +1,4 @@
-import { buildDagSteps, findReadySteps, isLinearPlan, isStepActive, MAX_CONCURRENT_LANES, skippedStepOutcome } from "../core/dag-graph.ts";
+import { buildDagSteps, findReadySteps, isLinearPlan, MAX_CONCURRENT_LANES } from "../core/dag-graph.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
 import type { RunState, StepInput, StepState } from "../core/types.ts";
@@ -9,7 +9,7 @@ import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type Agen
 import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
-export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath, type BudgetAnswerOptions } from "./run-store.ts";
+export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath, type DecisionAnswerOptions } from "./run-store.ts";
 export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
 
 export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
@@ -88,7 +88,6 @@ export class DagScheduler {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "追加步骤", false);
     this.assertNotOwnedElsewhere(run, "追加步骤");
-    if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先回答是否继续或停止后再追加步骤。');
     store.appendExtendedSteps(run, additions, extraHumanPrompts, (runtime ?? this.runtime)?.settings.actionRetry);
     if (runtime) this.runtime = runtime;
     if (restrictMode === "confirm") run.applyMode = "confirm";
@@ -96,28 +95,7 @@ export class DagScheduler {
     return run;
   }
 
-  private async resolveBudgetPause(runRef: RunState, trimmed: string, options?: store.BudgetAnswerOptions): Promise<RunState> {
-    if (options?.budgetDecision === "keep_paused") return runRef;
-    if (options?.budgetDecision === "stop" || (!options?.budgetDecision && store.interpretBudgetDecision(trimmed) === "stop")) {
-      this.skipActiveSteps(runRef.steps);
-      this.closeLaneHandles(); await this.waitForIdle();
-      if (store.isRunTerminalOrStale(this.run, runRef) || !runRef.budgetPaused) throw new Error("等待期间计划状态已变更，回答已取消。");
-      runRef.budgetPaused = false; runRef.budgetStopped = true; runRef.ownerPid = process.pid;
-      await this.finalizeIfSettled();
-      return runRef;
-    }
-    if (options?.budgetDecision !== "continue" || typeof options.newMaxCostUsd !== "number") {
-      const nextCap = store.computeSuggestedBudgetCap(runRef);
-      throw new Error(`预算已达上限（已用 $${runRef.spentUsd.toFixed(3)} / 上限 $${runRef.maxCostUsd.toFixed(2)}），未收到经核实的加额批准。继续执行必须明确确认新的总预算上限（例如 $${nextCap.toFixed(2)}），或回答停止以保留已完成结果。`);
-    }
-    await this.waitForIdle();
-    if (store.isRunTerminalOrStale(this.run, runRef) || !runRef.budgetPaused) throw new Error("等待期间计划状态已变更，无法继续执行。");
-    store.applyBudgetContinue(runRef, options.newMaxCostUsd);
-    runRef.ownerPid = process.pid; this.persist(); this.kickSchedule();
-    return runRef;
-  }
-
-  async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: store.BudgetAnswerOptions): Promise<RunState> {
+  async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: store.DecisionAnswerOptions): Promise<RunState> {
     this.refreshIdleRun();
     const runRef = store.assertRunMutable(this.run, "回答拍板");
     if (options?.expectedRunId && (runRef.runId !== options.expectedRunId || (options.expectedRevision !== undefined && (runRef.revision ?? 0) !== options.expectedRevision))) {
@@ -126,14 +104,6 @@ export class DagScheduler {
     this.assertNotOwnedElsewhere(runRef, "回答拍板");
     if (runtime) this.runtime = runtime;
     const trimmed = answerText.trim();
-    if (options?.budgetDecision && (!runRef.budgetPaused || stepId)) throw new Error("预算问题已变化，请先查看最新状态。");
-    if (runRef.budgetPaused && !stepId) {
-      if (options?.humanPrompts?.length) {
-        store.applyUserBrief(runRef, options.humanPrompts);
-        this.persist();
-      }
-      return this.resolveBudgetPause(runRef, trimmed, options);
-    }
     const target = store.resolveWaitingDecisionStep(runRef, stepId);
     if (options?.expectedQuestionKey && JSON.stringify([target.id, target.decision]) !== options.expectedQuestionKey) {
       throw new Error("确认期间该步骤问题已变更，请先查看最新状态。");
@@ -184,12 +154,11 @@ export class DagScheduler {
   async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[]): Promise<RunState> {
     this.refreshIdleRun();
     const run = store.assertRunMutable(this.run, "恢复");
-    if (run.budgetPaused) throw new Error('当前计划因费用上限暂停，请先征得用户确认并调用 dag_control(action="answer", answer=...) 决定继续或停止。');
     this.assertNotOwnedElsewhere(run, "恢复");
     if (runtime) this.runtime = runtime;
     const toWait = store.resumeTargets(run, retryFailed, stepId);
     if (run.steps.some((s) => s.status === "running")) { for (const s of toWait) await this.waitForStepIdle(s.id); } else await this.waitForIdle();
-    if (store.isRunTerminalOrStale(this.run, run) || run.budgetPaused) throw new Error("等待期间计划状态已变更，无法恢复。");
+    if (store.isRunTerminalOrStale(this.run, run)) throw new Error("等待期间计划状态已变更，无法恢复。");
     const activeIds = new Set([...this.controllers.keys(), ...[...this.activeTasks.values()].flatMap(v => v.runningId ? [v.runningId] : [])]);
     const ready = store.resumeTargets(run, retryFailed, stepId).filter(s => toWait.includes(s) && !activeIds.has(s.id));
     if (stepId && !ready.length) throw new Error(`步骤 "${stepId}" 当前不可恢复。`);
@@ -200,7 +169,7 @@ export class DagScheduler {
     store.applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
-    run.ownerPid = process.pid; run.error = undefined; run.budgetStopped = false; run.interrupted = undefined; run.status = "running";
+    run.ownerPid = process.pid; run.error = undefined; run.interrupted = undefined; run.status = "running";
     if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
     else { this.persist(); this.kickSchedule(); }
     return run;
@@ -213,7 +182,7 @@ export class DagScheduler {
     const changed = store.markTargetStepsCancelled(runRef, stepId);
     for (const step of changed) this.controllers.get(step.id)?.abort();
     if (!stepId) {
-      runRef.budgetPaused = false; runRef.interrupted = undefined; runRef.status = "cancelled";
+      runRef.interrupted = undefined; runRef.status = "cancelled";
       this.verifyAbort?.abort();
     }
     this.closeLaneHandles(stepId);
@@ -270,22 +239,12 @@ export class DagScheduler {
     }
     for (const close of new Set(this.laneCancels.values())) try { void close(); } catch (err) { void err; }
   }
-  private skipActiveSteps(steps: readonly StepState[]): void {
-    for (const step of steps) {
-      if (!isStepActive(step)) continue;
-      Object.assign(step, skippedStepOutcome(step, Date.now()));
-      this.controllers.get(step.id)?.abort();
-    }
-  }
   private readySteps(run: RunState): StepState[] {
     store.markUnsatisfiableRunSteps(run);
-    const ready = findReadySteps(run.steps).filter(step => {
+    return findReadySteps(run.steps).filter(step => {
       const blocker = blockingReceipt(run.steps, step);
       return !blocker || !this.controllers.has(blocker.id);
     });
-    if (!ready.length || !store.applyBudgetExceededPause(run)) return ready;
-    this.persist({ background: true });
-    return [];
   }
   private kickSchedule(run = this.run): void | Promise<void> {
     if (this.scheduling || !run || this.run !== run || !this.runtime) return;

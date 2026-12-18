@@ -140,13 +140,14 @@ test("handoff commands cannot bypass read-only mode or the per-step limit of twe
   expect(() => buildDagSteps([{ ...prepare, verify: [...verify, "true"], handoff }])).toThrow();
 });
 
-test("budget resume reuses already-verified pendingReview checks without re-executing the one-shot action", async () => {
+test("checkpoint pause reuses already-verified pendingReview checks without re-executing the one-shot action", async () => {
   const path = join(cwd, "parameters.txt");
   writeFileSync(path, "threshold=80\n");
   const calls: string[] = [];
   const results: number[] = [];
+  let outage = true;
   const runtime: SchedulerRuntime = {
-    settings: { ...DEFAULT_SETTINGS, maxCostUsd: 0.1 }, isProjectTrusted: true,
+    settings: DEFAULT_SETTINGS, isProjectTrusted: true,
     async executeTurn({ step, onExternalSideEffect }) {
       calls.push(step.id);
       if (step.id === "baseline") {
@@ -154,7 +155,7 @@ test("budget resume reuses already-verified pendingReview checks without re-exec
         onExternalSideEffect!({ ...request, phase: "start" });
         onExternalSideEffect!({ ...request, phase: "result", receipt: "Measured at threshold 80" });
       }
-      return { outcome: "done", assistantText: "Measured", usage: { ...usage, costUsd: 0.1 } };
+      return { outcome: "done", assistantText: "Measured", usage };
     },
     async verifyStep(request) {
       const result = await runFastVerifyChecks({ ...request, isProjectTrusted: true });
@@ -163,6 +164,10 @@ test("budget resume reuses already-verified pendingReview checks without re-exec
     },
     async reviewStep({ step }) {
       calls.push("review-" + step.id);
+      if (outage) {
+        outage = false;
+        return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage };
+      }
       return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
     },
   };
@@ -175,15 +180,15 @@ test("budget resume reuses already-verified pendingReview checks without re-exec
     ],
   });
   await scheduler.waitForIdle();
-  expect(scheduler.getRun()?.budgetPaused).toBe(true);
+  expect(scheduler.getRun()?.status).toBe("paused");
   expect(results).toEqual([0]);
-  expect(calls).toEqual(["baseline"]);
+  expect(calls).toEqual(["baseline", "review-baseline"]);
   const next = new DagScheduler();
   expect(next.hydrate(cwd)?.steps[0]?.pendingReview?.verified).toBe(true);
-  await next.answerDecision("", "continue", runtime, { budgetDecision: "continue", newMaxCostUsd: 1, humanPrompts: ["Raise the budget to $1"] });
+  await next.resumeRun(runtime);
   await next.waitForIdle();
   expect(results).toEqual([0]);
-  expect(calls).toEqual(["baseline", "review-baseline", "tune", "review-tune"]);
+  expect(calls).toEqual(["baseline", "review-baseline", "review-baseline", "tune", "review-tune"]);
   expect(next.getRun()?.status).toBe("completed");
 });
 

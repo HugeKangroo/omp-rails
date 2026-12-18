@@ -158,7 +158,6 @@ describe("core/templates & dag-graph", () => {
     const readOnly = buildDagSteps([{ id: "r", title: "R", goal: "Inspect", mode: "read" }]);
     readOnly[0]!.status = "passed";
     expect(projectRunStatus(readOnly)).toBe("completed");
-    expect(projectRunStatus(readOnly, true)).toBe("waiting_decision");
 
     const cancelled = buildDagSteps([{ id: "c", title: "C", goal: "Work", mode: "write" }]);
     cancelled[0]!.status = "cancelled";

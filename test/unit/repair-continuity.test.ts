@@ -56,15 +56,20 @@ test("a scoped retry leaves the report resumable and does not run it prematurely
 async function runRepair(mode: "read" | "write", path: "continuous" | "resume" | "cold" | "outage", fix = true) {
   const feedback: (string | undefined)[] = [];
   const reviewed: string[] = [];
-  let submissions = 0;
+  let submissions = 0, pausedOnce = false;
+  const zero = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
   const runtime: SchedulerRuntime = {
-    settings: { ...DEFAULT_SETTINGS, rigor: "balanced", maxCostUsd: path === "resume" || path === "cold" ? 0.15 : 2 },
+    settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
     isProjectTrusted: true,
     async executeTurn(request) {
       const { step, repairFeedback, workDir } = request;
       if (step.id === "submit") {
         submissions++;
         return { outcome: "done", assistantText: "submitted", usage };
+      }
+      if ((path === "resume" || path === "cold") && repairFeedback && !pausedOnce) {
+        pausedOnce = true;
+        return { outcome: "error", assistantText: "", error: "HTTP 503 service unavailable", usage: zero };
       }
       feedback.push(repairFeedback);
       if (repairFeedback) {
@@ -98,12 +103,12 @@ async function runRepair(mode: "read" | "write", path: "continuous" | "resume" |
     await next.waitForIdle();
   } else if (path !== "continuous") {
     const saved = loadActiveRun(cwd)!;
-    expect(saved.budgetPaused).toBe(true);
+    expect(saved.status).toBe("paused");
     expect(saved.steps[0]!.pendingReview).toBeUndefined();
     expect(reviewed).toEqual([draft]);
     const next = path === "cold" ? new DagScheduler() : scheduler;
     if (path === "cold") next.hydrate(cwd);
-    await next.answerDecision("", "继续", runtime, { budgetDecision: "continue", newMaxCostUsd: 2 });
+    await next.resumeRun(runtime, true);
     await next.waitForIdle();
   }
   return { run: loadActiveRun(cwd)!, feedback, reviewed, submissions };

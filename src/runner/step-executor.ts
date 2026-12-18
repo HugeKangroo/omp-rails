@@ -3,10 +3,13 @@ import { prepareMethod } from "./agent-method.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
-import { normalizeModelSpec, normalizeUsageSummary, resolveModelSpec } from "../core/settings.ts";
 import {
-  classifyToolCapability, extractDirectWritePaths, isToolAllowedInMode,
-  isUnexecutedToolResult, sanitizeReceiptText, shortHash, shouldObserveToolSideEffect,
+  isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
+  normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec,
+} from "../core/settings.ts";
+import {
+  classifyToolCapability, createToolLifecycleTracker, extractDirectWritePaths, isToolAllowedInMode,
+  isUnexecutedToolResult, queryHint, sanitizeReceiptText, type ToolLifecycleTracker,
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
@@ -15,7 +18,7 @@ import {
 } from "./step-prompt.ts";
 
 export {
-  sanitizeReceiptText, appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  resetModelAvailabilityCache, sanitizeReceiptText, appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
 };
 export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
@@ -142,68 +145,8 @@ function extractRawContentText(content: unknown): string {
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
 }
-interface ToolLifecycleTracker {
-  onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
-  onResult: (toolName: string, callId: string | undefined, input: unknown, details: Record<string, unknown> | undefined, build: () => Omit<ExternalSideEffectEvent, "toolName" | "phase" | "callId">) => void;
-  onEnd: (toolName: string, callId: string | undefined, isError: boolean) => void;
-  hadExternalSideEffect: () => boolean;
-}
-function createToolLifecycleTracker(
-  pi: any, mode: StepMode, emit?: (ev: ExternalSideEffectEvent) => void,
-): ToolLifecycleTracker {
-  const pending: Array<{ toolName: string; callId?: string }> = [];
-  let executed = false;
-  const take = (toolName: string, callId?: string) => {
-    if (callId) {
-      for (let i = pending.length - 1; i >= 0; i -= 1) {
-        if (pending[i]!.callId === callId && pending[i]!.toolName === toolName) return pending.splice(i, 1)[0];
-      }
-      return undefined;
-    }
-    const idx = pending.findIndex(e => !e.callId && e.toolName === toolName);
-    return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
-  };
-  return {
-    onStart(toolName, callId) {
-      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
-      pending.push({ toolName, callId });
-      emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
-    },
-    onResult(toolName, callId, _input, details, build) {
-      if (isUnexecutedToolResult(details)) {
-        const tracked = take(toolName, callId);
-        if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
-        return;
-      }
-      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
-      take(toolName, callId);
-      executed = true;
-      emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
-    },
-    onEnd(toolName, callId, isError) {
-      if (!isError) return;
-      const tracked = take(toolName, callId);
-      if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
-    },
-    hadExternalSideEffect: () => executed || pending.length > 0,
-  };
-}
 const normalizeCallId = (raw: unknown): string | undefined =>
   typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
-const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
-function queryHint(input: any): string {
-  if (typeof input?.command === "string") return sanitizeReceiptText(input.command.trim().replace(/\s+/g, " "), 240);
-  const target = input?.url ?? input?.path ?? input?.file_path ?? input?.query ?? input?.pattern;
-  if (typeof target !== "string" || !target) return "";
-  if (/^https?:\/\//i.test(target)) {
-    const url = URL.parse(target);
-    if (!url) return "";
-    for (const key of [...url.searchParams.keys()]) if (CREDENTIAL_KEY.test(key)) url.searchParams.delete(key);
-    return url.origin + url.pathname + (url.search ? " ref=" + shortHash(url.search) : "");
-  }
-  const extra = Object.keys(input).filter(k => !CREDENTIAL_KEY.test(k) && input[k] !== target).sort();
-  return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
-}
 function observeChildToolSideEffects(
   workDir: string, ev: any, details: Record<string, unknown> | undefined,
   onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
@@ -289,6 +232,9 @@ export function classifyTurnOutcome(
   return { outcome: "done", assistantText, usage, ...meta };
 }
 const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
+  inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, costUsd: a.costUsd + b.costUsd,
+});
 function resolveRepairLock(input: ExecuteStepTurnInput) {
   const repairLock = (input.step.mode === "action" || input.step.mode === "write") && (input.readOnlyRepair === true || requiresReconciliation(input.step));
   const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
@@ -330,24 +276,13 @@ function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: Di
   const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? resolveHostThinkingLevel(input.pi);
   return { model, thinkingLevel };
 }
-export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
-  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-  const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
-    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent,
-  });
-  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-  if (input.reviewerSpec === undefined && input.step.agent?.trim() && !agentSpec) {
-    const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
-    return {
-      outcome: "error", assistantText: "", usage: ZERO_USAGE,
-      error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
-    };
-  }
+async function runSingleChildAttempt(
+  input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined,
+): Promise<ExecuteStepTurnResult> {
   let decision: StepDecisionRequest | undefined, childSession: any = null;
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
   const enableLsp = fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp"));
-  const { model, thinkingLevel } = resolveChildModelAndThinking(input, agentSpec);
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
@@ -396,4 +331,34 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
       readPaths: [...readPaths], hadExternalSideEffect: tracker.hadExternalSideEffect(),
     });
   }
+}
+export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
+  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
+  const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
+    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent,
+  });
+  if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
+  if (input.reviewerSpec === undefined && input.step.agent?.trim() && !agentSpec) {
+    const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
+    return {
+      outcome: "error", assistantText: "", usage: ZERO_USAGE,
+      error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
+    };
+  }
+  const primary = resolveChildModelAndThinking(input, agentSpec), primaryId = modelIdentity(primary.model);
+  const hostModel = input.hostCtx?.model, hostId = modelIdentity(hostModel), hostThinking = resolveHostThinkingLevel(input.pi);
+  const canFallback = Boolean(hostModel && primaryId && hostId && primaryId !== hostId);
+  const fallbackNote = `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${hostId})`;
+  if (canFallback && isModelCoolingDown(primaryId)) {
+    const direct = await runSingleChildAttempt(input, agentSpec, hostModel, hostThinking);
+    return { ...direct, modelFallbackNote: fallbackNote };
+  }
+  const res = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
+  if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error)) return res;
+  markModelUnavailable(primaryId);
+  const safeToRetry = !res.hadExternalSideEffect || input.noContextFiles === true || input.step.mode !== "action" || isStepRetryable(input.step);
+  if (!canFallback || !safeToRetry || input.signal?.aborted) return res;
+  input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
+  const fallback = await runSingleChildAttempt(input, agentSpec, hostModel, hostThinking);
+  return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: fallbackNote };
 }

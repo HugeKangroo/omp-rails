@@ -10,7 +10,7 @@
 
 OMP 提供会话、原生专员发现和 Agent Hub。插件负责把用户的要求交给执行者，调度依赖、记录证据，并在写回前核对交付条件。
 
-1. **调度**。主会话通过 `dag_run`、`dag_control`、`dag_apply` 和 `project_audit` 协调任务。代码管理依赖、受控并发（最多 4 条活跃并行通道排队推进）、合并、命令校验、自动返修和预算暂停；单会话工具循环检测直接复用 OMP 原生 `model.toolCallLoopGuard`。
+1. **调度**。主会话通过 `dag_run`、`dag_control`、`dag_apply` 和 `project_audit` 协调任务。代码管理依赖、受控并发（最多 4 条活跃并行通道排队推进）、合并、命令校验、自动返修及基础设施异常下的模型回退与断点封存暂停；单会话工具循环检测直接复用 OMP 原生 `model.toolCallLoopGuard`。
 2. **工作区**。`write`、`check` 和 `action` 复用 `WorkspaceDriver`。Git 有有效提交、工作区无未提交改动（含未跟踪非忽略新文件）且未设置 `scopeDir` 时使用 `git worktree`，其余情况使用系统写时复制或受控复制（`native_cow`）。两种驱动均自动桥接 `.gitignore` 中的本地数据、`.env` 与 `.venv`/`node_modules` 环境（CoW 卷零拷贝隔离克隆，非 CoW 卷小文件复制 + 真实目录子项软链），既让脚本与探针开箱可跑，又不污染候选交付差异。只有 `write` 产生文件候选，验收后才可写回，受保护文件另需先预览再经宿主确认框写回。
 3. **上下文**。每次尝试都新建短期 `createAgentSession`，通过已封存的文件、原话、上游报告和回执传递信息。子会话设置及其限制见第 4 节。
 4. **过程可见性**。通过 `ctx.startAgent` 挂接原生 Agent Hub，复用实时日志、进度与单点取消。
@@ -45,14 +45,14 @@ flowchart TB
 - **调度入口**。单步、模板和自定义步骤共用 `DagScheduler`（单计划最多 24 步，单波并行自动按最多 4 条并发活跃通道排队调度）。模板包括 `implement`、`action`、`investigate`、`refactor`、`swarm_explore`。最后一种支持 2 到 4 路只读、本地核验（`check`）或外部操作分支，最后由只读步骤汇总。自定义步骤通过 `dependsOn` 声明依赖（`join="all"` 等待前序全部通过）。未指定模板和步骤时默认使用 `implement`。启动和追加含 `write`、`check` 或 `action` 的计划前先准备隔离基线；不能建立副本时同步返回原因，不登记新任务或消耗待交接的原话。
 - **任务分流**。目标有歧义、涉及多模块取舍或不可逆操作前先对齐验收条件和操作边界。某支路受阻时，其余独立支路仍可继续。默认 `assist` 模式以提示词引导默认优先使用 `dag_run` 处理文件新建/修改、项目检查/数据实测核对与外部操作，同时完全开放主会话原生工具与原生 `task` 子代理（含 `.omp/agents/*.md`），不设第 2 个文件直改硬墙或工具次数提醒横幅；内建受保护文件与项目自定义 `requireApproval` 路径在主会话和原生 `task` 子代理（`taskDepth > 0`）中均由 `guardDirectWrite` 强制拦截，必须经 `dag_run` 隔离修改与宿主确认写回。需要彻底封禁主会话 `bash`、原生 `task` 与直接写文件时使用 `strict_coordinator`。
 - **隔离区只读透视与防越权**。主会话禁止直接读写 `.omp-rails/runs` 与 `active-run.json` 内部状态，也禁止对 `.omp-rails/worktrees` 或 `~/.omp/rails-workspaces` 执行改写或 shell 复制，但允许主会话用原生只读工具（`read`、`grep`、`glob` 等）直接查看隔离工作区中的候选文件与预览产物。前台保护拦截与后台写入边界共用[文件目标解析](../src/core/tool-observation.ts)。
-- **交接原话**。同会话、同工作目录暂存最近 6 条未交接的用户原话，避免 `input` 和 `before_agent_start` 重复记入。`dag_run`、`extend`、`resume` 和 `answer`（含预算答复）省略 `briefTurns` 时取全部。显式值必须为正整数，只取最后 N 条。超过现有条数时使用全部，零条可用时仍能启动。参数非法时保留原话，成功交接后消费整份快照。裁剪只影响本次输入，已记入任务的要求继续保留，后续澄清优先。宿主拒绝加额或没有交互界面时也保留补充要求。
+- **交接原话**。同会话、同工作目录暂存最近 6 条未交接的用户原话，避免 `input` 和 `before_agent_start` 重复记入。`dag_run`、`extend`、`resume` 和 `answer` 省略 `briefTurns` 时取全部。显式值必须为正整数，只取最后 N 条。超过现有条数时使用全部，零条可用时仍能启动。参数非法时保留原话，成功交接后消费整份快照。裁剪只影响本次输入，已记入任务的要求继续保留，后续澄清优先。
 - **记录范围**。切换会话或会话分支、在其他目录接收输入、收到非用户启动的前置事件，以及成功取消整单、写回、撤回或放弃后清空待交接内容。另在当前会话内存保留上次派工选中的原话。仅同轮、同目录、同一前序任务失败或取消后重开时可复用，异步唤醒不会授予答复权限。新用户输入、换会话、切目录或放弃交付后失效。任务原话首次超过 1,200 字符时保存为 `.omp-rails/reports/<runId>/_user-brief.md`，修订后按内容另存，提要保留首尾。执行者和评审共用原话，它本身不授予写回权限。
 - **提问时机**。子会话无交互界面，通过 `need_decision` 提交问题并结束本次尝试。主会话负责向用户提问。默认 `timing="batch"`，独立分支运行期间等自然交互或收尾合并提问。执行者可为人工检查点、高代价返工等指定 `now`。若某项成为待执行 `join="all"` 步骤唯一未满足的依赖，调度时会重新判断并提示及时询问。盲审仍用未核验项报告缺口。
-- **答复范围与风险分层**。主会话按任务、步骤、问题快照与提问时间核对答复资格：本轮必须有真人聊天发言或有效原生 `ask` 提交（超时/取消不计入），且发生在提问之后，杜绝唤醒回合自答；同时代码自动把真人原话经 `userBrief` 透传给子步骤和盲审。普通业务拍板（`need_decision`）支持任意非空自然语言答复与纯序号/字母展开，仅校验选项序号未越界及显式整单取消。高风险的一次性外部核实（`unconfirmed_action`）与预算暂停统一通过宿主原生 `ctx.ui.select`（回退 `confirm`）由真人点选确认，无 UI 时失败关闭。
-- **权限与原话**。当次主 Agent 处理结束（`agent_end`）即收回答复资格，唤醒回合不可自答。预算答复不带步骤编号，加额、外部核实与重新开放一次性外部工具均经宿主交互界面核实。
+- **答复范围与风险分层**。主会话按任务、步骤、问题快照与提问时间核对答复资格：本轮必须有真人聊天发言或有效原生 `ask` 提交（超时/取消不计入），且发生在提问之后，杜绝唤醒回合自答；同时代码自动把真人原话经 `userBrief` 透传给子步骤和盲审。普通业务拍板（`need_decision`）支持任意非空自然语言答复与纯序号/字母展开，仅校验选项序号未越界及显式整单取消。高风险的一次性外部核实（`unconfirmed_action`）统一通过宿主原生 `ctx.ui.select`（回退 `confirm`）由真人点选确认，无 UI 时失败关闭。
+- **权限与原话**。当次主 Agent 处理结束（`agent_end`）即收回答复资格，唤醒回合不可自答。外部核实与重新开放一次性外部工具均经宿主交互界面核实。
 - **报告与产物**。步骤输出超过 600 字符时保存全文至 `.omp-rails/reports/<runId>/`，摘要附文件路径和行号目录；最近已完成任务的报告目录自动保留若干份供后续任务和主会话直接读取，取消的任务或超限历史记录在淘汰时自动回收。下游可读取上游报告、回执索引，以及 `visual`（图片和 PDF）和 `media3d`（3D、音视频与游戏工程等）产物清单。
 - **独立评审**。`strict` 逐步复核（线性串行写步骤已逐段通过校验与盲审时不重复触发多余的集成重审；并行写合并后仍执行集成复核）。`balanced` 强制复核终点交付，多步写入统一合并为一次集成盲审，避免末步重复双审。两者均不能靠 `review: false` 跳过必审交付。`fast` 和 `balanced` 中间步骤可显式免审。内建保护文件和可信项目的自定义保护文件始终触发复核。`write` 与 `check` 盲审（含合并候选集成盲审）在一次性干净封存快照副本中以 `mode="check"` 运行（开放只读与 `bash`/`eval`/`lsp` 本地边界反例核查，禁用写文件、MCP、外部工具与 `need_decision`，阅后即焚不污染候选快照与返修工作树，默认路由 `brainModel`）；`read` 与 `action` 盲审保持纯静态只读（`mode="read"`），防止触发外部副作用。
-- **评审记录与交付结论**。通过的 `read`、`check`、`action`、`write` 分开显示执行状态与实际评审结论。没有独立结论时，显式免审显示 `skipped`，其余显示 `not_run`。汇合评审单列。服务报错、协议重试耗尽和预算暂停均未取得有效结论，保留原因，不记内容驳回。通过但有未核验项仍须暂存。`formatDeliveryOutcome` 作为单真源覆盖全部 11 种 `RunStatus`。
+- **评审记录、模型回退与交付结论**。通过的 `read`、`check`、`action`、`write` 分开显示执行状态与实际评审结论。没有独立结论时，显式免审显示 `skipped`，其余显示 `not_run`。汇合评审单列。当所配可选角色模型（`brainModel`/`workerModel`）配额耗尽或不可用且与当前主会话模型不同时，自动回退至主会话模型并在短期冷却窗口内复用回退，记录透明回退说明；若所有可用模型均发生服务异常或协议重试耗尽，未取得有效评审结论的步骤与合并候选均保留已封存快照并进入 `paused` 断点（不记为内容驳回，也不销毁已完成进度）。通过但有未核验项仍须暂存。`formatDeliveryOutcome` 作为单真源覆盖全部 11 种 `RunStatus`。
 - **视觉核对**。盲审返回 `PASS` 或 `FAIL`，只在有未核验项时列 `UNVERIFIED`。`0 fail` 及正常描述性英文动词（如 `invalid tokens fail cleanly`）不会误判为驳回，仅显式冲突的 `PASS`/`FAIL` 裁决行触发重试。存在视觉产物时，仅在主评审模型明确不支持图像且 `@vision` 可解析并支持图像时切换；明确缺少图像能力或盲审未执行 `read` 读取该视觉文件时，将对应产物列为未核验（支持分段 `read` 大文件与多页 PDF）。
 - **能力边界、本地核验与外部操作**。工具能力由 [tool-observation.ts](../src/core/tool-observation.ts) 的单真源分类器分为 `control`、`read_only`、`local_compute`（内置 `bash`/`eval`/`lsp`/`debug`/`python`）、`local_file_mutate` 与 `external`（MCP、浏览器、fetch 与未知非只读工具）。`read` 为纯静态只读，不允许 `verify`。`check` 在一次性隔离副本内仅开放 `read_only` 与 `local_compute`，机械禁用写文件、MCP、浏览器与扩展发现，声明的 `verify` 在干净封存快照上确定性执行；`check` 不受上游未核验项阻塞，不启用外部回执账本。`action` 面向外部系统；仅当 `mode="action"` 且不可重试（`retryable: false` 或 `actionRetry="hold"`）时启用一次性外部回执锁定与人工核实（`unconfirmed_action`），普通可重试 `action` 与本地 `write` 步骤不冻结外部重试锁。
 - **外部操作前后的检查**。`check`、`write` 与 `action` 的 `verify` 与 `handoff.verify` 都在该步执行后运行（每步最多 20 条命令）。若发布前必须检查多路合并结果或独立跑测，让一个无外部副作用的 `check` 步骤依赖全部输入，再让发布步骤依赖检查通过。
@@ -79,9 +79,9 @@ flowchart TB
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
-| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（6 项意图设置 + 500ms 读盘缓存 + 模型多模态能力探测）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与预算决定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、文件目标提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
+| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + 读盘缓存 + 模型多模态与可用性探测）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
 | `src/runner/` | `core`, `runner` | `dag-scheduler` 负责受控并发调度。工作区、执行和交付模块按下表分工。 |
-| `src/host/` | `core`, `runner`, `host` | `approval`（宿主 `ctx.ui.confirm`/`select` 写回、受保护文件 preview 签名校验、预算与外部核实）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（事前对齐、伴随/严格模式指引与阶段规程）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
+| `src/host/` | `core`, `runner`, `host` | `approval`（宿主 `ctx.ui.confirm`/`select` 写回、受保护文件 preview 签名校验与外部核实）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（事前对齐、伴随/严格模式职责分工与阶段规程）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
 | `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、对原生 `task` 子代理继承受保护文件直写守卫、注册 4 工具与 `/dag`、`/audit`、内部状态防篡改与隔离副本只读放行、原生 `ask` 提交捕获、同步工具可见性和手册注入 |
 
 | 执行环节 | 主要模块 |

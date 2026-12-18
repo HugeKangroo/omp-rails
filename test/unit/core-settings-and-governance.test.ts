@@ -127,7 +127,7 @@ describe("core/settings, governance & knowledge-audit", () => {
 
       const untrusted = loadRailsSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: false });
       expect(untrusted.mode).toBe("strict_coordinator");
-      expect(untrusted.maxCostUsd).toBe(2.5);
+      expect("maxCostUsd" in untrusted).toBe(false);
       expect(untrusted.workerModel).toBe("");
 
       const trusted = loadRailsSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: true });

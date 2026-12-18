@@ -4,11 +4,11 @@ import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt } from "../core/receipts.ts";
-import { getRigorPolicy } from "../core/settings.ts";
+import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, planContext, upstreamEvidence } from "./reports.ts";
-import { isBudgetExceeded, offloadStepSummary, requiresReconciliation } from "./run-store.ts";
+import { offloadStepSummary, requiresReconciliation } from "./run-store.ts";
 import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
 import {
   isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
@@ -159,6 +159,12 @@ function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | unde
   if (turn.truncated) {
     return { passed: false, feedback: "上一次输出因达到长度上限截断 (stopReason=length)，请直接给出精简完整的最终结论（长细节可分段或落盘）。" };
   }
+  if (turn.outcome === "error" && isModelInfraError(turn.error)) {
+    return {
+      passed: false, infraPaused: true,
+      feedback: `模型或网络服务暂时不可用（${turn.error}），已原地暂停并保留已完成进度；切换可用模型或恢复服务后继续即可从当前步骤接续。`,
+    };
+  }
   return { passed: false, aborted: turn.outcome === "aborted", fatal: true, feedback: turn.error ?? `Step ended with ${turn.outcome}` };
 }
 function settleGateOutcome(
@@ -170,8 +176,8 @@ function settleGateOutcome(
     return true;
   }
   step.pendingReview = gate.pendingReview;
-  if (gate.pendingReview) {
-    run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true;
+  if (gate.pendingReview || gate.infraPaused) {
+    step.status = "paused"; step.error = gate.feedback || undefined;
   } else if (gate.needsDecision) {
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
@@ -207,7 +213,6 @@ export async function runStepPipeline(input: {
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
   for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= maxAttempts; attempt += 1) {
-    if (attempt > 1 && isBudgetExceeded(run)) { run.budgetPaused = true; step.status = "paused"; step.pausedByBudget = true; persist(); return; }
     let assistantText: string, gate: StepGateOutcome | undefined;
     const pending = step.pendingReview;
     const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
@@ -227,6 +232,7 @@ export async function runStepPipeline(input: {
         readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
       );
       step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
+      if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
       if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
       if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
       gate = workerInterruption(turn);

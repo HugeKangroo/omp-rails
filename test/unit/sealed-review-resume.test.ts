@@ -24,11 +24,11 @@ const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0.1 };
 const write: StepInput = { id: "write", title: "Write", goal: "Create summary.txt from ignored data", mode: "write", review: true };
 const action: StepInput = { id: "action", title: "Submit", goal: "Submit result", mode: "action", dependsOn: ["write"], retryable: false, review: false };
 
-async function resumeBudget(scheduler: DagScheduler, runtime: SchedulerRuntime, newMaxCostUsd = 1): Promise<RunState> {
+async function resumePausedReview(scheduler: DagScheduler, runtime: SchedulerRuntime): Promise<RunState> {
   const saved = scheduler.hydrate(cwd)!;
-  expect(saved.budgetPaused).toBe(true);
+  expect(saved.status).toBe("paused");
   expect(saved.steps[0]!.pendingReview).toBeDefined();
-  await scheduler.answerDecision("", "继续", runtime, { budgetDecision: "continue", newMaxCostUsd });
+  await scheduler.resumeRun(runtime);
   await scheduler.waitForIdle();
   return loadActiveRun(cwd)!;
 }
@@ -114,12 +114,13 @@ test("gitignored data/ and .venv/ are bridged into native_cow workspaces (while 
   }
 });
 
-test("budget-paused sealed write review resumes cleanly across hot, manual-pause, and cold restarts without rerunning the worker", async () => {
+test("infra-paused sealed write review resumes cleanly across hot and cold restarts without rerunning the worker", async () => {
   initGit(false);
   const calls: string[] = [];
+  let outage = true;
   const scheduler = new DagScheduler();
   const runtime: SchedulerRuntime = {
-    settings: { ...DEFAULT_SETTINGS, maxCostUsd: 0.05 },
+    settings: DEFAULT_SETTINGS,
     isProjectTrusted: true,
     canAutoApply: () => true,
     async executeTurn({ step, workDir, onExternalSideEffect }) {
@@ -135,13 +136,17 @@ test("budget-paused sealed write review resumes cleanly across hot, manual-pause
     },
     async reviewStep() {
       calls.push("review");
+      if (outage) {
+        outage = false;
+        return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage };
+      }
       return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
     },
   };
   scheduler.startRun({ cwd, goal: write.goal, applyMode: "auto", steps: [write, action], runtime });
   await scheduler.waitForIdle();
-  const result = await resumeBudget(scheduler, runtime, 2);
-  expect(calls).toEqual(["write", "review", "action", "review"]);
+  const result = await resumePausedReview(scheduler, runtime);
+  expect(calls).toEqual(["write", "review", "review", "action", "review"]);
   expect(collectRunUnverifiedNotes(result)).toEqual([]);
   expect(result.status).toBe("applied");
   expect(readFileSync(join(cwd, "sales.csv"), "utf8")).toBe("31");
@@ -150,14 +155,21 @@ test("budget-paused sealed write review resumes cleanly across hot, manual-pause
 
 test("corrupted or unverified pendingReview fails closed on resume instead of trusting tampered worktree state", async () => {
   initGit(false);
+  let outage = true;
   const scheduler = new DagScheduler();
   const runtime: SchedulerRuntime = {
-    settings: { ...DEFAULT_SETTINGS, maxCostUsd: 0.05 }, isProjectTrusted: true,
+    settings: DEFAULT_SETTINGS, isProjectTrusted: true,
     async executeTurn({ workDir }) {
       writeFileSync(join(workDir, "index.txt"), "v1");
       return { outcome: "done", assistantText: "done", usage };
     },
-    async reviewStep() { return { result: { passed: true, verdict: "PASS", issues: [] }, usage }; },
+    async reviewStep() {
+      if (outage) {
+        outage = false;
+        return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage };
+      }
+      return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+    },
   };
   scheduler.startRun({ cwd, goal: write.goal, steps: [write], runtime });
   await scheduler.waitForIdle();
@@ -165,7 +177,7 @@ test("corrupted or unverified pendingReview fails closed on resume instead of tr
   saved.steps[0]!.pendingReview!.verified = false;
   writeFileSync(runStateFilePath(cwd), JSON.stringify(saved));
   const cold = new DagScheduler();
-  const failed = await resumeBudget(cold, runtime, 2);
+  const failed = await resumePausedReview(cold, runtime);
   expect(failed.status).toBe("failed");
   expect(failed.steps[0]!.error).toContain("校验封存记录");
 });

@@ -202,50 +202,19 @@ for (const boundary of ["session_switch", "session_branch", "cwd", "wakeup"]) {
   });
 }
 
-function seedRun(budgetPaused: boolean) {
+function seedRun() {
   const base = { ...step, dependsOn: [], join: "all", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
   const question = { ...base, status: "waiting_decision", decision: { question: "含税吗？", askedAt: 1 } };
-  const paused = { ...base, status: "paused", pausedByBudget: true };
   mkdirSync(join(cwd, ".omp-rails"), { recursive: true });
   writeFileSync(runStateFilePath(cwd), JSON.stringify({
     schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-A", cwd, goal: "报价", isGitRepo: false, status: "waiting_decision",
-    budgetPaused, maxCostUsd: budgetPaused ? 0.05 : 2, spentUsd: 0.06, rigor: "fast", createdAt: 1, updatedAt: 100,
-    steps: budgetPaused
-      ? [question, { ...paused, id: "local" }, { ...paused, id: "export", mode: "action", goal: "导出" }]
-      : [question, { ...question, id: "file", decision: { question: "上传吗？", askedAt: 2 } }],
+    spentUsd: 0.06, rigor: "fast", createdAt: 1, updatedAt: 100,
+    steps: [question, { ...question, id: "file", decision: { question: "上传吗？", askedAt: 2 } }],
   }));
 }
 
-for (const approved of [true, false]) {
-  test(`budget approval=${approved} retains restrictions and cannot undo a manual pause`, async () => {
-    seedRun(true);
-    const user = "预算加到 2 美元，只在本机做，先别导出，含税";
-    const control = (args: object) => call("dag_control", args, {
-      ...ctx(), ui: { select: async (_title: string, options: string[]) => options[approved ? 0 : 1] },
-    });
-    await prompt(user);
-    await control({ action: "pause", stepId: "export" });
-    const cap = { action: "answer", answer: "预算加到 2 美元", newMaxCostUsd: 2 };
-    expect(await control({ ...cap, stepId: "obsolete" })).toContain("未找到");
-    expect(state().budgetPaused).toBe(true);
-    expect(await control(cap)).toContain(approved ? "提高至" : "保持预算暂停");
-    const before = state();
-    expect(before.userBrief).toBe(user);
-    expect(before.maxCostUsd).toBe(approved ? 2 : 0.05);
-    expect(before.budgetPaused).toBe(!approved);
-    expect(before.steps[0].status).toBe("waiting_decision");
-    expect(before.steps[2]).toMatchObject({ status: "paused", pausedByBudget: false, attempt: 1 });
-    expect(await control({ action: "answer", stepId: "check", answer: "含税" })).toContain("runId=run-A");
-    const after = state();
-    expect(after.steps[0].decisionHistory[0].answer).toBe("含税");
-    expect(after.steps[2]).toMatchObject({ status: "paused", pausedByBudget: false, attempt: 1 });
-    expect(after.userBrief).toBe(user);
-    if (!approved) expect(after.steps.every((s: any) => s.status !== "running")).toBe(true);
-  });
-}
-
 test("answers require live human turns and cannot come from a synthetic wakeup, extension input, or pause", async () => {
-  seedRun(false);
+  seedRun();
   const answer = (stepId: string, answer: string) => call("dag_control", { action: "answer", stepId, answer });
   await prompt("含税，不允许上传。");
   expect(await answer("file", "先不选")).toContain("已拦截");
@@ -262,7 +231,7 @@ test("answers require live human turns and cannot come from a synthetic wakeup, 
 });
 
 test("status identifies an urgent question during parallel work instead of telling the coordinator to wait", async () => {
-  seedRun(false);
+  seedRun();
   const run = state();
   run.steps[0].decision.timing = "now";
   run.steps.push({ ...run.steps[1], id: "other", status: "running", decision: undefined });
@@ -316,7 +285,7 @@ test("strict mode guards calls even when the current tools are stale or the host
 });
 
 test("cancelling one question removes it while keeping the other answer and constraints in the same turn", async () => {
-  seedRun(false);
+  seedRun();
   const text = "取消上传，含税，报价只留在本机";
   await prompt(text);
   const summary = await call("dag_control", { action: "cancel", stepId: "file" });
@@ -328,7 +297,7 @@ test("cancelling one question removes it while keeping the other answer and cons
 });
 
 test("a replacement question cannot inherit the same turn's reply even when the step id is reused", async () => {
-  seedRun(false);
+  seedRun();
   await prompt("含税");
   const run = state();
   run.steps[0].decision = { question: "允许发送吗？", askedAt: 3 };
@@ -342,7 +311,7 @@ test("a replacement question cannot inherit the same turn's reply even when the 
 const control = (action: string, args: object = {}) => call("dag_control", { action, ...args });
 const answer = (stepId: string, answer: string) => control("answer", { stepId, answer });
 function seedChoices() {
-  seedRun(false);
+  seedRun();
   const run = state();
   Object.assign(run.steps[0].decision, { question: "选哪段？", options: ["第一段", "第二段"] });
   Object.assign(run.steps[1].decision, { question: "哪种格式？", options: ["CSV", "JSON"] });
@@ -351,7 +320,7 @@ function seedChoices() {
 }
 
 test("agent_end expires unused clauses before an OMP wakeup with no input or before_agent_start", async () => {
-  seedRun(false);
+  seedRun();
   await prompt("含税，只在本机处理。");
   const first = await answer("check", "含税");
   expect(first).not.toContain("请结束本轮");
@@ -365,7 +334,7 @@ test("agent_end expires unused clauses before an OMP wakeup with no input or bef
 });
 
 test("a tool-list refresh can repeat before_agent_start without creating a second human input", async () => {
-  seedRun(false);
+  seedRun();
   const start = () => hooks.get("before_agent_start")!({ reason: "prompt", prompt: "含税" }, ctx());
   hooks.get("input")!({ source: "extension", text: "含税" }, ctx());
   await start();
@@ -481,45 +450,14 @@ test("shrinking or temporarily deferring the same set of questions does not prom
   expect(notices).toHaveLength(2);
 });
 
-test("a local cancellation with a higher cap still asks for approval and only releases local work", async () => {
-  seedRun(true);
-  const text = "取消导出并把预算加到2美元";
-  await prompt(text);
-  await control("pause", { stepId: "export" });
-  let selections = 0;
-  await call("dag_control", { action: "answer", answer: text, newMaxCostUsd: 2 }, {
-    ...ctx(), ui: { select: async (_title: string, choices: string[]) => { selections++; return choices[0]; } },
-  });
-  expect(selections).toBe(1);
-  expect(state().maxCostUsd).toBe(2);
-  expect(state().steps[1].status).toBe("running");
-  expect(state().steps[2].status).toBe("paused");
-  expect(state().userBrief).toBe(text);
-});
-
-test("a failed restriction cannot be followed by a same-turn budget release", async () => {
-  seedRun(true);
-  const text = "别导出，预算加到2美元";
-  await prompt(text);
-  expect(await control("pause", { stepId: "wrong" })).toContain("未找到");
-  let selections = 0;
-  await call("dag_control", { action: "answer", answer: "预算加到2美元", newMaxCostUsd: 2 }, {
-    ...ctx(), ui: { select: async (_title: string, choices: string[]) => { selections++; return choices[0]; } },
-  });
-  expect(selections).toBe(0);
-  expect(state().budgetPaused).toBe(true);
-  expect(state().steps[2].status).toBe("paused");
-});
-
 function seedPaused() {
-  seedRun(true);
-  const run = state();
-  run.status = "paused";
-  run.budgetPaused = false;
-  run.maxCostUsd = 2;
-  run.steps.shift();
-  for (const s of run.steps) s.pausedByBudget = false;
-  writeFileSync(runStateFilePath(cwd), JSON.stringify(run));
+  const base = { ...step, dependsOn: [], join: "all", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, status: "paused" };
+  mkdirSync(join(cwd, ".omp-rails"), { recursive: true });
+  writeFileSync(runStateFilePath(cwd), JSON.stringify({
+    schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-A", cwd, goal: "报价", isGitRepo: false, status: "paused",
+    spentUsd: 0.06, rigor: "fast", createdAt: 1, updatedAt: 100,
+    steps: [{ ...base, id: "local" }, { ...base, id: "export", mode: "action", goal: "导出" }],
+  }));
 }
 
 test("same-turn resume cannot reverse a pause even when the host refreshes the tool surface", async () => {

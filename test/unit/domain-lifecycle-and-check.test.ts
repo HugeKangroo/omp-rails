@@ -466,7 +466,7 @@ describe("Domain 4: exhaustive RunStatus delivery outcome coverage", () => {
     };
     return {
       runId: "r-status", cwd: "/tmp/repo", goal: "Ship feature", isGitRepo: true, status,
-      steps: [step1, step2], spentUsd: 0, maxCostUsd: 1, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      steps: [step1, step2], spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       ...extra,
     };
   }
@@ -540,7 +540,6 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
           spentUsd: 0,
         }],
         spentUsd: 0.1,
-        maxCostUsd: 0,
         rigor: "balanced",
         createdAt: 1000,
         updatedAt: 1000,
@@ -643,7 +642,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     expect(goal).toContain("falsify a degenerate implementation");
 
     const pb = buildPlaybookBlock("assist", null)!;
-    expect(pb).toContain("默认优先使用 dag_run");
+    expect(pb).toContain("默认交由 dag_run 执行");
     expect(pb).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
   });
 
@@ -706,7 +705,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
           status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify A?", askedAt: 1000 },
           attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
         }],
-        spentUsd: 0.1, maxCostUsd: 0, rigor: "balanced", createdAt: 1000, updatedAt: 1000,
+        spentUsd: 0.1, rigor: "balanced", createdAt: 1000, updatedAt: 1000,
       };
       mkdirSync(path.dirname(runAFile), { recursive: true });
       writeFileSync(runAFile, JSON.stringify(stalledA));
@@ -798,7 +797,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const writeRec = (sid: string, status: RunState["status"], updatedAt: number) => {
         const rec: RunState = {
           schemaVersion: 4, sessionId: sid, runId: `run-${sid}`, cwd: repo, goal: sid,
-          isGitRepo: true, status, steps: [], spentUsd: 0, maxCostUsd: 0, rigor: "fast",
+          isGitRepo: true, status, steps: [], spentUsd: 0, rigor: "fast",
           createdAt: updatedAt, updatedAt,
         };
         writeFileSync(runStateFilePath(repo, sid), JSON.stringify(rec));
@@ -981,7 +980,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         schemaVersion: 4, runId: "run-iso1", cwd: isoDir, sessionId: sid, goal: "Test", isGitRepo: false,
         status: "ready_to_apply", candidateWorktree: fakeCand, applyMode: "confirm",
         steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.py"], verifyRuns: [], spentUsd: 0 }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       }));
       const handlers = new Map<string, (...args: any[]) => any>();
       railsExtension({
@@ -1189,7 +1188,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         writeFileSync(runFile, JSON.stringify({
           schemaVersion: 5, runId: `run-${userText.length}`, sessionId: sid, goal: "Boundary check",
           cwd, launchCwd: cwd, isGit: false, isolationMode: "native_cow", applyMode: "confirm",
-          status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+          status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0,
           steps: [{ ...step, decision: { ...step.decision, askedAt: 1 } }],
         }));
         const hooks = new Map<string, (...args: any[]) => any>();
@@ -1232,7 +1231,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
   });
 
   test("audit P0-P2 fixes: rename/Move-to guard, canonical host reconciliation, retryable action ordinary decision, multi-clause/same-label turns, sibling-persist stability, unsealed visual export, linear cancel no-hang, and P2 edge guards", async () => {
-    const { interpretBudgetDecision, interpretDecision } = await import("../../src/core/decisions.ts");
+    const { interpretDecision } = await import("../../src/core/decisions.ts");
     const { extractDirectWritePaths } = await import("../../src/core/tool-observation.ts");
     const { formatReadOnlyDagSummary } = await import("../../src/host/status-ui.ts");
     const { createSubagentBridge } = await import("../../src/host/subagent-bridge.ts");
@@ -1269,15 +1268,10 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     };
     expect(interpretDecision(retryQueryStep, "用备用端点")).toMatchObject({ action: "accept", held: false, text: "用备用端点" });
 
-    // Budget minimal deterministic rules:
-    for (const stop of ["2", "B", "不要加钱", "停止并保留已完成结果", "stop", "cancel"]) expect(interpretBudgetDecision(stop)).toBe("stop");
-    for (const cont of ["1", "A", "继续", "好，跑完吧", "预算加到 2 美元"]) expect(interpretBudgetDecision(cont)).toBe("continue");
-    for (const nonBudget of ["现在花了多少钱？", "先不选", "保持暂停"]) expect(interpretBudgetDecision(nonBudget)).toBeUndefined();
-
     // P1-12: /dag does NOT leak allowActionRetry=true or agentHubId!
     const dagSummary = formatReadOnlyDagSummary({
       schemaVersion: 5, runId: "r-dag", goal: "G", cwd: "/tmp", isGitRepo: false, status: "waiting_decision",
-      spentUsd: 0, maxCostUsd: 5, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       steps: [{ ...heldStep, agentHubId: "hub-secret-123" }],
     });
     expect(dagSummary).not.toContain("allowActionRetry=true");
@@ -1337,7 +1331,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       mkdirSync(path.dirname(runStateFilePath(cwd, sid0)), { recursive: true });
       writeFileSync(runStateFilePath(cwd, sid0), JSON.stringify({
         schemaVersion: 5, runId: "r-g", sessionId: sid0, goal: "G", cwd, launchCwd: cwd, isGitRepo: false, baseCommit: "snap0",
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0,
         steps: [{
           id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1,
           changedFiles: [], verifyRuns: [], spentUsd: 0, worktreePath: wtDir, artifacts: { visual: ["shot.png"] },
@@ -1361,7 +1355,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const r1File = runStateFilePath(cwd, sid1);
       writeFileSync(r1File, JSON.stringify({
         schemaVersion: 5, runId: "r-t1", sessionId: sid1, goal: "T1", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0,
         steps: [heldStep],
       }));
       let selectCalls1 = 0;
@@ -1389,7 +1383,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const sid1c = "sess-reconcile-cancel";
       writeFileSync(runStateFilePath(cwd, sid1c), JSON.stringify({
         schemaVersion: 5, runId: "r-t1c", sessionId: sid1c, goal: "T1c", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        status: "waiting_decision", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0,
         steps: [heldStep],
       }));
       const h1c = makeHarness(sid1c);
@@ -1400,40 +1394,11 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(cancel3.details?.blocked).not.toBe(true);
       expect(JSON.parse(readFileSync(runStateFilePath(cwd, sid1c), "utf8")).status).toBe("cancelled");
 
-      // P1-2 + P2-2: budget pause tolerates newMaxCostUsd: null AND sibling spentUsd/revision drift during host select!
-      const sid4 = "sess-budget-drift";
-      const r4File = runStateFilePath(cwd, sid4);
-      writeFileSync(r4File, JSON.stringify({
-        schemaVersion: 5, runId: "r-t4", sessionId: sid4, goal: "T4", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "waiting_decision", budgetPaused: true, revision: 1, createdAt: 1, updatedAt: 1, spentUsd: 0.06, maxCostUsd: 0.05,
-        steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
-      }));
-      let bSelect = 0;
-      const h4 = makeHarness(sid4, {
-        select: async (_t, opts) => {
-          bSelect++;
-          const disk = JSON.parse(readFileSync(r4File, "utf8"));
-          disk.revision = 4;
-          disk.spentUsd = 0.08;
-          writeFileSync(r4File, JSON.stringify(disk));
-          return opts[0]!;
-        },
-      });
-      await h4.hooks.get("session_start")!({}, h4.ctx);
-      await h4.hooks.get("input")!({ text: "现在花了多少？好，继续吧" }, h4.ctx);
-      await h4.hooks.get("before_agent_start")!({ reason: "prompt", prompt: "现在花了多少？好，继续吧", systemPrompt: "" }, h4.ctx);
-      const wrongStepId = await h4.tools.get("dag_control").execute("t4sid", { action: "answer", stepId: "s1", answer: "继续" }, undefined, undefined, h4.ctx);
-      expect(wrongStepId.content[0].text).toContain("预算上限暂停，答复预算请省略 stepId");
-      const contBudget = await h4.tools.get("dag_control").execute("t4cont", { action: "answer", answer: "继续", newMaxCostUsd: null }, undefined, undefined, h4.ctx);
-      expect(contBudget.details?.blocked).not.toBe(true);
-      expect(contBudget.content[0].text).toContain("已将本次总预算上限提高");
-      expect(bSelect).toBe(1);
-
       // P1-4: ask unlocks answer while pause & resume remain responsive in same turn:
       const sid2 = "sess-ask-preserve";
       writeFileSync(runStateFilePath(cwd, sid2), JSON.stringify({
         schemaVersion: 5, runId: "r-t2", sessionId: sid2, goal: "T2", cwd, launchCwd: cwd, isGitRepo: false,
-        status: "running", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0, maxCostUsd: 5,
+        status: "running", revision: 0, createdAt: 1, updatedAt: 1, spentUsd: 0,
         steps: [
           { id: "s1", title: "S1", goal: "S1", mode: "read", dependsOn: [], join: "all", status: "paused", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
           { id: "s2", title: "S2", goal: "S2", mode: "read", dependsOn: [], join: "all", status: "failed", error: "boom", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
@@ -1750,7 +1715,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       // 4. L1 compact status surfaces native agent://<id> for main agent while /dag diagnostic summary omits it:
       const hubRun: RunState = {
         schemaVersion: 5, runId: "r-hub", goal: "G", cwd: "/tmp", isGitRepo: false, status: "running",
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
         steps: [{ id: "s1", title: "Explore", goal: "E", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, agentHubId: "BrightFox", changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       };
       expect(formatCompactStatus(hubRun, false)).toContain("agent://BrightFox");
@@ -1812,7 +1777,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       writeFileSync(holdFile, JSON.stringify({
         schemaVersion: 4, runId: "run-qhold", sessionId: sidHold, cwd, launchCwd: cwd, isGitRepo: false,
         goal: "Export check", applyMode: "confirm", status: "waiting_decision",
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
         steps: [{
           id: "action", title: "Export batch", goal: "Export", mode: "action", retryable: false, dependsOn: [], join: "all",
           status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0, lastExternalFailed: true,
@@ -1876,7 +1841,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const deadRunning: any = {
         schemaVersion: 4, ownerPid: 99999999, runId: "run-f5", sessionId: sidF5, cwd, launchCwd: cwd, isGitRepo: false,
         goal: "Interrupted task", applyMode: "confirm", status: "running",
-        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
         steps: [{ id: "s1", title: "Step 1", goal: "Read", mode: "read", review: false, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       };
       const norm = normalizeHydratedRun(structuredClone(deadRunning));

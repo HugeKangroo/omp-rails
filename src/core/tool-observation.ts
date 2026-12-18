@@ -183,3 +183,69 @@ export function sanitizeReceiptText(raw: string, maxChars = 600): string {
   const omitted = Math.max(1, cleaned.length - headLen - tailLen);
   return `${cleaned.slice(0, headLen)}…[已截断 ${omitted} 字符]…${tailLen > 0 ? cleaned.slice(cleaned.length - tailLen) : ""}`;
 }
+
+const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
+export function queryHint(input: any): string {
+  if (typeof input?.command === "string") return sanitizeReceiptText(input.command.trim().replace(/\s+/g, " "), 240);
+  const target = input?.url ?? input?.path ?? input?.file_path ?? input?.query ?? input?.pattern;
+  if (typeof target !== "string" || !target) return "";
+  if (/^https?:\/\//i.test(target)) {
+    const url = URL.parse(target);
+    if (!url) return "";
+    for (const key of [...url.searchParams.keys()]) if (CREDENTIAL_KEY.test(key)) url.searchParams.delete(key);
+    return url.origin + url.pathname + (url.search ? " ref=" + shortHash(url.search) : "");
+  }
+  const extra = Object.keys(input).filter(k => !CREDENTIAL_KEY.test(k) && input[k] !== target).sort();
+  return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
+}
+
+export interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
+export interface ObservedSideEffectEvent extends ObservedSideEffectPayload {
+  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
+}
+export interface ToolLifecycleTracker {
+  onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
+  onResult: (toolName: string, callId: string | undefined, input: unknown, details: Record<string, unknown> | undefined, build: () => ObservedSideEffectPayload) => void;
+  onEnd: (toolName: string, callId: string | undefined, isError: boolean) => void;
+  hadExternalSideEffect: () => boolean;
+}
+export function createToolLifecycleTracker(
+  pi: any, mode: StepMode, emit?: (ev: ObservedSideEffectEvent) => void,
+): ToolLifecycleTracker {
+  const pending: Array<{ toolName: string; callId?: string }> = [];
+  let executed = false;
+  const take = (toolName: string, callId?: string) => {
+    if (callId) {
+      for (let i = pending.length - 1; i >= 0; i -= 1) {
+        if (pending[i]!.callId === callId && pending[i]!.toolName === toolName) return pending.splice(i, 1)[0];
+      }
+      return undefined;
+    }
+    const idx = pending.findIndex(e => !e.callId && e.toolName === toolName);
+    return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
+  };
+  return {
+    onStart(toolName, callId) {
+      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
+      pending.push({ toolName, callId });
+      emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
+    },
+    onResult(toolName, callId, _input, details, build) {
+      if (isUnexecutedToolResult(details)) {
+        const tracked = take(toolName, callId);
+        if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+        return;
+      }
+      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
+      take(toolName, callId);
+      executed = true;
+      emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
+    },
+    onEnd(toolName, callId, isError) {
+      if (!isError) return;
+      const tracked = take(toolName, callId);
+      if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+    },
+    hadExternalSideEffect: () => executed || pending.length > 0,
+  };
+}

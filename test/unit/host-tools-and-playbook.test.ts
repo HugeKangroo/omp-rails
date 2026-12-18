@@ -54,7 +54,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const steps = buildDagSteps([{ id: "one", title: "One", goal: "Check", mode }]);
       const run: RunState = {
         runId: "proof", cwd: "/tmp", goal: "Check", status: "completed", steps, isGitRepo: false,
-        spentUsd: 0, maxCostUsd: 1, rigor: "fast", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
       };
       const step = steps[0]!;
       expect(formatReadOnlyDagSummary(run)).not.toContain("review=");
@@ -81,7 +81,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     })));
     const run: RunState = {
       runId: "four", cwd: "/tmp", goal: "Review", status: "running", steps, isGitRepo: false,
-      spentUsd: 0, maxCostUsd: 1, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     };
     steps[0]!.status = steps[1]!.status = "passed";
     steps[2]!.status = "running";
@@ -124,14 +124,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
-    expect(block).toContain("伴随模式（默认优先使用 dag_run");
-    expect(strictBlock).not.toContain("伴随模式（默认优先使用");
-    // Idle playbook stays compact and omits active-run state-machine noise:
+    expect(block).toContain("伴随模式（职责分工）");
+    expect(strictBlock).not.toContain("伴随模式（职责分工）");
     expect(block.length).toBeLessThan(1_300);
     expect(block).not.toContain("allowActionRetry=true");
     expect(block).not.toContain("当前阶段规程");
-    expect(block).toContain("默认优先使用 dag_run");
-    expect(block).toContain("原生 task 子代理");
+    expect(block).toContain("默认交由 dag_run 执行");
+    expect(block).toContain("原生 task");
     for (const guide of [block, strictBlock]) {
       for (const cue of ["主会话是唯一交互窗口", "做计划拆解，不做串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
         expect(guide).toContain(cue);
@@ -152,7 +151,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const readyGuide = buildPlaybookBlock("assist", {
       runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0 }],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     expect(readyGuide).toContain("当前阶段规程（待确认写回）");
     expect(readyGuide).toContain('dag_apply(action="preview")');
@@ -160,10 +159,16 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const runningGuide = buildPlaybookBlock("assist", {
       runId: "r-run", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     expect(runningGuide).toContain("当前阶段规程（运行中）");
-    expect(runningGuide).toContain("禁用 wait");
+    expect(runningGuide).toContain("可用原生 wait");
+    const strictRunningGuide = buildPlaybookBlock("strict_coordinator", {
+      runId: "r-run-s", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
+      steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    expect(strictRunningGuide).not.toContain("可用原生 wait");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -173,7 +178,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         { id: "b", title: "Step B", goal: "B", mode: "write", dependsOn: [], join: "all", status: "waiting_decision", decision: { question: "Q2?", askedAt: 2 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
         { id: "c", title: "Step C", goal: "C", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
       ],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     };
     const multiBlock = buildPlaybookBlock("assist", multiWaitRun)!;
     expect(multiBlock).toContain("共 2 个问题");
@@ -201,10 +206,6 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     slow.status = "passed";
     expect(formatStepLaneDelivery(multiWaitRun, slow)).toContain("Q1?");
     expect(formatStepLaneDelivery(multiWaitRun, slow)).toContain("Q2?");
-    const mixed = buildPlaybookBlock("assist", { ...multiWaitRun, budgetPaused: true });
-    expect(mixed).toContain("费用上限暂停");
-    expect(mixed).toContain("Q1?");
-    expect(mixed).toContain("Q2?");
   });
 
   test("bridges ctx.startAgent cleanly, forwards only valid messages, and formats status lines", async () => {
@@ -245,7 +246,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(formatStatusLine("assist", {
       runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: false, status: "ready_to_apply",
       steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })).toContain("待预览或确认写回");
     expect(formatReadOnlyDagSummary(null)).toContain("没有任务计划");
 
@@ -305,7 +306,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(runStateFilePath(dir), JSON.stringify({
         runId: "run-keep", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", acceptance: ["No breaking API change"], dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       }));
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-rails": { mode: "off" } },
@@ -485,7 +486,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(runStateFilePath(dir), JSON.stringify({
         schemaVersion: RUN_SCHEMA_VERSION, runId: "run-sens", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, verifiedConfigHash: computeVerifyConfigHash(repoRoot, true, "balanced"), status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: candidateCommit, changedFiles: ["skills/demo/SKILL.md"], verifyRuns: [], spentUsd: 0 }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
       }));
       const tools = new Map<string, any>();
       const handlers = new Map<string, (...args: any[]) => any>();
@@ -557,7 +558,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(runStateFilePath(ordDir), JSON.stringify({
         schemaVersion: RUN_SCHEMA_VERSION, runId: "run-ord", cwd: ord.repoRoot, goal: "ordinary", isGitRepo: true, baseCommit: ord.baseCommit, candidateCommit: ord.candidateCommit, verifiedCandidateCommit: ord.candidateCommit, verifiedConfigHash: computeVerifyConfigHash(ord.repoRoot, true, "fast"), status: "ready_to_apply",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: ord.candidateCommit, changedFiles: ["note.txt"], verifyRuns: [], spentUsd: 0 }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
+        spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
       }));
       const ordNoUi = await dagApply.execute("7a", { action: "apply" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
       expect(ordNoUi.content[0].text).toContain("无宿主交互确认界面");
@@ -574,32 +575,6 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       expect(ordApprove.content[0].text).toContain("已成功写回工作区");
       expect(readFileSync(path.join(ordDir, "note.txt"), "utf8")).toBe("plain\n");
-
-      // 8. S02 host tool layer: budgetPaused fails closed without UI, keeps paused on "保持暂停", stops on "不要加钱":
-      writeFileSync(runStateFilePath(ordDir), JSON.stringify({
-        runId: "run-bgt", cwd: ord.repoRoot, goal: "budget", isGitRepo: true, baseCommit: ord.baseCommit, status: "waiting_decision", budgetPaused: true,
-        steps: [
-          { id: "s1", title: "S1", goal: "G1", mode: "read", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06 },
-          { id: "s2", title: "S2", goal: "G2", mode: "read", dependsOn: ["s1"], join: "all", status: "paused", pausedByBudget: true, attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
-        ],
-        spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 101,
-      }));
-      const bgtTools = new Map<string, any>();
-      const budgetHooks = new Map<string, (...args: any[]) => any>();
-      railsExtension({ registerTool: (t: any) => bgtTools.set(t.name, t), registerCommand: () => undefined, on: (k: string, fn: any) => budgetHooks.set(k, fn) });
-      const budgetPrompt = (prompt: string) => budgetHooks.get("before_agent_start")!({ reason: "prompt", prompt }, { cwd: ordDir, isProjectTrusted: true });
-      const bgtCtrl = bgtTools.get("dag_control")!;
-      await budgetPrompt("继续");
-      const bgtNoUi = await bgtCtrl.execute("8a", { action: "answer", answer: "继续" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
-      expect(bgtNoUi.content[0].text).toContain("预算续批已拦截");
-      await budgetPrompt("继续");
-      const bgtKeep = await bgtCtrl.execute("8b", { action: "answer", answer: "继续" }, undefined, undefined, {
-        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { select: async (_t: string, opts: string[]) => opts[1] },
-      });
-      expect(bgtKeep.content[0].text).toContain("已保持预算暂停");
-      await budgetPrompt("不要加钱");
-      const bgtStop = await bgtCtrl.execute("8c", { action: "answer", answer: "不要加钱" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
-      expect(bgtStop.content[0].text).toContain("已停止继续消耗预算");
       expect(dagCtrl).toBeTruthy();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -647,7 +622,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         schemaVersion: RUN_SCHEMA_VERSION, revision: 3, ownerPid: livePid, runId: "run-other", cwd: repoRoot, goal: "g", isGitRepo: true, baseCommit,
         status: "running",
         steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
+        spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 100,
       };
       writeFileSync(runStateFilePath(dir), JSON.stringify(runRunning));
 
@@ -685,17 +660,22 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(confirmCalled).toBe(0);
       expect(res.content[0].text).toContain("基线已相对任务启动时前进或切换");
 
-      // G02: Stale budget approval dialog for Run A is rejected if disk switched to Run B while dialog was open:
+      // G02: Stale external reconciliation dialog for Run A is rejected if disk switched to Run B while dialog was open:
       const runA = {
         schemaVersion: RUN_SCHEMA_VERSION, revision: 2, ownerPid: 999999, runId: "run-A", cwd: repoRoot, goal: "Run A", isGitRepo: true, baseCommit,
-        status: "waiting_decision", budgetPaused: true,
-        steps: [{ id: "a1", title: "A1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "paused", pausedByBudget: true, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06 }],
-        spentUsd: 0.06, maxCostUsd: 0.05, rigor: "fast", createdAt: 1, updatedAt: 100,
+        status: "waiting_decision",
+        steps: [{
+          id: "a1", title: "A1", goal: "G", mode: "action", retryable: false, dependsOn: [], join: "all",
+          status: "waiting_decision", externalOutcomeUnconfirmed: true,
+          decision: { kind: "unconfirmed_action", question: "核实外部状态？", options: ["已人工核实完成", "保持暂停", "取消本次任务"], askedAt: 1 },
+          attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06,
+        }],
+        spentUsd: 0.06, rigor: "fast", createdAt: 1, updatedAt: 100,
       };
       const runB = { ...runA, runId: "run-B", revision: 1, goal: "Run B", steps: [{ ...runA.steps[0], id: "b1", title: "B1" }] };
       writeFileSync(runStateFilePath(dir), JSON.stringify(runA));
-      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "继续" }, { cwd: dir, isProjectTrusted: true });
-      const budgetRes = await tools.get("dag_control")!.execute("c1", { action: "answer", answer: "继续" }, undefined, undefined, {
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "已人工核实完成" }, { cwd: dir, isProjectTrusted: true });
+      const reconcileRes = await tools.get("dag_control")!.execute("c1", { action: "answer", stepId: "a1", answer: "已人工核实完成" }, undefined, undefined, {
         cwd: dir, isProjectTrusted: true, hasUI: true,
         ui: {
           select: async (_title: string, opts: string[]) => {
@@ -704,11 +684,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           },
         },
       });
-      expect(budgetRes.content[0].text).toContain("确认期间任务状态或修订已变更");
+      expect(reconcileRes.content[0].text).toContain("确认期间任务状态或修订已变更");
       const diskB = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
       expect(diskB.runId).toBe("run-B");
-      expect(diskB.maxCostUsd).toBe(0.05);
-      expect(diskB.budgetPaused).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -756,7 +734,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(tools.get("project_audit")?.loadMode).toBeUndefined();
       const project = { ...ctx, startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }) };
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, project);
-      expect(res.content[0].text).toContain("已启动后台计划");
+      expect(res.content[0].text).toContain("已启动隔离计划");
       for (let i = 1; i <= 6; i += 1) {
         expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: "ok" }, ctx)).toBeUndefined();
@@ -783,7 +761,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           { id: "act", title: "Act", goal: "Check", mode: "action", dependsOn: ["prep"], acceptance: ["LOCAL_RULE"], verify: ["echo local"] },
         ],
       }, undefined, undefined, ctx);
-      expect(mergeRes.content[0].text).toContain("已启动后台计划");
+      expect(mergeRes.content[0].text).toContain("已启动隔离计划");
       const mergeDisk = JSON.parse(readFileSync(runStateFilePath(nonGit), "utf8"));
       expect(mergeDisk.steps[0].acceptance).toBeUndefined();
       expect(mergeDisk.steps[1].acceptance).toEqual(["GLOBAL_RULE", "LOCAL_RULE"]);
@@ -809,7 +787,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         branchMode: "action",
         branches: ["Check site A", "Check site B"],
       }, undefined, undefined, ctx);
-      expect(swarmActRes.content[0].text).toContain("已启动后台计划");
+      expect(swarmActRes.content[0].text).toContain("已启动隔离计划");
       expect(swarmActRes.content[0].text).toContain("共 3 步");
       const swarmDisk = JSON.parse(readFileSync(runStateFilePath(nonGit), "utf8"));
       expect(swarmDisk.steps[0].mode).toBe("action");
@@ -827,7 +805,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           artifacts: { visual: ["renders/shot.png"] },
           reviewResult: { passed: true, verdict: "Objective ok", issues: [], unverified: ["Color mood needs human check"] },
         }],
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       };
       writeFileSync(runStateFilePath(nonGit), JSON.stringify(unvRun));
       const previewRes = await tools.get("dag_apply")!.execute("a-prev", { action: "preview" }, undefined, undefined, ctx);
@@ -866,7 +844,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             attempt: 1, commitSha: candidateCommit, changedFiles: ["renders/shot.png"], verifyRuns: [], spentUsd: 0,
             reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Step lighting check needed"] },
           }],
-          spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+          spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
         }));
         let confirmBody = "";
         const applyRes = await tools.get("dag_apply")!.execute("a-unv", { action: "apply" }, undefined, undefined, {
@@ -1095,12 +1073,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(flipSameTurn.content[0].text).toContain("已拦截");
         await tools.get("dag_control")!.execute("c-p25-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
-        // 4. strict_coordinator removes native 'wait' from active tools; active owned run blocks targeted wait polling on DAG steps while allowing bare wait() in assist mode:
+        // 4. strict_coordinator removes native 'wait' from active tools; assist mode cooperates natively with both bare wait({}) and targeted wait({ ids }) without artificial blocks:
         writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator", rigor: "balanced" } } }));
         await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
         expect(activeTools).not.toContain("wait");
         expect(activeTools).toContain("dag_run");
-        // In strict_coordinator, bare wait({}) during an owned active run IS blocked:
         const strictSlowRes = await tools.get("dag_run")!.execute("d-wait-strict", {
           goal: "Strict wait check",
           steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read" }],
@@ -1108,8 +1085,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ...ctx,
           startAgent: () => ({ id: "bg-strict", done: new Promise(() => undefined), cancel: () => undefined }),
         });
-        expect(strictSlowRes.content[0].text).toContain("已启动后台计划");
-        expect(toolCallHook({ toolName: "wait", input: {} }, ctx)?.block).toBe(true);
+        expect(strictSlowRes.content[0].text).toContain("已启动隔离计划");
+        expect(strictSlowRes.content[0].text).toContain("请简报进度并结束本轮");
         await tools.get("dag_control")!.execute("c-wait-strict-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
         writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "assist", rigor: "balanced" } } }));
@@ -1121,31 +1098,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ...ctx,
           startAgent: () => ({ id: "bg-1", done: new Promise(() => undefined), cancel: () => undefined }),
         });
-        expect(slowRunRes.content[0].text).toContain("已启动后台计划");
+        expect(slowRunRes.content[0].text).toContain("可调用 wait 等待完成");
         const activeRunId = slowRunRes.details?.runId as string;
         await Promise.resolve();
-        // In assist mode, bare wait({}) is allowed (so native async task jobs work!), while targeted wait on DAG runId/agentHubId is blocked:
         expect(toolCallHook({ toolName: "wait", input: {} }, ctx)).toBeUndefined();
-        const blockedWaitOwn = toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx);
-        expect(blockedWaitOwn?.block).toBe(true);
-        expect(blockedWaitOwn?.reason).toContain("自动唤醒主会话");
-        const blockedWaitHub = toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx);
-        expect(blockedWaitHub?.block).toBe(true);
-        expect(toolCallHook({ toolName: "wait", input: { ids: ["bg-10"] } }, ctx)).toBeUndefined();
-        expect(toolCallHook({ toolName: "wait", input: { ids: ["unrelated-job-9"] } }, ctx)).toBeUndefined();
+        expect(toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx)).toBeUndefined();
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx)).toBeUndefined();
         await tools.get("dag_control")!.execute("c-wait-cancel", { action: "cancel" }, undefined, undefined, ctx);
-
-        let parSeq = 0;
-        await tools.get("dag_run")!.execute("d-wait-par", {
-          goal: "Parallel wait guard", template: "swarm_explore", branches: ["Branch A", "Branch B"],
-        }, undefined, undefined, {
-          ...ctx,
-          startAgent: () => ({ id: `par-hub-${++parSeq}`, done: new Promise(() => undefined), cancel: () => undefined }),
-        });
-        await Promise.resolve();
-        expect(toolCallHook({ toolName: "wait", input: { ids: ["par-hub-2"] } }, ctx)?.block).toBe(true);
-        expect(toolCallHook({ toolName: "wait", input: { ids: ["unrelated-job-9"] } }, ctx)).toBeUndefined();
-        await tools.get("dag_control")!.execute("c-wait-par-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
         // 5. Lazy workspace cache creation & decoy patch body scanning for protected AGENTS.md:
         const isolatedCache = mkdtempSync(path.join(tmpdir(), "rails-v2-lazy-cache-"));
@@ -1256,7 +1215,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           { id: "s1", title: "S1", goal: "G1", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
           { id: "s2", title: "S2", goal: "G2", mode: "read", dependsOn: ["s1"], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 },
         ],
-        spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       };
       const statuses: Array<string | undefined> = [];
       const notices: Array<{ msg: string; level: string }> = [];

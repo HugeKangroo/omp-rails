@@ -33,7 +33,8 @@ export interface StepTurnRequest extends PlanContext {
 }
 export interface ExecuteStepTurnResult {
   outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error"; assistantText: string; truncated?: boolean;
-  decision?: StepDecisionRequest; error?: string; readPaths?: string[]; hadExternalSideEffect?: boolean; usage: UsageSummary;
+  decision?: StepDecisionRequest; error?: string; readPaths?: string[]; hadExternalSideEffect?: boolean;
+  modelFallbackNote?: string; usage: UsageSummary;
 }
 export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknown {
   if (Array.isArray(base)) return [...base, stepBlock];

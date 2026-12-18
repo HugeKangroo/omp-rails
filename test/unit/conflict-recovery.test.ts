@@ -150,7 +150,6 @@ test("extension preserves cancellation, budget stops, skipped steps and actual w
   const plan = planExtendedSteps(run, [resolve]);
   expect(plan.map((s) => s.status)).toEqual(["passed", "passed", "pending", "cancelled", "pending", "pending"]);
   expect(target.status).toBe("failed");
-  expect(planExtendedSteps({ ...run, budgetStopped: true }, [resolve])[2]!.status).toBe("failed");
   target.attempt = 1;
   expect(planExtendedSteps(run, [resolve])[2]!.status).toBe("failed");
   target.attempt = 0;

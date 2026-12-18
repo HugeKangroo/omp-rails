@@ -30,7 +30,7 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
   const restored = new Set<string>(), intermediate = new Set<string>();
   const repairs = added.filter((s) => s.mode === "write" && s.dependsOn.length === 2);
   function matchRepair(sources?: ConflictSources): StepState | undefined {
-    if (!sources || run.budgetStopped) return;
+    if (!sources) return;
     const repair = repairs.find((s) => s.dependsOn.includes(sources.incoming) && s.dependsOn.some((id) => sources.merged.includes(id)));
     if (repair) repair.allowConflictWorktree = true;
     return repair;

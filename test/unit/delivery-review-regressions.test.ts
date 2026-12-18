@@ -310,7 +310,7 @@ describe("F6-F11 delivery & review regressions", () => {
         { id: "ask", title: "Ask", goal: "Ask", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
         { id: "sib", title: "Sib", goal: "Sib", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
       ],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       ...overrides,
     });
 
@@ -355,35 +355,27 @@ describe("F6-F11 delivery & review regressions", () => {
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q2, { liveTransition: true });
     expect(notices).toHaveLength(2);
 
-    // 4. Budget pause with no running steps notifies once across status syncs; higher cap hit again notifies again:
+    // 4. Ready candidate notifies once per candidateCommit, again on new commit:
     const settledSteps = [
       { ...q1StepOnly.steps[0], status: "paused", decision: undefined },
       { ...q1StepOnly.steps[1], status: "passed" },
     ];
-    const b1 = mkRun({ status: "running", steps: settledSteps, budgetPaused: true, spentUsd: 0.06, maxCostUsd: 0.05 });
-    syncHostStatusUi({ ui }, "assist", b1, { liveTransition: true });
-    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision" }, { liveTransition: true });
-    expect(notices).toHaveLength(3);
-    syncHostStatusUi({ ui }, "assist", { ...b1, status: "waiting_decision", spentUsd: 0.12, maxCostUsd: 0.10 }, { liveTransition: true });
-    expect(notices).toHaveLength(4);
-
-    // 5. Ready candidate notifies once per candidateCommit, again on new commit:
     const r1 = mkRun({ status: "ready_to_apply", steps: settledSteps, candidateCommit: "c1" });
     syncHostStatusUi({ ui }, "assist", r1, { liveTransition: true });
     syncHostStatusUi({ ui }, "assist", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) }, { liveTransition: true });
-    expect(notices).toHaveLength(5);
+    expect(notices).toHaveLength(3);
     syncHostStatusUi({ ui }, "assist", { ...r1, candidateCommit: "c2" }, { liveTransition: true });
-    expect(notices).toHaveLength(6);
+    expect(notices).toHaveLength(4);
 
-    // 6. Auto-applied notice fires ONLY on liveTransition, NEVER on cold restart sync:
+    // 5. Auto-applied notice fires ONLY on liveTransition, NEVER on cold restart sync:
     const autoAppliedRun = mkRun({ status: "applied", autoApplied: true, appliedFiles: ["a.ts", "b.ts"], steps: settledSteps });
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun);
-    expect(notices).toHaveLength(6);
+    expect(notices).toHaveLength(4);
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
-    expect(notices).toHaveLength(7);
-    expect(notices[6]!.msg).toContain("安全写回");
+    expect(notices).toHaveLength(5);
+    expect(notices[4]!.msg).toContain("安全写回");
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
-    expect(notices).toHaveLength(7);
+    expect(notices).toHaveLength(5);
   });
 
   test("F10: zero-change implement step claiming completion is caught under balanced, marked unverified under fast, while already-satisfied positive passes", async () => {
@@ -486,7 +478,7 @@ describe("F6-F11 delivery & review regressions", () => {
         status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "Verify?", askedAt: 1 },
         attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
       }],
-      spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     expect(waitingBlock).toContain("一次性外部操作不自动重放");
     expect(waitingBlock).toContain("allowActionRetry=true");

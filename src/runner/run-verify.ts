@@ -3,13 +3,13 @@ import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isBudgetExceeded, offloadMarkdownReport } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, offloadMarkdownReport } from "./run-store.ts";
 import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 
 export interface IntegratedVerifyResult {
-  ok: boolean; reason?: string; budgetPaused?: boolean; reviewResult?: StepReviewResult;
-  configHash?: string; reviewAttemptsUsed?: number; verifyRuns?: FastVerifyOutcome["ran"];
+  ok: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
+  configHash?: string; verifyRuns?: FastVerifyOutcome["ran"];
 }
 export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
   settings?: RailsSettings; signal?: AbortSignal;
@@ -89,8 +89,6 @@ async function maybeReviewIntegratedCandidate(
     status: "running", attempt: 1, changedFiles: [...changedFiles], verifyRuns, spentUsd: 0,
   };
   if (!shouldTriggerIntegratedReview(run, passedWrites, verifyDir, changedFiles, effectiveSettings, synthStep, options.isProjectTrusted)) return { ok: true };
-  if (run.budgetStopped) return { ok: false, reason: "已停止继续消耗预算，未发起付费集成盲审；候选改动缺少最终独立复核，暂不可直接写回（可放弃本次改动，或提高预算上限后恢复复核）。" };
-  if (isBudgetExceeded(run)) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: 0 };
   const workerOutput = passedWrites
     .filter((s) => s.summary?.trim())
     .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`).join("\n\n");
@@ -102,8 +100,13 @@ async function maybeReviewIntegratedCandidate(
     step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
     workerOutput: workerOutput || undefined, ...offloaded, artifacts, signal: options.signal,
   });
-  if (rev.budgetPaused) return { ok: false, budgetPaused: true, configHash, verifyRuns, reviewAttemptsUsed: rev.attemptsUsed ?? 1 };
-  if (rev.infraError) return { ok: false, reason: `候选合并后的独立复核未完成：${rev.result.issues.join("\n")}` };
+  if (rev.modelFallbackNote) run.modelFallbackNote = rev.modelFallbackNote;
+  if (rev.infraError) {
+    return {
+      ok: false, reviewPaused: true, configHash, verifyRuns,
+      reason: `候选合并后的独立复核暂未完成（${rev.result.issues.join("；")}），已合并快照与集成校验结果已封存保留；切换可用模型或恢复服务后继续即可直接补审。`,
+    };
+  }
   return rev.result.passed
     ? { ok: true, reviewResult: rev.result }
     : { ok: false, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
@@ -163,17 +166,16 @@ export function applyIntegratedVerifyOutcome(
         run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "ready_to_apply"; run.error = undefined;
       }
     }
-  } else if (check.budgetPaused) {
+  } else if (check.reviewPaused) {
     const termKey = collectTerminalWriteSteps(run.steps).map((t) => t.commitSha ?? "").join(",");
-    const prev = run.pendingIntegratedReview?.commitSha === expectedCandidate ? run.pendingIntegratedReview : undefined;
     run.pendingIntegratedReview = {
       output: "", commitSha: expectedCandidate, ...(termKey ? { baseCommit: termKey } : {}),
       ...(check.configHash ? { verifiedConfigHash: check.configHash } : {}),
       ...(check.verifyRuns?.length ? { verifyRuns: check.verifyRuns } : {}),
-      retriesUsed: (prev?.retriesUsed ?? 0) + (check.reviewAttemptsUsed ?? 0),
+      retriesUsed: 0,
       verified: true,
     };
-    run.integratedVerifyRuns = undefined; run.budgetPaused = true; run.status = "waiting_decision"; run.error = undefined;
+    run.integratedVerifyRuns = savedVerify; run.status = "paused"; run.error = check.reason;
   } else {
     if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
     clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";

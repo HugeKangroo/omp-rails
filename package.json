@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -67,13 +67,6 @@
         "values": ["auto", "hold"],
         "default": "auto",
         "description": "Default mode='action' retry policy: auto (retryable queries recover automatically) or hold (pause for human reconciliation)"
-      },
-      "maxCostUsd": {
-        "type": "number",
-        "default": 0,
-        "min": 0,
-        "max": 1000,
-        "description": "Per-plan cost cap in USD across steps and blind reviews (0 disables limit)"
       }
     }
   },

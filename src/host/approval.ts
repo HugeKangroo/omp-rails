@@ -1,7 +1,7 @@
 import type { RunState, StepState } from "../core/types.ts";
-import type { ApprovedApplyTarget, DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
+import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
-import { computeSuggestedBudgetCap, interpretBudgetDecision, isCandidateVerified, validateBudgetCap, type ReconciliationDecision } from "../runner/run-store.ts";
+import { isCandidateVerified, type ReconciliationDecision } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 export interface HostApplyApprovalInput extends SensitiveScope {
@@ -9,7 +9,6 @@ export interface HostApplyApprovalInput extends SensitiveScope {
   docDriftSummary?: string; inputEdits?: readonly string[]; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 export interface HostApplyApprovalResult { approved: boolean; reason?: string; }
-export interface HostBudgetApprovalResult { decision: "continue" | "stop" | "keep_paused"; newMaxCostUsd?: number; reason?: string; }
 export interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
@@ -131,39 +130,6 @@ export async function verifyHostExternalReconciliation(
     if (picked === optCancel) return { decision: "cancel_run" };
     return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主界面保持暂停；请立即停轮告知用户，严禁重试或绕过。" : undefined);
   } catch { return kept("外部操作核实交互失败，步骤保持等待拍板状态。"); }
-}
-export async function verifyHostBudgetApproval(ctx: any, run: RunState, targetCapUsd: number): Promise<HostBudgetApprovalResult> {
-  if (ctx?.hasUI !== true) {
-    return { decision: "keep_paused", reason: `预算续批已拦截：当前会话无宿主交互确认界面，无法核实将总预算上限提高至 $${targetCapUsd.toFixed(2)}。计划保持暂停，可回答“停止并保留已完成结果”结束任务。` };
-  }
-  const optContinue = `提高总上限至 $${targetCapUsd.toFixed(2)} 并继续`, optKeep = "保持暂停", optStop = "停止并保留已完成结果";
-  const kept = (msg?: string): HostBudgetApprovalResult => ({ decision: "keep_paused", reason: msg ?? `已保持预算暂停（上限维持 $${run.maxCostUsd.toFixed(2)}），未派发新步骤。` });
-  const title = `预算已达上限（已用 $${run.spentUsd.toFixed(3)} / 原上限 $${run.maxCostUsd.toFixed(2)}；已在途调用仍可能产生费用）`;
-  try {
-    if (typeof ctx?.ui?.select === "function") {
-      const picked = await ctx.ui.select(title, [optContinue, optKeep, optStop]);
-      return picked === optContinue ? { decision: "continue", newMaxCostUsd: targetCapUsd } : (picked === optStop ? { decision: "stop" } : kept());
-    }
-    if (typeof ctx?.ui?.confirm === "function") {
-      const ok = (await ctx.ui.confirm("确认提高任务预算上限", `${title}\n是否确认将本次总预算上限提高至 $${targetCapUsd.toFixed(2)} 并继续？`)) === true;
-      return ok ? { decision: "continue", newMaxCostUsd: targetCapUsd } : kept();
-    }
-  } catch { return kept(`预算确认交互失败，已保持暂停（上限维持 $${run.maxCostUsd.toFixed(2)}）。`); }
-  return kept(`当前宿主不支持预算确认交互，已保持暂停（上限维持 $${run.maxCostUsd.toFixed(2)}）。`);
-}
-export async function resolveVerifiedBudgetAnswer(input: {
-  ctx: any; scheduler: DagScheduler; run: RunState; answer: string; rawNewCap: unknown; runtime: SchedulerRuntime; humanPrompts?: readonly string[];
-}): Promise<{ run: RunState; heading: string; blocked?: boolean }> {
-  const { ctx, scheduler, run, answer, rawNewCap, runtime, humanPrompts } = input;
-  const guard = { expectedRunId: run.runId, humanPrompts };
-  const targetCap = rawNewCap != null && rawNewCap !== "" ? Number(rawNewCap) : computeSuggestedBudgetCap(run);
-  const stop = interpretBudgetDecision(answer) === "stop";
-  if (!stop) validateBudgetCap(run, targetCap);
-  const approval: HostBudgetApprovalResult = stop ? { decision: "stop" } : await verifyHostBudgetApproval(ctx, run, targetCap);
-  const updated = await scheduler.answerDecision("", answer, runtime, { budgetDecision: approval.decision, newMaxCostUsd: approval.newMaxCostUsd, ...guard });
-  if (approval.decision === "keep_paused") return { run: updated, heading: approval.reason ?? "已保持预算暂停。", blocked: true };
-  if (approval.decision === "stop") return { run: updated, heading: "已停止继续消耗预算。请按可取回的成果汇报，勿将未审核草稿计入交付。" };
-  return { run: updated, heading: `已将本次总预算上限提高至 $${updated.maxCostUsd.toFixed(2)}。` };
 }
 export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {
   ctx: any; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;

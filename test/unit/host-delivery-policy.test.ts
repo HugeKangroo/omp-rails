@@ -24,7 +24,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-function harness(decide: () => boolean, run: NonNullable<SchedulerRuntime["executeTurn"]>, maxCostUsd = 0) {
+function harness(decide: () => boolean, run: NonNullable<SchedulerRuntime["executeTurn"]>) {
   const tools = new Map<string, any>(), scheduler = new DagScheduler();
   const context = { cwd, hasUI: true, isProjectTrusted: true, ui: { confirm: decide } };
   const clock = { epoch: 1, turn: 1 };
@@ -35,7 +35,7 @@ function harness(decide: () => boolean, run: NonNullable<SchedulerRuntime["execu
   scheduler.startRun = (input) => start({ ...input, runtime: { ...input.runtime, ...fakeModel } });
   registerHarnessTools({
     pi: { registerTool: (t: any) => tools.set(t.name, t) }, getScheduler: () => scheduler, resolveRepoRoot: () => cwd,
-    resolveTrust: (ctx) => ctx.isProjectTrusted, loadSettings: () => ({ ...DEFAULT_SETTINGS, maxCostUsd }),
+    resolveTrust: (ctx) => ctx.isProjectTrusted, loadSettings: () => ({ ...DEFAULT_SETTINGS }),
     getTurnState: () => ({ ...clock }),
   });
   const call = async (name: string, params: object) => {
@@ -68,22 +68,24 @@ for (const mode of ["default", "confirm", "headless", "loseUI", "loseTrust", "ne
   });
 }
 
-for (const stop of ["none", "cancel", "budget"]) {
+for (const stop of ["none", "cancel", "outage"]) {
   test("a top-level command follows the final document, never the partial draft — " + stop, async () => {
     const { call, scheduler } = harness(() => true, async ({ step, workDir }) => {
       if (step.id === "draft") writeFileSync(join(workDir, "draft.txt"), "draft");
       else if (stop === "cancel") return {
         outcome: "needs_decision", decision: { question: "Ready?", askedAt: Date.now() }, assistantText: "wait", usage,
       };
+      else if (stop === "outage") return {
+        outcome: "error", error: "HTTP 503 service unavailable", assistantText: "", usage,
+      };
       else renameSync(join(workDir, "draft.txt"), join(workDir, "final.txt"));
-      return { outcome: "done", assistantText: "done", usage: { ...usage, costUsd: 0.06 } };
-    }, stop === "budget" ? 0.05 : 0);
+      return { outcome: "done", assistantText: "done", usage };
+    });
     await call("dag_run", { goal: "Final version only", applyMode: "auto", verify: [command], steps: [
       { id: "draft", mode: "write", title: "Draft", goal: "Prepare draft" },
       { id: "final", mode: "write", title: "Finalize", goal: "Publish final", dependsOn: ["draft"] },
     ] });
     if (stop === "cancel") await call("dag_control", { action: "cancel", stepId: "final" });
-    if (stop === "budget") await call("dag_control", { action: "answer", answer: "停止并保留已完成结果" });
     const disk = loadActiveRun(cwd)!;
     expect(disk.verify).toEqual([command]);
     expect(disk.steps[0]!.verify).toBeUndefined();
@@ -95,7 +97,7 @@ for (const stop of ["none", "cancel", "budget"]) {
       expect(await call("dag_control", { action: "status" })).toContain("integratedVerify=verify-1:0");
       expect(readFileSync(join(cwd, "final.txt"), "utf8")).toBe("draft");
     } else {
-      expect(disk.status).toBe("failed");
+      expect(disk.status).toBe(stop === "outage" ? "paused" : "failed");
       expect(disk.steps[0]!.commitSha).toBeTruthy();
       expect(scheduler.previewApply(true).preview).toBeNull();
       expect(existsSync(join(cwd, "final.txt"))).toBe(false);

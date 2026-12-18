@@ -1,6 +1,6 @@
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
-  cancelsRun, interpretBudgetDecision, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
+  cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { cleanStringList } from "../core/dag-graph.ts";
@@ -10,24 +10,24 @@ import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import { isRunActive, resolveDisplayArtifactPaths, resolveWaitingDecisionStep } from "../runner/run-store.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
-import { formatFileList, resolveVerifiedBudgetAnswer, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
-import { budgetKey, formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
+import { formatFileList, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
+import { formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
-  runId: string; questions: Set<string>; budget?: string; answering?: boolean;
-  paused: Set<string | undefined>; failedControl?: boolean;
+  runId: string; questions: Set<string>; answering?: boolean;
+  paused: Set<string | undefined>;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Default execution tool in assist & strict modes whenever creating or editing files (code, tables, scripts, docs), auditing/verifying project logic or sample data (even read-only audits without file edits — pass template='investigate' or parallel read/check steps for zero-history blind review), or running external operations. Isolates workspace changes (bridging .gitignore data/venvs), runs zero-history blind review to catch hallucinations, and auto-applies verified ordinary files with 1-click undo. Skip only for trivial Q&A, single-config lookups, or when the user explicitly asks to act directly without it.\n\n"
+  "Default execution & verification engine in assist and strict modes for file creation/edits, project or data audits/recomputation (use template='investigate' or read/check steps for read-only verification), and external actions. Runs in an isolated workspace copy (bridging .gitignore data and virtualenvs), performs zero-history independent review, and auto-applies verified ordinary files with 1-click undo. Skip only for pure Q&A, single-point lookups, or when the user explicitly asks to act directly.\n\n"
   + "# Quick Start\n"
   + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
-  + "- Multi-module or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream test/summary step (`dependsOn: [...]`) in ONE `dag_run` call (auto-merged). Do not pack independent modules into 1 step or serialize across turns.\n"
-  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/diagnostics/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static research), `action` (browser/MCP/external ops).\n"
-  + "- Lifecycle: returns immediately after launch (isolated files do NOT appear in main cwd until background completion!) — immediately tell the user in 1 sentence and end your turn to wait for automatic wakeup; NEVER run bash/read to check outputs or call dag_run again in the launch turn.";
+  + "- Multi-module or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step (`dependsOn: [...]`) in ONE `dag_run` call (auto-merged). Do not pack independent modules into 1 step or serialize across turns.\n"
+  + "- Modes: `write` (isolated edits), `check` (isolated tests/builds/diagnostics/recomputation with gitignored data/venvs available, no edits/MCP), `read` (static analysis), `action` (browser/MCP/external ops).\n"
+  + "- Lifecycle: isolated outputs land in main cwd after verification & apply — call `wait` (repeat if a long step is still verifying/reviewing) to receive the settled result in this turn, or brief the user and end your turn for automatic completion notification; NEVER kill running steps via `proc://.../kill` (cancelling a step blocks whole-plan apply), and do not inspect unwritten outputs in main cwd or call `dag_run` again while active.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -144,10 +144,14 @@ function parseDagRunOptions(params: Record<string, unknown>) {
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
 }
-function nextActionHint(run: RunState): string {
+function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   const { due } = runProgress(run);
   if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
-  if (run.status === "running" || run.status === "verifying") return "请简报进度并结束本轮，等待自动唤醒，无需轮询。";
+  if (run.status === "running" || run.status === "verifying") {
+    return mode === "strict_coordinator"
+      ? "请简报进度并结束本轮，等待自动唤醒。"
+      : "可调用 wait 等待完成并直接汇报，或简报进度结束本轮等待自动唤醒。";
+  }
   return "";
 }
 function buildDagRunTool(
@@ -190,26 +194,29 @@ function buildDagRunTool(
           applyMode: autoApplySession ? "auto" : "confirm", autoApplySession,
         });
         brief?.consume(run.runId);
+        const waitHint = settings.mode === "strict_coordinator"
+          ? "请简报进度并结束本轮等待自动唤醒"
+          : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等待自动唤醒";
         return textResult(
-          `已启动后台计划（共 ${run.steps.length} 步，隔离产出在后台完成前不会出现在主目录）。请立即简报并结束本轮等待自动唤醒，勿在本轮用 bash/read 检查产出或重复调用 dag_run。\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出或重复调用 dag_run。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
     },
   };
 }
-function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState | undefined, lastPromptAt?: number) {
-  if (target?.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
+function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState, lastPromptAt?: number) {
+  if (target.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
   if (!scope) return;
-  if (scope.runId !== run.runId || (target ? !scope.questions.has(questionKey(target)) : scope.budget !== budgetKey(run))) {
+  if (scope.runId !== run.runId || !scope.questions.has(questionKey(target))) {
     return "问题已变化，请核对当前仍需用户决定的事项。";
   }
 }
 function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false) {
   syncHostStatusUi(ctx, settings.mode, run);
-  if (scope && (scope.budget || runProgress(run).waiting.some(step => scope.questions.has(questionKey(step))))) {
+  if (scope && runProgress(run).waiting.some(step => scope.questions.has(questionKey(step)))) {
     heading += "若用户本轮还有明确答复，请逐项转交。未回答的继续等待。";
-  } else heading += nextActionHint(run);
+  } else heading += nextActionHint(run, settings.mode);
   return textResult(`${heading}\n${formatCompactStatus(run)}`, blocked ? { blocked: true } : undefined);
 }
 interface PlanControl {
@@ -262,38 +269,23 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
   const curRun = scheduler.getRun();
   if (!curRun) return textResult("当前项目没有任务计划。");
-  const budget = curRun.budgetPaused && !stepId;
   if (deps.currentReply && !scope) {
     return textResult("拍板回复已拦截：尚未收到用户答复（请先用 ask 或在对话中向用户提问，收到用户回复后再调用 answer）。", { blocked: true });
   }
-  const waitTarget = budget ? undefined : resolveWaitingDecisionStep(curRun, stepId ?? "");
+  const waitTarget = resolveWaitingDecisionStep(curRun, stepId ?? "");
   const blocked = checkReply(scope, curRun, waitTarget, deps.getTurnState?.().lastPromptAt);
   if (blocked) return textResult("拍板回复已拦截：" + blocked, { blocked: true });
   if (params.applyMode === "confirm") runtime.canAutoApply = undefined;
-  const humanPrompts = brief?.humanPrompts;
-  let result: { run: RunState; heading: string; blocked?: boolean };
-  if (waitTarget) {
-    const out = await answerWaitingStep(req, curRun, waitTarget, ans, humanPrompts);
-    if ("direct" in out) return out.direct;
-    result = out;
-  } else {
-    if (scope?.failedControl) {
-      return textResult("拍板回复已拦截：本轮前序步骤控制操作未生效，请先核实步骤名称后再放开预算。", { blocked: true });
-    }
-    if (!interpretBudgetDecision(ans)) {
-      return textResult("拍板回复已拦截：预算答复尚未明确（提问或暂缓不能充当预算决定），请先回应用户并保持暂停。", { blocked: true });
-    }
-    result = await resolveVerifiedBudgetAnswer({ ctx, scheduler, run: curRun, answer: ans, rawNewCap: params.newMaxCostUsd, runtime, humanPrompts });
-    if (scope) scope.budget = undefined;
-  }
-  brief?.consume(result.run.runId);
-  return controlResult(ctx, runtime.settings, result.run, result.heading, scope, result.blocked);
+  const out = await answerWaitingStep(req, curRun, waitTarget, ans, brief?.humanPrompts);
+  if ("direct" in out) return out.direct;
+  brief?.consume(out.run.runId);
+  return controlResult(ctx, runtime.settings, out.run, out.heading, scope, out.blocked);
 }
-function controlStatus(run: RunState | null, stepId?: string) {
+function controlStatus(run: RunState | null, stepId?: string, mode?: RailsSettings["mode"]) {
   if (!run) return textResult("当前项目没有任务计划。");
   const step = stepId && run.steps.find(s => s.id === stepId);
   if (stepId && !step) return textResult(`未找到步骤 "${stepId}"。请使用步骤 id，省略 stepId 可查看整份计划。`);
-  return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run)].filter(Boolean).join("\n"));
+  return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run, mode)].filter(Boolean).join("\n"));
 }
 
 async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
@@ -327,11 +319,10 @@ function buildDagControlTool(
     description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend with new steps, answer a paused decision, or cancel.",
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
-      stepId: kit.str("Target for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation or a budget decision."),
+      stepId: kit.str("Target step id for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
-      newMaxCostUsd: kit.num("Optional new total USD budget cap (> current spentUsd) when approving a budget-paused run."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
@@ -344,7 +335,7 @@ function buildDagControlTool(
       const scope = deps.currentReply?.();
       try {
         if (params.stepId !== undefined && !stepId) throw new Error("无效 stepId，未执行操作。");
-        if (action === "status") return controlStatus(scheduler.getRun(), stepId);
+        if (action === "status") return controlStatus(scheduler.getRun(), stepId, settings.mode);
         if (action === "pause" || action === "cancel") {
           const pending = deps.currentPrompts?.(cwd);
           const run = action === "pause" ? scheduler.pauseRun(stepId) : await scheduler.cancelRun(stepId);
@@ -361,7 +352,6 @@ function buildDagControlTool(
         try { return await handleControlAnswer(deps, request); }
         finally { if (scope) scope.answering = false; }
       } catch (err) {
-        if ((action === "pause" || action === "cancel") && scope) scope.failedControl = true;
         return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
       }
     },

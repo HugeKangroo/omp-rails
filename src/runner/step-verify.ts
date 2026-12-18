@@ -8,7 +8,7 @@ import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTP
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { changesSince } from "./reports.ts";
-import { externalIssue, isBudgetExceeded, offloadStepSummary } from "./run-store.ts";
+import { externalIssue, offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
@@ -35,7 +35,7 @@ export interface SchedulerRuntime {
   reviewStep?: ReviewStepCallback;
 }
 export interface StepGateOutcome {
-  passed: boolean; feedback: string; aborted?: boolean; fatal?: boolean;
+  passed: boolean; feedback: string; aborted?: boolean; fatal?: boolean; infraPaused?: boolean;
   needsDecision?: StepDecisionRequest; pendingReview?: PendingReviewState;
 }
 export const isStepAbortedOrStopped = (step: StepState, signal: AbortSignal) =>
@@ -64,16 +64,6 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
 }): Promise<StepGateOutcome> {
   const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, lane } = input;
   const retriesUsed = input.pending?.retriesUsed ?? 0;
-  const pause = (attempts: number): StepGateOutcome => ({
-    passed: false, feedback: "",
-    pendingReview: {
-      output: workerOutput, commitSha: step.commitSha, baseCommit: step.baseCommit,
-      verified: Boolean(input.verifiedConfigHash), verifiedConfigHash: input.verifiedConfigHash,
-      ...(step.mode === "write" ? { newIgnored: step.omittedFiles ?? [] } : {}),
-      verifyRuns: step.verifyRuns, retriesUsed: retriesUsed + attempts,
-    },
-  });
-  if (isBudgetExceeded(run)) return pause(0);
   if (workerOutput.trim().length > MAX_INLINE_WORKER_OUTPUT_CHARS) {
     const off = offloadStepSummary(run, step, workerOutput);
     if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对截断内容：${off.offloadError}`, fatal: true };
@@ -84,9 +74,20 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
+  if (rev.modelFallbackNote) { step.modelFallbackNote = rev.modelFallbackNote; run.modelFallbackNote = rev.modelFallbackNote; }
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
-  if (rev.budgetPaused) return pause(rev.attemptsUsed ?? 1);
-  if (rev.infraError) return { passed: false, feedback: `独立复核未完成：${rev.result.issues.join("\n")}`, fatal: true };
+  if (rev.infraError) {
+    return {
+      passed: false,
+      feedback: `独立复核暂未完成（${rev.result.issues.join("；")}），已完成成果与校验记录已封存保留；切换可用模型或恢复服务后继续即可直接补审，无需重跑已完成步骤。`,
+      pendingReview: {
+        output: workerOutput, commitSha: step.commitSha, baseCommit: step.baseCommit,
+        verified: Boolean(input.verifiedConfigHash), verifiedConfigHash: input.verifiedConfigHash,
+        ...(step.mode === "write" ? { newIgnored: step.omittedFiles ?? [] } : {}),
+        verifyRuns: step.verifyRuns, retriesUsed: 0,
+      },
+    };
+  }
   step.reviewResult = rev.result;
   if (rev.result.passed) return { passed: true, feedback: "" };
   return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
@@ -227,13 +228,13 @@ export async function verifyAndReviewWriteStep(
   if (issue) return issue;
   if (pending) {
     if (!pending.verified || !Array.isArray(pending.newIgnored)) {
-      return { passed: false, fatal: true, feedback: "预算暂停前缺少完整的校验封存记录，请重新执行该步骤并核对交付物。" };
+      return { passed: false, fatal: true, feedback: "暂停前缺少完整的校验封存记录，请重新执行该步骤并核对交付物。" };
     }
     const expectedRef = pending.commitSha ?? pending.baseCommit ?? step.baseCommit;
-    if (!expectedRef) return { passed: false, fatal: true, feedback: "预算暂停前缺少已核验快照或基线引用，无法续审；请重新执行步骤。" };
+    if (!expectedRef) return { passed: false, fatal: true, feedback: "暂停前缺少已核验快照或基线引用，无法续审；请重新执行步骤。" };
     const refMismatch = pending.commitSha ? step.commitSha !== pending.commitSha : Boolean(step.commitSha);
     if (refMismatch || !workspace.isWorkspaceClean(run, workDir, expectedRef)) {
-      return { passed: false, fatal: true, feedback: "预算暂停期间工作副本相对已核验快照发生变化，已阻止沿用旧执行说明直接续审；请核对工作区并重新执行步骤。" };
+      return { passed: false, fatal: true, feedback: "暂停期间工作副本相对已核验快照发生变化，已阻止沿用旧执行说明直接续审；请核对工作区并重新执行步骤。" };
     }
     step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...pending.newIgnored])];
     return runSealedWriteVerifyAndReview(input, expectedRef);

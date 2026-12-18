@@ -613,40 +613,44 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("handles budgetPaused stop/continue, unhandled turn throw, cold orphaned running normalize & conflict-resolve extend", async () => {
+  test("handles step cancellation retaining passed work, unhandled turn throw, cold orphaned running normalize & conflict-resolve extend", async () => {
     const repo = initTempGitRepo("rails-v2-edge-dag-");
     try {
-      // 1. Budget pause -> stop retains passed work without raising budget:
       const s1 = new DagScheduler();
-      const budgetRuntime = {
+      let pauseS2 = true;
+      const cancelRuntime = {
         isProjectTrusted: true,
-        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const, maxCostUsd: 0.05 },
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
         executeTurn: async ({ step, workDir }: any) => {
+          if (step.id === "s2" && pauseS2) {
+            pauseS2 = false;
+            return { outcome: "error" as const, assistantText: "", error: "HTTP 503 service unavailable", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          }
           writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
           return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.06 } };
         },
       };
       s1.startRun({
         cwd: repo,
-        goal: "Budget stop test",
+        goal: "Partial stop test",
         steps: [
           { id: "s1", title: "Step 1", goal: "Write s1", mode: "write", review: false },
           { id: "s2", title: "Step 2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
         ],
-        runtime: budgetRuntime,
+        runtime: cancelRuntime,
       });
       await s1.waitForIdle();
-      expect(s1.getRun()!.budgetPaused).toBe(true);
-      expect(s1.getRun()!.status).toBe("waiting_decision");
-
-      await s1.answerDecision("", "停止并保留已完成结果", budgetRuntime);
-      expect(s1.getRun()!.budgetPaused).toBe(false);
-      expect(s1.getRun()!.maxCostUsd).toBe(0.05);
-      expect(s1.getRun()!.steps[1]!.status).toBe("skipped");
+      expect(s1.getRun()!.status).toBe("paused");
+      await s1.cancelRun("s2");
+      expect(s1.getRun()!.steps[1]!.status).toBe("cancelled");
       expect(s1.getRun()!.status).toBe("failed");
       expect(s1.getRun()!.steps[0]!.commitSha).toBeTruthy();
       expect(s1.getRun()!.error).toContain("未完成");
       expect(s1.previewApply(true).preview).toBeFalsy();
+      await s1.resumeRun(cancelRuntime);
+      await s1.waitForIdle();
+      expect(s1.getRun()!.status).toBe("ready_to_apply");
+      expect(s1.previewApply(true).preview?.changedFiles).toEqual(["s1.txt", "s2.txt"]);
       await s1.discardRun();
 
       // 2. Unhandled throw in executeTurn fails step cleanly (never hangs "running"):
@@ -723,63 +727,75 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   });
 
-  test("enforces explicit budget approval (S02), verifies verdict + child settings isolation & explicit step.verify on zero diff", async () => {
-    const repo = initTempGitRepo("rails-v2-budget-s02-");
+  test("verifies role model quota failover + cooldown, verdict + child settings isolation & explicit step.verify on zero diff", async () => {
+    const repo = initTempGitRepo("rails-v2-failover-");
     try {
-      let dispatchedSteps: string[] = [];
-      const budgetRuntime = {
-        isProjectTrusted: true,
-        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const, maxCostUsd: 0.05 },
-        executeTurn: async ({ step, workDir }: any) => {
-          dispatchedSteps.push(step.id);
-          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
-          return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.06 } };
+      const { resetModelAvailabilityCache } = await import("../../src/runner/step-executor.ts");
+      resetModelAvailabilityCache();
+      const createdModels: string[] = [];
+      const failoverPi = {
+        getThinkingLevel: () => "medium",
+        pi: {
+          settings: { getModelRole: (r: string) => (r === "slow" ? "quota-prov/premium:high" : undefined) },
+          createAgentSession: async (opts: any) => {
+            const mId = opts.model ? `${opts.model.provider}/${opts.model.id}` : "none";
+            createdModels.push(mId);
+            const isDeadRole = mId === "quota-prov/premium";
+            const messages: any[] = [];
+            return {
+              session: {
+                messages,
+                getActiveToolNames: () => ["read", "write"],
+                getAllToolNames: () => ["read", "write"],
+                setActiveToolsByName: async () => undefined,
+                prompt: async () => {
+                  if (isDeadRole) {
+                    messages.push({
+                      role: "assistant", stopReason: "error",
+                      errorMessage: "The usage limit has been reached (code=usage_limit_reached)",
+                      content: [], usage: { inputTokens: 10, outputTokens: 0, costUsd: 0.01 },
+                    });
+                    return;
+                  }
+                  const text = opts.noContextFiles ? "VERDICT: PASS\nFallback review verified." : "Step output OK";
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { inputTokens: 20, outputTokens: 10, costUsd: 0.02 } });
+                },
+                dispose: async () => undefined,
+              },
+            };
+          },
         },
       };
-
-      // S02-1: "不要加钱" stops cleanly without raising maxCostUsd or dispatching step 2:
-      const sRefuse = new DagScheduler();
-      sRefuse.startRun({
-        cwd: repo, goal: "Budget refuse",
+      const hostCtx = {
+        model: { provider: "active-prov", id: "flash-main", input: ["text"] },
+        models: {
+          list: () => [
+            { provider: "quota-prov", id: "premium", input: ["text", "image"] },
+            { provider: "active-prov", id: "flash-main", input: ["text"] },
+          ],
+          resolve: (s: string) => (s.includes("premium") ? { provider: "quota-prov", id: "premium", input: ["text", "image"] } : null),
+        },
+      };
+      const sFailover = new DagScheduler();
+      sFailover.startRun({
+        cwd: repo, goal: "Role quota failover",
         steps: [
-          { id: "s1", title: "S1", goal: "Write s1", mode: "write", review: false },
-          { id: "s2", title: "S2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
+          { id: "r1", title: "R1", goal: "Inspect 1", mode: "read", review: true },
+          { id: "r2", title: "R2", goal: "Inspect 2", mode: "read", dependsOn: ["r1"], review: true },
         ],
-        runtime: budgetRuntime,
+        runtime: {
+          pi: failoverPi, hostCtx, isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "strict", brainModel: "@slow" },
+        },
       });
-      await sRefuse.waitForIdle();
-      expect(sRefuse.getRun()!.budgetPaused).toBe(true);
-      await sRefuse.answerDecision("", "不要加钱", budgetRuntime);
-      await sRefuse.waitForIdle();
-      expect(sRefuse.getRun()!.maxCostUsd).toBe(0.05);
-      expect(sRefuse.getRun()!.steps[1]!.status).toBe("skipped");
-      expect(dispatchedSteps).toEqual(["s1"]);
-      await sRefuse.discardRun();
-
-      // S02-2: Unverified "继续" without explicit newMaxCostUsd fails closed; explicit approved cap resumes:
-      dispatchedSteps = [];
-      const sApprove = new DagScheduler();
-      sApprove.startRun({
-        cwd: repo, goal: "Budget explicit approve",
-        steps: [
-          { id: "s1", title: "S1", goal: "Write s1", mode: "write", review: false },
-          { id: "s2", title: "S2", goal: "Write s2", mode: "write", dependsOn: ["s1"], review: false },
-        ],
-        runtime: budgetRuntime,
-      });
-      await sApprove.waitForIdle();
-      await expect(sApprove.answerDecision("", "继续", budgetRuntime)).rejects.toThrow(/未收到经核实的加额批准/);
-      expect(sApprove.getRun()!.budgetPaused).toBe(true);
-      expect(sApprove.getRun()!.maxCostUsd).toBe(0.05);
-      expect(dispatchedSteps).toEqual(["s1"]);
-
-      await expect(sApprove.answerDecision("", "继续", budgetRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.05 })).rejects.toThrow(/新的总预算上限无效/);
-      await sApprove.answerDecision("", "同意提高到 0.20", budgetRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.2 });
-      await sApprove.waitForIdle();
-      expect(sApprove.getRun()!.maxCostUsd).toBe(0.2);
-      expect(sApprove.getRun()!.status).toBe("ready_to_apply");
-      expect(dispatchedSteps).toEqual(["s1", "s2"]);
-      await sApprove.discardRun();
+      await sFailover.waitForIdle();
+      const foRun = sFailover.getRun()!;
+      expect(foRun.status).toBe("completed");
+      expect(foRun.modelFallbackNote).toContain("quota-prov/premium");
+      expect(foRun.modelFallbackNote).toContain("active-prov/flash-main");
+      expect(createdModels[0]).toBe("quota-prov/premium");
+      expect(createdModels.slice(1).every((m) => m === "active-prov/flash-main")).toBe(true);
+      resetModelAvailabilityCache();
 
       // Explicit step.verify MUST run even if write step produced 0 file changes:
       const sZero = new DagScheduler();
@@ -1756,33 +1772,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sDiamond.getRun()!.candidateCommit).toBeUndefined();
       expect(sDiamond.getRun()!.error).toContain("集成复验失败");
 
-      // N02 Path 2: Budget stop with 2 passed incompatible branches runs integrated verification before releasing candidate:
-      const sBgt = new DagScheduler();
-      const bgtRuntime = {
-        isProjectTrusted: true,
-        settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const, maxCostUsd: 0.05 },
-        executeTurn: async ({ step, workDir }: any) => {
-          writeFileSync(path.join(workDir, `${step.id}.txt`), "ok\n");
-          return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.06 } };
-        },
-      };
-      sBgt.startRun({
-        cwd: repo,
-        goal: "N02 budget stop",
-        steps: [
-          { id: "a", title: "A", goal: "Write a.txt", mode: "write", verify: ["test ! -f a.txt || test ! -f b.txt"], review: false },
-          { id: "b", title: "B", goal: "Write b.txt", mode: "write", verify: ["test ! -f a.txt || test ! -f b.txt"], review: false },
-          { id: "sum", title: "Sum", goal: "Read summary", mode: "read", dependsOn: ["a", "b"] },
-        ],
-        runtime: bgtRuntime,
-      });
-      await sBgt.waitForIdle();
-      expect(sBgt.getRun()!.budgetPaused).toBe(true);
-      await sBgt.answerDecision("", "不要加钱", bgtRuntime, { budgetDecision: "stop" });
-      await sBgt.waitForIdle();
-      expect(sBgt.getRun()!.status).toBe("failed");
-      expect(sBgt.getRun()!.candidateCommit).toBeUndefined();
-
       // N02 Path 1 & N07: Unverified / legacy schemaVersion snapshot is downgraded to paused and must re-verify on resume:
       const sLeg = new DagScheduler();
       sLeg.startRun({
@@ -2184,24 +2173,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN12Mid.getRun()!.summary).toContain(sN12Mid.getRun()!.steps[0]!.reportPath!);
       expect(readFileSync(sN12Mid.getRun()!.steps[0]!.reportPath!, "utf8")).toContain("END_SENTINEL_650");
 
-      // P2-1: Completed 1/1 step exceeding budget cap finishes cleanly instead of asking to raise cap when no steps remain:
-      const sP2Bgt = new DagScheduler();
-      sP2Bgt.startRun({
-        cwd: repo, goal: "Single step over cap",
-        steps: [{ id: "one", title: "One", goal: "Write one.txt", mode: "write", review: false }],
-        runtime: {
-          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast", maxCostUsd: 0.05 },
-          executeTurn: async ({ workDir }) => {
-            writeFileSync(path.join(workDir, "one.txt"), "1\n");
-            return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.06 } };
-          },
-        },
-      });
-      await sP2Bgt.waitForIdle();
-      expect(sP2Bgt.getRun()!.status).toBe("ready_to_apply");
-      expect(sP2Bgt.getRun()!.budgetPaused).toBeFalsy();
-      await sP2Bgt.discardRun();
-
       // P2-2: Guardrailed home-dir write block in strict_coordinator does NOT suggest editing directly in read-only main session:
       const { homedir } = await import("node:os");
       const sStrictNg = new DagScheduler();
@@ -2350,7 +2321,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const repo = initTempGitRepo("rails-v2-root-inv-b-");
     try {
       const { mkdirSync } = await import("node:fs");
-      const { isStopAnswer, saveActiveRun } = await import("../../src/runner/run-store.ts");
+      const { saveActiveRun } = await import("../../src/runner/run-store.ts");
       const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
       // F4a/4b/4c: Delete/modify conflict blocks no-op; retry after branch-1 merge preserves HEAD^2 commitSha; .rst ======= passes cleanly:
@@ -2478,75 +2449,32 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(emptyDiffRes.ok).toBe(false);
       expect(emptyDiffRes.failed?.exitCode).toBe(9);
       rmSync(path.join(repo, ".omp", "plugin-overrides.json"), { force: true });
-
-      // F12a: Negated stop phrases do NOT trigger stop:
-      expect(isStopAnswer("不要停止，继续")).toBe(false);
-      expect(isStopAnswer("别取消，继续执行")).toBe(false);
-      expect(isStopAnswer("No problem, continue")).toBe(false);
-      expect(isStopAnswer("不要加钱")).toBe(true);
-      expect(isStopAnswer("stop")).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
   });
 
-  test("enforces Tier 1a polish invariants: G01 budget-stop/exceeded integrated review, G07a/c resume/extend & G08c", async () => {
+  test("enforces Tier 1a polish invariants: G01 integrated review checkpoint pause/resume, G07a/c resume/extend & G08c", async () => {
     const repo = initTempGitRepo("rails-v2-tier1a-");
     try {
-
-      // G01a: Budget stop NEVER launches a new paid integrated blind review, nor bypasses strict review:
-      let g01StopReviews = 0;
-      const sG01Stop = new DagScheduler();
-      sG01Stop.startRun({
-        cwd: repo, goal: "G01 stop no paid review",
-        steps: [
-          { id: "a", title: "A", goal: "Write a.txt", mode: "write" },
-          { id: "b", title: "B", goal: "Write b.txt", mode: "write" },
-          { id: "c", title: "C", goal: "Write c.txt", mode: "write", dependsOn: ["a", "b"] },
-        ],
-        runtime: {
-          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict", maxCostUsd: 0.05 },
-          executeTurn: async ({ step, workDir }) => {
-            writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
-            return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.015 } };
-          },
-          reviewStep: async ({ step }) => {
-            g01StopReviews += 1;
-            return { result: parseBlindReviewVerdict(`VERDICT: PASS\n${step.id} ok.`), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
-          },
-        },
-      });
-      await sG01Stop.waitForIdle();
-      expect(sG01Stop.getRun()!.budgetPaused).toBe(true);
-      expect(sG01Stop.getRun()!.steps.filter((s) => s.status === "passed").length).toBe(2);
-      const reviewsBeforeStop = g01StopReviews;
-      const spentBeforeStop = sG01Stop.getRun()!.spentUsd;
-      await sG01Stop.answerDecision("", "stop", undefined, { budgetDecision: "stop" });
-      await sG01Stop.waitForIdle();
-      expect(g01StopReviews).toBe(reviewsBeforeStop);
-      expect(sG01Stop.getRun()!.spentUsd).toBe(spentBeforeStop);
-      expect(sG01Stop.getRun()!.status).toBe("failed");
-      expect(sG01Stop.getRun()!.error).toContain("未完成");
-      expect(sG01Stop.getRun()!.steps[2]!.status).toBe("skipped");
-      expect(sG01Stop.getRun()!.candidateCommit).toBeUndefined();
-      await sG01Stop.discardRun();
-
-      // G01b: Naturally crossing maxCostUsd before integrated blind review pauses for approval instead of spending; continuing completes:
       let g01AutoReviews = 0;
       const sG01Auto = new DagScheduler();
       const g01AutoRuntime = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async ({ step, workDir }: any) => {
           writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
           return { outcome: "done" as const, assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.015 } };
         },
         reviewStep: async ({ step }: any) => {
           g01AutoReviews += 1;
+          if (step.id === "_integrate" && g01AutoReviews === 3) {
+            return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
+          }
           return { result: parseBlindReviewVerdict(`VERDICT: PASS\n${step.id} ok.`), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
         },
       };
       sG01Auto.startRun({
-        cwd: repo, goal: "G01 integrated budget pause",
+        cwd: repo, goal: "G01 integrated review pause",
         steps: [
           { id: "p1", title: "P1", goal: "Write p1.txt", mode: "write" },
           { id: "p2", title: "P2", goal: "Write p2.txt", mode: "write" },
@@ -2554,12 +2482,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         runtime: g01AutoRuntime,
       });
       await sG01Auto.waitForIdle();
-      expect(g01AutoReviews).toBe(2);
-      expect(sG01Auto.getRun()!.budgetPaused).toBe(true);
-      expect(sG01Auto.getRun()!.status).toBe("waiting_decision");
-      await sG01Auto.answerDecision("", "继续", g01AutoRuntime, { budgetDecision: "continue", newMaxCostUsd: 0.2 });
-      await sG01Auto.waitForIdle();
       expect(g01AutoReviews).toBe(3);
+      expect(sG01Auto.getRun()!.status).toBe("paused");
+      await sG01Auto.resumeRun(g01AutoRuntime);
+      await sG01Auto.waitForIdle();
+      expect(g01AutoReviews).toBe(4);
       expect(sG01Auto.getRun()!.status).toBe("ready_to_apply");
       await sG01Auto.discardRun();
 
@@ -4033,10 +3960,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const budRev = await runBlindReview({
         pi: budgetPi, hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: d4Dir, repoRoot: d4Dir, isProjectTrusted: true,
         step: { id: "s", title: "S", goal: "Check", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
-        verifyRuns: [], remainingBudgetUsd: 0.02,
+        verifyRuns: [], maxReviewAttempts: 1,
       });
       expect(revCalls).toBe(1);
-      expect(budRev.budgetPaused).toBe(true);
+      expect(budRev.infraError).toBe(true);
 
       const dedupPi = {
         pi: {
@@ -4313,26 +4240,26 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sUnconf.getRun()!.steps[1]!.status).toBe("cancelled");
       expect(yRuns).toBe(0);
 
-      // 4. GPT R6: Review-stage budget pause resumes ONLY missing review without re-invoking worker, and parallel review retry reads LIVE run.spentUsd:
+      // 4. GPT R6: Review-stage infra pause resumes ONLY missing review without re-invoking worker:
       let workerInvocations = 0, reviewInvocations = 0;
       const sBgtRev = new DagScheduler();
       const bgtRevRt = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async () => {
           workerInvocations += 1;
           return { outcome: "done" as const, assistantText: `OK${workerInvocations}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } };
         },
         reviewStep: async () => {
           reviewInvocations += 1;
-          if (reviewInvocations === 1) return { result: { passed: false, verdict: "盲审未输出明确结论", issues: ["empty"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: true };
+          if (reviewInvocations === 1) return { result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, infraError: true };
           return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } };
         },
       };
-      sBgtRev.startRun({ cwd: dir, goal: "Budget review resume", steps: [{ id: "s1", title: "S1", goal: "Draft", mode: "read", review: true }], runtime: bgtRevRt });
+      sBgtRev.startRun({ cwd: dir, goal: "Infra review resume", steps: [{ id: "s1", title: "S1", goal: "Draft", mode: "read", review: true }], runtime: bgtRevRt });
       await sBgtRev.waitForIdle();
-      expect(sBgtRev.getRun()!.budgetPaused).toBe(true);
+      expect(sBgtRev.getRun()!.status).toBe("paused");
       expect(workerInvocations).toBe(1);
-      await sBgtRev.answerDecision("", "继续", bgtRevRt, { budgetDecision: "continue", newMaxCostUsd: 0.20 });
+      await sBgtRev.resumeRun(bgtRevRt);
       await sBgtRev.waitForIdle();
       expect(sBgtRev.getRun()!.status).toBe("completed");
       expect(workerInvocations).toBe(1);
@@ -4758,7 +4685,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         await sPair.discardRun();
       }
 
-      // F8 (T15 + T16): Review budget pause does NOT grant extra review attempts, does NOT replay action.verify, and detects write workdir drift:
+      // F8 (T15 + T16): Malformed review checkpoint-pauses cleanly, does NOT replay action.verify on resume, and detects write workdir drift:
       let t15Reviews = 0;
       const sT15 = new DagScheduler();
       const t15Pi = {
@@ -4778,35 +4705,34 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       };
       const t15Rt = {
-        pi: t15Pi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        pi: t15Pi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "OK1", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }),
       };
-      sT15.startRun({ cwd: dir, goal: "T15 review retry cap", steps: [{ id: "a", title: "A", goal: "A", mode: "read", review: true }], runtime: t15Rt });
+      sT15.startRun({ cwd: dir, goal: "T15 review retry pause", steps: [{ id: "a", title: "A", goal: "A", mode: "read", review: true }], runtime: t15Rt });
       await sT15.waitForIdle();
-      expect(sT15.getRun()!.budgetPaused).toBe(true);
-      expect(t15Reviews).toBe(1);
-      await sT15.answerDecision("", "继续", t15Rt, { budgetDecision: "continue", newMaxCostUsd: 1 });
-      await sT15.waitForIdle();
+      expect(sT15.getRun()!.status).toBe("paused");
       expect(t15Reviews).toBe(2);
-      expect(sT15.getRun()!.status).toBe("failed");
+      await sT15.resumeRun(t15Rt);
+      await sT15.waitForIdle();
+      expect(t15Reviews).toBe(3);
+      expect(sT15.getRun()!.status).toBe("completed");
 
-      // T16 verify (no replay of action.verify) & changed (write workdir drift detected):
       const observedCounts: string[] = [];
       let t16v = 0;
       const sT16v = new DagScheduler();
       const t16vRt = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "FIRST", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }),
         reviewStep: async ({ workDir }: { workDir: string }) => {
           observedCounts.push(readFileSync(path.join(workDir, "v-count.txt"), "utf8"));
           t16v += 1;
-          return { result: { passed: t16v > 1, verdict: t16v === 1 ? "invalid" : "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: t16v === 1 };
+          return { result: { passed: t16v > 1, verdict: t16v === 1 ? "invalid" : "PASS", issues: ["503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, infraError: t16v === 1 };
         },
       };
       sT16v.startRun({ cwd: dir, goal: "T16 verify", steps: [{ id: "a", title: "A", goal: "A", mode: "action", verify: ["printf v >> v-count.txt"], review: true }], runtime: t16vRt });
       await sT16v.waitForIdle();
       expect(observedCounts).toEqual(["v"]);
-      await sT16v.answerDecision("", "继续", t16vRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sT16v.resumeRun(t16vRt);
       await sT16v.waitForIdle();
       expect(sT16v.getRun()!.status).toBe("completed");
       expect(observedCounts).toEqual(["v", "v"]);
@@ -4817,14 +4743,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       let driftFile = "", t16d = 0;
       const sT16d = new DagScheduler();
       const t16dRt = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async ({ workDir }: any) => { driftFile = path.join(workDir, "doc.txt"); writeFileSync(driftFile, "FIRST"); return { outcome: "done" as const, assistantText: "FIRST", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 } }; },
-        reviewStep: async () => { t16d += 1; return { result: { passed: t16d > 1, verdict: t16d === 1 ? "invalid" : "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, budgetPaused: t16d === 1 }; },
+        reviewStep: async () => { t16d += 1; return { result: { passed: t16d > 1, verdict: t16d === 1 ? "invalid" : "PASS", issues: ["503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.03 }, infraError: t16d === 1 }; },
       };
       sT16d.startRun({ cwd: driftDir, goal: "T16 drift", steps: [{ id: "a", title: "A", goal: "A", mode: "write", review: true }], runtime: t16dRt });
       await sT16d.waitForIdle();
       writeFileSync(driftFile, "LATER");
-      await sT16d.answerDecision("", "继续", t16dRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sT16d.resumeRun(t16dRt);
       await sT16d.waitForIdle();
       expect(sT16d.getRun()!.status).toBe("failed");
       expect(sT16d.getRun()!.steps[0]!.error).toContain("工作副本相对已核验快照发生变化");
@@ -5017,57 +4943,65 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      // B (N05): Rule changes during budget pause -> resumePendingWriteReview re-runs new fastVerify and blocks missing HEADER:
+      // B (N05): Rule changes during review pause -> resumePendingWriteReview re-runs new fastVerify and blocks missing HEADER:
       const bDir = path.join(dir, "n05");
       mkdirSync(path.join(bDir, ".omp"), { recursive: true });
       const overridePath = path.join(bDir, ".omp", "plugin-overrides.json");
       writeFileSync(overridePath, JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: [{ id: "chk", command: "test -d ." }] } } }));
+      let bRevCalls = 0;
       const sB = new DagScheduler();
       const bRt = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async ({ workDir }: any) => {
           writeFileSync(path.join(workDir, "doc.txt"), "BODY\n");
           return { outcome: "done" as const, assistantText: "wrote BODY", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.06 } };
         },
-        reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } }),
+        reviewStep: async () => {
+          bRevCalls += 1;
+          if (bRevCalls === 1) return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+        },
       };
       sB.startRun({ cwd: bDir, goal: "N05 changed verify on pause", steps: [{ id: "w", title: "W", goal: "Write doc", mode: "write" }], runtime: bRt });
       await sB.waitForIdle();
-      expect(sB.getRun()!.status).toBe("waiting_decision");
-      expect(sB.getRun()!.budgetPaused).toBe(true);
+      expect(sB.getRun()!.status).toBe("paused");
       writeFileSync(overridePath, JSON.stringify({ settings: { "omp-rails": { fastVerifyCommands: [{ id: "chk", command: "grep -q HEADER doc.txt" }] } } }));
-      await sB.answerDecision("", "继续", bRt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sB.resumeRun(bRt);
       await sB.waitForIdle();
       expect(sB.getRun()!.status).toBe("failed");
       expect(sB.getRun()!.steps[0]!.error).toContain("grep -q HEADER doc.txt");
       await sB.discardRun();
 
-      // G-1 (N06): Zero-diff strict write step resumes cleanly after budget pause without false drift error:
+      // G-1 (N06): Zero-diff strict write step resumes cleanly after review pause without false drift error:
       const g1Dir = path.join(dir, "n06");
       mkdirSync(g1Dir, { recursive: true });
       writeFileSync(path.join(g1Dir, "ok.txt"), "already good\n");
       let g1Reviews = 0;
       const sG1 = new DagScheduler();
       const g1Rt = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const, maxCostUsd: 0.05 },
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" as const },
         executeTurn: async () => ({ outcome: "done" as const, assistantText: "already satisfies goal, no edits needed", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.06 } }),
-        reviewStep: async () => { g1Reviews += 1; return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } }; },
+        reviewStep: async () => {
+          g1Reviews += 1;
+          if (g1Reviews === 1) return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
+        },
       };
       sG1.startRun({ cwd: g1Dir, goal: "N06 zero-diff resume", steps: [{ id: "chk", title: "Chk", goal: "Check ok.txt", mode: "write" }], runtime: g1Rt });
       await sG1.waitForIdle();
-      expect(sG1.getRun()!.budgetPaused).toBe(true);
-      await sG1.answerDecision("", "继续", g1Rt, { budgetDecision: "continue", newMaxCostUsd: 1 });
+      expect(sG1.getRun()!.status).toBe("paused");
+      await sG1.resumeRun(g1Rt);
       await sG1.waitForIdle();
       expect(sG1.getRun()!.status).toBe("completed");
-      expect(g1Reviews).toBe(1);
+      expect(g1Reviews).toBe(2);
 
-      // G-2 (N07): Integrated review budget pause preserves retriesUsed, caps total review retries to 2, & skips redundant fastVerify:
+      // G-2 (N07): Integrated review infra pause skips redundant fastVerify on resume:
       const g2Dir = path.join(dir, "n07");
       mkdirSync(g2Dir, { recursive: true });
       let g2VerifyRuns = 0, g2IntReviews = 0;
       const sG2 = new DagScheduler();
-      const makeG2Rt = (cap: number) => ({
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const, maxCostUsd: cap },
+      const g2Rt = {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
         executeTurn: async ({ step, workDir }: any) => {
           writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
           return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
@@ -5076,11 +5010,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         reviewStep: async () => {
           g2IntReviews += 1;
           if (g2IntReviews === 1) {
-            return { result: { passed: false, verdict: "盲审结论存在矛盾 (PASS/FAIL)", issues: ["contradict"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.05 }, budgetPaused: true, attemptsUsed: 1 };
+            return { result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.05 }, infraError: true };
           }
-          return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 }, attemptsUsed: 1 };
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
         },
-      });
+      };
       sG2.startRun({
         cwd: g2Dir, goal: "N07 integrated review resume",
         steps: [
@@ -5088,64 +5022,18 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           { id: "b", title: "B", goal: "B", mode: "write" },
         ],
         acceptance: ["Both files present"],
-        runtime: makeG2Rt(0.05),
+        runtime: g2Rt,
       });
       await sG2.waitForIdle();
-      expect(sG2.getRun()!.budgetPaused).toBe(true);
-      expect(sG2.getRun()!.pendingIntegratedReview?.retriesUsed).toBe(1);
+      expect(sG2.getRun()!.status).toBe("paused");
+      expect(sG2.getRun()!.pendingIntegratedReview?.verified).toBe(true);
       const verifyCountBeforeResume = g2VerifyRuns;
-      await sG2.answerDecision("", "继续", makeG2Rt(1), { budgetDecision: "continue", newMaxCostUsd: 1 });
+      await sG2.resumeRun(g2Rt);
       await sG2.waitForIdle();
       expect(sG2.getRun()!.status).toBe("ready_to_apply");
       expect(g2VerifyRuns).toBe(verifyCountBeforeResume);
       expect(g2IntReviews).toBe(2);
       await sG2.discardRun();
-
-      // G-2b (N07 exact 2-malformed-then-PASS): real runBlindReview after budget pause gets only 1 retry left -> fails after 2 total attempts (never reaches 3rd):
-      const g2bDir = path.join(dir, "n07b");
-      mkdirSync(g2bDir, { recursive: true });
-      let g2bVerify = 0, g2bModelCalls = 0;
-      const g2bMockPi = {
-        pi: {
-          createAgentSession: async () => {
-            const messages: any[] = [];
-            return {
-              session: {
-                messages, setActiveToolsByName: async () => undefined, getActiveToolNames: () => ["read"],
-                prompt: async () => {
-                  g2bModelCalls += 1;
-                  messages.push({ role: "assistant", content: [{ type: "text", text: g2bModelCalls <= 2 ? "VERDICT: PASS\nVERDICT: FAIL" : "VERDICT: PASS\nOK" }], usage: { input: 1, output: 1, cost: { total: 0.04 } } });
-                },
-                dispose: async () => undefined,
-              },
-            };
-          },
-        },
-      };
-      const sG2b = new DagScheduler();
-      const makeG2bRt = (cap: number) => ({
-        pi: g2bMockPi, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const, maxCostUsd: cap },
-        executeTurn: async ({ step, workDir }: any) => {
-          writeFileSync(path.join(workDir, `${step.id}.txt`), `${step.id}\n`);
-          return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 } };
-        },
-        verifyStep: async () => { g2bVerify += 1; return { ok: true, ran: [{ id: "v", command: "true", exitCode: 0 }] }; },
-      });
-      sG2b.startRun({
-        cwd: g2bDir, goal: "N07b exact 2-attempt cap",
-        steps: [{ id: "a", title: "A", goal: "A", mode: "write" }, { id: "b", title: "B", goal: "B", mode: "write" }],
-        acceptance: ["Both present"], runtime: makeG2bRt(0.05),
-      });
-      await sG2b.waitForIdle();
-      expect(sG2b.getRun()!.budgetPaused).toBe(true);
-      expect(g2bModelCalls).toBe(1);
-      const vBefore = g2bVerify;
-      await sG2b.answerDecision("", "继续", makeG2bRt(1), { budgetDecision: "continue", newMaxCostUsd: 1 });
-      await sG2b.waitForIdle();
-      expect(g2bVerify).toBe(vBefore);
-      expect(g2bModelCalls).toBe(2);
-      expect(sG2b.getRun()!.status).toBe("failed");
-      await sG2b.discardRun();
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

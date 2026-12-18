@@ -1,5 +1,5 @@
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
-export { interpretBudgetDecision, isStopAnswer, STOP_ANSWER_RE, type ReconciliationDecision } from "../core/decisions.ts";
+export type { ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
@@ -20,11 +20,9 @@ export {
   isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
   persistPreviewedCandidateSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
 } from "./run-lock.ts";
-export const MAX_BUDGET_CAP_USD = 1_000;
-export interface BudgetAnswerOptions {
-  humanPrompts?: readonly string[]; budgetDecision?: "stop" | "continue" | "keep_paused";
-  reconciliationDecision?: ReconciliationDecision;
-  newMaxCostUsd?: number; expectedRunId?: string; expectedRevision?: number; expectedQuestionKey?: string; allowActionRetry?: boolean;
+export interface DecisionAnswerOptions {
+  humanPrompts?: readonly string[]; reconciliationDecision?: ReconciliationDecision;
+  expectedRunId?: string; expectedRevision?: number; expectedQuestionKey?: string; allowActionRetry?: boolean;
 }
 export interface StartRunInputBase {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
@@ -37,8 +35,7 @@ export const isCandidateVerified = (run: RunState, expectedConfigHash?: string):
   && run.verifiedCandidateCommit === run.candidateCommit && Boolean(run.verifiedConfigHash)
   && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 export function projectSafeRunStatus(run: RunState, phase: "status" | "integrate" = "status"): RunStatus {
-  const projected = projectRunStatus(run.steps, run.budgetPaused === true);
-  if (projected === "cancelled" && run.budgetStopped) run.error = "已按你的要求停止。任务未完成，未交付的隔离改动不会写回。可用的报告和回执见上方记录。";
+  const projected = projectRunStatus(run.steps);
   if (projected === "failed" && !run.steps.some(s => s.status === "failed")) {
     run.error ??= "任务有未完成的步骤，已保留隔离成果。请核对未完成项，不能直接写回部分改动。";
   }
@@ -63,10 +60,6 @@ export function collectRunBranches(run: RunState): string[] {
 export function runNeedsDeliveryTools(run: RunState | null): boolean {
   return Boolean(run && (isRunActive(run) || run.status === "ready_to_apply" || run.status === "apply_failed" || run.status === "failed"));
 }
-export function computeSuggestedBudgetCap(run: RunState): number {
-  const raw = Math.max(Math.max(run.spentUsd, run.maxCostUsd) + Math.max(run.maxCostUsd, 0.05), run.spentUsd + 0.01);
-  return Math.min(MAX_BUDGET_CAP_USD, Math.ceil(raw * 100) / 100);
-}
 function normalizeLegacySteps(steps: StepState[]): void {
   for (const step of steps) {
     if (step.mode === "action" && step.retryable === undefined) {
@@ -78,9 +71,8 @@ function normalizeLegacySteps(steps: StepState[]): void {
 export function normalizeHydratedRun(loaded: RunState): RunState {
   normalizeLegacySteps(loaded.steps);
   const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
-  if (loaded.status === "completed" && loaded.budgetStopped && hasUnfinishedWork(loaded)) {
+  if (loaded.status === "waiting_decision" && !loaded.steps.some((s) => s.status === "waiting_decision" && Boolean(s.decision))) {
     loaded.status = projectSafeRunStatus(loaded);
-    loaded.summary = formatDeliveryReport(loaded);
   }
   if (loaded.status === "ready_to_apply" && hasTerminalWrites && !isCandidateVerified(loaded)) { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; return loaded; }
   if (isRunOwnerAlive(loaded)) return loaded;
@@ -91,7 +83,7 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   }
   let dirty = false;
   for (const s of loaded.steps) {
-    if (s.status === "running") { Object.assign(s, { status: "paused", pausedByBudget: undefined }); dirty = true; }
+    if (s.status === "running") { s.status = "paused"; dirty = true; }
   }
   if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; loaded.interrupted = true; return loaded; }
   if (dirty || loaded.status === "running") {
@@ -118,7 +110,7 @@ export function createInitialRunState(params: {
     applyMode: params.applyMode, autoApplySession: params.autoApplySession,
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir, isCowVolume: params.isCowVolume,
-    status: "running", steps: params.steps, spentUsd: 0, maxCostUsd: params.settings.maxCostUsd,
+    status: "running", steps: params.steps, spentUsd: 0,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
   };
   applyUserBrief(run, params.humanPrompts);
@@ -126,14 +118,18 @@ export function createInitialRunState(params: {
 }
 export function resumeTargets(run: RunState, retryFailed: boolean, stepId?: string): StepState[] {
   return targetSteps(run, stepId).filter(step =>
-    step.status === "paused" || (retryFailed && (step.status === "failed" || step.status === "skipped")));
+    step.status === "paused" || (retryFailed && (step.status === "failed" || step.status === "skipped" || step.status === "cancelled")));
 }
 export function resumeStep(step: StepState): void {
-  if (step.status === "failed" && !step.allowConflictWorktree) step.conflictFiles = undefined;
+  if (step.status === "cancelled") {
+    step.pendingReview = undefined; step.verifiedCommitSha = undefined;
+    if (!step.worktreePath) { step.commitSha = undefined; step.changedFiles = []; }
+  }
+  if ((step.status === "failed" || step.status === "cancelled") && !step.allowConflictWorktree) step.conflictFiles = undefined;
   step.status = "pending";
-  step.pausedByBudget = undefined;
   step.blockedByReceipt = undefined;
   step.error = undefined;
+  step.finishedAt = undefined;
 }
 export function markUnsatisfiableRunSteps(run: RunState): void {
   const byId = new Map(run.steps.map((s) => [s.id, s]));
@@ -148,14 +144,6 @@ export function markUnsatisfiableRunSteps(run: RunState): void {
       changed = true;
     }
   }
-}
-export const isBudgetExceeded = (run: RunState): boolean => run.maxCostUsd > 0 && run.spentUsd >= run.maxCostUsd;
-export function applyBudgetExceededPause(run: RunState): boolean {
-  if (!isBudgetExceeded(run) || !run.steps.some((s) => s.status === "pending")) return false;
-  run.budgetPaused = true;
-  for (const s of run.steps) if (s.status === "pending") { s.status = "paused"; s.pausedByBudget = true; }
-  run.status = projectRunStatus(run.steps, true);
-  return true;
 }
 export function failRunningSteps(run: RunState, message: string, targetStepIds?: readonly string[]): void {
   const scope = targetStepIds?.length ? new Set(targetStepIds) : null;
@@ -181,7 +169,7 @@ function targetSteps(run: RunState, stepId?: string): StepState[] {
 }
 export function markTargetStepsPaused(run: RunState, stepId?: string): StepState[] {
   const paused = targetSteps(run, stepId).filter(s => s.status === "running" || s.status === "pending" || s.status === "paused");
-  for (const step of paused) Object.assign(step, { status: "paused", pausedByBudget: false });
+  for (const step of paused) step.status = "paused";
   return paused;
 }
 export function assertCancellableRun(run: RunState | null, stepId?: string): RunState {
@@ -195,7 +183,7 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   const changed = targets.filter(isStepActive);
   if (stepId && !changed.length) throw new Error(`步骤 "${stepId}" 已处于终态 (${targets[0]!.status})，无法取消，也不会改动既有候选成果。`);
   const finishedAt = Date.now();
-  for (const step of changed) Object.assign(step, { status: "cancelled", decision: undefined, pausedByBudget: undefined, finishedAt });
+  for (const step of changed) Object.assign(step, { status: "cancelled", decision: undefined, finishedAt });
   return changed;
 }
 function invalidateCandidateVerification(run: RunState): void {
@@ -218,10 +206,7 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
   const { waiting } = runProgress(run);
   if (!stepId && waiting.length > 1) throw new Error(`当前有 ${waiting.length} 个步骤同时等待拍板（${waiting.map((s) => s.id).join(", ")}），请指定 stepId。`);
   const target = stepId ? waiting.find(s => s.id === stepId) : waiting[0];
-  if (!target) {
-    const hint = run.budgetPaused && !waiting.length ? "（当前为预算上限暂停，答复预算请省略 stepId）" : "";
-    throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"${hint}。`);
-  }
+  if (!target) throw new Error(`未找到等待拍板的步骤 "${stepId || "(default)"}"。`);
   return target;
 }
 export function applyStepDecisionAnswer(
@@ -288,23 +273,8 @@ export function assertRunMutable(run: RunState | null, verb: string, blockComple
   if (s === "applied" || s === "applying" || s === "apply_failed" || s === "cancelled" || ((blockCompleted || run.undone) && s === "completed")) throw new Error(`任务计划已处于终态 (${s})，无法${verb}。`);
   return run;
 }
-export function validateBudgetCap(run: RunState, newMaxCostUsd: number): void {
-  if (!Number.isFinite(newMaxCostUsd) || newMaxCostUsd <= run.spentUsd || newMaxCostUsd > MAX_BUDGET_CAP_USD) {
-    throw new Error(`新的总预算上限无效（须大于已用 $${run.spentUsd.toFixed(3)} 且不超过 $${MAX_BUDGET_CAP_USD}）。`);
-  }
-}
-export function applyBudgetContinue(run: RunState, newMaxCostUsd: number): void {
-  validateBudgetCap(run, newMaxCostUsd);
-  run.budgetPaused = false; run.budgetStopped = false; run.maxCostUsd = newMaxCostUsd;
-  for (const s of resumeTargets(run, false)) if (s.pausedByBudget === true) resumeStep(s);
-  run.status = "running";
-}
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
-export function formatBudgetPauseQuestion(run: RunState): string {
-  const nextCap = computeSuggestedBudgetCap(run);
-  return `本次任务累计费用已达约 $${run.spentUsd.toFixed(3)}（原上限 $${run.maxCostUsd.toFixed(2)}），是否将本次总预算上限提高到 $${nextCap.toFixed(2)} 继续（已在途调用仍可能产生费用）？`;
-}
 export const SEALED_PREVIEW_NOTICE = "整单尚未通过验收，已封存的改动仅供预览，不可写回。请在就绪后重新预览确认。";
 export function formatDeliveryOutcome(run: RunState): string {
   const sealed = run.candidateCommit ? ` ${SEALED_PREVIEW_NOTICE}` : "";
@@ -324,8 +294,18 @@ export function formatDeliveryOutcome(run: RunState): string {
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
-  if (run.status === "paused") return `任务已暂停，尚未完成交付，未写回工作区。按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel，整单操作才省略 stepId。${sealed}`;
-  if (run.status === "failed") return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。可查 dag_control(action="status") 决定 resume 重试、extend 补修或放弃。${sealed}`;
+  if (run.status === "paused") {
+    const why = run.error ?? run.steps.find((s) => s.status === "paused" && s.error)?.error;
+    return `任务已暂停${why ? `（${why}）` : ""}，已完成成果与断点已封存保留，尚未写回工作区。恢复后按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel（整单恢复省略 stepId，无需重跑已完成步骤）。${sealed}`;
+  }
+  if (run.status === "failed") {
+    const passedIds = run.steps.filter((s) => s.status === "passed").map((s) => s.id);
+    const failedIds = run.steps.filter((s) => s.status === "failed").map((s) => s.id);
+    const partial = passedIds.length && failedIds.length
+      ? `（已通过分支 [${passedIds.join(", ")}] 的成果快照已完整保留，可仅传 stepId="${failedIds[0]}" 调用 dag_control(action="resume") 单独重试受阻步骤，勿整单取消重做）`
+      : "";
+    return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。${sealed}`;
+  }
   if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";
   return `计划仍在运行中，尚未完成交付；用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。${sealed}`;
 }
@@ -334,8 +314,10 @@ const REVIEW_LABELS = { PASS: "PASS", FAIL: "FAIL", skipped: "已跳过", not_ru
 function formatStepReportLines(run: RunState, s: StepState): string[] {
   const files = s.changedFiles.length > 0 ? `，改 ${s.changedFiles.length} 个文件` : "";
   const rep = `${s.reportPath ? `，完整报告：${s.reportPath}` : ""}${s.receiptPath ? `，回执日志：${s.receiptPath}` : ""}`;
-  const note = s.decision ? ` — 待拍板：${formatDecision(s)}` : (s.error ? ` — 失败：${s.error}` : "");
+  const errLabel = s.status === "paused" ? "暂停原因" : "失败";
+  const note = s.decision ? ` — 待拍板：${formatDecision(s)}` : (s.error ? ` — ${errLabel}：${s.error}` : "");
   const out = [`- ${s.title} [${s.status}${files}${rep}]${note}`];
+  if (s.modelFallbackNote) out.push(`  模型回退：${s.modelFallbackNote}`);
   const review = stepReviewStatus(s);
   if (review) out.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
   const notes = stepUnverifiedNotes(s);
@@ -357,16 +339,18 @@ export function formatDeliveryReport(run: RunState): string {
   if (run.integratedVerifyRuns?.length) lines.push(`集成命令退出码：${formatExitCodes(run.integratedVerifyRuns)}`);
   if (run.integratedReview) lines.push(`集成复核：${run.integratedReview.verdict}`);
   if (run.integratedReview?.unverified?.length) lines.push(`集成复核待人工目检/未核验项：${run.integratedReview.unverified.join("；")}`);
-  if (run.budgetPaused) lines.push(`待拍板（预算上限）：${formatBudgetPauseQuestion(run)} 选项：继续执行 / 停止并保留已完成结果`);
+  if (run.modelFallbackNote) lines.push(`模型回退：${run.modelFallbackNote}`);
   if (run.error) lines.push(`注意：${run.error}`);
   lines.push(formatDeliveryOutcome(run));
   return lines.join("\n");
 }
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const { summary, running, due } = runProgress(run);
-  if (run.budgetPaused) return `计划已因费用上限暂停（${summary}）。${formatBudgetPauseQuestion(run)}（选项：继续执行 / 停止并保留已完成结果）`;
   if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
   if (running) return `步骤「${step.title}」本轮结束（${summary}）。仍有分支在运行，请勿提前打断用户。`;
-  if (step.status === "paused" || run.status === "paused") return `任务已暂停（${summary}），可从保留的现场继续。`;
+  if (step.status === "paused" || run.status === "paused") {
+    const why = run.error ?? step.error;
+    return `任务已暂停（${summary}${why ? `：${why}` : ""}），已完成成果与断点已封存保留，可从保留的现场继续。`;
+  }
   return formatDeliveryReport(run);
 }

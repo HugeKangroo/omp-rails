@@ -142,36 +142,46 @@ describe("an unverified note reaches the automatic write-back decision", () => {
 });
 
 for (const integrated of [false, true]) {
-  test(`review service errors do not become negative verdicts (integrated=${integrated})`, async () => {
+  test(`review service errors checkpoint-pause instead of destroying completed work or becoming negative verdicts (integrated=${integrated})`, async () => {
     const cwd = mkdtempSync(join(tmpdir(), "review-outage-"));
     const scheduler = new DagScheduler();
     const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0.01 };
+    let workerCalls = 0, failReview = true;
+    const runtime = {
+      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const }, isProjectTrusted: true, canAutoApply: () => true,
+      async executeTurn({ workDir, step }: any) {
+        workerCalls += 1;
+        if (integrated) writeFileSync(join(workDir, step.id), "candidate");
+        return { outcome: "done" as const, assistantText: "ready", usage };
+      },
+      async reviewStep() {
+        if (failReview) return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage };
+        return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+      },
+    };
     try {
       scheduler.startRun({
         cwd, goal: "Assess result", applyMode: "auto",
         steps: (integrated ? ["first", "second"] : ["only"]).map(id => ({
           id, title: id, goal: id, mode: integrated ? "write" as const : "read" as const,
         })),
-        runtime: {
-          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true, canAutoApply: () => true,
-          async executeTurn({ workDir, step }) {
-            if (integrated) writeFileSync(join(workDir, step.id), "candidate");
-            return { outcome: "done", assistantText: "ready", usage };
-          },
-          async reviewStep() {
-            return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage };
-          },
-        },
+        runtime,
       });
       await scheduler.waitForIdle();
       const run = scheduler.getRun()!;
-      expect(run.status).toBe("failed");
+      expect(run.status).toBe("paused");
       expect(run.summary).toContain("503");
       expect(run.summary).toContain("未完成");
       expect(run.summary).not.toContain("发现问题");
       expect(run.integratedReview).toBeUndefined();
       expect(run.steps.some(step => step.reviewResult)).toBeFalse();
       expect(run.spentUsd).toBeCloseTo(integrated ? 0.03 : 0.02);
+      const workersBeforeResume = workerCalls;
+      failReview = false;
+      await scheduler.resumeRun(runtime);
+      await scheduler.waitForIdle();
+      expect(workerCalls).toBe(workersBeforeResume);
+      expect(scheduler.getRun()!.status).toBe(integrated ? "applied" : "completed");
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

@@ -7,7 +7,7 @@ import { isHostReadOnlyTool, loadRailsSettings } from "./core/settings.ts";
 import { extractDirectWritePaths, isHarnessToolCall, isUnexecutedToolResult } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { budgetKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
+import { questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
@@ -122,19 +122,6 @@ function guardInternalIsolationAccess(pi: any, ev: any, run: RunState | null): {
   };
 }
 
-function guardActiveRunWaitPoll(ev: any, scheduler: DagScheduler, mode: RailsSettings["mode"]): { block: true; reason: string } | undefined {
-  if (String(ev?.toolName ?? "").toLowerCase() !== "wait" || !scheduler.hasOwnedActiveRun()) return undefined;
-  const run = scheduler.getRun(), runId = run?.runId ?? "";
-  const hubIds = new Set<string>(run ? run.steps.flatMap((s) => (s.agentHubId ? [s.agentHubId] : [])) : []);
-  const ids = Array.isArray(ev?.input?.ids) ? ev.input.ids : (Array.isArray(ev?.input?.jobs) ? ev.input.jobs : []);
-  if (ids.length === 0 && mode === "assist") return undefined;
-  if (ids.length > 0 && !ids.some((id: unknown) => typeof id === "string" && (hubIds.has(id) || (Boolean(runId) && id.includes(runId))))) return undefined;
-  return {
-    block: true,
-    reason: "本次 wait 已拦截，未执行。后台任务完成或需要用户确认时会自动唤醒主会话。若无待转达的问题或答复，简报进度后结束本轮，无需轮询。",
-  };
-}
-
 async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
   const waitList: Promise<void>[] = [];
   for (const scheduler of schedulers) {
@@ -178,9 +165,7 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
   return {
     runId: run.runId,
     questions: new Set(runProgress(run).waiting.map(questionKey)),
-    budget: budgetKey(run),
     paused: prior?.runId === run.runId ? new Set(prior.paused) : new Set(),
-    failedControl: prior?.runId === run.runId ? prior.failedControl : undefined,
   };
 }
 
@@ -283,7 +268,7 @@ function createExtensionRuntimeCaches() {
 async function autoResumeIfInterrupted(
   bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, run: RunState | null,
 ): Promise<RunState | null> {
-  if (!run || run.status !== "paused" || !run.interrupted || run.budgetPaused || settings.mode === "off") return run;
+  if (!run || run.status !== "paused" || !run.interrupted || settings.mode === "off") return run;
   const scheduler = bindings.getScheduler(cwd, ctx);
   if (scheduler.hasOwnedActiveRun()) return run;
   try {
@@ -351,8 +336,6 @@ export default function railsExtension(pi: any): void {
     }
     if (settings.mode === "off") return undefined;
     const scheduler = getScheduler(cwd, ctx);
-    const waitBlock = guardActiveRunWaitPoll(ev, scheduler, settings.mode);
-    if (waitBlock) return waitBlock;
     const name = ev?.toolName;
     const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
     if (!harnessCall) {

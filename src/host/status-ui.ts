@@ -4,13 +4,12 @@ import type { RailsMode, RailsSettings, RunState, StepState } from "../core/type
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { formatBudgetPauseQuestion, requiresExternalConfirmation, requiresReconciliation } from "../runner/run-store.ts";
+import { requiresExternalConfirmation, requiresReconciliation } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
 const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
-export const budgetKey = (run: RunState) => run.budgetPaused ? `budget:${run.runId}:${run.maxCostUsd}` : undefined;
 
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
 interface SyncStatusUiOptions { liveTransition?: boolean; }
@@ -25,11 +24,9 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   const { summary, waiting, due } = runProgress(run);
   if (run.status === "apply_failed") return { sig: ["apply_failed"], level: "error", line: `写回中断 · ${summary} · 请核对工作区或回复撤回` };
   if (run.status === "failed" && !due.length) return { sig: ["failed"], level: "error", line: `后台任务失败 · 步骤 ${summary} · 可询问原因或要求重试` };
-  if (run.budgetPaused || run.status === "waiting_decision" || due.length) {
-    const sig = due.map(questionKey);
-    if (run.budgetPaused || !sig.length) sig.push(budgetKey(run) ?? "waiting");
-    const question = run.budgetPaused ? "费用达到上限，需确认预算" : "后台任务需要确认";
-    const request = due.some(s => s.decision?.kind === "unconfirmed_action") ? "请核实外部操作，勿重复提交" : question;
+  if (run.status === "waiting_decision" || due.length) {
+    const sig = due.length ? due.map(questionKey) : ["waiting"];
+    const request = due.some(s => s.decision?.kind === "unconfirmed_action") ? "请核实外部操作，勿重复提交" : "后台任务需要确认";
     return { sig, level: "warning", line: `${request} · ${summary} · 请在对话中回复` };
   }
   if (run.status === "ready_to_apply") return { sig: [`ready:${run.candidateCommit ?? ""}`], line: `后台改动已就绪 · ${summary} · 待预览或确认写回` };
@@ -95,7 +92,7 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
   if (run.undone) lines.push("undone=true 已撤回");
   if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
   if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);
-  if (run.budgetPaused) lines.push(`budgetPaused: ${formatBudgetPauseQuestion(run)} [选项: 继续执行 / 停止并保留已完成结果]`);
+  if (run.modelFallbackNote) lines.push(`modelFallback="${run.modelFallbackNote}"`);
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
 }

@@ -11,7 +11,7 @@ export type ApplyMode = "auto" | "confirm";
 export type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
 export type ActionRetry = "auto" | "hold";
-export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; maxCostUsd: number; }
+export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; }
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
   id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
@@ -48,7 +48,7 @@ export interface StepState extends StepInput {
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult;
   allowConflictWorktree?: boolean;
-  pausedByBudget?: boolean; pendingReview?: PendingReviewState; priorReceipt?: string;
+  pendingReview?: PendingReviewState; modelFallbackNote?: string; priorReceipt?: string;
   receiptPath?: string; actionLedger?: ActionCallLedger; blockedByReceipt?: string;
   hadExternalSideEffect?: boolean; externalOutcomeUnconfirmed?: boolean; lastExternalFailed?: boolean;
   spentUsd: number; startedAt?: number; finishedAt?: number;
@@ -62,8 +62,8 @@ export interface RunState {
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
   conflictSources?: ConflictSources;
   candidateWorktree?: string; candidateBranch?: string; status: RunStatus;
-  budgetPaused?: boolean; budgetStopped?: boolean; interrupted?: boolean; steps: StepState[];
-  spentUsd: number; maxCostUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
+  interrupted?: boolean; modelFallbackNote?: string; steps: StepState[];
+  spentUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;

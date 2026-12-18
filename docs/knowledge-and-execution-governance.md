@@ -13,7 +13,7 @@
 2. **用户的模型选择完全自由。**
    架构不假定用户必须持有强 `brainModel`，也不强制绑定某种大小模型搭配：单模型（含全次级模型）默认零配置继承 OMP 当前会话模型即可运行；说明文档只提供客观参考与取舍提示，最终模型组合完全由用户自主决定。
 3. **极简意图配置与防参数膨胀铁律。**
-   用户只表达**意图与风险偏好**，不手工调内部引擎旋钮。面向用户的设置面应收口为极少数一眼看懂的意图控件（如默认启用开关、通用严格档位 `rigor: fast | balanced | strict`、可选模型覆盖与可选预算上限），由单一策略表派生内部盲审/返修/督导参数；历史细分工程键仅作底层 JSON 兼容覆盖保留。
+   用户只表达**意图与风险偏好**，不手工调内部引擎旋钮。面向用户的设置面应收口为极少数一眼看懂的意图控件（如默认启用开关、通用严格档位 `rigor: fast | balanced | strict`、可选模型角色覆盖与一次性外部重试偏好），金额预算完全交由人工与渠道侧掌控；由单一策略表派生内部盲审/返修/督导参数，历史细分工程键仅作底层 JSON 兼容忽略。
    - **新增设置项三问闸门**：① 不能由现有 `rigor` 档位或上下文自动推导吗？② 不能做成项目内可复现脚本解决吗？③ 超过 20% 普通用户能用一句话说清改它有什么后果吗？**任一答“否”，禁止进入面向用户的设置面板。**
    - **项目级配置免手写**：`fastVerifyCommands`、`docSyncRules` 等项目事实优先由受控扫描提案生成、真人确认落盘，不要求用户背诵 JSON 结构。
 
@@ -90,8 +90,8 @@
 - **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **6 个**内置技能（由仓库门禁 `scripts/check-quality.ts` 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
   - **3 个自动按需触发**（自然语言直达）：`sharpen`（只读：概念重构 + 逐题访谈 + 可执行契约 3 合 1）、`interrogate`（只读：对抗审计 + 影响面 5 级安全证明 + Git 历史 `why` 考古）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）；
   - **3 个低频手动触发**（`disable-model-invocation: true`，0 常驻上下文）：`doc-sync`（含重复错归类与红灯证伪转检查）、`skill-distill`、`unslop`。
-- **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、宿主可核实确认写回与显式预算续批（[approval.ts](../src/host/approval.ts)）、原生 `ctx.startAgent` 接入 Agent Hub（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[run-store.ts](../src/runner/run-store.ts)）、同构子工具边界与能力分类（[tool-observation.ts](../src/core/tool-observation.ts)）、复用 OMP 原生 `toolCallLoopGuard` 防循环、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG 调度与桥接 `.gitignore` 环境的真实 Git worktree / CoW 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，`scripts/check-quality.ts`）与实机 OMP RPC 发布门禁（`scripts/verify-release-gate.ts`）。
-- **极简意图设置**。[插件配置](../package.json) 公开 `mode`、`rigor`、`brainModel`、`workerModel`、`maxCostUsd`、`actionRetry` 六项。`mode` 默认为 `assist`，`off` 停止接管新任务，`strict_coordinator` 将主会话限制为只读和调度。`rigor` 决定返修轮次、盲审策略和失败升级阈值。
+- **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、宿主可核实确认写回与外部核实（[approval.ts](../src/host/approval.ts)）、原生 `ctx.startAgent` 接入 Agent Hub 并兼容原生 `wait`（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[run-store.ts](../src/runner/run-store.ts)）、同构子工具边界与能力分类（[tool-observation.ts](../src/core/tool-observation.ts)）、角色模型不可用回退与非破坏性断点封存（[step-executor.ts](../src/runner/step-executor.ts)、[step-verify.ts](../src/runner/step-verify.ts)）、复用 OMP 原生 `toolCallLoopGuard` 防循环、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG 调度与桥接 `.gitignore` 环境的真实 Git worktree / CoW 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，`scripts/check-quality.ts`）与实机 OMP RPC 发布门禁（`scripts/verify-release-gate.ts`）。
+- **极简意图设置**。[插件配置](../package.json) 公开 `mode`、`rigor`、`brainModel`、`workerModel`、`actionRetry` 五项。`mode` 默认为 `assist`，`off` 停止接管新任务，`strict_coordinator` 将主会话限制为只读和调度。`rigor` 决定返修轮次、盲审策略和失败升级阈值。
 - **一次性外部操作与重试偏好**。`actionRetry` 默认 `auto`，允许普通查询与可重试外部操作自由执行而不冻结；`hold`（或步骤显式设置 `retryable: false`）将该 `action` 步骤标记为一次性不可逆外部操作，在回执缺失或调用报错时暂停进入 `unconfirmed_action` 由真人核实，已执行外部调用后的说明返修自动锁定只读补证模式，绝不自动重放。
 
 ### 验证现状与缺口
