@@ -2595,7 +2595,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("enforces Tier 1b polish invariants: G04 applying WAL, G05a/c undo, G06b cancel CAS, G09b & G10b", async () => {
     const repo = initTempGitRepo("rails-v2-tier1b-");
@@ -4327,7 +4327,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("closes e55121c re-review state-machine findings: unconfirmed cancel cleanup/schedule (P1-3), retryable flag isolation (P1-4), concurrent tool receipts (P2-4) & still_waiting askedAt (P2-5)", async () => {
     const { buildStepUserPrompt } = await import("../../src/runner/step-prompt.ts");

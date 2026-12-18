@@ -1,3 +1,4 @@
+import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import type { RailsMode, RailsSettings, RunState, StepState } from "../core/types.ts";
@@ -80,12 +81,12 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
   if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
   if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
-  if (s.summary && !s.decision && !s.error) bits.push(`summary="${s.summary.slice(0, 240)}"`);
+  if (s.summary && !s.decision && !s.error) bits.push(`summary="${extractControlPlaneSummary(s.summary, 320)}"`);
   return `- ${bits.join(" | ")}`;
 }
 export function formatCompactStatus(run: RunState, diagnostic = false): string {
   const { summary } = runProgress(run);
-  const lines = [`runId=${run.runId} status=${run.status} progress=${summary} spentUsd=${run.spentUsd.toFixed(4)}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
+  const lines = [`runId=${run.runId} status=${run.status} progress=${summary}`, ...run.steps.map(step => formatCompactStep(step, diagnostic))];
   if (run.integratedVerifyRuns?.length) lines.push("integratedVerify=" + run.integratedVerifyRuns.map((v) => v.id + ":" + v.exitCode).join(","));
   const integrated = run.integratedReview;
   if (integrated) lines.push(`integratedReview=${formatReview(integrated.passed ? "PASS" : "FAIL", integrated.unverified?.length)}`);

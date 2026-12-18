@@ -43,5 +43,5 @@
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）
-  2. `bun run check:e2e`（真实 OMP RPC 与本地模拟模型，零 API 费用）。`scripts/verify-release-gate.ts` 覆盖 15 组场景，包括模式与审核、主会话答复、隔离写入、未提交改动叠加与撤回、受保护文件确认、故障恢复、专员与技能复用、三态生命周期回滚与本地 `check` 核验以及安装验证。
+  2. `bun run check:e2e`（真实 OMP RPC 与本地模拟模型，零 API 费用）。`scripts/verify-release-gate.ts` 覆盖 16 组场景，包括模式与审核、主会话答复、隔离写入、未提交改动叠加与撤回、受保护文件确认、故障恢复、专员与技能复用、三态生命周期回滚与本地 `check` 核验以及安装验证。
 - **保护工作区**：严禁修改、删除或 `git add -A` 混入 `docs/` 下已有的未跟踪历史评审与证据文件；打包前用 `bun pm pack --dry-run --ignore-scripts` 核对文件清单；未经用户明确要求不推送、不执行破坏性 Git 操作。

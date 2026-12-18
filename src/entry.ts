@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { createContextEconomyTracker } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
 import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
@@ -92,11 +93,11 @@ function collectRunIsolationRoots(run: RunState): string[] {
   return [...roots];
 }
 
-function extractIsolationProbeText(ev: any): string {
-  const low = String(ev?.toolName ?? "").toLowerCase();
+function extractIsolationProbeText(pi: any, ev: any): string {
+  const name = String(ev?.toolName ?? ""), low = name.toLowerCase();
   if (NON_FS_TOOLS.has(low)) return "";
   const inp = ev?.input;
-  if (PATH_INSPECT_TOOLS.has(low) && inp && typeof inp === "object" && !Array.isArray(inp)) {
+  if ((PATH_INSPECT_TOOLS.has(low) || isHostReadOnlyTool(pi, name)) && inp && typeof inp === "object" && !Array.isArray(inp)) {
     const fields = PATH_FIELD_KEYS.map((k) => (inp as Record<string, unknown>)[k]).filter((v) => v !== undefined);
     return fields.length ? JSON.stringify(fields) : "";
   }
@@ -105,7 +106,7 @@ function extractIsolationProbeText(ev: any): string {
 
 function guardInternalIsolationAccess(pi: any, ev: any, run: RunState | null): { block: true; reason: string } | undefined {
   if (!run || !runNeedsDeliveryTools(run)) return undefined;
-  const raw = extractIsolationProbeText(ev);
+  const raw = extractIsolationProbeText(pi, ev);
   if (!raw) return undefined;
   if (INTERNAL_RUN_STATE_RE.test(raw)) {
     return {
@@ -169,7 +170,7 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
   };
 }
 
-function createTurnTracker(pi: any) {
+function createTurnTracker(pi: any, onAgentEnd?: () => void) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
   let reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined;
@@ -194,6 +195,7 @@ function createTurnTracker(pi: any) {
     reply = undefined;
     sawInput = false;
     lastPromptAt = 0;
+    onAgentEnd?.();
   };
   pi.on("agent_end", endAgent);
   return {
@@ -280,6 +282,49 @@ async function autoResumeIfInterrupted(
 
 const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
 
+function registerMainToolHooks(
+  pi: any,
+  deps: {
+    resolveRepoKey: (cwd: string) => string;
+    getScheduler: (cwd: string, ctx?: any) => DagScheduler;
+    loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings;
+    turns: ReturnType<typeof createTurnTracker>;
+    contextEconomy: ReturnType<typeof createContextEconomyTracker>;
+  },
+): void {
+  for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
+    const cwd = ctx?.cwd ?? process.cwd(), repoRoot = deps.resolveRepoKey(cwd);
+    const trusted = resolveProjectTrust(ctx, cwd);
+    const settings = deps.loadSettings(ctx, cwd, trusted);
+    const name = ev?.toolName;
+    const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
+    if (event === "tool_result") {
+      if (settings.mode !== "off") deps.contextEconomy.onToolResult(ev, harnessCall);
+      const askAnswers = extractAskHumanAnswers(ev);
+      if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
+      return;
+    }
+    if (settings.mode === "off") return undefined;
+    const scheduler = deps.getScheduler(cwd, ctx);
+    if (!harnessCall) {
+      const isoBlock = guardInternalIsolationAccess(pi, ev, scheduler.getRun());
+      if (isoBlock) return isoBlock;
+    }
+    const readOnly = !name || name === "wait" || harnessCall || isHostReadOnlyTool(pi, name);
+    if (!readOnly) {
+      const blocked = guardDirectWrite(ev, cwd, repoRoot, trusted);
+      if (blocked) return blocked;
+      if (settings.mode === "strict_coordinator") {
+        return {
+          block: true,
+          reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`,
+        };
+      }
+    }
+    return undefined;
+  });
+}
+
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
@@ -298,11 +343,12 @@ export default function railsExtension(pi: any): void {
   }
 
   const toolSurface = createToolSurfaceManager(pi);
-  const turns = createTurnTracker(pi);
+  const contextEconomy = createContextEconomyTracker();
+  const turns = createTurnTracker(pi, () => contextEconomy.onTurnEnd());
 
   const syncSessionSurface = async (ctx: any, resetTurn: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
-    if (resetTurn) turns.reset();
+    if (resetTurn) { turns.reset(); contextEconomy.reset(); }
     const settings = loadSettings(ctx, cwd);
     const scheduler = getScheduler(cwd, ctx);
     const run = scheduler.hydrate(cwd);
@@ -325,35 +371,12 @@ export default function railsExtension(pi: any): void {
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
     });
   }
-  for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
-    const trusted = resolveProjectTrust(ctx, cwd);
-    const settings = loadSettings(ctx, cwd, trusted);
-    if (event === "tool_result") {
-      const askAnswers = extractAskHumanAnswers(ev);
-      if (askAnswers.length) turns.recordAskReply(askAnswers, cwd, getScheduler(cwd, ctx).getRun());
-      return;
-    }
-    if (settings.mode === "off") return undefined;
-    const scheduler = getScheduler(cwd, ctx);
-    const name = ev?.toolName;
-    const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
-    if (!harnessCall) {
-      const isoBlock = guardInternalIsolationAccess(pi, ev, scheduler.getRun());
-      if (isoBlock) return isoBlock;
-    }
-    const readOnly = !name || name === "wait" || harnessCall || isHostReadOnlyTool(pi, name);
-    if (!readOnly) {
-      const blocked = guardDirectWrite(ev, cwd, repoRoot, trusted);
-      if (blocked) return blocked;
-      if (settings.mode === "strict_coordinator") {
-        return {
-          block: true,
-          reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`,
-        };
-      }
-    }
-    return undefined;
+  registerMainToolHooks(pi, { resolveRepoKey, getScheduler, loadSettings, turns, contextEconomy });
+
+  pi.on("context", (ev: any, ctx: any) => {
+    const cwd = ctx?.cwd ?? process.cwd();
+    if (loadSettings(ctx, cwd).mode === "off") return undefined;
+    return contextEconomy.attachContextMeter(ev?.messages, ctx);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
@@ -365,6 +388,7 @@ export default function railsExtension(pi: any): void {
       const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
       return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
     }
+    contextEconomy.onTurnStart(ctx);
     const block = buildPlaybookBlock(settings.mode, run, null, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;

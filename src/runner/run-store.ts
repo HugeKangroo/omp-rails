@@ -1,10 +1,11 @@
+import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
 export type { ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
 export { externalIssue, externalWarning, requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports } from "./reports.ts";
-export { applyUserBrief, offloadMarkdownReport, offloadStepSummary, trimSummary } from "./reports.ts";
+export { applyUserBrief, offloadMarkdownReport, offloadPreviewPatch, offloadStepSummary, trimSummary } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
@@ -98,13 +99,15 @@ export function createInitialRunState(params: {
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
-  steps: StepState[]; settings: RailsSettings;
+  steps: StepState[]; settings: RailsSettings; priorRun?: RunState | null;
 }): RunState {
   const now = Date.now(), sid = normalizeSessionId(params.sessionId);
+  const runId = params.runId ?? `run-${randomUUID().slice(0, 8)}`;
+  const recentDeliveries = collectRecentDeliveryAnchors(params.priorRun ?? null, runId);
   const planAcc = params.acceptance?.map((a) => a.trim()).filter(Boolean), planVer = params.verify?.map((v) => v.trim()).filter(Boolean);
   const run: RunState = {
     schemaVersion: RUN_SCHEMA_VERSION, revision: 0, ownerPid: process.pid, ...(sid ? { sessionId: sid } : {}),
-    runId: params.runId ?? `run-${randomUUID().slice(0, 8)}`, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
+    runId, cwd: params.repoRoot, launchCwd: params.launchCwd, goal: params.goal.trim(),
     ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
     ...(planVer?.length ? { verify: planVer } : {}), ...(params.template ? { template: params.template } : {}),
     applyMode: params.applyMode, autoApplySession: params.autoApplySession,
@@ -112,6 +115,7 @@ export function createInitialRunState(params: {
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir, isCowVolume: params.isCowVolume,
     status: "running", steps: params.steps, spentUsd: 0,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
+    ...(recentDeliveries.length ? { recentDeliveries } : {}),
   };
   applyUserBrief(run, params.humanPrompts);
   return run;

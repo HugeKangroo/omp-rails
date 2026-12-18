@@ -50,6 +50,7 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
       + " Respect mandatory steps. Test a small baseline and a counterexample. If needed, combine tools or devise a temporary check, then test a fresh case."
       + " Hand off the decisive observation, how to reproduce it and what would change your conclusion. Skip unnecessary work."
       + " Make reversible choices within scope and report assumptions. Only the main session talks to the user."
+      + " Lead your final reply with a brief `## Summary` (key outcome/changes, contracts/assumptions, and unverified scope) before supporting details."
       + " Call `need_decision` for missing access, incompatible requirements, a human checkpoint or an unapproved irreversible action."
       + " Explain the impact. Use timing=now for critical blockers, required checkpoints or costly rework, otherwise batch. Independent work can continue.";
   const modeGuidance = input.readOnlyRepair

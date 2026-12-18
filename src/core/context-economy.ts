@@ -1,0 +1,253 @@
+import path from "node:path";
+import { normalizeRelPath } from "./paths.ts";
+import { isUnexecutedToolResult } from "./tool-observation.ts";
+import type { RecentDeliveryAnchor, RunState } from "./types.ts";
+
+export interface ContextUsageSnapshot { tokens: number; contextWindow: number; percent: number; }
+
+const METER_PREFIX = "[context:";
+const DELEGATE_TOOLS = new Set(["dag_run", "task"]);
+const EXCLUDED_INLINE_TOOLS = new Set(["dag_run", "dag_control", "dag_apply", "project_audit", "task", "ask", "wait"]);
+const SUMMARY_HEADING_RE = /^(#{1,3})\s*(?:handoff|summary|tl;dr|tldr|conclusions?|结论(?:摘要)?|核心结论|决策增量|交付摘要|交接摘要)\b/i;
+const ANY_HEADING_RE = /^(#{1,3})\s+\S/;
+const REPORT_MARKER_RE = /\n?\[完整报告:\s*[^\]]+\]\s*$/g;
+const DIFF_CHUNK_SPLIT_RE = /^(?=diff --(?:git|cow) )/m;
+const DIFF_HEADER_RE = /^diff --(?:git|cow) ("(?:\\.|[^"\\])*"|\S+) ("(?:\\.|[^"\\])*"|\S+)/;
+
+function readHostContextUsage(ctx: any): ContextUsageSnapshot | null {
+  if (typeof ctx?.getContextUsage !== "function") return null;
+  try {
+    const raw = ctx.getContextUsage();
+    const tokens = typeof raw?.tokens === "number" && Number.isFinite(raw.tokens) ? Math.max(0, raw.tokens) : -1;
+    const contextWindow = typeof raw?.contextWindow === "number" && Number.isFinite(raw.contextWindow) ? raw.contextWindow : 0;
+    if (tokens < 0 || contextWindow <= 0) return null;
+    const percent = typeof raw?.percent === "number" && Number.isFinite(raw.percent)
+      ? Math.max(0, raw.percent)
+      : (tokens / contextWindow) * 100;
+    return { tokens, contextWindow, percent };
+  } catch { return null; }
+}
+
+function readCompactionCount(ctx: any): number | undefined {
+  if (typeof ctx?.sessionManager?.getCompactionCount !== "function") return undefined;
+  try {
+    const n = ctx.sessionManager.getCompactionCount();
+    return typeof n === "number" && Number.isFinite(n) ? n : undefined;
+  } catch { return undefined; }
+}
+
+function measureContentChars(content: unknown): number {
+  if (typeof content === "string") return content.length;
+  if (!Array.isArray(content)) return 0;
+  let total = 0;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const rec = part as { type?: unknown; text?: unknown };
+    if (rec.type === "text" && typeof rec.text === "string") total += rec.text.length;
+    else if (rec.type === "image") total += 3_500;
+  }
+  return total;
+}
+
+function formatKTokens(tokens: number): string {
+  if (tokens < 1_000) return `${Math.round(tokens)}`;
+  if (tokens < 10_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return `${Math.round(tokens / 1_000)}k`;
+}
+
+function formatPercent(pct: number): string {
+  return pct >= 10 ? `${Math.round(pct)}` : `${Number(pct.toFixed(1))}`;
+}
+
+function messageAlreadyHasMeter(msg: any): boolean {
+  const content = msg?.content;
+  if (typeof content === "string") return content.includes(METER_PREFIX);
+  return Array.isArray(content) && content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(METER_PREFIX));
+}
+
+function appendMeterToMessage(msg: any, line: string): any {
+  const content = msg?.content;
+  if (typeof content === "string") return { ...msg, content: content ? `${content}\n${line}` : line };
+  if (Array.isArray(content)) return { ...msg, content: [...content, { type: "text", text: `\n${line}` }] };
+  return msg;
+}
+
+export function createContextEconomyTracker() {
+  let compactionCount: number | undefined;
+  let lastUsage: ContextUsageSnapshot | null = null;
+  let turnStartTokens: number | undefined;
+  let turnInlineCalls = 0;
+  let turnInlineChars = 0;
+
+  const syncCompaction = (ctx: any): void => {
+    const next = readCompactionCount(ctx);
+    if (next !== undefined && compactionCount !== undefined && next !== compactionCount) {
+      lastUsage = null;
+      turnStartTokens = undefined;
+      turnInlineCalls = 0;
+      turnInlineChars = 0;
+    }
+    if (next !== undefined) compactionCount = next;
+  };
+
+  const resetTurn = (): void => {
+    turnInlineCalls = 0;
+    turnInlineChars = 0;
+    turnStartTokens = undefined;
+  };
+
+  const formatMeterLine = (ctx: any): string | null => {
+    syncCompaction(ctx);
+    const usage = readHostContextUsage(ctx) ?? lastUsage;
+    if (usage) lastUsage = usage;
+    const estTokens = Math.round(turnInlineChars / 3.5);
+    const usageDelta = usage && turnStartTokens !== undefined ? Math.max(0, usage.tokens - turnStartTokens) : 0;
+    const turnTokens = Math.max(estTokens, usageDelta);
+    const windowPart = usage ? `${formatPercent(usage.percent)}% (${formatKTokens(usage.tokens)}/${formatKTokens(usage.contextWindow)})` : "";
+    if (turnInlineCalls === 0) return windowPart ? `${METER_PREFIX} ${windowPart}]` : null;
+    const share = usage ? ` (+${formatPercent((turnTokens / usage.contextWindow) * 100)}% window)` : "";
+    const noun = turnInlineCalls === 1 ? "inline tool" : "inline tools";
+    const deltaPart = `this turn +${formatKTokens(turnTokens)}${share} from ${turnInlineCalls} ${noun}`;
+    return windowPart ? `${METER_PREFIX} ${windowPart} · ${deltaPart}]` : `${METER_PREFIX} ${deltaPart}]`;
+  };
+
+  return {
+    reset(): void {
+      compactionCount = undefined;
+      lastUsage = null;
+      resetTurn();
+    },
+    onTurnStart(ctx: any): void {
+      syncCompaction(ctx);
+      resetTurn();
+      const usage = readHostContextUsage(ctx);
+      if (usage) {
+        lastUsage = usage;
+        turnStartTokens = usage.tokens;
+      }
+    },
+    onToolResult(ev: any, isHarnessCall: boolean): void {
+      const low = String(ev?.toolName ?? "").trim().toLowerCase();
+      if (!low) return;
+      if (DELEGATE_TOOLS.has(low)) {
+        turnInlineCalls = 0;
+        turnInlineChars = 0;
+        return;
+      }
+      if (isHarnessCall || EXCLUDED_INLINE_TOOLS.has(low)) return;
+      const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details)
+        ? ev.details as Record<string, unknown>
+        : undefined;
+      if (isUnexecutedToolResult(details)) return;
+      turnInlineCalls += 1;
+      turnInlineChars += measureContentChars(ev?.content);
+    },
+    onTurnEnd(): void {
+      resetTurn();
+    },
+    formatMeterLine,
+    attachContextMeter(messages: unknown, ctx: any): { messages: unknown[] } | undefined {
+      if (!Array.isArray(messages) || messages.length === 0) return undefined;
+      const line = formatMeterLine(ctx);
+      if (!line) return undefined;
+      const last = messages[messages.length - 1] as { role?: unknown } | undefined;
+      if (!last || (last.role !== "user" && last.role !== "toolResult" && last.role !== "tool")) return undefined;
+      if (messageAlreadyHasMeter(last)) return undefined;
+      return { messages: [...messages.slice(0, -1), appendMeterToMessage(last, line)] };
+    },
+  };
+}
+
+function trimCleanly(text: string, maxChars: number): string {
+  const flat = text.replace(/\r/g, "").trim();
+  if (flat.length <= maxChars) return flat;
+  const slice = flat.slice(0, maxChars);
+  const cut = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf("。"), slice.lastIndexOf(". "));
+  return `${(cut > Math.floor(maxChars * 0.55) ? slice.slice(0, cut + 1) : slice).trimEnd()}…`;
+}
+
+export function extractControlPlaneSummary(rawText: string, maxChars = 420): string {
+  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
+  if (!cleaned) return "";
+  const lines = cleaned.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = SUMMARY_HEADING_RE.exec(lines[i]!.trim());
+    if (!m) continue;
+    const level = m[1]!.length;
+    const body: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const nextHeading = ANY_HEADING_RE.exec(lines[j]!.trim());
+      if (nextHeading && nextHeading[1]!.length <= level) break;
+      body.push(lines[j]!);
+    }
+    const distilled = body.join("\n").trim();
+    if (distilled) return trimCleanly(distilled, maxChars);
+  }
+  return trimCleanly(cleaned, maxChars);
+}
+
+function unquoteDiffPath(token: string): string {
+  let raw = token;
+  if (raw.startsWith('"') && raw.endsWith('"')) {
+    try { raw = JSON.parse(raw); } catch { raw = raw.slice(1, -1); }
+  }
+  return normalizeRelPath(raw.replace(/^[ab]\//, ""));
+}
+
+function buildTargetPathSet(paths: readonly string[], scopeDir?: string): Set<string> {
+  const set = new Set<string>();
+  const normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
+  for (const raw of paths) {
+    const norm = normalizeRelPath(raw);
+    if (!norm) continue;
+    set.add(norm);
+    if (normScope && norm.startsWith(`${normScope}/`)) set.add(norm.slice(normScope.length + 1));
+  }
+  return set;
+}
+
+export function filterApprovalDiffPatch(diffPatch: string, mustReviewPaths: readonly string[], scopeDir?: string): string {
+  const trimmed = diffPatch.trim();
+  if (!trimmed || mustReviewPaths.length === 0) return "";
+  const chunks = trimmed.split(DIFF_CHUNK_SPLIT_RE).filter((c) => c.trim().length > 0);
+  const hasHeaders = chunks.some((c) => DIFF_HEADER_RE.test(c));
+  if (!hasHeaders) return trimmed;
+  const targets = buildTargetPathSet(mustReviewPaths, scopeDir);
+  const kept = chunks.filter((chunk) => {
+    const m = DIFF_HEADER_RE.exec(chunk);
+    if (!m) return false;
+    return targets.has(unquoteDiffPath(m[1]!)) || targets.has(unquoteDiffPath(m[2]!));
+  });
+  return kept.join("\n\n").trim();
+}
+
+export function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null {
+  if (!run || run.undone || (run.status !== "completed" && run.status !== "applied")) return null;
+  const passed = run.steps.filter((s) => s.status === "passed");
+  const lastStep = passed.at(-1);
+  const rawSummary = lastStep?.summary ?? run.summary ?? "";
+  const summary = extractControlPlaneSummary(rawSummary, 180).replace(/\s+/g, " ");
+  const hasReport = run.steps.some((s) => Boolean(s.reportPath));
+  return {
+    runId: run.runId,
+    goal: trimCleanly(run.goal.replace(/\s+/g, " "), 120),
+    status: run.status,
+    summary: summary || (run.status === "applied" ? `已写回 ${run.appliedFiles?.length ?? 0} 个文件` : "已完成"),
+    ...(run.status === "applied" && run.appliedFiles?.length ? { appliedCount: run.appliedFiles.length } : {}),
+    ...(hasReport ? { reportDir: path.join(run.cwd, ".omp-rails", "reports", run.runId) } : {}),
+    finishedAt: run.updatedAt,
+  };
+}
+
+export function collectRecentDeliveryAnchors(prior: RunState | null, excludeRunId?: string): RecentDeliveryAnchor[] {
+  const merged: RecentDeliveryAnchor[] = [];
+  const seen = new Set<string>(excludeRunId ? [excludeRunId] : []);
+  const push = (item: RecentDeliveryAnchor | null | undefined) => {
+    if (!item || seen.has(item.runId)) return;
+    seen.add(item.runId);
+    merged.push(item);
+  };
+  push(buildDeliveryAnchor(prior));
+  for (const old of prior?.recentDeliveries ?? []) push(old);
+  return merged.slice(0, 2);
+}

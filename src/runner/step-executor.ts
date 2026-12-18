@@ -4,7 +4,7 @@ import { isStepRetryable } from "../core/dag-graph.ts";
 import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import {
-  isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
+  isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
   normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec,
 } from "../core/settings.ts";
 import {
@@ -332,6 +332,40 @@ async function runSingleChildAttempt(
     });
   }
 }
+function transientRetryDelayMs(): number {
+  const raw = process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
+  if (raw !== undefined && raw.trim() !== "" && Number.isFinite(Number(raw))) return Math.max(0, Number(raw));
+  return 1_500;
+}
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = () => { clearTimeout(timer); resolve(false); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(true); }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+async function recoverModelInfraError(
+  input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null,
+  primary: { model: unknown; thinkingLevel?: string }, primaryId: string,
+  host: { model: unknown; id: string; thinking?: string }, res: ExecuteStepTurnResult,
+): Promise<ExecuteStepTurnResult> {
+  if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error)) return res;
+  const safeToRetry = !res.hadExternalSideEffect || input.noContextFiles === true || input.step.mode !== "action" || isStepRetryable(input.step);
+  if (host.model && primaryId && host.id && primaryId !== host.id) {
+    markModelUnavailable(primaryId);
+    if (!safeToRetry || input.signal?.aborted) return res;
+    input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
+    const fallback = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
+    return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${host.id})` };
+  }
+  if (!safeToRetry || input.signal?.aborted || !isTransientModelInfraError(res.error)) return res;
+  input.onActivity?.(`${input.step.title}: 模型服务瞬时波动，短退避后重试一次`);
+  if (!(await waitAbortable(transientRetryDelayMs(), input.signal))) return { outcome: "aborted", assistantText: "", usage: res.usage };
+  const retry = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
+  return { ...retry, usage: addUsage(res.usage, retry.usage) };
+}
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
   const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
@@ -346,19 +380,11 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     };
   }
   const primary = resolveChildModelAndThinking(input, agentSpec), primaryId = modelIdentity(primary.model);
-  const hostModel = input.hostCtx?.model, hostId = modelIdentity(hostModel), hostThinking = resolveHostThinkingLevel(input.pi);
-  const canFallback = Boolean(hostModel && primaryId && hostId && primaryId !== hostId);
-  const fallbackNote = `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${hostId})`;
-  if (canFallback && isModelCoolingDown(primaryId)) {
-    const direct = await runSingleChildAttempt(input, agentSpec, hostModel, hostThinking);
-    return { ...direct, modelFallbackNote: fallbackNote };
+  const host = { model: input.hostCtx?.model, id: modelIdentity(input.hostCtx?.model), thinking: resolveHostThinkingLevel(input.pi) };
+  if (host.model && primaryId && host.id && primaryId !== host.id && isModelCoolingDown(primaryId)) {
+    const direct = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
+    return { ...direct, modelFallbackNote: `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${host.id})` };
   }
   const res = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
-  if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error)) return res;
-  markModelUnavailable(primaryId);
-  const safeToRetry = !res.hadExternalSideEffect || input.noContextFiles === true || input.step.mode !== "action" || isStepRetryable(input.step);
-  if (!canFallback || !safeToRetry || input.signal?.aborted) return res;
-  input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
-  const fallback = await runSingleChildAttempt(input, agentSpec, hostModel, hostThinking);
-  return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: fallbackNote };
+  return recoverModelInfraError(input, agentSpec, primary, primaryId, host, res);
 }

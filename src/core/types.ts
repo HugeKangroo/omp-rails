@@ -34,6 +34,10 @@ export interface PendingReviewState {
 export interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }
+export interface RecentDeliveryAnchor {
+  runId: string; goal: string; status: "completed" | "applied"; summary: string;
+  appliedCount?: number; reportDir?: string; finishedAt: number;
+}
 export interface StepState extends StepInput {
   dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number;
   basisBrief?: string;
@@ -67,5 +71,5 @@ export interface RunState {
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
-  previewedCandidateSig?: string;
+  previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[];
 }

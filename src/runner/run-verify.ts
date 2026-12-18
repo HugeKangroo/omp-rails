@@ -178,7 +178,8 @@ export function applyIntegratedVerifyOutcome(
     run.integratedVerifyRuns = savedVerify; run.status = "paused"; run.error = check.reason;
   } else {
     if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
-    clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed"; run.error = check.reason ?? "集成复验失败。";
+    clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed";
+    run.error = `${check.reason ?? "集成复验失败。"}\n（已完成步骤的隔离成果均已保留；请调用 dag_control(action="extend") 追加依赖终点写步骤的补修步骤，无需重开整单。）`;
   }
   run.summary = formatDeliveryReport(run);
 }

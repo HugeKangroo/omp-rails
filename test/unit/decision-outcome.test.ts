@@ -214,3 +214,109 @@ test("single-step resume never releases a separately paused one-shot export step
   expect(cold.getRun()?.steps[1]?.status).toBe("passed");
   await expect(cold.resumeRun(runtime, true, "local")).rejects.toThrow(/不可恢复/);
 });
+
+test("ordinary decisions accept compound answers ending with a question while pure counter-questions and held actions stay blocked", async () => {
+  const { interpretDecision } = await import("../../src/core/decisions.ts");
+  const ordinary = buildDagSteps([{ id: "d", title: "d", goal: "g", mode: "read" }])[0]!;
+  ordinary.decision = { question: "选哪个方案？", options: ["方案 1", "方案 2"], askedAt: Date.now() };
+  expect(interpretDecision(ordinary, "选方案 2，顺便把单测也补上行吗？")?.action).toBe("accept");
+  expect(interpretDecision(ordinary, "用第二个，另外需要改文档吗？")?.action).toBe("accept");
+  expect(interpretDecision(ordinary, "请问，这个方案会影响性能吗？")).toBeUndefined();
+  expect(interpretDecision(ordinary, "先等等，第一段读到了吗？")).toBeUndefined();
+  const held = buildDagSteps([{ id: "a", title: "a", goal: "g", mode: "action", retryable: false }])[0]!;
+  held.decision = { kind: "unconfirmed_action", question: "请核实", options: ["已人工核实完成", "保持暂停"], askedAt: Date.now() };
+  expect(interpretDecision(held, "已人工核实完成，顺便问下能重试吗？")).toBeUndefined();
+});
+
+test("single-model transient 429 retries once with short backoff while permanent quota error pauses immediately", async () => {
+  const prevDelay = process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
+  process.env.OMP_RAILS_TRANSIENT_RETRY_MS = "1";
+  try {
+    const cwd = project();
+    const makePi = (errors: string[]) => {
+      let calls = 0;
+      return {
+        getCalls: () => calls,
+        pi: {
+          createAgentSession: async () => {
+            calls += 1;
+            const err = errors[calls - 1];
+            const messages: any[] = [];
+            return {
+              session: {
+                messages,
+                getActiveToolNames: () => ["read"],
+                getAllToolNames: () => ["read"],
+                setActiveToolsByName: async () => undefined,
+                prompt: async () => {
+                  messages.push(err
+                    ? { role: "assistant", stopReason: "error", errorMessage: err, content: [], usage: { inputTokens: 5, outputTokens: 0, costUsd: 0 } }
+                    : { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Recovered OK" }], usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } });
+                },
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      };
+    };
+    const hostCtx = { model: { provider: "main", id: "flash-default", input: ["text"] } };
+    const transientPi = makePi(["HTTP 429 Too Many Requests"]);
+    const s1 = new DagScheduler();
+    s1.startRun({
+      cwd, goal: "transient recovery",
+      steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
+      runtime: { pi: transientPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
+    });
+    await s1.waitForIdle();
+    expect(s1.getRun()!.status).toBe("completed");
+    expect(transientPi.getCalls()).toBe(2);
+
+    const quotaPi = makePi(["The usage limit has been reached (code=usage_limit_reached)"]);
+    const s2 = new DagScheduler();
+    s2.startRun({
+      cwd: project(), goal: "permanent quota pause",
+      steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
+      runtime: { pi: quotaPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
+    });
+    await s2.waitForIdle();
+    expect(s2.getRun()!.status).toBe("paused");
+    expect(quotaPi.getCalls()).toBe(1);
+  } finally {
+    if (prevDelay === undefined) delete process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
+    else process.env.OMP_RAILS_TRANSIENT_RETRY_MS = prevDelay;
+  }
+});
+
+test("integrated review rejection guides caller to extend and repair without rerunning passed branches", async () => {
+  const cwd = project(), ran: string[] = [];
+  writeFileSync(join(cwd, "a.txt"), "base\n");
+  writeFileSync(join(cwd, "b.txt"), "base\n");
+  const runtime: SchedulerRuntime = {
+    settings: { ...settings, rigor: "balanced" }, isProjectTrusted: true,
+    executeTurn: async ({ step, workDir }) => {
+      ran.push(step.id);
+      writeFileSync(join(workDir, `${step.id}.txt`), `${step.id}-changed\n`);
+      return done;
+    },
+    reviewStep: async ({ step }) => (step.dependsOn.includes("fix")
+      ? { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage }
+      : { result: { passed: false, verdict: "VERDICT: FAIL", issues: ["integration mismatch"] }, usage }),
+  };
+  const s = new DagScheduler();
+  s.startRun({
+    cwd, goal: "parallel writes",
+    steps: [
+      { id: "a", title: "a", goal: "edit a", mode: "write" },
+      { id: "b", title: "b", goal: "edit b", mode: "write" },
+    ],
+    runtime,
+  });
+  await s.waitForIdle();
+  expect(s.getRun()!.status).toBe("failed");
+  expect(s.getRun()!.error).toContain('action="extend"');
+  s.extendRun([{ id: "fix", title: "fix", goal: "reconcile a and b", mode: "write", dependsOn: ["a", "b"] }], runtime);
+  await s.waitForIdle();
+  expect(s.getRun()!.status).toBe("ready_to_apply");
+  expect(ran).toEqual(["a", "b", "fix"]);
+});

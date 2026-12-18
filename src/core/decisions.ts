@@ -12,10 +12,19 @@ const PAUSE_RE = /^(?:请)?(?:先)?(?:暂停|保持暂停|稍后|稍等|先等|�
 const EXPLICIT_CONFIRMED_RE = /^(?:已人工核实完成|已核实完成|已确认完成|确认完成|已完成|confirmed(?:\s+complete)?|verified(?:\s+complete)?)[。.!！]?$/i;
 const OPT_MARKER_RE = /^(?:[（(]\s*([a-z]|\d+)\s*[）)]|([a-z]|\d+)\s*(?:[.)、:：,，\-—]|\s+))\s*/i;
 
+const INTERROGATIVE_LEAD_RE = /^(?:请问|能否|能不能|可否|可以吗|为什么|怎么|是不是|是否)/i;
 export const isConfirmedFailed = (text: string): boolean => CONFIRMED_FAILED_RE.test(text.trim());
-export const isPauseOrQuestion = (text: string): boolean => {
+function isCompoundOrdinaryAnswer(text: string): boolean {
+  const clauses = text.split(/[,，;；。\n]+/).map((c) => c.trim()).filter(Boolean);
+  if (clauses.length < 2) return false;
+  const lead = clauses[0]!;
+  return !PAUSE_RE.test(lead) && !QUESTION_RE.test(lead) && !INTERROGATIVE_LEAD_RE.test(lead);
+}
+export const isPauseOrQuestion = (text: string, allowCompound = false): boolean => {
   const s = text.trim();
-  return !s || QUESTION_RE.test(s) || PAUSE_RE.test(s);
+  if (!s || PAUSE_RE.test(s)) return true;
+  if (!QUESTION_RE.test(s)) return false;
+  return !allowCompound || !isCompoundOrdinaryAnswer(s);
 };
 export function cancelsRun(text: string): boolean {
   return CANCEL_COMMAND_RE.test(text.trim()) || text.split(/[,，;；。\n]/).some((part) => WHOLE_RUN_CANCEL_RE.test(part.trim()));
@@ -68,7 +77,7 @@ export function interpretDecision(step: StepState, answer: string, retry = false
   const resolved = resolveOptionIndex(raw, step.decision?.options);
   if (resolved?.outOfRange) return undefined;
   const meaning = resolved?.meaning ?? raw;
-  if (isPauseOrQuestion(meaning)) return undefined;
+  if (isPauseOrQuestion(meaning, !held)) return undefined;
   const failed = held && CONFIRMED_FAILED_RE.test(meaning);
   if (cancelsRun(meaning) || (failed && !retry)) return { text: meaning, action: "cancel_run" } as const;
   if (ONLY_STEP_CANCEL_RE.test(meaning)) return { text: meaning, action: "cancel_step" } as const;

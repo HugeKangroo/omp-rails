@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
+import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
@@ -7,7 +8,16 @@ import type { RunState, StepState } from "../core/types.ts";
 
 const REPORT_DIR = ".omp-rails/reports";
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200, MAX_RETAINED_REPORT_DIRS = 6;
-export const trimSummary = (text: string): string => (text.length > MAX_SUMMARY_CHARS ? `${text.slice(0, MAX_SUMMARY_CHARS)}…` : text);
+export const trimSummary = (text: string): string => extractControlPlaneSummary(text, MAX_SUMMARY_CHARS);
+
+export function offloadPreviewPatch(cwd: string, runId: string, diffPatch: string): string | undefined {
+  if (!diffPatch.trim() || !SAFE_RUN_ID_RE.test(runId)) return undefined;
+  const abs = path.join(cwd, REPORT_DIR, runId, "_preview.diff");
+  try {
+    writeFileAtomic(abs, diffPatch);
+    return abs;
+  } catch { return undefined; }
+}
 
 export function offloadMarkdownReport(
   cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,

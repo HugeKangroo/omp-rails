@@ -264,20 +264,28 @@ export function modelIdentity(model: unknown): string {
   return provider ? `${provider}/${id}` : id;
 }
 
-const MODEL_INFRA_ERROR_RE = new RegExp([
-  "usage_limit_reached", "usage limit has been reached", "insufficient_quota", "quota[_\\s-]exceeded",
-  "exceeded your current quota", "billing_hard_limit", "credit balance is too low", "insufficient balance",
+const TRANSIENT_MODEL_INFRA_RE = new RegExp([
   "rate[_\\s-]limit", "too many requests", "overloaded_error", "server_error", "internal server error",
   "service[_\\s-]unavailable", "bad gateway", "gateway timeout", "temporarily unavailable",
-  "authentication_error", "invalid[_\\s-]api[_\\s-]key", "api key not found", "no api key",
-  "model_not_found", "model not found", "does not exist or you do not have access",
   "econnreset", "econnrefused", "etimedout", "enotfound", "ehostunreach", "enetunreach",
   "fetch failed", "network error", "socket hang up", "connection reset", "tls handshake",
-  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403|408|429|500|502|503|504|529)\\b",
+  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:408|429|500|502|503|504|529)\\b",
 ].join("|"), "i");
 
+const PERMANENT_MODEL_INFRA_RE = new RegExp([
+  "usage_limit_reached", "usage limit has been reached", "insufficient_quota", "quota[_\\s-]exceeded",
+  "exceeded your current quota", "billing_hard_limit", "credit balance is too low", "insufficient balance",
+  "authentication_error", "invalid[_\\s-]api[_\\s-]key", "api key not found", "no api key",
+  "model_not_found", "model not found", "does not exist or you do not have access",
+  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403)\\b",
+].join("|"), "i");
+
+export function isTransientModelInfraError(raw: string | undefined): boolean {
+  return Boolean(raw && TRANSIENT_MODEL_INFRA_RE.test(raw));
+}
+
 export function isModelInfraError(raw: string | undefined): boolean {
-  return Boolean(raw && MODEL_INFRA_ERROR_RE.test(raw));
+  return Boolean(raw && (TRANSIENT_MODEL_INFRA_RE.test(raw) || PERMANENT_MODEL_INFRA_RE.test(raw)));
 }
 
 const MODEL_COOLDOWN_MS = 60_000;

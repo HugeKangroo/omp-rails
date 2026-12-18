@@ -1398,7 +1398,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           const ctx = { cwd: dir, hasUI: true, ui: { confirm: async () => { confirms += 1; return true; }, setStatus: () => undefined } };
 
           const prevA = await tool.execute("pA", { action: "preview" }, undefined, undefined, ctx);
-          expect(prevA.content[0]!.text).toContain("+A");
+          const patchFile = path.join(dir, ".omp-rails", "reports", s.getRun()!.runId, "_preview.diff");
+          expect(prevA.content[0]!.text).toContain("_preview.diff");
+          expect(readFileSync(patchFile, "utf8")).toContain("+A");
 
           // Extend to B changing quote.txt content while keeping the same filename:
           const sExt = new DagScheduler();
@@ -1415,7 +1417,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
           // Re-previewing B and bumping volatile updatedAt still permits single-turn confirm for unchanged B:
           const prevB = await tool.execute("pB", { action: "preview" }, undefined, undefined, ctx);
-          expect(prevB.content[0]!.text).toContain("+B");
+          expect(prevB.content[0]!.text).toContain("_preview.diff");
+          expect(readFileSync(patchFile, "utf8")).toContain("+B");
           const diskObj = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
           diskObj.updatedAt = Number(diskObj.updatedAt ?? 0) + 5_000;
           writeFileSync(runStateFilePath(dir), JSON.stringify(diskObj, null, 2));

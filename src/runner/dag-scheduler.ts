@@ -72,7 +72,7 @@ export class DagScheduler {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
       const created = store.createInitialRunState({
         ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
-        scopeDir: probe.scopeRel, settings: input.runtime.settings,
+        scopeDir: probe.scopeRel, settings: input.runtime.settings, priorRun: prior,
       });
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
@@ -165,7 +165,12 @@ export class DagScheduler {
     const hasReadyPending = findReadySteps(run.steps).length > 0;
     const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
     const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run, expectedHash);
-    if (!ready.length && !hasReadyPending && !needsCandidateRebuild) throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
+    if (!ready.length && !hasReadyPending && !needsCandidateRebuild) {
+      if (run.status === "failed" && run.steps.every((s) => s.status === "passed" || s.status === "skipped")) {
+        throw new Error('所有前置步骤均已通过，无可重跑的失败步骤；请调用 dag_control(action="extend") 追加补修步骤。');
+      }
+      throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
+    }
     store.applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");

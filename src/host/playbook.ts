@@ -1,3 +1,4 @@
+import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
 import { formatDecision, runProgress } from "../core/deliverable.ts";
 import type { RailsMode, RunState } from "../core/types.ts";
 import { formatDeliveryOutcome } from "../runner/run-store.ts";
@@ -8,25 +9,32 @@ export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 export { HARNESS_TOOL_NAMES } from "../core/tool-observation.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
-const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（在运行步骤可用原生 `agent://<id>` 状态胶囊指代）。"
-  + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”还原。";
+const ROLE_AND_STYLE = "角色与沟通：主会话是唯一交互窗口与稀缺意图/整合中枢。用自然中文讲清结论、取舍与风险，禁吐 DAG/worktree/commit hash/rigor/内部工具名（运行中步骤可用原生 `agent://<id>` 胶囊指代）。"
+  + "交付按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（有 reportPath 先按目录行号 read），自动写回告知可说“撤回刚才的改动”。";
 
 const ASSIST_MODE_GUIDE = "伴随模式（职责分工）：\n"
-  + "- 主会话原生只读工具（read/grep/glob）用于理解上下文、解答概念提问、单点速查与方案对齐。\n"
-  + "- 凡涉及状态变更（新建或修改文件）、项目核验与样本复算（只读核查传 template=\"investigate\" 或 check/read 步骤）、或外部系统操作，默认交由 dag_run 执行（提供工作区隔离、.gitignore 数据与环境自动桥接、零历史独立盲审及一键撤回；需先看差异传 applyMode=\"confirm\"），仅在用户明确要求直接在主会话或原生 task（含 .omp/agents/*.md）处理时例外；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须经 dag_run 预览并确认写回。";
+  + "- 主会话只读工具（read/grep/glob）用于概念问答、单点速查与方案对齐；关注尾部 [context] 读数，持续多步排查、状态修改、项目核验/复算（传 template=\"investigate\" 或 check/read）或外部操作默认交由 dag_run 执行（隔离消化、.gitignore 数据与环境自动桥接、零历史盲审及一键撤回；先看差异传 applyMode=\"confirm\"），仅用户明示直改或用原生 task 时例外；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须经 dag_run 预览确认。";
 
 const STRICT_MODE_GUIDE = "严格总控模式：主会话只读、对齐与拆解计划；写文件（write）、本地核验（check）与外部操作（action）"
   + "统一交 dag_run 隔离执行（Git 与非 Git 均支持），禁绕过隔离直接落盘；要先看传 applyMode=\"confirm\"。";
 
 const PLANNING_GUIDE = "做计划拆解，不做串行传话：\n"
-  + "- 派工前一次提交完整计划：涉及 2+ 个互不依赖的文件/模块时，拆成多个并行 `write`/`read` 步（`dependsOn: []`）加下游联调/汇总步（`dependsOn: [...]`），勿把独立模块塞进单步或跨轮串行派发。\n"
-  + "- 单目标用 template（只读排查+样本核验用 `investigate`），分阶段写 steps + dependsOn；交付步已含零历史盲审，勿叠纯复述 read 步；缺口用 read 补证，本地跑测/复算用 mode=\"check\"。\n"
-  + "- 只读外部查询与探针保持默认 retryable，一次性不可逆外部提交（扣款/外发/远端改删）独立成步设 retryable=false；"
-  + "重要自拟方案交付前可派单步只读核对原件（列已证实/不符/未核实，不重做原件）；超大目录用 scopeDir，体检用 project_audit。\n"
-  + "- 优先复用 Skill、`.omp/agents/*.md`、instructions 与 briefTurns（默认最多 6 条原话）；折叠进 bash 的命令（如 dag_control）可用 `-j - <<'JSON'`（参数见 `--help`）。";
+  + "- 一次提交完整计划：2+ 独立文件/模块拆为并行 `write`/`read`（`dependsOn: []`）+ 下游联调步，勿塞单步或跨轮串行派发；单目标用 template，分阶段用 steps + dependsOn；交付步已含盲审勿叠纯复述 read；缺口用 read，跑测/复算用 mode=\"check\"。\n"
+  + "- 查询/探针保持默认 retryable，一次性不可逆外部提交设 retryable=false；重要方案交付前可派只读步核对原件（列已证实/不符/未核实）；超大目录用 scopeDir，体检用 project_audit；优先复用 Skill/`.omp/agents/*.md`/instructions，切无关话题用 briefTurns 裁剪（最多 6 条原话）；CLI 折叠可用 `-j - <<'JSON'`。";
 
-const ALIGNMENT_GUIDE = "动手前对齐：目标有歧义、涉及多模块取舍或不可逆操作前，先独立核查代码与日志/样本，"
-  + "用样例与事前验尸视角对齐首要风险、验收标准（区分实测与目检）和不可逆边界；只问查不到且影响选择的事（合并 1–3 问并给推荐项）。未授权的发送/扣款/删库只做准备。";
+const ALIGNMENT_GUIDE = "对齐与上下文组织：目标有歧义、多模块取舍或不可逆操作前先查事实，以事前验尸对齐风险、验收标准与边界（合并 1–3 问给推荐项，未授权外发/扣款/删库只做准备）。"
+  + "仅在方案拍板、交付完成或切话题节点用三段收口「已确认共识 / 假设与待确认 / 下一步」（小问答勿强行总结）。";
+
+function formatRecentDeliveriesBlock(run: RunState | null): string | null {
+  const anchors = collectRecentDeliveryAnchors(run);
+  if (!anchors.length) return null;
+  const rows = anchors.map((a) => {
+    const tag = a.status === "applied" ? `已写回${a.appliedCount ? ` ${a.appliedCount} 文件` : ""}` : "已完成";
+    const dir = a.reportDir ? ` · 报告目录 ${a.reportDir}` : "";
+    return `- [${tag}] ${a.goal}：${a.summary}${dir}`;
+  });
+  return `近期已完成交付索引（跨话题勿自动继承，按需 read 报告或用 briefTurns 切开）：\n${rows.join("\n")}`;
+}
 
 function formatRunPhaseGuide(run: RunState, mode: RailsMode): string | null {
   const { waiting } = runProgress(run);
@@ -83,6 +91,8 @@ export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, mainte
   if (specPath) {
     lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
   }
+  const recentBlock = formatRecentDeliveriesBlock(run);
+  if (recentBlock) lines.push("", recentBlock);
   const anchor = formatActiveRunAnchor(run);
   if (anchor) {
     const phaseGuide = formatRunPhaseGuide(run!, mode);

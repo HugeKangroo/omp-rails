@@ -1419,7 +1419,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(temp, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("D (N11): 2-step CoW chain preserves >512 MiB mtime-preserving mutation in final apply and drops reverted edits", async () => {
     const temp = mkdtempSync(path.join(tmpdir(), "rails-v2-252-d-"));

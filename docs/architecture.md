@@ -50,9 +50,9 @@ flowchart TB
 - **提问时机**。子会话无交互界面，通过 `need_decision` 提交问题并结束本次尝试。主会话负责向用户提问。默认 `timing="batch"`，独立分支运行期间等自然交互或收尾合并提问。执行者可为人工检查点、高代价返工等指定 `now`。若某项成为待执行 `join="all"` 步骤唯一未满足的依赖，调度时会重新判断并提示及时询问。盲审仍用未核验项报告缺口。
 - **答复范围与风险分层**。主会话按任务、步骤、问题快照与提问时间核对答复资格：本轮必须有真人聊天发言或有效原生 `ask` 提交（超时/取消不计入），且发生在提问之后，杜绝唤醒回合自答；同时代码自动把真人原话经 `userBrief` 透传给子步骤和盲审。普通业务拍板（`need_decision`）支持任意非空自然语言答复与纯序号/字母展开，仅校验选项序号未越界及显式整单取消。高风险的一次性外部核实（`unconfirmed_action`）统一通过宿主原生 `ctx.ui.select`（回退 `confirm`）由真人点选确认，无 UI 时失败关闭。
 - **权限与原话**。当次主 Agent 处理结束（`agent_end`）即收回答复资格，唤醒回合不可自答。外部核实与重新开放一次性外部工具均经宿主交互界面核实。
-- **报告与产物**。步骤输出超过 600 字符时保存全文至 `.omp-rails/reports/<runId>/`，摘要附文件路径和行号目录；最近已完成任务的报告目录自动保留若干份供后续任务和主会话直接读取，取消的任务或超限历史记录在淘汰时自动回收。下游可读取上游报告、回执索引，以及 `visual`（图片和 PDF）和 `media3d`（3D、音视频与游戏工程等）产物清单。
+- **报告与产物**。步骤输出超过 600 字符时保存全文至 `.omp-rails/reports/<runId>/`，摘要优先提取结论小节并附文件路径和行号目录；最近已完成任务的报告目录自动保留若干份，会话级交付锚点最多保留最近 2 次已完成交付索引供跨任务与 `/compact` 后承上启下，取消的任务或超限历史记录在淘汰时自动回收。下游可读取上游报告、回执索引，以及 `visual`（图片和 PDF）和 `media3d`（3D、音视频与游戏工程等）产物清单。
 - **独立评审**。`strict` 逐步复核（线性串行写步骤已逐段通过校验与盲审时不重复触发多余的集成重审；并行写合并后仍执行集成复核）。`balanced` 强制复核终点交付，多步写入统一合并为一次集成盲审，避免末步重复双审。两者均不能靠 `review: false` 跳过必审交付。`fast` 和 `balanced` 中间步骤可显式免审。内建保护文件和可信项目的自定义保护文件始终触发复核。`write` 与 `check` 盲审（含合并候选集成盲审）在一次性干净封存快照副本中以 `mode="check"` 运行（开放只读与 `bash`/`eval`/`lsp` 本地边界反例核查，禁用写文件、MCP、外部工具与 `need_decision`，阅后即焚不污染候选快照与返修工作树，默认路由 `brainModel`）；`read` 与 `action` 盲审保持纯静态只读（`mode="read"`），防止触发外部副作用。
-- **评审记录、模型回退与交付结论**。通过的 `read`、`check`、`action`、`write` 分开显示执行状态与实际评审结论。没有独立结论时，显式免审显示 `skipped`，其余显示 `not_run`。汇合评审单列。当所配可选角色模型（`brainModel`/`workerModel`）配额耗尽或不可用且与当前主会话模型不同时，自动回退至主会话模型并在短期冷却窗口内复用回退，记录透明回退说明；若所有可用模型均发生服务异常或协议重试耗尽，未取得有效评审结论的步骤与合并候选均保留已封存快照并进入 `paused` 断点（不记为内容驳回，也不销毁已完成进度）。通过但有未核验项仍须暂存。`formatDeliveryOutcome` 作为单真源覆盖全部 11 种 `RunStatus`。
+- **评审记录、模型回退与交付结论**。通过的 `read`、`check`、`action`、`write` 分开显示执行状态与实际评审结论。没有独立结论时，显式免审显示 `skipped`，其余显示 `not_run`。汇合评审单列。当所配可选角色模型（`brainModel`/`workerModel`）配额耗尽或不可用且与当前主会话模型不同时，自动回退至主会话模型并在短期冷却窗口内复用回退，记录透明回退说明；单模型遇到瞬时限流或网络抖动（`408/429/5xx`）且安全可重试时短退避重试一次，持久故障（配额耗尽/鉴权失败）或重试仍失败时保留已封存快照并进入 `paused` 断点（不记为内容驳回，也不销毁已完成进度）。通过但有未核验项仍须暂存。`formatDeliveryOutcome` 作为单真源覆盖全部 11 种 `RunStatus`。
 - **视觉核对**。盲审返回 `PASS` 或 `FAIL`，只在有未核验项时列 `UNVERIFIED`。`0 fail` 及正常描述性英文动词（如 `invalid tokens fail cleanly`）不会误判为驳回，仅显式冲突的 `PASS`/`FAIL` 裁决行触发重试。存在视觉产物时，仅在主评审模型明确不支持图像且 `@vision` 可解析并支持图像时切换；明确缺少图像能力或盲审未执行 `read` 读取该视觉文件时，将对应产物列为未核验（支持分段 `read` 大文件与多页 PDF）。
 - **能力边界、本地核验与外部操作**。工具能力由 [tool-observation.ts](../src/core/tool-observation.ts) 的单真源分类器分为 `control`、`read_only`、`local_compute`（内置 `bash`/`eval`/`lsp`/`debug`/`python`）、`local_file_mutate` 与 `external`（MCP、浏览器、fetch 与未知非只读工具）。`read` 为纯静态只读，不允许 `verify`。`check` 在一次性隔离副本内仅开放 `read_only` 与 `local_compute`，机械禁用写文件、MCP、浏览器与扩展发现，声明的 `verify` 在干净封存快照上确定性执行；`check` 不受上游未核验项阻塞，不启用外部回执账本。`action` 面向外部系统；仅当 `mode="action"` 且不可重试（`retryable: false` 或 `actionRetry="hold"`）时启用一次性外部回执锁定与人工核实（`unconfirmed_action`），普通可重试 `action` 与本地 `write` 步骤不冻结外部重试锁。
 - **外部操作前后的检查**。`check`、`write` 与 `action` 的 `verify` 与 `handoff.verify` 都在该步执行后运行（每步最多 20 条命令）。若发布前必须检查多路合并结果或独立跑测，让一个无外部副作用的 `check` 步骤依赖全部输入，再让发布步骤依赖检查通过。
@@ -61,7 +61,7 @@ flowchart TB
 - **智能 Agent Hub 粒度**：纯线性计划（如 `implement`、`refactor`）折叠为 **1 个 `ctx.startAgent`**；并行波次按受控并发上限（4 路）独立上 Agent Hub，方便单看单杀。工具 L1 状态向主会话暴露 OMP 原生 `agent://<id>` 状态胶囊引用。
 - **执行与恢复**。持久化 OMP 会话按会话 ID 独立存盘于 `.omp-rails/runs/<sessionId>.json`（无持久化会话文件时回退 `.omp-rails/active-run.json`），不同会话互不阻塞。仅实际写回（`apply`）与撤回（`undo`）共享项目级互斥锁与基线漂移检查。`pause` 可重复执行，`resume` 可指定 `stepId` 或整单恢复并保持原写回模式偏好；会话退出或进程中断导致的非主动暂停标记为 `interrupted: true`，支持按 `F5`、`omp --restore`、`/dag resume` 或对话指令无缝续跑。
 - **成品验收与默认写回流程**。整单 `verify` 与 `acceptance` 独立保留，单终点写步骤自动合并验收，并行写在合并后的快照上集成验收。可信交互会话的后台写任务默认 `applyMode="auto"`：所有应执行的校验与独立盲审通过、无未核验项、基线无漂移且已完整备份时自动写回；用户要求先看时传 `applyMode="confirm"`。无 UI 不写回。
-- **受保护文件确认与撤回**。内建受保护路径、软链映射和项目 `requireApproval` 规则命中的改动一律禁止自动写回，必须先调用 `dag_apply(action="preview")` 记录当前候选签名并展示差异，随后在交互会话中调用 `dag_apply(action="apply")` 唤起宿主 `ctx.ui.confirm` 弹窗由真人确认写回（无需强制多跨一轮聊天；无 UI 模式自动拒绝）。写回前备份原件指纹，写后校验目标指纹，撤回前核对未被二次编辑。
+- **受保护文件确认与撤回**。内建受保护路径、软链映射和项目 `requireApproval` 规则命中的改动一律禁止自动写回，必须先调用 `dag_apply(action="preview")` 记录当前候选签名并展示差异（完整 patch 外置至 `.omp-rails/reports/<runId>/_preview.diff`，主会话仅内联受保护文件与叠加未提交文件的精准 diff hunk 以节省主上下文），随后在交互会话中调用 `dag_apply(action="apply")` 唤起宿主 `ctx.ui.confirm` 弹窗由真人确认写回（无需强制多跨一轮聊天；无 UI 模式自动拒绝）。写回前备份原件指纹，写后校验目标指纹，撤回前核对未被二次编辑。
 - **自愈互斥锁**。状态锁采用原子 `linkSync` 发布并记录持有进程 PID 与时间戳；当持有进程已退出，或异常断电遗留超过 2 秒的损坏锁文件时自动安全接管，避免永久锁死仓库。
 
 - **冲突、非 Git 目录与大目录边界**：
@@ -79,10 +79,10 @@ flowchart TB
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
-| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + 读盘缓存 + 模型多模态与可用性探测）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
+| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath 与 glob）、`settings`（5 项意图设置 + 读盘缓存 + 模型多模态与瞬时/持久故障分类）、`context-economy`（无阈值上下文本体感知计量、结论前置蒸馏、受保护/未提交差异过滤与跨单交付锚点）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
 | `src/runner/` | `core`, `runner` | `dag-scheduler` 负责受控并发调度。工作区、执行和交付模块按下表分工。 |
 | `src/host/` | `core`, `runner`, `host` | `approval`（宿主 `ctx.ui.confirm`/`select` 写回、受保护文件 preview 签名校验与外部核实）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（事前对齐、伴随/严格模式职责分工与阶段规程）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
-| `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、对原生 `task` 子代理继承受保护文件直写守卫、注册 4 工具与 `/dag`、`/audit`、内部状态防篡改与隔离副本只读放行、原生 `ask` 提交捕获、同步工具可见性和手册注入 |
+| `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、对原生 `task` 子代理继承受保护文件直写守卫、注册 4 工具与 `/dag`、`/audit`、内部状态防篡改与隔离副本只读放行、原生 `ask` 提交捕获、经原生 `context` 钩子注入瞬态 `[context]` 读数、同步工具可见性和手册注入 |
 
 | 执行环节 | 主要模块 |
 | --- | --- |
