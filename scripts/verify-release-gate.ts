@@ -1453,7 +1453,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       assert.equal(readFileSync(path.join(cwd, "notes.md"), "utf8"), "orig-notes\n", "non-Git undo must restore notes.md");
       assert.deepEqual(readFileSync(path.join(cwd, "data.bin")), oldBinary, "non-Git undo must restore data.bin");
 
-      // A textual PASS alone cannot verify a visual PDF. Keep the original binary exercise behind final confirmation.
+      // Policy A: Ordinary restorable PDF with PASS + visual unverified note auto-applies cleanly, discloses unverified note & supports 1-click undo.
       const pdfTurn = async (id: string, message: string) => {
         const settled = waitForNext((e) => e.type === "session_settled", id);
         await send({ type: "prompt", id, message });
@@ -1462,22 +1462,14 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
       await pdfTurn("p-pdf", "更新 PDF 附件");
       await waitForState(() => {
         const st = readRun(cwd);
-        return st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("未核验");
-      }, "unverified PDF held");
-      const heldPdf = readRun(cwd);
-      assert.equal(heldPdf.applyMode, "auto");
-      assert.equal(heldPdf.steps[0]?.reviewResult?.passed, true);
-      assert.ok(heldPdf.steps[0]?.reviewResult?.unverified?.some((item: string) => item.includes("scan.pdf")));
-      assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), origNonGitPdf);
-      await pdfTurn("p-pdf-preview", "预览附件");
-      assert.ok(pdfPreview.includes("待人工目检/未核验项") && pdfPreview.includes("scan.pdf"));
+        return st.status === "applied" && st.autoApplied === true;
+      }, "unverified ordinary PDF auto-applied");
+      const appliedPdf = readRun(cwd);
+      assert.equal(appliedPdf.applyMode, "auto");
+      assert.equal(appliedPdf.steps[0]?.reviewResult?.passed, true);
+      assert.ok(appliedPdf.steps[0]?.reviewResult?.unverified?.some((item: string) => item.includes("scan.pdf")));
+      assert.ok(appliedPdf.summary?.includes("待目检项") && appliedPdf.summary?.includes("scan.pdf"));
       assert.deepEqual(modalRequests(events), []);
-      await pdfTurn("p-pdf-apply", "确认写回附件");
-      const modals = modalRequests(events);
-      assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
-      assert.match(JSON.stringify(modals.at(-1)), /未核验项.*scan\.pdf/);
-      assert.equal(readRun(cwd).status, "applied");
-      assert.notEqual(readRun(cwd).autoApplied, true);
       assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), newNonGitPdf);
       await pdfTurn("p-pdf-undo", "撤回附件更新");
       assert.deepEqual(readFileSync(path.join(cwd, "scan.pdf")), origNonGitPdf);
@@ -1549,7 +1541,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
   } finally {
     rmSync(sideEffectCounterPath, { force: true });
   }
-  console.log("  ✓ Scenario 9: headless blocks apply (V08), non-Git NativeCoW text+binary auto-apply/undo, unverified PDF hold/confirm/undo, zero .git, and retryable=false one-shot external execution locked across report repair");
+  console.log("  ✓ Scenario 9: headless blocks apply (V08), non-Git NativeCoW text+binary & unverified PDF auto-apply/disclose/undo, zero .git, and retryable=false one-shot external execution locked across report repair");
 }
 
 // Scenario 10: Integrated candidate fastVerify failure + N01 verifying barrier & real cross-process crash recovery (S07/S08).

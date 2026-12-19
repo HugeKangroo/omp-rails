@@ -248,14 +248,24 @@ export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfi
   if (collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash)) return true;
   return run.status === "paused" && run.candidateCommit === run.baseCommit;
 };
-function stepUnverifiedNotes(step: StepState): string[] {
+const isSupersededPreMergeWrite = (run: RunState, step: StepState): boolean =>
+  step.mode === "write" && Boolean(run.integratedReview) && run.steps.filter((s) => s.mode === "write" && s.status === "passed").length > 1;
+function stepUnverifiedNotes(step: StepState, skipDeliveryGaps = false): string[] {
   const risk = externalWarning(step);
-  const notes = step.status === "passed" ? deliveryGaps(step) : [];
+  const notes = !skipDeliveryGaps && step.status === "passed" ? deliveryGaps(step) : [];
   return risk ? [risk, ...notes] : notes;
 }
 export function collectRunUnverifiedNotes(run: RunState): string[] {
-  const out = run.steps.flatMap(s => stepUnverifiedNotes(s).map(note => `[${s.title}] ${note}`));
-  for (const item of run.integratedReview?.unverified ?? []) out.push(`[集成复核] ${item}`);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const push = (label: string, note: string) => {
+    const key = note.trim().toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push(`[${label}] ${note}`);
+  };
+  for (const s of run.steps) for (const note of stepUnverifiedNotes(s, isSupersededPreMergeWrite(run, s))) push(s.title, note);
+  for (const item of run.integratedReview?.unverified ?? []) push("集成复核", item);
   return out;
 }
 export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
@@ -280,17 +290,20 @@ export function assertRunMutable(run: RunState | null, verb: string, blockComple
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>
   current !== expected || expected.status === "cancelled" || expected.status === "applied" || expected.status === "applying" || expected.status === "apply_failed" || expected.status === "completed";
 export const SEALED_PREVIEW_NOTICE = "整单尚未通过验收，已封存的改动仅供预览，不可写回。请在就绪后重新预览确认。";
+function formatAppliedOutcome(run: RunState): string {
+  const f = run.appliedFiles ?? [];
+  const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
+  const unverified = collectRunUnverifiedNotes(run);
+  const eyeNote = run.autoApplied && unverified.length ? `（含待目检项，请如实转告用户：${unverified.join("；")}）` : "";
+  return run.autoApplied ? `已自动写回工作区${files}${eyeNote}，可说“撤回刚才的改动”尝试还原。` : `已按确认写回工作区${files}。`;
+}
 export function formatDeliveryOutcome(run: RunState): string {
   const sealed = run.candidateCommit ? ` ${SEALED_PREVIEW_NOTICE}` : "";
   if (run.status === "verifying") return "正在执行集成校验。" + SEALED_PREVIEW_NOTICE;
   if (run.status === "applying") return "正在写回工作区，请等待结果，勿重复写回。";
   if (run.status === "apply_failed") return "写回中断，部分文件可能已变更。请说明影响，先核对磁盘状态或撤回备份，勿重复写回。";
   if (run.undone) return "本次写回已撤回，文件已恢复。";
-  if (run.status === "applied") {
-    const f = run.appliedFiles ?? [];
-    const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
-    return run.autoApplied ? `已自动写回工作区${files}，可说“撤回刚才的改动”尝试还原。` : `已按确认写回工作区${files}。`;
-  }
+  if (run.status === "applied") return formatAppliedOutcome(run);
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
@@ -324,7 +337,7 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   if (s.modelFallbackNote) out.push(`  模型回退：${s.modelFallbackNote}`);
   const review = stepReviewStatus(s);
   if (review) out.push(`  独立复核：${REVIEW_LABELS[review]}` + (s.reviewResult ? ` — ${s.reviewResult.verdict}` : ""));
-  const notes = stepUnverifiedNotes(s);
+  const notes = stepUnverifiedNotes(s, isSupersededPreMergeWrite(run, s));
   if (notes.length) out.push(`  待人工目检/未核验项：${notes.join("；")}`);
   if (s.status !== "passed") return out;
   if (s.verifyRuns?.length) out.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);

@@ -182,10 +182,9 @@ describe("delivery evidence and undo", () => {
   for (const manual of [false, true]) {
     test(`integrated evidence survives ${manual ? "manual" : "automatic"} delivery, reload and undo`, async () => {
       const command = "test -s a.txt && test -s b.txt";
-      const scheduler = await stage(["a.txt", "b.txt"], { verify: [command], unverified: manual });
+      const scheduler = await stage(["a.txt", "b.txt"], { verify: [command], unverified: true, manual });
       if (manual) {
         expect(scheduler.getRun()?.status).toBe("ready_to_apply");
-        expect(scheduler.getRun()?.autoApplyHoldReason).toContain("未核验");
         expect(existsSync(join(cwd, "a.txt"))).toBe(false);
         expect(scheduler.applyChanges(true, approve(scheduler)).ok).toBe(true);
       }
@@ -196,7 +195,7 @@ describe("delivery evidence and undo", () => {
       expect(delivered.integratedVerifyRuns).toMatchObject([{ command, exitCode: 0 }]);
       expect(delivered.integratedReview?.passed).toBe(true);
       expect(delivered.summary).not.toContain("待确认");
-      if (manual) expect(delivered.summary).toContain(pending);
+      expect(delivered.summary).toContain(pending);
       expect(new DagScheduler().undoLastApply(cwd).ok).toBe(true);
       const restored = loadActiveRun(cwd)!;
       expect(restored.status).toBe("completed");

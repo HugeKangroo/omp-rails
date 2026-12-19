@@ -91,14 +91,14 @@ describe("blind review verdicts and unresolved checks", () => {
   });
 });
 
-describe("an unverified note reaches the automatic write-back decision", () => {
+describe("an unverified note is preserved and disclosed on automatic write-back", () => {
   const scenarios = [
-    { note: "None required; note that integration tests were not run.", mayApply: false },
-    { note: "None required; note that the reference should not override the requirement. Integration tests were not run.", mayApply: false },
-    { note: "Note: Integration tests not run.", mayApply: false },
-    { note: "None", mayApply: true },
+    { note: "None required; note that integration tests were not run.", hasUnverified: true },
+    { note: "None required; note that the reference should not override the requirement. Integration tests were not run.", hasUnverified: true },
+    { note: "Note: Integration tests not run.", hasUnverified: true },
+    { note: "None", hasUnverified: false },
   ];
-  for (const { note, mayApply } of scenarios) {
+  for (const { note, hasUnverified } of scenarios) {
     test(note, async () => {
       const root = mkdtempSync(join(tmpdir(), "rails-review-"));
       const previousCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
@@ -125,13 +125,19 @@ describe("an unverified note reaches the automatic write-back decision", () => {
         });
         await scheduler.waitForIdle();
         const run = scheduler.getRun()!;
-        expect(run.status).toBe(mayApply ? "applied" : "ready_to_apply");
-        expect(Boolean(run.autoApplied)).toBe(mayApply);
-        expect(readFileSync(join(cwd, "demo.txt"), "utf8")).toBe(mayApply ? "candidate" : "original");
-        if (!mayApply) {
-          expect(run.autoApplyHoldReason).toContain("未核验");
+        expect(run.status).toBe("applied");
+        expect(run.autoApplied).toBe(true);
+        expect(readFileSync(join(cwd, "demo.txt"), "utf8")).toBe("candidate");
+        if (hasUnverified) {
           expect(run.steps[0]!.reviewResult?.unverified).toEqual([note]);
+          expect(run.summary).toContain("待目检项");
+          expect(run.summary).toContain(note);
+        } else {
+          expect(run.steps[0]!.reviewResult?.unverified ?? []).toEqual([]);
+          expect(run.summary).not.toContain("含待目检项");
         }
+        expect(scheduler.undoLastApply(cwd).ok).toBe(true);
+        expect(readFileSync(join(cwd, "demo.txt"), "utf8")).toBe("original");
       } finally {
         if (previousCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
         else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = previousCache;

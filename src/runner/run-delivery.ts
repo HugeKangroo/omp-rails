@@ -8,7 +8,7 @@ import {
   capturePreApplyBackups, captureWorkspaceFingerprint, fingerprintsEqual, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import { clearRunCandidate, collectRunBranches, collectRunUnverifiedNotes, formatDeliveryReport, isCandidateVerified, isRunActive, loadActiveRun, projectSafeRunStatus, withRunLock } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive, loadActiveRun, projectSafeRunStatus, withRunLock } from "./run-store.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
   isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
@@ -278,7 +278,6 @@ function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): st
   const step = writes.length === 1 ? writes[0] : undefined;
   const single = step?.verifiedCommitSha === run.candidateCommit && step?.verifiedConfigHash === run.verifiedConfigHash ? step : undefined;
   if (!(run.integratedReview ?? single?.reviewResult)?.passed) return "最终改动缺少通过的独立复核记录";
-  if (collectRunUnverifiedNotes(run).length) return "复核仍有未核验项，需要人工确认";
   const checks = run.integratedVerifyRuns ?? single?.verifyRuns ?? [];
   const verified = hasVerifiedCommands({
     cwd: run.launchCwd ?? run.cwd, isProjectTrusted: true, changedFiles,

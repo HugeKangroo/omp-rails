@@ -434,7 +434,7 @@ test("check verifier runs isolated verification even when upstream has unverifie
   expect(result.steps[1]!.reviewResult?.passed).toBe(true);
 });
 
-test("check handoff verification cannot silently erase an upstream review caveat for automatic delivery", async () => {
+test("check handoff verification preserves upstream review caveats in automatic delivery summary instead of erasing them", async () => {
   const scheduler = new DagScheduler();
   scheduler.startRun({
     cwd, goal: "prepare and check", applyMode: "auto",
@@ -445,8 +445,11 @@ test("check handoff verification cannot silently erase an upstream review caveat
   const result = scheduler.getRun()!;
   expect(result.steps[1]?.verifyRuns).toMatchObject([{ command: check, exitCode: 0 }]);
   expect(result.steps[1]?.reviewResult?.passed).toBe(true);
-  expect(result.status).toBe("ready_to_apply");
-  expect(result.autoApplyHoldReason).toContain("未核验");
+  expect(result.status).toBe("applied");
+  expect(result.autoApplied).toBe(true);
+  expect(result.steps[0]?.reviewResult?.unverified).toEqual([note]);
+  expect(result.summary).toContain(note);
+  expect(result.summary).toContain("待目检项");
 });
 
 test("check verify runs against the untouched sealed snapshot even if the check worker dirtied its disposable copy", async () => {

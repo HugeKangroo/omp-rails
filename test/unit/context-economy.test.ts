@@ -339,3 +339,31 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(strictReject.details?.blocked).toBe(true);
   expect(strictReject.content[0].text).toContain("严格总控模式不支持");
 });
+
+test("integratedReview supersedes stale pre-merge parallel write-branch unverified notes and deduplicates remaining items", async () => {
+  const { buildDagSteps } = await import("../../src/core/dag-graph.ts");
+  const { collectRunUnverifiedNotes, formatDeliveryReport } = await import("../../src/runner/run-store.ts");
+  const [w1, w2, chk] = buildDagSteps([
+    { id: "tpl", title: "Template", goal: "g1", mode: "write" },
+    { id: "docs", title: "Sync Docs", goal: "g2", mode: "write" },
+    { id: "chk", title: "Verify", goal: "g3", mode: "check", dependsOn: ["tpl", "docs"] },
+  ]);
+  const run = {
+    runId: "r-merge-uv", cwd: "/tmp", goal: "g", isGitRepo: false, status: "applied" as const, autoApplied: true,
+    appliedFiles: ["out.docx", "doc.md"], spentUsd: 0, rigor: "balanced" as const, createdAt: 1, updatedAt: 1,
+    steps: [
+      { ...w1!, status: "passed" as const, reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Word not installed"] } },
+      { ...w2!, status: "passed" as const, reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Parallel template.docx missing in branch snapshot"] } },
+      { ...chk!, status: "passed" as const, reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Word not installed", "Manual font check"] } },
+    ],
+    integratedReview: { passed: true, verdict: "PASS", issues: [], unverified: ["Word not installed"] },
+  };
+  const notes = collectRunUnverifiedNotes(run);
+  expect(notes.some((n) => n.includes("Parallel template.docx missing"))).toBe(false);
+  expect(notes.filter((n) => n.includes("Word not installed"))).toHaveLength(1);
+  expect(notes.some((n) => n.includes("Manual font check"))).toBe(true);
+  const report = formatDeliveryReport(run);
+  expect(report).not.toContain("Parallel template.docx missing");
+  expect(report).toContain("已自动写回工作区");
+  expect(report).toContain("含待目检项");
+});

@@ -5,7 +5,7 @@ import type { RailsMode, RailsSettings, RunState, StepState } from "../core/type
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { requiresExternalConfirmation, requiresReconciliation, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, requiresExternalConfirmation, requiresReconciliation, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
@@ -23,7 +23,9 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   if (!run || ["cancelled", "completed"].includes(run.status)) return { line };
   if (run.status === "applied") {
     if (!run.autoApplied || !opts?.liveTransition) return { line };
-    return { line, sig: ["auto_applied"], notice: `后台任务已完成并安全写回 ${run.appliedFiles?.length ?? 0} 个文件，可说「撤回刚才的改动」尝试还原。` };
+    const unverifiedCount = collectRunUnverifiedNotes(run).length;
+    const eyeHint = unverifiedCount ? `（含 ${unverifiedCount} 项待目检）` : "";
+    return { line, sig: ["auto_applied"], notice: `后台任务已完成并安全写回 ${run.appliedFiles?.length ?? 0} 个文件${eyeHint}，可说「撤回刚才的改动」尝试还原。` };
   }
   const { summary, waiting, due } = runProgress(run);
   if (run.status === "apply_failed") return { sig: ["apply_failed"], level: "error", line: `写回中断 · ${summary} · 请核对工作区或回复撤回` };
