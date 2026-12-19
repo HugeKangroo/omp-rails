@@ -26,8 +26,9 @@ const DAG_RUN_DESCRIPTION =
   + "in fresh, isolated worker sessions that inherit full native tools (bash, Python, browser/MCP), .gitignore data/virtualenvs, "
   + "and current uncommitted files — supporting code, scripts, text/binary deliverables, audits/recomputation, and external actions. "
   + "Automatically runs verification and zero-history blind review, then auto-applies verified ordinary files with 1-click undo.\n"
-  + "Use by default for any real execution, investigation, verification, or file/deliverable work. "
-  + "Skip only for pure Q&A, tiny single-point lookups, or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
+  + "Use by default for any deep reading/planning across multiple docs, PDFs, or source files, as well as execution, verification, or deliverable work — "
+  + "do NOT pre-read full documents in the main session just to plan a dispatch; pass the directory/paths and goal straight to `dag_run`. "
+  + "Skip only for pure Q&A, directory/index glances, tiny single-point lookups, or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
   + "- Multi-part or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step "
@@ -35,8 +36,8 @@ const DAG_RUN_DESCRIPTION =
   + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
   + "`read` (static analysis), `action` (browser/MCP/external ops).\n"
   + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` (repeat while verifying/reviewing) to deliver in this turn, "
-  + "or brief the user and end your turn for automatic completion wakeup. Never kill running steps via `proc://.../kill` "
-  + "(cancelling blocks whole-plan apply), and do not inspect unwritten outputs in main cwd or launch another `dag_run` while active.";
+  + "or brief the user and end your turn for automatic completion wakeup (never emit premature final conclusions from shallow main-session reads while running). "
+  + "Never kill running steps via `proc://.../kill`, and do not inspect unwritten outputs in main cwd or launch another `dag_run` while active.";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -133,8 +134,8 @@ function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
   if (run.status === "running" || run.status === "verifying") {
     return mode === "strict_coordinator"
-      ? "请简报进度并结束本轮，等待自动唤醒。"
-      : "可调用 wait 等待完成并直接汇报，或简报进度结束本轮等待自动唤醒。";
+      ? "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。"
+      : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等自动唤醒（wait 超时未完时直接简报进度结束本轮，勿拿粗读提前下最终结论）。";
   }
   return "";
 }
@@ -191,9 +192,9 @@ function buildDagRunTool(
         brief?.consume(run.runId);
         const waitHint = settings.mode === "strict_coordinator"
           ? "请简报进度并结束本轮等待自动唤醒"
-          : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等待自动唤醒";
+          : "可调用 wait 等待完成并直接交付（wait 超时未完属正常长步骤核验，继续 wait 或简报进度结束本轮等自动唤醒）";
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出或重复调用 dag_run。\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {

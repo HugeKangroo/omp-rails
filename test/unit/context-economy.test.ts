@@ -241,6 +241,11 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   const report = formatDeliveryReport(run);
   expect(report).not.toContain("汇报前请先读取");
   expect(report).toContain("仅缺细节时");
+  const runningPlaybook = buildPlaybookBlock("assist", run, null, null)!;
+  expect(runningPlaybook).toContain("目录/短索引定位");
+  expect(runningPlaybook).toContain("切勿为“先看懂再派活”通读多份文稿");
+  expect(runningPlaybook).toContain("绝不拿主会话粗读提前下最终结论");
+  expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
 });
 
 test("fail-safe layered assist auto-falls back to native OMP with JSONL trace log on isolation failure, ignores bad params, and supports direct/layered switch", async () => {
