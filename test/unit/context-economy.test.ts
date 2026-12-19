@@ -244,6 +244,9 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   const runningPlaybook = buildPlaybookBlock("assist", run, null, null)!;
   expect(runningPlaybook).toContain("目录/短索引定位");
   expect(runningPlaybook).toContain("切勿为“先看懂再派活”通读多份文稿");
+  expect(runningPlaybook).toContain("接单评估与先对齐");
+  expect(runningPlaybook).toContain("复述理解的目标、拟定计划与验收标准");
+  expect(runningPlaybook).toContain("不人为限制问题数");
   expect(runningPlaybook).toContain("绝不拿主会话粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
 });

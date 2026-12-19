@@ -1,6 +1,6 @@
 ---
 name: sharpen
-description: Read-only pre-work alignment for vague goals, unfamiliar domains, or design trade-offs — reframes concepts, interviews one choice at a time, and emits a dag_run contract. Skip for clear small edits.
+description: Read-only pre-work alignment for vague goals, unfamiliar domains, or design trade-offs — reframes concepts, aligns open choices with recommendations, and emits a dag_run contract. Skip for clear small edits.
 ---
 
 # Sharpen (Unified Pre-Work Alignment Workshop)
@@ -16,7 +16,7 @@ Read relevant local files, schemas, or tests first — especially `SPEC.md` or `
 - Compare 2–3 distinct framings (Direct / Inversion-Subtraction / Upstream Root-Cause) and recommend one with a cheap discriminating probe + pivot rule.
 
 ## 3. Lens B · Focused Decision Interview (When Design Trade-Offs Remain)
-- Ask **at most 1–2 focused product/preference questions per turn** (never dump a wall of questions).
+- Ask **all genuine unresolved product/preference questions clearly in one structured pass** (do not hide real gaps under an artificial question cap, and do not pad with filler; restate your understood goal & plan first).
 - Present 2–3 crisp options, put your pick first marked `(Recommended)`, and state the concrete trade-off in one line. Explain unfamiliar concepts in one plain sentence so the user never guesses blind.
 - Do NOT ask the user to settle choices that a quick experiment or prototype can answer empirically — mark those as agent-owned verification steps to run after confirmation (or via read-only inspection) instead of asking the user to guess.
 

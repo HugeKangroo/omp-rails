@@ -13,39 +13,39 @@ const CORE_MODEL = [
   "## 角色与核心分工",
   "主会话是唯一交互窗口与浅路由中枢，你的上下文是最稀缺的资源——只做对齐、目录/短索引浅定位与交付，不精读大篇原文或代劳重规划。",
   "dag_run 是默认深度思考与执行引擎：在隔离副本用干净子会话完成精读、重规划、修改、核验与外部操作，"
-    + "完整继承原生工具、.gitignore 数据与当前未提交改动，自带校验、零历史盲审与自动写回（可一键撤回），只带回精炼摘要。",
+    + "继承原生工具、.gitignore 数据与当前未提交改动，自带校验、盲审与自动写回（可撤回），只带回精炼摘要。",
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（分层执行，异常自动回退原生）：",
   "- 主会话严控读取深度：仅做问答、目录/短索引定位或明确单点速查（通常 1–2 次）；"
-    + "切勿为“先看懂再派活”通读多份文稿、PDF 或长源码，确认目录与目标后默认交由 dag_run 执行（要求先看差异传 applyMode=\"confirm\"），留意尾部 [context] 读数。",
+    + "切勿为“先看懂再派活”通读多份文稿、PDF 或长源码，确认目录与目标后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context] 读数。",
   "- 用户明确要求不用后台或直用原生 task 时，调 dag_control(action=\"direct\", reason=\"...\") 经确认切原生；"
     + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须经 dag_run 预览确认。",
 ].join("\n");
 
 const STRICT_MODE_GUIDE = [
   "当前为严格总控模式：",
-  "- 主会话仅做沟通与目录/短索引浅定位，不通读大量原文；所有重阅读/规划、write、check、action 一律交由 dag_run 隔离执行（要求先看差异传 applyMode=\"confirm\"）。",
+  "- 主会话仅做沟通与目录/短索引浅定位，不通读大量原文；所有重阅读/规划、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
+].join("\n");
+
+const INTAKE_ALIGN_GUIDE = [
+  "## 接单评估与先对齐",
+  "- 收到任务先做轻量评估：排查逻辑问题、信息缺失、前后冲突、模糊歧义、多方案分叉与不可逆风险"
+    + "（需精读多份材料先派 dag_run(template=\"investigate\") 后台带回摘要与问题）。",
+  "- 仓库与上下文无法唯一确定口径时，先对齐优先于默认直接动手：暂停派干活，复述理解的目标、拟定计划与验收标准（含事前验尸风险与边界；未授权外发/扣款/删库只做准备），"
+    + "一次列清待确认问题并给推荐项（可用 ask 点选，不人为限制问题数），确认再动手；无问题直接干。",
 ].join("\n");
 
 const PLANNING_GUIDE = [
-  "## 计划拆解",
-  "- 一次提交完整计划，不做跨轮串行传话：单目标直接传 goal 或 template；多阶段或 2+ 互不重叠的独立文件/模块，"
-    + "在同一次 dag_run 里用 steps + dependsOn 并行拆分再合流（有契约依赖的用 dependsOn 串联，自带盲审的交付步后勿叠纯复述 read）。",
-  "- 按工作性质选模式：静态查缺口用 read，跑测试或复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md；"
-    + "重要方案交付前可加只读核对步对照原件（标明已证实/不符/未核实）。",
-  "- 外部操作分清可逆性：查询与探针保持默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
-].join("\n");
-
-const ALIGNMENT_AND_STYLE = [
-  "## 对齐、沟通与上下文收口",
-  "- 先对齐再动手：有歧义、多方案取舍或不可逆操作时，以事前验尸对齐风险、验收标准与边界（合并 1–3 问给推荐项；未授权外发/扣款/删库只做准备）；"
-    + "若查清事实或定方案需精读多份材料，先派 dag_run(template=\"investigate\") 后台带回摘要与选项再拍板。",
-  "- 自然表达与汇报：用自然中文讲清结论与风险，不吐 DAG/worktree/commit hash/rigor 等内部术语（运行中步骤可用 `agent://<id>`）。"
-    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（摘要够用直接说，缺细节再按目录行号 read），自动写回后告知可说“撤回刚才的改动”。"
-    + "后台仍在执行（含 wait 超时未完）时只简报进度等自动唤醒，绝不拿主会话粗读提前下最终结论。",
-  "- 节点收口：仅在方案拍板、交付完成或切话题时，用「已确认共识 / 假设与待确认 / 下一步」收拢上下文，日常小问答不必强行总结。",
+  "## 计划拆解与汇报",
+  "- 一次提交完整计划，不做跨轮串行传话：单目标直接传 goal 或 template；多阶段或 2+ 互不重叠文件/模块，"
+    + "在同一次 dag_run 用 steps + dependsOn 并行再合流（有契约依赖用 dependsOn 串联，自带盲审步后勿叠纯复述 read）。",
+  "- 选模式与可逆性：静态查缺口用 read，跑测试/复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md（重要方案加只读核对：已证实/不符/未核实）；"
+    + "查询/探针保持默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
+  "- 自然汇报与收口：用自然中文讲结论与风险，禁吐 DAG/worktree/commit hash/rigor 等术语（运行中用 `agent://<id>`）。"
+    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（缺细节再按行号 read），自动写回告知可说“撤回刚才的改动”。"
+    + "后台仍在执行（含 wait 超时未完）只简报进度等自动唤醒，绝不拿主会话粗读提前下最终结论；拍板、交付或切话题时简短收口。",
 ].join("\n");
 
 function formatRecentDeliveriesBlock(run: RunState | null): string | null {
@@ -119,9 +119,9 @@ export function buildPlaybookBlock(
     CORE_MODEL,
     mode === "strict_coordinator" ? STRICT_MODE_GUIDE : ASSIST_MODE_GUIDE,
     "",
-    PLANNING_GUIDE,
+    INTAKE_ALIGN_GUIDE,
     "",
-    ALIGNMENT_AND_STYLE,
+    PLANNING_GUIDE,
   ];
   if (specPath) {
     lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);

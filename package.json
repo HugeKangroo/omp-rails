@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.7",
+  "version": "0.5.8",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -45,7 +45,7 @@
           "@tiny"
         ],
         "default": "inherit",
-        "description": "OMP model role for read/check steps, blind review, and escalated repairs (inherit = active session model)"
+        "description": "OMP model role for read steps, blind review, and escalated repairs (inherit = active session model)"
       },
       "workerModel": {
         "type": "enum",
@@ -60,7 +60,7 @@
           "@advisor"
         ],
         "default": "inherit",
-        "description": "OMP model role for isolated write and external action steps (inherit = active session model)"
+        "description": "OMP model role for isolated write, check, and external action steps (inherit = active session model)"
       },
       "actionRetry": {
         "type": "enum",
