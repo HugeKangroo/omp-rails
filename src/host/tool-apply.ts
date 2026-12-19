@@ -3,7 +3,7 @@ import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
 import { collectRunUnverifiedNotes, isCandidateVerified, offloadPreviewPatch, persistPreviewedCandidateSig, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
-import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type SensitivePreviewRecord } from "./approval.ts";
+import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type DirectModeController, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
 export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
@@ -13,6 +13,7 @@ export interface HostBindings {
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
   currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | null) => { humanPrompts: string[]; consume: (runId?: string) => void };
+  directMode?: DirectModeController;
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
@@ -92,7 +93,16 @@ async function handleApplyCommit(
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   const res = scheduler.applyChanges(isTrusted, gate.approved);
   if (!res.ok) {
-    syncHostStatusUi(ctx, deps.loadSettings(ctx, cur.launchCwd ?? cur.cwd, isTrusted).mode, scheduler.getRun());
+    const mode = deps.loadSettings(ctx, cur.launchCwd ?? cur.cwd, isTrusted).mode;
+    const latest = scheduler.getRun();
+    syncHostStatusUi(ctx, mode, latest, { directMode: deps.directMode?.state() });
+    if (latest?.status === "apply_failed" && mode === "assist" && deps.directMode) {
+      const fb = await deps.directMode.triggerAutoFallback(ctx, { source: "apply_failed", reason: res.error ?? "写回工作区中断", runId: cur.runId });
+      const note = fb.unlocked
+        ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，可直接核查或处理工作区（受保护文件仍禁直写）。`
+        : "";
+      return textResult(`写回失败：${res.error}${note}`);
+    }
     return textResult(`写回失败：${res.error}`);
   }
   finish();
@@ -140,7 +150,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
         const finish = () => {
           pending?.consume();
           previewTurns.delete(previewKey);
-          syncHostStatusUi(ctx, settings.mode, scheduler.getRun());
+          syncHostStatusUi(ctx, settings.mode, scheduler.getRun(), { directMode: deps.directMode?.state() });
         };
         if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, previewKey, scheduler, isTrusted, previewTurns, finish);
         if (action === "undo") return handleApplyUndo(cwd, scheduler, finish);

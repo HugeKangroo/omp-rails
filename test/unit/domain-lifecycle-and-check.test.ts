@@ -983,14 +983,22 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
       }));
       const handlers = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+      process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(isoDir, "fallback.jsonl");
+      let confirmDirect = true;
       railsExtension({
-        registerTool: () => undefined,
+        registerTool: (t: any) => tools.set(t.name, t),
         registerCommand: () => undefined,
         on: (ev: string, fn: any) => handlers.set(ev, fn),
-        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
+        pi: { isReadOnlyAgent: ({ tools: list }: { tools: string[] }) => list.every((t) => t === "read") },
       });
-      const ctx = { cwd: isoDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => false }, sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => sid } };
+      const ctx = { cwd: isoDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => confirmDirect, setStatus: () => undefined, notify: () => undefined }, sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => sid } };
       await handlers.get("session_start")!({}, ctx);
+      await tools.get("dag_control")!.execute("d-iso", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+      confirmDirect = false;
+      if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+      else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
       const onToolCall = handlers.get("tool_call")!;
       // Blocked: snooping run JSON or mutating/copying from isolated worktree via bash
       for (const bad of [
@@ -1540,6 +1548,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       writeFileSync(path.join(proj, ".omp", "agents", "mut-agent.md"), "---\nname: mut-agent\ndescription: Has bash\ntools: [read, bash]\n---\nRun.\n");
 
       const hooks = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+      process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(root, "fallback.jsonl");
       const fakePi = makeFakePi([
         { name: "read", readOnly: true }, { name: "grep", readOnly: true },
         { name: "bash", sourceInfo: { source: "builtin" } }, { name: "edit", sourceInfo: { source: "builtin" } },
@@ -1548,14 +1559,19 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       railsExtension({
         ...fakePi,
         on: (ev: string, fn: any) => hooks.set(ev, fn),
-        registerTool: () => {},
+        registerTool: (t: any) => tools.set(t.name, t),
         registerCommand: () => {},
       });
-      const trustedCtx = { cwd: proj, isProjectTrusted: true, hasUI: true };
+      const trustedCtx = { cwd: proj, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => {}, notify: () => {} } };
       const onCall = hooks.get("tool_call")!;
       const onResult = hooks.get("tool_result")!;
 
-      // All native task invocations (scout, default task, custom mut-agent, fanout) and multi-file ordinary edits are unblocked in assist mode:
+      // Default layered assist blocks direct task/edit until dag_control(direct) unlocks them; once unlocked, native task & ordinary edits run freely while protected files STILL block:
+      expect(onCall({ toolName: "task", input: { agent: "scout", task: "map src" } }, trustedCtx)?.block).toBe(true);
+      expect(onCall({ toolName: "edit", input: { path: "src/a.ts" } }, trustedCtx)?.block).toBe(true);
+      await tools.get("dag_control")!.execute("d-task", { action: "direct", reason: "test" }, undefined, undefined, trustedCtx);
+      if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+      else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
       for (const allowed of [
         { agent: "scout", task: "map src" },
         { task: "implicit default task agent" },

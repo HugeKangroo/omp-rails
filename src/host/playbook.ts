@@ -17,11 +17,11 @@ const CORE_MODEL = [
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
-  "当前为伴随模式：",
-  "- 主会话只留轻量认知：概念问答、少量定点速查、对齐目标与整合交付。",
+  "当前为伴随模式（分层执行，异常自动回退原生）：",
+  "- 主会话只留轻量认知：概念问答、少量定点速查、对齐目标与整合交付（保留只读、wait 与规划工具）。",
   "- 凡涉及实际动手（修改或生成文件、跑脚本或核验、深度调研、外部操作），默认交由 dag_run 执行（仅用户要求先看差异再落盘时传 applyMode=\"confirm\"）；"
-    + "留意尾部 [context] 读数，一旦探索变重立刻转交 dag_run。",
-  "- 仅当用户明确说不用后台或指定用原生 task 时，才在主会话直接执行；"
+    + "留意尾部 [context] 累积读数，避免在主会话堆叠大量只读探索。",
+  "- 若用户明确说不用后台、指定用原生 task 或要求直接做，调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式；"
     + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁止直写，须经 dag_run 预览确认。",
 ].join("\n");
 
@@ -103,8 +103,18 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   return prefix + formatDeliveryOutcome(run);
 }
 
-export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null): string | null {
+export function buildPlaybookBlock(
+  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null, directReason?: string | null,
+): string | null {
   if (mode === "off") return null;
+  if (mode === "assist" && directReason) {
+    return [
+      PLAYBOOK_OPEN_TAG,
+      `当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本与核验请直接使用原生工具处理，无需走 dag_run；`
+        + "受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须通过 dag_run 预览确认；若用户要求恢复隔离执行，调用 dag_control(action=\"layered\")。",
+      PLAYBOOK_CLOSE_TAG,
+    ].join("\n");
+  }
   const lines = [
     PLAYBOOK_OPEN_TAG,
     CORE_MODEL,

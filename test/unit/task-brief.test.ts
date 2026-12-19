@@ -27,8 +27,10 @@ async function call(name: string, args: object, host: object = ctx()) {
   return result.content[0].text as string;
 }
 const state = () => JSON.parse(readFileSync(runStateFilePath(cwd), "utf8"));
+const prevFallbackLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), "rails-brief-"));
+  process.env.OMP_RAILS_FALLBACK_LOG_PATH = join(cwd, "fallback.jsonl");
   railsExtension({
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerCommand() {},
@@ -37,6 +39,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   if (existsSync(runStateFilePath(cwd))) await call("dag_control", { action: "cancel" });
+  if (prevFallbackLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+  else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevFallbackLog;
   rmSync(cwd, { recursive: true, force: true });
 });
 
@@ -261,7 +265,7 @@ test("strict mode guards calls even when the current tools are stale or the host
   const start = () => hooks.get("before_agent_start")!({ reason: "prompt", prompt: "开始" }, host);
   const guard = (toolName: string, path: string) => hooks.get("tool_call")!({ toolName, input: { path } }, host);
   mkdirSync(join(cwd, ".omp"));
-  mode("assist");
+  mode("off");
   await start();
   mode("strict_coordinator");
   expect(guard("write", "AGENTS.md")?.block).toBe(true);
@@ -278,9 +282,12 @@ test("strict mode guards calls even when the current tools are stale or the host
   reject = false;
   await start();
   expect(active).not.toContain("write");
-  mode("assist");
+  mode("off");
   await start();
   expect(active).toContain("write");
+  mode("assist");
+  await start();
+  expect(active).not.toContain("write");
   expect(guard("write", "AGENTS.md")?.block).toBe(true);
 });
 
@@ -519,14 +526,14 @@ test("a stale tool surface does not permit new runs in off mode and respects a f
   await prompt("分析 A");
   expect(active).not.toContain("edit");
   await hooks.get("session_switch")!({}, ctx());
-  mode("assist");
+  mode("off");
   await prompt("分析 B");
   expect(active).toContain("edit");
   mode("strict_coordinator");
   await prompt("分析 C");
   active = ["read"];
   await hooks.get("session_switch")!({}, ctx());
-  mode("assist");
+  mode("off");
   await prompt("分析 D");
   expect(active).not.toContain("edit");
   active = ["read", "edit"];

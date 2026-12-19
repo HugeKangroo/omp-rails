@@ -249,3 +249,29 @@ export function createToolLifecycleTracker(
     hadExternalSideEffect: () => executed || pending.length > 0,
   };
 }
+
+export function extractAskHumanAnswers(ev: any): string[] {
+  if (String(ev?.toolName ?? "").toLowerCase() !== "ask" || ev?.isError === true) return [];
+  const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+  if (!details || isUnexecutedToolResult(details) || details.timedOut === true || !Array.isArray(details.answers)) return [];
+  const out: string[] = [];
+  const pushClean = (raw: unknown) => {
+    if (typeof raw !== "string") return;
+    const cleaned = raw.trim().replace(/^(?:Other|其他)\s*[:：]\s*/i, "").trim();
+    if (cleaned) out.push(cleaned);
+  };
+  for (const item of details.answers) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    if (rec.timedOut === true) continue;
+    if (typeof rec.answer === "string") pushClean(rec.answer);
+    else {
+      if (Array.isArray(rec.selectedOptions)) for (const opt of rec.selectedOptions) pushClean(opt);
+      pushClean(rec.customInput);
+    }
+  }
+  if (Array.isArray(details.notes)) {
+    for (const note of details.notes) if (note && typeof note === "object") pushClean((note as Record<string, unknown>).text);
+  }
+  return out;
+}

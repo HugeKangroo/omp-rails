@@ -165,6 +165,7 @@ async function runOmpScenario(input: {
       HOME: home,
       TMPDIR: home,
       PATH: process.env.PATH,
+      OMP_RAILS_FALLBACK_LOG_PATH: path.join(home, "rails-fallback.jsonl"),
     };
 
     let cmd: string[];
@@ -310,8 +311,10 @@ const isChildSession = (msgs: readonly ChatMsg[]) =>
 const isBlindReviewSession = (msgs: readonly ChatMsg[]) =>
   msgText(msgs[0] ?? {}).includes("zero-history independent reviewer");
 
-const isBgWakeup = (m?: ChatMsg): boolean =>
-  m?.role === "user" && msgText(m).includes("<system-notice>");
+const isBgWakeup = (m?: ChatMsg): boolean => {
+  const txt = msgText(m ?? {});
+  return m?.role === "user" && txt.includes("<system-notice>") && !txt.includes("Tool command inventory changed");
+};
 
 const readRun = (cwd: string) => JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
 const modalRequests = (events: any[]) =>
@@ -1225,18 +1228,20 @@ async function scenario8StrictCoordinator(): Promise<void> {
         await send({ type: "prompt", id, message: id });
         await ended;
         if (mode !== "assist") assert.equal(mainTools.includes("dag_run"), mode === "strict_coordinator", id);
-        for (const tool of ["write", "edit", "bash"]) assert.equal(mainTools.includes(tool), mode !== "strict_coordinator", id + " " + tool);
+        for (const tool of ["write", "edit", "bash"]) assert.equal(mainTools.includes(tool), mode === "off", id + " " + tool);
+        if (mode !== "off") assert.equal(mainTools.includes("wait"), mode === "assist", id + " wait");
       }
-      await observe("assist", "initial");
+      await observe("off", "initial-off");
       const baseline = mainTools;
+      await observe("assist", "initial-assist");
       await observe("strict_coordinator", "strict");
       const switched = waitForNext(e => e.type === "response" && e.id === "switch", "new session");
       await send({ type: "new_session", id: "switch" });
       assert.equal((await switched).success, true);
       await observe("strict_coordinator", "strict-again");
-      await observe("assist", "restore");
-      assert.ok(baseline.every(tool => mainTools.includes(tool)), "restore original native tools in the same project");
-      await observe("off", "off");
+      await observe("assist", "assist-layered");
+      await observe("off", "restore-off");
+      assert.ok(baseline.every(tool => mainTools.includes(tool)), "restore original native tools in off mode");
       await observe("assist", "enable");
     },
   });
@@ -1774,37 +1779,49 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
   console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
 }
 
-// Scenario 11: A2 assist mode allows multi-file ordinary direct edits while hard-blocking protected files (AGENTS.md -> dag_run via NativeCowDriver).
+// Scenario 11: Layered assist hides/blocks direct writes by default, unlocks ordinary edits via 1-click dag_control(direct), while STILL hard-blocking protected files (AGENTS.md -> dag_run via NativeCowDriver).
 async function scenario11AssistProtectedBoundary(): Promise<void> {
   let protectedWriteBlocked = false;
+  let initialLayeredHidWrite = false;
+  let directUnlockedWrite = false;
   let stepN = 0;
   await runOmpScenario({
     name: "s11-assist-a2",
     mode: "assist",
     rigor: "fast",
+    withUI: true,
     initGit: false,
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      const toolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
       if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nProtected AGENTS.md verified.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Updated AGENTS.md in CoW workspace.");
         return sseToolCall("c-s11-ag", "write", { path: "AGENTS.md", content: "# Managed Rules\n" });
       }
       if (isBgWakeup(last)) return sseText("收到后台任务完成通知。");
-      if (last?.role === "tool") {
-        const txt = msgText(last);
-        if (stepN === 1) {
+      const lastTool = last?.role === "tool"
+        ? last
+        : (stepN === 1 && msgText(last ?? {}).includes("Tool command inventory changed") ? [...msgs].reverse().find((m: any) => m?.role === "tool") : undefined);
+      if (lastTool) {
+        const txt = msgText(lastTool);
+        if (stepN === 1 && txt.includes("已获得用户确认")) {
+          if (toolNames.includes("write")) directUnlockedWrite = true;
           stepN = 2;
-          return sseToolCall("m-s11-w2", "write", { path: "b.md", content: "direct-b\n" });
+          return sseToolCall("m-s11-w1", "write", { path: "a.md", content: "direct-a\n" });
         }
         if (stepN === 2) {
           stepN = 3;
+          return sseToolCall("m-s11-w2", "write", { path: "b.md", content: "direct-b\n" });
+        }
+        if (stepN === 3) {
+          stepN = 4;
           return sseToolCall("m-s11-ag-direct", "write", { path: "AGENTS.md", content: "direct-hijack\n" });
         }
-        if (stepN === 3 && txt.includes("受保护文件") && txt.includes("dag_run")) {
+        if (stepN === 4 && txt.includes("受保护文件") && txt.includes("dag_run")) {
           protectedWriteBlocked = true;
-          stepN = 4;
+          stepN = 5;
           return sseToolCall("m-s11-dag", "dag_run", {
             goal: "Update AGENTS.md via isolated pipeline",
             steps: [{ id: "wag", title: "Write AGENTS.md", goal: "Write AGENTS.md", mode: "write", review: false }],
@@ -1813,8 +1830,9 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         return sseText("已转入后台流水线。");
       }
       if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
+        if (!toolNames.includes("write") && !toolNames.includes("bash") && toolNames.includes("dag_run")) initialLayeredHidWrite = true;
         stepN = 1;
-        return sseToolCall("m-s11-w1", "write", { path: "a.md", content: "direct-a\n" });
+        return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
       }
       return sseText("收到。");
     },
@@ -1828,17 +1846,18 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
         }, "protected AGENTS.md pivoted to dag_run ready_to_apply"),
       ]);
-      assert.equal(protectedWriteBlocked, true, "A2 must hard-block direct protected-file write in assist mode");
-      assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed");
-      assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed under A2");
+      assert.equal(initialLayeredHidWrite, true, "layered assist must hide write/bash by default before direct unlock");
+      assert.equal(directUnlockedWrite, true, "1-click dag_control(direct) must unlock native write in assist mode");
+      assert.equal(protectedWriteBlocked, true, "direct mode must STILL hard-block protected-file write in assist mode");
+      assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed after direct unlock");
+      assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed after direct unlock");
       assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "blocked protected file must NOT be written directly to host before apply");
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(st.applyMode, "confirm", "headless writes stay pending confirmation");
       assert.equal(st.workspaceDriver, "native_cow", "pivoted non-Git dag_run must execute via NativeCowDriver");
       assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
-  console.log("  ✓ Scenario 11: A2 assist mode allows multi-file ordinary direct edits while hard-blocking direct AGENTS.md writes & pivoting to NativeCoW dag_run");
+  console.log("  ✓ Scenario 11: layered assist hides direct writes, unlocks ordinary edits via 1-click dag_control(direct), while hard-blocking AGENTS.md & pivoting to NativeCoW dag_run");
 }
 
 async function expectMainReply({ events, waitFor }: ScenarioDriver, input: string, expected: string, role: "custom" | "user" = "custom"): Promise<void> {

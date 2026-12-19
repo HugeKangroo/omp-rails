@@ -19,11 +19,13 @@ const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
 const done = { outcome: "done", assistantText: "ok", usage } as const;
 const roots: string[] = [];
 const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+const prevFallbackLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
 
 function makeProject() {
   const root = mkdtempSync(path.join(tmpdir(), "rails-ctx-econ-"));
   roots.push(root);
   process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(root, "cache");
+  process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(root, "fallback.jsonl");
   const cwd = path.join(root, "proj");
   mkdirSync(cwd, { recursive: true });
   return cwd;
@@ -32,6 +34,8 @@ function makeProject() {
 afterEach(() => {
   if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
   else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+  if (prevFallbackLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+  else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevFallbackLog;
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
 });
 
@@ -67,7 +71,7 @@ test("threshold-free context meter tracks usage, inline burn, delegation reset, 
   const p1 = await beforeStart({ reason: "prompt", prompt: "Inspect modules", systemPrompt: "BASE" }, ctx);
   const originalMsgs = [{ role: "user", content: [{ type: "text", text: "Inspect modules" }] }];
   const c0 = contextHook({ messages: originalMsgs }, ctx);
-  expect(c0.messages[0].content.map((b: any) => b.text).join("")).toContain("[context: 14% (18k/128k)]");
+  expect(c0.messages[0].content.map((b: any) => b.text).join("")).toContain("[context: 18k / 128k]");
   expect(originalMsgs[0]!.content).toHaveLength(1);
 
   expect(toolResult({ toolName: "read", content: [{ type: "text", text: "x".repeat(14_000) }] }, ctx)).toBeUndefined();
@@ -79,21 +83,29 @@ test("threshold-free context meter tracks usage, inline burn, delegation reset, 
   ];
   const c1 = contextHook({ messages: toolMsgs }, ctx);
   const tailText = c1.messages[2].content.map((b: any) => b.text).join("");
-  expect(tailText).toContain("[context: 14% (18k/128k) · this turn +6.0k (+4.7% window) from 2 inline tools]");
+  expect(tailText).toContain("[context: 18k / 128k · turn +6.0k (2 inline)]");
   expect(toolMsgs[2]!.content).toHaveLength(1);
   expect(contextHook({ messages: c1.messages }, ctx)).toBeUndefined();
 
   toolResult({ toolName: "dag_run", content: [{ type: "text", text: "started" }] }, ctx);
   const c2 = contextHook({ messages: toolMsgs }, ctx);
-  expect(c2.messages[2].content.map((b: any) => b.text).join("")).toBe("raw output\n[context: 14% (18k/128k)]");
+  expect(c2.messages[2].content.map((b: any) => b.text).join("")).toBe("raw output\n[context: 18k / 128k · session +6.0k (2 inline)]");
 
   const p2 = await beforeStart({ reason: "prompt", prompt: "Follow-up", systemPrompt: "BASE" }, ctx);
   expect(p2.systemPrompt).toBe(p1.systemPrompt);
 
+  hostUsage = { tokens: 272_000, contextWindow: 1_000_000, percent: 27.2 };
+  await beforeStart({ reason: "prompt", prompt: "Large-window turn", systemPrompt: "BASE" }, ctx);
+  expect(toolResult({ toolName: "read", content: [{ type: "text", text: "z".repeat(7_000) }] }, ctx)).toBeUndefined();
+  const cLarge = contextHook({ messages: toolMsgs }, ctx);
+  const largeText = cLarge.messages[2].content.map((b: any) => b.text).join("");
+  expect(largeText).toContain("[context: 272k / 1M · turn +2.0k (1 inline) · session +8.0k (3 inline)]");
+  expect(largeText).not.toContain("27%");
+
   compactions = 1;
   hostUsage = { tokens: 5_000, contextWindow: 128_000, percent: 3.9 };
   const c3 = contextHook({ messages: originalMsgs }, ctx);
-  expect(c3.messages[0].content.map((b: any) => b.text).join("")).toContain("[context: 3.9% (5.0k/128k)]");
+  expect(c3.messages[0].content.map((b: any) => b.text).join("")).toBe("Inspect modules\n[context: 5.0k / 128k]");
 
   agentEnd();
   const tracker = createContextEconomyTracker();
@@ -229,4 +241,101 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   const report = formatDeliveryReport(run);
   expect(report).not.toContain("汇报前请先读取");
   expect(report).toContain("仅缺细节时");
+});
+
+test("fail-safe layered assist auto-falls back to native OMP with JSONL trace log on isolation failure, ignores bad params, and supports direct/layered switch", async () => {
+  const cwd = makeProject();
+  const logPath = process.env.OMP_RAILS_FALLBACK_LOG_PATH!;
+  mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+  const handlers = new Map<string, any>();
+  const tools = new Map<string, any>();
+  let activeTools = ["read", "grep", "bash", "edit", "write", "wait", "learn"];
+  let statusLine: string | undefined;
+  let confirmAnswer = false;
+  const ctx = {
+    cwd,
+    hasUI: true,
+    isProjectTrusted: () => true,
+    ui: {
+      setStatus: (_k: string, v: string | undefined) => { statusLine = v; },
+      notify: () => undefined,
+      confirm: async () => confirmAnswer,
+    },
+  };
+  railsExtension({
+    registerTool: (t: any) => tools.set(t.name, t),
+    registerCommand: () => undefined,
+    on: (ev: string, fn: any) => handlers.set(ev, fn),
+    getActiveTools: () => activeTools,
+    setActiveTools: async (next: string[]) => { activeTools = next; },
+    pi: { isReadOnlyAgent: ({ tools: list }: { tools: string[] }) => list.every((t) => ["read", "grep", "wait"].includes(t)) },
+  });
+
+  const beforeStart = handlers.get("before_agent_start")!;
+  const sessionSwitch = handlers.get("session_switch")!;
+  const toolCall = handlers.get("tool_call")!;
+  const dagRun = tools.get("dag_run")!;
+  const dagControl = tools.get("dag_control")!;
+
+  await beforeStart({ reason: "prompt", prompt: "edit app", systemPrompt: "BASE" }, ctx);
+  expect(activeTools).toContain("read");
+  expect(activeTools).toContain("wait");
+  expect(activeTools).toContain("learn");
+  expect(activeTools).toContain("dag_run");
+  expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("edit");
+
+  // Bad caller params must NOT trip automatic fallback or write fallback log:
+  const badParam = await dagRun.execute("bad1", { goal: "" }, undefined, undefined, ctx);
+  expect(badParam.content[0].text).not.toContain("已自动回退到原生执行模式");
+  expect(activeTools).not.toContain("bash");
+  expect(existsSync(logPath)).toBe(false);
+
+  // Declined confirm keeps layered mode:
+  confirmAnswer = false;
+  const declined = await dagControl.execute("dir-no", { action: "direct", reason: "need direct" }, undefined, undefined, ctx);
+  expect(declined.details?.blocked).toBe(true);
+  expect(activeTools).not.toContain("bash");
+
+  // Real isolation failure (protected scopeDir) auto-falls back to native OMP & writes structured JSONL trace log:
+  const isoFail = await dagRun.execute("iso1", { goal: "update", scopeDir: ".omp" }, undefined, undefined, ctx);
+  expect(isoFail.content[0].text).toContain("已自动回退到原生执行模式");
+  expect(activeTools).toContain("bash");
+  expect(activeTools).toContain("edit");
+  expect(statusLine).toBe("已回退原生模式");
+  expect(toolCall({ toolName: "bash", input: { command: "echo ok" } }, ctx)).toBeUndefined();
+  expect(toolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
+  const pbNative = await beforeStart({ reason: "prompt", prompt: "continue", systemPrompt: "BASE" }, ctx);
+  expect(pbNative.systemPrompt).toContain("当前会话已回退为原生执行模式");
+  expect(pbNative.systemPrompt).not.toContain("角色与核心分工");
+  const records1 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(records1).toHaveLength(1);
+  expect(records1[0].source).toBe("dag_run_launch_error");
+  expect(records1[0].cwd).toBe(cwd);
+  expect(records1[0].reason).toContain("scopeDir");
+
+  // Natural-language restore via dag_control(action="layered") restores layered control plane immediately:
+  await dagControl.execute("lay1", { action: "layered" }, undefined, undefined, ctx);
+  expect(activeTools).not.toContain("bash");
+  expect(statusLine).toBeUndefined();
+
+  // Approved direct confirm unlocks, logs user_direct, and session_switch resets back to layered:
+  confirmAnswer = true;
+  const approved = await dagControl.execute("dir-yes", { action: "direct", reason: "用户要求不用后台" }, undefined, undefined, ctx);
+  expect(approved.details?.directMode).toBe(true);
+  expect(activeTools).toContain("bash");
+  expect(statusLine).toBe("原生直通中");
+  const records2 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  expect(records2).toHaveLength(2);
+  expect(records2[1].source).toBe("user_direct");
+
+  await sessionSwitch({}, ctx);
+  expect(activeTools).not.toContain("bash");
+  expect(statusLine).toBeUndefined();
+
+  // strict_coordinator rejects direct mode:
+  writeFileSync(path.join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator" } } }));
+  const strictReject = await dagControl.execute("dir-strict", { action: "direct", reason: "try bypass" }, undefined, undefined, ctx);
+  expect(strictReject.details?.blocked).toBe(true);
+  expect(strictReject.content[0].text).toContain("严格总控模式不支持");
 });

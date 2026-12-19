@@ -1,11 +1,11 @@
 import { extractControlPlaneSummary } from "../core/context-economy.ts";
-import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
+import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import type { RailsMode, RailsSettings, RunState, StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
-import { formatFileList } from "./approval.ts";
+import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { requiresExternalConfirmation, requiresReconciliation } from "../runner/run-store.ts";
+import { requiresExternalConfirmation, requiresReconciliation, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
@@ -13,10 +13,13 @@ const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
 
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
-interface SyncStatusUiOptions { liveTransition?: boolean; }
+interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
   if (mode === "off") return {};
-  const line = mode === "strict_coordinator" ? "总控模式" : undefined;
+  const directLine = mode === "assist" && opts?.directMode?.active
+    ? (opts.directMode.source === "auto_fallback" ? "已回退原生模式" : "原生直通中")
+    : undefined;
+  const line = mode === "strict_coordinator" ? "总控模式" : directLine;
   if (!run || ["cancelled", "completed"].includes(run.status)) return { line };
   if (run.status === "applied") {
     if (!run.autoApplied || !opts?.liveTransition) return { line };
@@ -38,7 +41,8 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
 }
 const pausedStatusLine = (run: RunState, summary: string) =>
   run.interrupted ? `后台任务因退出中断 · ${summary} · 按 F5、/dag resume 或在对话中继续` : `后台任务已暂停 · ${summary} · 可随时继续`;
-export const formatStatusLine = (mode: RailsMode, run: RunState | null) => hostStatus(mode, run).line;
+export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) =>
+  hostStatus(mode, run, directMode ? { directMode } : undefined).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
@@ -97,6 +101,31 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
 }
+export function formatStepDetail(run: RunState, step: StepState): string {
+  const lines = [`runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`];
+  if (step.dependsOn.length) lines.push(formatPrerequisites(step));
+  if (step.method?.source) lines.push(`agent: ${step.method.source}`);
+  if (step.method?.skills.length) lines.push(`preloaded: ${step.method.skills.map(s => s.name).join(", ")}`);
+  if (step.acceptance?.length) lines.push(`acceptance:\n- ${step.acceptance.join("\n- ")}`);
+  if (step.handoff?.acceptance?.length) lines.push(`handoff only:\n- ${step.handoff.acceptance.join("\n- ")}`);
+  if (step.changedFiles.length > 0) lines.push(`changedFiles (${step.changedFiles.length}): ${formatFileList(step.changedFiles, 25)}`);
+  if (step.verifyRuns.length) lines.push("verifyRuns:", ...step.verifyRuns.map(checkEvidence));
+  const review = stepReviewStatus(step);
+  if (review) lines.push(`review: ${review}` + (step.reviewResult ? ` — ${step.reviewResult.verdict}` : ""));
+  if (step.reviewResult?.issues.length) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
+  const gaps = step.status === "passed" ? deliveryGaps(step) : step.reviewResult?.unverified;
+  if (gaps?.length) lines.push(`reviewUnverified: ${gaps.join("; ")}`);
+  if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.visual), 12)}`);
+  if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.media3d), 12)}`);
+  if (step.decision) lines.push(`decision: ${formatDecision(step)}`);
+  if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
+  if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
+  if (step.receiptPath) lines.push(`receiptPath: ${step.receiptPath}`);
+  if (step.reportToc?.length) lines.push(`reportToc:\n- ${step.reportToc.join("\n- ")}`);
+  if (step.error) lines.push(`error: ${step.error}`);
+  if (step.summary) lines.push(`summary:\n${step.summary}`);
+  return lines.join("\n");
+}
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";
   return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
@@ -104,6 +133,7 @@ export function formatReadOnlyDagSummary(run: RunState | null): string {
 export function registerDiagnosticCommands(
   pi: any, getScheduler: (cwd: string, ctx?: any) => DagScheduler, resolveRepoRoot: (cwd: string) => string,
   makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime },
+  directControl?: { state: () => DirectModeState },
 ): void {
   const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
     description,
@@ -126,10 +156,12 @@ export function registerDiagnosticCommands(
         if (settings.mode === "off") return "后台模式已关闭，无法恢复任务。";
         scheduler.hydrate(cwd);
         const resumed = await scheduler.resumeRun(runtime, true);
-        syncHostStatusUi(ctx, settings.mode, resumed);
+        syncHostStatusUi(ctx, settings.mode, resumed, { directMode: directControl?.state() });
         return `已从保留现场恢复后台任务。\n${formatCompactStatus(resumed, true)}`;
       }
-      return formatReadOnlyDagSummary(scheduler.hydrate(cwd));
+      const base = formatReadOnlyDagSummary(scheduler.hydrate(cwd));
+      const direct = directControl?.state();
+      return direct?.active ? `${base}\n当前会话处于临时直通状态（在对话中说“恢复隔离”即可切回）。` : base;
     });
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
     (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));

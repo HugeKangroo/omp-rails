@@ -112,7 +112,7 @@ omp
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `mode` | `"assist"` | 主会话可以做轻量操作。`strict_coordinator` 将主会话限制为只读和调度，`off` 停止接管新任务。 |
+| `mode` | `"assist"` | 默认分层伴随模式（主会话保留只读/`wait`/调度，实际执行交 `dag_run`；遇隔离或写回异常自动回退原生 OMP 并记录 `~/.omp/rails-fallback.jsonl` 溯源日志，也可自然语言要求直做或恢复隔离）。`strict_coordinator` 无回退彻底锁只读调度，`off` 停止接管新任务。 |
 | `rigor` | `"balanced"` | `fast`、`balanced`、`strict` 分别最多自动返修 1、2、3 轮。`balanced` 强制复核最终交付，中间步骤可按需跳过。`strict` 强制逐步复核。受保护文件始终要审。 |
 | `brainModel` | `"inherit"` | 只读步骤、盲审和升级返修的默认模型，不切换主会话模型。可在 OMP 中选择角色，项目覆盖也支持 `@role` 或 `provider/model`。 |
 | `workerModel` | `"inherit"` | 后台文件修改、本地核验与外部操作的默认模型。两项模型设置的 `inherit` 均表示继承当前 OMP 模型。 |

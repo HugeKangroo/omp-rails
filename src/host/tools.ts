@@ -1,17 +1,17 @@
-import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
+import { runProgress } from "../core/deliverable.ts";
 import {
   cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
-import { cleanStringList } from "../core/dag-graph.ts";
+import { buildDagSteps, cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { isRunActive, resolveDisplayArtifactPaths, resolveWaitingDecisionStep } from "../runner/run-store.ts";
+import { isRunActive, resolveWaitingDecisionStep } from "../runner/run-store.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
-import { formatFileList, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
-import { formatCompactStatus, formatPrerequisites, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
+import { verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
+import { formatCompactStatus, formatStepDetail, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
@@ -27,7 +27,7 @@ const DAG_RUN_DESCRIPTION =
   + "and current uncommitted files — supporting code, scripts, text/binary deliverables, audits/recomputation, and external actions. "
   + "Automatically runs verification and zero-history blind review, then auto-applies verified ordinary files with 1-click undo.\n"
   + "Use by default for any real execution, investigation, verification, or file/deliverable work. "
-  + "Skip only for pure Q&A, tiny single-point lookups, or when the user explicitly asks NOT to use background execution (or specifies native `task`).\n\n"
+  + "Skip only for pure Q&A, tiny single-point lookups, or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
   + "- Multi-part or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step "
@@ -96,7 +96,7 @@ export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
     onStateChange: (run) => {
       if (run.status === "ready_to_apply" && run.applyMode === "auto" && !run.autoApplyHoldReason) return;
       if (deps.resolveSessionId && deps.resolveSessionId(ctx) !== run.sessionId) return;
-      syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run, { liveTransition: true });
+      syncHostStatusUi(ctx, deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd)).mode, run, { liveTransition: true, directMode: deps.directMode?.state() });
     },
   };
   return { cwd, settings, runtime };
@@ -114,31 +114,6 @@ function parseStepsParam(raw: unknown): StepInput[] {
   const invalidIdx = raw.findIndex((item) => !item || typeof item !== "object" || Array.isArray(item));
   if (invalidIdx >= 0) throw new Error(`参数 steps[${invalidIdx}] 必须是步骤对象。`);
   return raw;
-}
-function formatStepDetail(run: RunState, step: StepState): string {
-  const lines = [`runId=${run.runId} step=${step.id} (${step.title}) mode=${step.mode} status=${step.status} attempt=${step.attempt}`];
-  if (step.dependsOn.length) lines.push(formatPrerequisites(step));
-  if (step.method?.source) lines.push(`agent: ${step.method.source}`);
-  if (step.method?.skills.length) lines.push(`preloaded: ${step.method.skills.map(s => s.name).join(", ")}`);
-  if (step.acceptance?.length) lines.push(`acceptance:\n- ${step.acceptance.join("\n- ")}`);
-  if (step.handoff?.acceptance?.length) lines.push(`handoff only:\n- ${step.handoff.acceptance.join("\n- ")}`);
-  if (step.changedFiles.length > 0) lines.push(`changedFiles (${step.changedFiles.length}): ${formatFileList(step.changedFiles, 25)}`);
-  if (step.verifyRuns.length) lines.push("verifyRuns:", ...step.verifyRuns.map(checkEvidence));
-  const review = stepReviewStatus(step);
-  if (review) lines.push(`review: ${review}` + (step.reviewResult ? ` — ${step.reviewResult.verdict}` : ""));
-  if (step.reviewResult?.issues.length) lines.push(`reviewIssues: ${step.reviewResult.issues.join("; ")}`);
-  const gaps = step.status === "passed" ? deliveryGaps(step) : step.reviewResult?.unverified;
-  if (gaps?.length) lines.push(`reviewUnverified: ${gaps.join("; ")}`);
-  if (step.artifacts?.visual?.length) lines.push(`visualArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.visual), 12)}`);
-  if (step.artifacts?.media3d?.length) lines.push(`media3dArtifacts: ${formatFileList(resolveDisplayArtifactPaths(run, step, step.artifacts.media3d), 12)}`);
-  if (step.decision) lines.push(`decision: ${formatDecision(step)}`);
-  if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
-  if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
-  if (step.receiptPath) lines.push(`receiptPath: ${step.receiptPath}`);
-  if (step.reportToc?.length) lines.push(`reportToc:\n- ${step.reportToc.join("\n- ")}`);
-  if (step.error) lines.push(`error: ${step.error}`);
-  if (step.summary) lines.push(`summary:\n${step.summary}`);
-  return lines.join("\n");
 }
 function parseDagRunOptions(params: Record<string, unknown>) {
   const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
@@ -187,15 +162,26 @@ function buildDagRunTool(
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const { cwd, settings, runtime } = buildRuntime(deps, ctx);
+      let opt: ReturnType<typeof parseDagRunOptions>;
+      let template: NonNullable<ReturnType<typeof parseDagRunOptions>["template"]>;
+      let steps: StepInput[];
+      let scheduler: DagScheduler;
+      let brief: ReturnType<NonNullable<HostBindings["currentPrompts"]>> | undefined;
       try {
-        const opt = parseDagRunOptions(params);
+        opt = parseDagRunOptions(params);
         if (settings.mode === "off") return textResult("后台模式已关闭，无法启动新任务。", { blocked: true });
-        const template = opt.template ?? "implement";
-        const steps = opt.customSteps
+        template = opt.template ?? "implement";
+        const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir).canWrite;
+        steps = opt.customSteps
           ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
-          : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite: probeWorkspace(cwd, opt.scopeDir).canWrite });
-        const scheduler = deps.getScheduler(cwd, ctx);
-        const brief = deps.currentPrompts?.(cwd, params, scheduler.hydrate(cwd));
+          : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
+        buildDagSteps(steps, settings.actionRetry);
+        scheduler = deps.getScheduler(cwd, ctx);
+        const existing = scheduler.hydrate(cwd);
+        if (isRunActive(existing)) throw new Error(`当前项目已有进行中的后台计划 (${existing!.runId})，请先处理或取消。`);
+        brief = deps.currentPrompts?.(cwd, params, existing);
+      } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
+      try {
         const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
         const autoApplySession = auto ? currentSession(deps) : undefined;
         const run = scheduler.startRun({
@@ -210,7 +196,16 @@ function buildDagRunTool(
           `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出或重复调用 dag_run。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
-      } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const fb = settings.mode === "assist" && deps.directMode
+          ? await deps.directMode.triggerAutoFallback(ctx, { source: "dag_run_launch_error", reason: msg, error: err })
+          : { unlocked: false };
+        const note = fb.unlocked
+          ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，请直接使用原生工具继续完成任务（受保护文件仍禁直写）。`
+          : "";
+        return textResult(`启动失败：${msg}${note}`);
+      }
     },
   };
 }
@@ -319,27 +314,39 @@ async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params,
   return controlResult(runtime.hostCtx, runtime.settings, run, heading, scope);
 }
 
+async function handleModeSwitchAction(deps: ToolBindingDeps, ctx: any, action: "direct" | "layered", params: Record<string, unknown>) {
+  if (!deps.directMode) return textResult("当前运行环境不支持模式切换。", { blocked: true });
+  if (action === "layered") {
+    const res = await deps.directMode.restoreLayered(ctx);
+    return textResult(res.message, { directMode: false });
+  }
+  const reason = typeof params.reason === "string" ? params.reason : "";
+  const res = await deps.directMode.requestDirect(ctx, reason);
+  return textResult(res.message, res.ok ? { directMode: true } : { blocked: true });
+}
 function buildDagControlTool(
   deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown,
 ) {
   return {
     name: "dag_control",
     label: "Control Background Plan",
-    description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend with new steps, answer a paused decision, or cancel.",
+    description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend, answer, cancel, or switch to 'direct' (native OMP with user confirmation) / 'layered' (restore isolated mode) in assist mode.",
     parameters: kit.obj({
-      action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel"]),
+      action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
       stepId: kit.str("Target step id for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
+      reason: kit.str("Optional reason for action='direct' (assist mode only: asks user confirmation to switch this session to native direct execution)."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),
       steps: kit.arr(stepSchema, "New downstream steps to append when action='extend'."),
     }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
+      const action = params.action;
+      if (action === "direct" || action === "layered") return await handleModeSwitchAction(deps, ctx, action, params);
       const { cwd, settings, runtime } = buildRuntime(deps, ctx);
       const scheduler = deps.getScheduler(cwd, ctx);
       scheduler.hydrate(cwd);
-      const action = params.action;
       const stepId = typeof params.stepId === "string" ? params.stepId.trim() : undefined;
       const scope = deps.currentReply?.();
       try {

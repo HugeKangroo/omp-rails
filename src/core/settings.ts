@@ -304,10 +304,17 @@ export function markModelUnavailable(id: string): void {
   unavailableModels.set(id, Date.now() + MODEL_COOLDOWN_MS);
 }
 
-export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait"]);
+export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
+const ASSIST_CONTROL_EXTRAS = new Set(["wait", "learn"]);
 
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
   return QUERY_TOOLS.has(toolName);
+}
+
+export function isMainControlPlaneTool(pi: any, toolName: string, mode: RailsMode): boolean {
+  if (!toolName) return false;
+  if (mode === "strict_coordinator") return toolName !== "wait" && isHostReadOnlyTool(pi, toolName);
+  return isHostReadOnlyTool(pi, toolName) || ASSIST_CONTROL_EXTRAS.has(toolName);
 }

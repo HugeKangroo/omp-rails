@@ -15,7 +15,7 @@ import { loadActiveRun } from "../../src/runner/run-store.ts";
 
 let root: string, cwd: string;
 const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
-const env = ["OMP_RAILS_WORKSPACE_CACHE_DIR", "OMP_RAILS_PLUGIN_LOCK_PATH"];
+const env = ["OMP_RAILS_WORKSPACE_CACHE_DIR", "OMP_RAILS_PLUGIN_LOCK_PATH", "OMP_RAILS_FALLBACK_LOG_PATH"];
 let previous: (string | undefined)[];
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "rails-approval-"));
@@ -39,13 +39,16 @@ function policy(...docs: string[]) {
   writeFileSync(join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "assist", docSyncRules } } }));
 }
 
-function assist(file: string, trusted: boolean, launch = cwd) {
+async function assist(file: string, trusted: boolean, launch = cwd) {
   const hooks = new Map<string, any>();
-  rails({ on: (name: string, fn: any) => hooks.set(name, fn), registerTool() {}, registerCommand() {} });
-  return hooks.get("tool_call")({ toolName: "write", input: { path: file, content: "edit" } }, { cwd: launch, hasUI: true, isProjectTrusted: trusted });
+  const tools = new Map<string, any>();
+  rails({ on: (name: string, fn: any) => hooks.set(name, fn), registerTool: (t: any) => tools.set(t.name, t), registerCommand() {} });
+  const ctx = { cwd: launch, hasUI: true, isProjectTrusted: trusted, ui: { confirm: async () => true, setStatus() {}, notify() {} } };
+  await tools.get("dag_control")!.execute("d", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+  return hooks.get("tool_call")({ toolName: "write", input: { path: file, content: "edit" } }, ctx);
 }
 
-test("assist, blind review and delivery agree on physical targets and reverse custom links, respecting project trust", () => {
+test("assist, blind review and delivery agree on physical targets and reverse custom links, respecting project trust", async () => {
   policy("approved.md", "protected/*.md", "rules.md");
   const step = buildDagSteps([{ id: "w", title: "edit", goal: "edit", mode: "write", review: false }])[0]!;
   symlinkSync("doc.txt", join(cwd, "approved.md"));
@@ -57,7 +60,7 @@ test("assist, blind review and delivery agree on physical targets and reverse cu
       const blocked = file === "AGENTS.md" || (trusted && file !== "real/other.txt");
       const gov = inspectChangedGovernance({ cwd, changedFiles: [file], isProjectTrusted: trusted });
       expect({ file, blocked: gov.sensitiveFiles.includes(file) }).toEqual({ file, blocked });
-      expect({ file, blocked: !!assist(file, trusted)?.block }).toEqual({ file, blocked });
+      expect({ file, blocked: !!(await assist(file, trusted))?.block }).toEqual({ file, blocked });
       const reviewed = shouldTriggerBlindReview({
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step, changedFiles: [file], workDir: cwd, isProjectTrusted: trusted,
       });
@@ -94,15 +97,15 @@ for (const isProjectTrusted of [true, false]) {
   });
 }
 
-test("entering a Git repo through a symlink keeps relative and absolute writes protected", () => {
+test("entering a Git repo through a symlink keeps relative and absolute writes protected", async () => {
   const alias = join(root, "alias");
   execFileSync("git", ["init", "-q"], { cwd });
   symlinkSync("project", alias);
   policy("doc.txt");
   for (const file of ["AGENTS.md", "doc.txt", join(alias, "doc.txt"), join(cwd, "AGENTS.md")]) {
-    expect(assist(file, true, alias)?.block).toBe(true);
+    expect((await assist(file, true, alias))?.block).toBe(true);
   }
-  expect(assist("other.txt", true, alias)).toBeUndefined();
+  expect(await assist("other.txt", true, alias)).toBeUndefined();
 });
 
 test("scoped candidates use the live project's approval rules for new links", () => {

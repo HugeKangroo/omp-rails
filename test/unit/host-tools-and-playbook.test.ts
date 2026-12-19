@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +27,17 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: "test",
   GIT_COMMITTER_EMAIL: "test@local",
 };
+const prevFallbackLogEnv = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+let fallbackLogDir = "";
+beforeEach(() => {
+  fallbackLogDir = mkdtempSync(path.join(tmpdir(), "rails-fb-log-"));
+  process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(fallbackLogDir, "fallback.jsonl");
+});
+afterEach(() => {
+  if (prevFallbackLogEnv === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+  else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevFallbackLogEnv;
+  if (fallbackLogDir) rmSync(fallbackLogDir, { recursive: true, force: true });
+});
 
 function initGitCandidate(dir: string, files: Record<string, string>): { repoRoot: string; baseCommit: string; candidateCommit: string } {
   execFileSync("git", ["init", "-b", "main"], { cwd: dir, env: GIT_ENV });
@@ -294,11 +305,22 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(setCalls).toBe(callsAfterStrict);
 
-      // 2. Switch back to assist -> native edit/write/bash are restored!
+      // 2. Switch back to assist -> layered control plane keeps read/wait/learn + harness, hides edit/write/bash until /dag direct or off:
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-rails": { mode: "assist" } },
       }));
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      expect(activeTools).not.toContain("edit");
+      expect(activeTools).not.toContain("write");
+      expect(activeTools).not.toContain("bash");
+      expect(activeTools).toContain("dag_run");
+      // 1-click user confirm via dag_control(action="direct") unlocks full native tools immediately:
+      const dagCtrlEarly = registeredTools.get("dag_control")!;
+      const directOk = await dagCtrlEarly.execute(
+        "d-direct", { action: "direct", reason: "用户要求临时直改" }, undefined, undefined,
+        { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined } },
+      );
+      expect(directOk.details?.directMode).toBe(true);
       expect(activeTools).toContain("edit");
       expect(activeTools).toContain("write");
       expect(activeTools).toContain("bash");
@@ -359,7 +381,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         activeTools = next;
       };
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
-        settings: { "omp-rails": { mode: "assist" } },
+        settings: { "omp-rails": { mode: "off" } },
       }));
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(activeTools).not.toContain("edit"); // failed once
@@ -586,32 +608,56 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   });
 
-  test("strict_coordinator delegates read-only filtering to host isReadOnlyAgent and restores full native tools in assist mode", async () => {
+  test("strict_coordinator & layered assist delegate read-only filtering to host isReadOnlyAgent, keep wait/learn in assist, and restore full native tools on direct/off", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-host-ro-"));
+    const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+    process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(dir, "fallback.jsonl");
     try {
       mkdirSync(path.join(dir, ".omp"), { recursive: true });
       const handlers = new Map<string, (...args: any[]) => any>();
-      let activeTools = ["read", "edit", "write", "bash", "eval", "custom_ro_tool"];
+      const tools = new Map<string, any>();
+      let activeTools = ["read", "edit", "write", "bash", "eval", "wait", "learn", "custom_ro_tool"];
       railsExtension({
-        pi: { isReadOnlyAgent: (a: { tools: string[] }) => a.tools.every((t) => t === "read" || t === "custom_ro_tool") },
-        registerTool: () => undefined,
+        pi: { isReadOnlyAgent: (a: { tools: string[] }) => a.tools.every((t) => t === "read" || t === "wait" || t === "custom_ro_tool") },
+        registerTool: (t: any) => tools.set(t.name, t),
         registerCommand: () => undefined,
         on: (ev: string, fn: any) => handlers.set(ev, fn),
         getActiveTools: () => activeTools,
         setActiveTools: async (next: string[]) => { activeTools = next; },
       });
       const before = handlers.get("before_agent_start")!;
+      const uiCtx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator" } } }));
-      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      await before({ systemPrompt: ["Native"] }, uiCtx);
       expect(activeTools).toContain("custom_ro_tool");
+      expect(activeTools).not.toContain("wait");
+      expect(activeTools).not.toContain("learn");
       expect(activeTools).not.toContain("eval");
       expect(activeTools).not.toContain("bash");
 
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "assist" } } }));
-      await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
+      await before({ systemPrompt: ["Native"] }, uiCtx);
+      expect(activeTools).toContain("custom_ro_tool");
+      expect(activeTools).toContain("wait");
+      expect(activeTools).toContain("learn");
+      expect(activeTools).not.toContain("eval");
+      expect(activeTools).not.toContain("bash");
+
+      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, uiCtx);
+      expect(activeTools).toContain("eval");
+      expect(activeTools).toContain("bash");
+
+      await tools.get("dag_control")!.execute("d2", { action: "layered" }, undefined, undefined, uiCtx);
+      expect(activeTools).not.toContain("eval");
+      expect(activeTools).not.toContain("bash");
+
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
+      await before({ systemPrompt: ["Native"] }, uiCtx);
       expect(activeTools).toContain("eval");
       expect(activeTools).toContain("bash");
     } finally {
+      if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+      else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -701,9 +747,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     try {
       const tools = new Map<string, any>();
       const handlers = new Map<string, (...args: any[]) => any>();
+      const commands = new Map<string, any>();
       railsExtension({
         registerTool: (t: any) => tools.set(t.name, t),
-        registerCommand: () => undefined,
+        registerCommand: (name: string, spec: any) => commands.set(name, spec),
         on: (ev: string, fn: any) => handlers.set(ev, fn),
         getActiveTools: () => ["read", "edit", "write", "bash", "web_search"],
         setActiveTools: async () => undefined,
@@ -711,14 +758,21 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const inputHook = handlers.get("input")!;
       const toolCallHook = handlers.get("tool_call")!;
       const toolResultHook = handlers.get("tool_result")!;
-      const ctx = { cwd: nonGit, isProjectTrusted: true };
+      const ctx = { cwd: nonGit, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
 
-      // A2: pure read, multi-file ordinary edits, and multi-call bash stay completely unblocked & nag-free in assist mode, while protected files block:
+      // Layered assist keeps read-only tools unblocked, blocks direct mutating calls until direct mode is explicitly unlocked, and ALWAYS blocks protected files:
       inputHook({ source: "user" }, ctx);
       for (let i = 0; i < 10; i += 1) {
         expect(toolCallHook({ toolName: "read", input: { path: `f${i}.md` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "read", input: { path: `f${i}.md` }, content: "ok" }, ctx)).toBeUndefined();
       }
+      const layeredEditBlock = toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx);
+      expect(layeredEditBlock?.block).toBe(true);
+      expect(layeredEditBlock?.reason).toContain('dag_control(action="direct"');
+      expect(toolCallHook({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
+
+      // After user confirms dag_control(action="direct"), ordinary edits & bash run freely without nags while protected files STILL block:
+      await tools.get("dag_control")!.execute("dir1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
       expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "ast_edit", input: { path: "b.md" } }, ctx)).toBeUndefined();
@@ -976,11 +1030,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Assist mode never emits bash/web_search tool_result nag banners:
+        // 1. Layered assist keeps web_search unblocked & nag-free while blocking unapproved direct bash:
         inputHook({ source: "user" }, ctx);
         for (let i = 1; i <= 8; i += 1) {
-          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
-          expect(toolResultHook({ toolName: "bash", input: { command: `echo ${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
           expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
         }
@@ -1120,8 +1173,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             const roCtx = { cwd: freshDir, isProjectTrusted: true };
             inputHook({ source: "user" }, roCtx);
             for (let i = 1; i <= 10; i += 1) {
-              expect(toolCallHook({ toolName: "bash", input: { command: "git status && git log -n 1" } }, roCtx)).toBeUndefined();
-              expect(toolResultHook({ toolName: "bash", input: { command: "git status && git log -n 1" }, content: [{ type: "text", text: "ok" }] }, roCtx)).toBeUndefined();
+              expect(toolCallHook({ toolName: "read", input: { path: `f${i}.txt` } }, roCtx)).toBeUndefined();
+              expect(toolResultHook({ toolName: "read", input: { path: `f${i}.txt` }, content: [{ type: "text", text: "ok" }] }, roCtx)).toBeUndefined();
             }
             expect(readdirSync(isolatedCache).length).toBe(0);
             expect(extractDirectWritePaths({ toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } })).toEqual(["safe.ts", "AGENTS.md"]);

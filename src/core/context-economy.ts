@@ -50,13 +50,10 @@ function measureContentChars(content: unknown): number {
 }
 
 function formatKTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
   if (tokens < 1_000) return `${Math.round(tokens)}`;
   if (tokens < 10_000) return `${(tokens / 1_000).toFixed(1)}k`;
   return `${Math.round(tokens / 1_000)}k`;
-}
-
-function formatPercent(pct: number): string {
-  return pct >= 10 ? `${Math.round(pct)}` : `${Number(pct.toFixed(1))}`;
 }
 
 function messageAlreadyHasMeter(msg: any): boolean {
@@ -78,17 +75,8 @@ export function createContextEconomyTracker() {
   let turnStartTokens: number | undefined;
   let turnInlineCalls = 0;
   let turnInlineChars = 0;
-
-  const syncCompaction = (ctx: any): void => {
-    const next = readCompactionCount(ctx);
-    if (next !== undefined && compactionCount !== undefined && next !== compactionCount) {
-      lastUsage = null;
-      turnStartTokens = undefined;
-      turnInlineCalls = 0;
-      turnInlineChars = 0;
-    }
-    if (next !== undefined) compactionCount = next;
-  };
+  let sessionInlineCalls = 0;
+  let sessionInlineChars = 0;
 
   const resetTurn = (): void => {
     turnInlineCalls = 0;
@@ -96,19 +84,36 @@ export function createContextEconomyTracker() {
     turnStartTokens = undefined;
   };
 
+  const resetSessionInline = (): void => {
+    sessionInlineCalls = 0;
+    sessionInlineChars = 0;
+  };
+
+  const syncCompaction = (ctx: any): void => {
+    const next = readCompactionCount(ctx);
+    if (next !== undefined && compactionCount !== undefined && next !== compactionCount) {
+      lastUsage = null;
+      resetTurn();
+      resetSessionInline();
+    }
+    if (next !== undefined) compactionCount = next;
+  };
+
   const formatMeterLine = (ctx: any): string | null => {
     syncCompaction(ctx);
     const usage = readHostContextUsage(ctx) ?? lastUsage;
     if (usage) lastUsage = usage;
-    const estTokens = Math.round(turnInlineChars / 3.5);
+    const estTurnTokens = Math.round(turnInlineChars / 3.5);
     const usageDelta = usage && turnStartTokens !== undefined ? Math.max(0, usage.tokens - turnStartTokens) : 0;
-    const turnTokens = Math.max(estTokens, usageDelta);
-    const windowPart = usage ? `${formatPercent(usage.percent)}% (${formatKTokens(usage.tokens)}/${formatKTokens(usage.contextWindow)})` : "";
-    if (turnInlineCalls === 0) return windowPart ? `${METER_PREFIX} ${windowPart}]` : null;
-    const share = usage ? ` (+${formatPercent((turnTokens / usage.contextWindow) * 100)}% window)` : "";
-    const noun = turnInlineCalls === 1 ? "inline tool" : "inline tools";
-    const deltaPart = `this turn +${formatKTokens(turnTokens)}${share} from ${turnInlineCalls} ${noun}`;
-    return windowPart ? `${METER_PREFIX} ${windowPart} · ${deltaPart}]` : `${METER_PREFIX} ${deltaPart}]`;
+    const turnTokens = Math.max(estTurnTokens, usageDelta);
+    const parts: string[] = [];
+    if (usage) parts.push(`${formatKTokens(usage.tokens)} / ${formatKTokens(usage.contextWindow)}`);
+    if (turnInlineCalls > 0) parts.push(`turn +${formatKTokens(turnTokens)} (${turnInlineCalls} inline)`);
+    if (sessionInlineCalls > 0 && (turnInlineCalls === 0 || sessionInlineCalls > turnInlineCalls)) {
+      const sessTokens = Math.max(Math.round(sessionInlineChars / 3.5), turnTokens);
+      parts.push(`session +${formatKTokens(sessTokens)} (${sessionInlineCalls} inline)`);
+    }
+    return parts.length ? `${METER_PREFIX} ${parts.join(" · ")}]` : null;
   };
 
   return {
@@ -116,6 +121,7 @@ export function createContextEconomyTracker() {
       compactionCount = undefined;
       lastUsage = null;
       resetTurn();
+      resetSessionInline();
     },
     onTurnStart(ctx: any): void {
       syncCompaction(ctx);
@@ -139,8 +145,11 @@ export function createContextEconomyTracker() {
         ? ev.details as Record<string, unknown>
         : undefined;
       if (isUnexecutedToolResult(details)) return;
+      const chars = measureContentChars(ev?.content);
       turnInlineCalls += 1;
-      turnInlineChars += measureContentChars(ev?.content);
+      turnInlineChars += chars;
+      sessionInlineCalls += 1;
+      sessionInlineChars += chars;
     },
     onTurnEnd(): void {
       resetTurn();
