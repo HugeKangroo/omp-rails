@@ -719,14 +719,19 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const promptB = await handlers.get("before_agent_start")?.({ reason: "prompt", prompt: "hello", systemPrompt: "BASE" }, b.ctx);
       expect(promptB?.systemPrompt ?? "BASE").not.toContain("Verify A?");
       expect(promptB?.systemPrompt ?? "BASE").not.toContain("当前状态：");
+      const ctxB = handlers.get("context")?.({ messages: [{ role: "user", content: "hello" }] }, b.ctx);
+      expect(ctxB?.messages?.at(-1)?.content ?? "").not.toContain("Verify A?");
 
-      // 2) Switching to session A (F5 / session_switch) restores session A's exact DAG without firing a noisy top toast
+      // 2) Switching to session A (F5 / session_switch) restores session A's exact DAG without firing a noisy top toast;
+      //    systemPrompt stays byte-for-byte invariant (Prompt Cache lock) while context tail carries Session A's waiting question:
       const a = makeCtx(sessA, true);
       await handlers.get("session_switch")?.({}, a.ctx);
       expect(a.notices).toEqual([]);
       expect(a.statuses.at(-1)).toContain("请核实外部操作，勿重复提交");
       const promptA = await handlers.get("before_agent_start")?.({ reason: "prompt", prompt: "status?", systemPrompt: "BASE" }, a.ctx);
-      expect(promptA?.systemPrompt).toContain("Verify A?");
+      expect(promptA?.systemPrompt).toBe(promptB?.systemPrompt);
+      const ctxA = handlers.get("context")?.({ messages: [{ role: "user", content: "status?" }] }, a.ctx);
+      expect(ctxA?.messages?.at(-1)?.content).toContain("Verify A?");
 
       // 3) /dag is strictly read-only even if passed "clear" (never mutates session A's state)
       await commands.get("dag").handler("clear", a.ctx);

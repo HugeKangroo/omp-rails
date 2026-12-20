@@ -8,7 +8,7 @@ import { isHostReadOnlyTool, isMainControlPlaneTool, loadRailsSettings } from ".
 import { extractAskHumanAnswers, extractDirectWritePaths, isHarnessToolCall } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
-import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
+import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
@@ -388,9 +388,13 @@ export default function railsExtension(pi: any): void {
   registerMainToolHooks(pi, { resolveRepoKey, getScheduler, loadSettings, turns, contextEconomy, isDirectActive: () => directMode.isActive() });
 
   pi.on("context", (ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd();
-    if (loadSettings(ctx, cwd).mode === "off") return undefined;
-    return contextEconomy.attachContextMeter(ev?.messages, ctx);
+    const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
+    if (mode === "off") return undefined;
+    const scheduler = getScheduler(cwd, ctx);
+    const run = scheduler.getRun() ?? scheduler.hydrate(cwd);
+    const direct = directMode.state();
+    const state = buildDynamicRunStateBlock(mode, run, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
+    return contextEconomy.attachContextMeter(ev?.messages, ctx, state ? [state] : undefined);
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
@@ -398,13 +402,8 @@ export default function railsExtension(pi: any): void {
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, run);
     if (isRetry) run = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
-    if (settings.mode === "off") {
-      const stripped = injectPlaybookOnce(ev?.systemPrompt, null);
-      return stripped !== ev?.systemPrompt ? { systemPrompt: stripped } : undefined;
-    }
-    contextEconomy.onTurnStart(ctx);
-    const direct = directMode.state();
-    const block = buildPlaybookBlock(settings.mode, run, null, findProjectSpecPath(repoKey), direct.active ? (direct.reason ?? "已临时直通") : null);
+    if (settings.mode !== "off") contextEconomy.onTurnStart(ctx);
+    const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });

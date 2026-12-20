@@ -12,6 +12,7 @@ const MAX_INLINE_BUDGET_CHARS = 300_000;
 const INLINE_BUDGET_RATIO = 0.25;
 const CONSERVATIVE_CHARS_PER_TOKEN = 2.5;
 const METER_PREFIX = "[context:";
+const TAIL_ELIGIBLE_ROLES = new Set(["user", "toolResult", "tool", "custom"]);
 const DELEGATE_TOOLS = new Set(["dag_run", "task"]);
 const EXCLUDED_INLINE_TOOLS = new Set(["dag_run", "dag_control", "dag_apply", "project_audit", "task", "ask", "wait"]);
 const SUMMARY_HEADING_RE = /^(#{1,3})\s*(?:handoff|summary|tl;dr|tldr|conclusions?|结论(?:摘要)?|核心结论|决策增量|交付摘要|交接摘要)\b/i;
@@ -62,10 +63,10 @@ function formatKTokens(tokens: number): string {
   return `${Math.round(tokens / 1_000)}k`;
 }
 
-function messageAlreadyHasMeter(msg: any): boolean {
+function messageContainsMarker(msg: any, marker: string): boolean {
   const content = msg?.content;
-  if (typeof content === "string") return content.includes(METER_PREFIX);
-  return Array.isArray(content) && content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(METER_PREFIX));
+  if (typeof content === "string") return content.includes(marker);
+  return Array.isArray(content) && content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(marker));
 }
 
 function appendMeterToMessage(msg: any, line: string): any {
@@ -73,6 +74,20 @@ function appendMeterToMessage(msg: any, line: string): any {
   if (typeof content === "string") return { ...msg, content: content ? `${content}\n${line}` : line };
   if (Array.isArray(content)) return { ...msg, content: [...content, { type: "text", text: `\n${line}` }] };
   return msg;
+}
+
+function appendTailBlocksToMessages(messages: unknown, additions: readonly string[]): { messages: unknown[] } | undefined {
+  if (!Array.isArray(messages) || messages.length === 0 || additions.length === 0) return undefined;
+  const last = messages[messages.length - 1] as { role?: unknown } | undefined;
+  if (!last || typeof last.role !== "string" || !TAIL_ELIGIBLE_ROLES.has(last.role)) return undefined;
+  const filtered: string[] = [];
+  for (const raw of additions) {
+    const trimmed = raw.trim();
+    const marker = trimmed.startsWith(METER_PREFIX) ? METER_PREFIX : (trimmed.match(/^<[^>]+>/)?.[0] ?? trimmed);
+    if (trimmed && !messageContainsMarker(last, marker)) filtered.push(trimmed);
+  }
+  if (filtered.length === 0) return undefined;
+  return { messages: [...messages.slice(0, -1), appendMeterToMessage(last, filtered.join("\n\n"))] };
 }
 
 export function createContextEconomyTracker() {
@@ -161,14 +176,11 @@ export function createContextEconomyTracker() {
       resetTurn();
     },
     formatMeterLine,
-    attachContextMeter(messages: unknown, ctx: any): { messages: unknown[] } | undefined {
-      if (!Array.isArray(messages) || messages.length === 0) return undefined;
+    attachContextMeter(messages: unknown, ctx: any, extraBlocks?: readonly string[]): { messages: unknown[] } | undefined {
+      const additions = [...(extraBlocks ?? [])];
       const line = formatMeterLine(ctx);
-      if (!line) return undefined;
-      const last = messages[messages.length - 1] as { role?: unknown } | undefined;
-      if (!last || (last.role !== "user" && last.role !== "toolResult" && last.role !== "tool")) return undefined;
-      if (messageAlreadyHasMeter(last)) return undefined;
-      return { messages: [...messages.slice(0, -1), appendMeterToMessage(last, line)] };
+      if (line) additions.push(line);
+      return appendTailBlocksToMessages(messages, additions);
     },
   };
 }

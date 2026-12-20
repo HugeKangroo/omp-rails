@@ -1,12 +1,28 @@
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
+import { cleanStringList } from "../core/dag-graph.ts";
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
+import {
+  branchMainRepo, commitMainRepo, inspectGitPushPlan, pushMainRepo, REPO_GIT_OPS, stashMainRepo, tagMainRepo, uncommitMainRepo,
+} from "../runner/repo-git.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
-import { collectRunUnverifiedNotes, isCandidateVerified, offloadPreviewPatch, persistPreviewedCandidateSig, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
-import { checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, type DirectModeController, type SensitivePreviewRecord } from "./approval.ts";
+import {
+  collectRunUnverifiedNotes, isCandidateVerified, isRunActive, offloadPreviewPatch, persistPreviewedCandidateSig,
+  resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE,
+} from "../runner/run-store.ts";
+import {
+  checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview, verifyHostGitPushApproval,
+  type DirectModeController, type SensitivePreviewRecord,
+} from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
 
-export interface ApplySchemaKit { en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
+export interface ApplySchemaKit {
+  str?: (d?: string) => any;
+  bool?: (d?: string) => any;
+  arr?: (items: unknown, d?: string) => any;
+  en: (vals: readonly string[], d?: string) => any;
+  obj: (props: Record<string, any>, required: string[]) => any;
+}
 export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveSessionId?: (ctx: any) => string | undefined;
@@ -139,12 +155,54 @@ async function handleApplyDiscard(scheduler: DagScheduler, finish: () => void) {
         : "");
   return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);
 }
+const optStr = (v: unknown): string | undefined => typeof v === "string" ? v : undefined;
+
+async function handleMainRepoGit(cwd: string, params: Record<string, unknown>, scheduler: DagScheduler, ctx: any) {
+  const cur = scheduler.getRun();
+  if (cur && (isRunActive(cur) || cur.status === "ready_to_apply" || cur.status === "apply_failed")) {
+    return textResult(
+      `主仓 Git 操作已阻止：当前存在未收口的后台任务（${cur.runId}，状态 ${cur.status}），请先完成、写回或放弃该任务后再执行，避免工作区基线漂移。`,
+      { blocked: true },
+    );
+  }
+  const op = (optStr(params.op) ?? "").trim().toLowerCase();
+  if (op === "commit") {
+    return textResult(commitMainRepo(cwd, { message: optStr(params.message), paths: cleanStringList(params.paths), all: params.all === true }));
+  }
+  if (op === "branch") {
+    return textResult(branchMainRepo(cwd, { name: optStr(params.name), checkout: typeof params.checkout === "boolean" ? params.checkout : undefined }));
+  }
+  if (op === "tag") return textResult(tagMainRepo(cwd, { name: optStr(params.name), message: optStr(params.message) }));
+  if (op === "stash") return textResult(stashMainRepo(cwd, { message: optStr(params.message), pop: params.pop === true }));
+  if (op === "uncommit") return textResult(uncommitMainRepo(cwd));
+  if (op === "push") {
+    const plan = inspectGitPushPlan(cwd, { remote: optStr(params.remote), ref: optStr(params.ref) });
+    const approval = await verifyHostGitPushApproval(ctx, plan);
+    if (!approval.approved) return textResult(approval.reason ?? "远端推送已取消。", { blocked: true });
+    return textResult(pushMainRepo(plan));
+  }
+  return textResult(`未知 git op "${op}"，可选值：${REPO_GIT_OPS.join(", ")}。`, { blocked: true });
+}
 export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();
+  const str = kit.str ?? ((description?: string) => ({ type: "string", ...(description ? { description } : {}) }));
+  const bool = kit.bool ?? ((description?: string) => ({ type: "boolean", ...(description ? { description } : {}) }));
+  const arr = kit.arr ?? ((items: unknown, description?: string) => ({ type: "array", items, ...(description ? { description } : {}) }));
   return {
-    name: "dag_apply", label: "Preview, Apply, or Undo Changes", loadMode: "essential" as const,
-    description: "Preview, confirm-apply, undo, or discard the current session's isolated dag_run changes (no runId/confirm args; highlights protected docs like AGENTS.md, SPEC.md, .omp/**).",
-    parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
+    name: "dag_apply", label: "Workspace Delivery & Git", loadMode: "essential" as const,
+    description: "Preview, confirm-apply, undo, or discard isolated dag_run changes, or run main-repo Git actions (action='git': local reversible commit/branch/tag/stash/uncommit with zero modals; remote push with host confirmation).",
+    parameters: kit.obj({
+      action: kit.en(["preview", "apply", "undo", "discard", "git"]),
+      op: kit.en(REPO_GIT_OPS, "For action='git': commit, branch, tag, stash, uncommit (0 modal), or push (confirmed)."),
+      message: str("For action='git' (commit/tag/stash): commit subject/body or optional tag/stash message."),
+      paths: arr(str(), "For action='git' op='commit': optional repo-relative paths to stage and commit."),
+      all: bool("For action='git' op='commit': stage all tracked + non-ignored untracked files (excluding .omp-rails/)."),
+      name: str("For action='git' (branch/tag): branch or tag name."),
+      checkout: bool("For action='git' op='branch': switch to the branch (default true)."),
+      pop: bool("For action='git' op='stash': pop latest stash when working tree is clean."),
+      remote: str("For action='git' op='push': remote name (default 'origin')."),
+      ref: str("For action='git' op='push': branch or tag ref (default current branch; force flags forbidden)."),
+    }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
       const sessionId = deps.resolveSessionId?.(ctx), previewKey = sessionId ? `${repoKey}::${sessionId}` : repoKey;
@@ -153,6 +211,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
       const action = typeof params?.action === "string" ? params.action : "";
       try {
         if (action === "preview") return handleApplyPreview(deps, previewKey, scheduler, isTrusted, previewTurns);
+        if (action === "git") return await handleMainRepoGit(cwd, params, scheduler, ctx);
         const pending = deps.currentPrompts?.(cwd);
         const finish = () => {
           pending?.consume();

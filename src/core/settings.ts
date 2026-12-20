@@ -305,7 +305,9 @@ export function markModelUnavailable(id: string): void {
 }
 
 export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
-const ASSIST_CONTROL_EXTRAS = new Set(["wait", "learn"]);
+export const HOST_SESSION_CONTROL_TOOLS = new Set([
+  "wait", "learn", "manage_skill", "checkpoint", "rewind", "context_notes", "new_context", "goal",
+]);
 
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
@@ -316,5 +318,5 @@ export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
 export function isMainControlPlaneTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
   if (mode === "strict_coordinator") return toolName !== "wait" && isHostReadOnlyTool(pi, toolName);
-  return isHostReadOnlyTool(pi, toolName) || ASSIST_CONTROL_EXTRAS.has(toolName);
+  return isHostReadOnlyTool(pi, toolName) || HOST_SESSION_CONTROL_TOOLS.has(toolName);
 }

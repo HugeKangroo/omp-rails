@@ -311,17 +311,20 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(declined.details?.blocked).toBe(true);
   expect(activeTools).not.toContain("bash");
 
-  // Real isolation failure (protected scopeDir) auto-falls back to native OMP & writes structured JSONL trace log:
-  const isoFail = await dagRun.execute("iso1", { goal: "update", scopeDir: ".omp" }, undefined, undefined, ctx);
-  expect(isoFail.content[0].text).toContain("已自动回退到原生执行模式");
-  expect(activeTools).toContain("bash");
-  expect(activeTools).toContain("edit");
-  expect(statusLine).toBe("已回退原生模式");
-  expect(toolCall({ toolName: "bash", input: { command: "echo ok" } }, ctx)).toBeUndefined();
-  expect(toolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
-  const pbNative = await beforeStart({ reason: "prompt", prompt: "continue", systemPrompt: "BASE" }, ctx);
-  expect(pbNative.systemPrompt).toContain("当前会话已回退为原生执行模式");
-  expect(pbNative.systemPrompt).not.toContain("角色与核心分工");
+  const pbLayered = await beforeStart({ reason: "prompt", prompt: "init", systemPrompt: "BASE" }, ctx);
+  const pbNative = await (async () => {
+    const isoFail = await dagRun.execute("iso1", { goal: "update", scopeDir: ".omp" }, undefined, undefined, ctx);
+    expect(isoFail.content[0].text).toContain("已自动回退到原生执行模式");
+    expect(activeTools).toContain("bash");
+    expect(activeTools).toContain("edit");
+    expect(statusLine).toBe("已回退原生模式");
+    expect(toolCall({ toolName: "bash", input: { command: "echo ok" } }, ctx)).toBeUndefined();
+    expect(toolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
+    return await beforeStart({ reason: "prompt", prompt: "continue", systemPrompt: "BASE" }, ctx);
+  })();
+  expect(pbNative.systemPrompt).toBe(pbLayered.systemPrompt);
+  const tailNative = handlers.get("context")!({ messages: [{ role: "user", content: "continue" }] }, ctx);
+  expect(tailNative.messages[0].content).toContain("当前会话已回退为原生执行模式");
   const records1 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   expect(records1).toHaveLength(1);
   expect(records1[0].source).toBe("dag_run_launch_error");

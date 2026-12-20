@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
+import type { GitPushPlan } from "../runner/repo-git.ts";
 import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
 import { isCandidateVerified, type ReconciliationDecision } from "../runner/run-store.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
@@ -190,6 +191,24 @@ export function appendFallbackLog(input: FallbackLogInput): string | undefined {
     appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8");
     return logPath;
   } catch { return undefined; }
+}
+export async function verifyHostGitPushApproval(ctx: any, plan: GitPushPlan): Promise<HostApplyApprovalResult> {
+  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
+    return { approved: false, reason: "远端推送已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意推送。" };
+  }
+  const kind = plan.isTag ? "标签" : "分支";
+  const lines = [
+    `仓库：${plan.repoRoot}`,
+    `目标：${plan.remote} (${plan.remoteUrl}) ← ${kind} ${plan.ref}`,
+    plan.commits.length ? `待推送提交（最多显示 10 条）：\n${plan.commits.map((c) => `  - ${c}`).join("\n")}` : "待推送提交：无新增本地提交（或远端尚无对应引用）",
+    "确认执行 git push 推送到远端吗？（推送离开本机后不可自动撤回）",
+  ];
+  try {
+    const ok = (await ctx.ui.confirm("确认推送到 Git 远端", lines.join("\n"))) === true;
+    return ok
+      ? { approved: true }
+      : { approved: false, reason: "远端推送已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中取消了 git push；请立即停轮告知用户，严禁重试。" };
+  } catch { return { approved: false, reason: "远端推送已中止：宿主确认交互失败，未执行 push。" }; }
 }
 export async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {

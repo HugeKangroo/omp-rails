@@ -5,47 +5,48 @@ import { formatDeliveryOutcome } from "../runner/run-store.ts";
 
 export const PLAYBOOK_OPEN_TAG = "<omp-rails-playbook>";
 export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
+export const STATE_OPEN_TAG = "<omp-rails-state>";
+export const STATE_CLOSE_TAG = "</omp-rails-state>";
 
 export { HARNESS_TOOL_NAMES } from "../core/tool-observation.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
 const CORE_MODEL = [
   "## 角色与核心分工",
-  "主会话是唯一交互窗口与浅路由中枢，你的上下文是最稀缺的资源——只做对齐、目录/短索引浅定位与交付，不精读大篇原文或代劳重规划。",
-  "dag_run 是默认深度思考与执行引擎：在隔离副本用干净子会话完成精读、重规划、修改、核验与外部操作，"
+  "主会话是唯一交互窗口与浅路由中枢，你的上下文是最稀缺的资源——只做对齐、浅定位与交付，不精读大篇原文或重规划。",
+  "dag_run 是默认深度执行引擎：在隔离副本用干净子会话完成精读、规划、修改、核验与外部操作，"
     + "继承原生工具、.gitignore 数据与当前未提交改动，自带校验、盲审与自动写回（可撤回），只带回精炼摘要。",
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（分层执行，异常自动回退原生）：",
-  "- 主会话严控读取深度：仅做问答、目录/短索引定位或明确单点速查（通常 1–2 次）；"
-    + "切勿为“先看懂再派活”通读多份文稿、PDF 或长源码，确认目录与目标后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context] 读数。",
-  "- 用户明确要求不用后台或直用原生 task 时，调 dag_control(action=\"direct\", reason=\"...\") 经确认切原生；"
-    + "AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 始终禁直写，须经 dag_run 预览确认。",
+  "- 主会话严控读取深度：仅做问答、目录/短索引定位或单点速查（1–2 次）；"
+    + "切勿为“先看懂再派活”通读多份文稿/PDF/长源码，默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]。",
+  "- 主仓 Git（commit/branch/tag/stash/uncommit，0 弹窗；push 经确认）用 dag_apply(action=\"git\")，勿切原生；"
+    + "仅用户明示不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\")；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写，须经 dag_run 预览确认。",
 ].join("\n");
 
 const STRICT_MODE_GUIDE = [
   "当前为严格总控模式：",
-  "- 主会话仅做沟通与目录/短索引浅定位，不通读大量原文；所有重阅读/规划、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
+  "- 主会话仅做沟通、浅定位与主仓 Git（dag_apply(action=\"git\")），不通读大量原文；所有重阅读/规划、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
 ].join("\n");
 
 const INTAKE_ALIGN_GUIDE = [
   "## 接单评估与先对齐",
-  "- 收到任务先做轻量评估：排查逻辑问题、信息缺失、前后冲突、模糊歧义、多方案分叉与不可逆风险"
-    + "（需精读多份材料先派 dag_run(template=\"investigate\") 后台带回摘要与问题）。",
-  "- 仓库与上下文无法唯一确定口径时，先对齐优先于默认直接动手：暂停派干活，复述理解的目标、拟定计划与验收标准（含事前验尸风险与边界；未授权外发/扣款/删库只做准备），"
-    + "一次列清待确认问题并给推荐项（ask 选项用人话写清含义、后果与推荐理由，不人为限制问题数），确认再动手；无问题直接干。",
+  "- 收到任务先轻量评估：排查逻辑问题、信息缺失、冲突、歧义、多方案分叉与风险"
+    + "（多份材料先派 dag_run(template=\"investigate\") 带回摘要与问题）。",
+  "- 口径无法唯一确定时先对齐再动手：复述理解的目标、拟定计划与验收标准（含事前验尸风险；未授权外发/扣款/删库只做准备），"
+    + "一次列清问题与推荐项（ask 选项写清含义、后果与推荐理由，不人为限制问题数），确认再干；无问题直接干。",
 ].join("\n");
 
 const PLANNING_GUIDE = [
   "## 计划拆解与汇报",
-  "- 一次提交完整计划，不做跨轮串行传话：单目标直接传 goal 或 template；多阶段或 2+ 互不重叠文件/模块，"
-    + "在同一次 dag_run 用 steps + dependsOn 并行再合流（有契约依赖用 dependsOn 串联，自带盲审步后勿叠纯复述 read）。",
-  "- 选模式与可逆性：静态查缺口用 read，跑测试/复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md（重要方案加只读核对：已证实/不符/未核实）；"
-    + "查询/探针保持默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
-  "- 自然汇报与收口：用人话讲清结论与风险，禁吐内部术语与弹窗黑话（运行中用 `agent://<id>`）。"
-    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」自明汇报（区分纯知会说明与需用户拍板项，有 2+ 可选去向用 ask 点选，缺细节按行号 read），自动写回告知可说“撤回刚才的改动”。"
-    + "后台仍在执行（含 wait 超时未完）只简报进度等自动唤醒，绝不拿主会话粗读提前下最终结论；拍板、交付或切话题时简短收口。",
+  "- 一次提交完整计划，不做跨轮串行传话：单目标传 goal 或 template；2+ 独立模块同次 dag_run 用 steps + dependsOn 并行合流（依赖用 dependsOn，自带盲审步后勿叠复述 read）。",
+  "- 模式与可逆性：静态查用 read，跑测/复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md（重要方案加核对：已证实/不符/未核实）；"
+    + "查询默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
+  "- 自然汇报：用人话讲清结论与风险，禁吐内部术语与弹窗黑话（运行中用 `agent://<id>`）。"
+    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」自明汇报（区分知会与拍板，2+ 去向用 ask 点选，缺细节按行号 read），自动写回告知可说“撤回刚才的改动”。"
+    + "后台未完只简报进度等唤醒，绝不拿主会话粗读提前下最终结论。",
 ].join("\n");
 
 function formatRecentDeliveriesBlock(run: RunState | null): string | null {
@@ -59,9 +60,9 @@ function formatRecentDeliveriesBlock(run: RunState | null): string | null {
   return `近期已完成交付索引（跨话题勿自动继承，按需 read 报告或用 briefTurns 切开）：\n${rows.join("\n")}`;
 }
 
-function formatRunPhaseGuide(run: RunState, mode: RailsMode): string | null {
-  const { waiting } = runProgress(run);
-  if (run.status === "waiting_decision" || waiting.length > 0) {
+function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false): string | null {
+  const { waiting, due } = runProgress(run);
+  if (run.status === "waiting_decision" || (waiting.length > 0 && (!deferBatch || due.length > 0))) {
     return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
       + "所有待拍板问题（含普通拍板与外部核实）均须等用户回复（或普通拍板经原生 ask 点选）后才可调用 dag_control(action=\"answer\")，唤醒回合不可自答；"
       + "普通步骤拍板支持用户自然语言回复，取消或暂缓可直接用 dag_control(action=\"cancel\"/\"pause\") 或保持等待；"
@@ -94,11 +95,14 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode): string | null {
   return null;
 }
 
-export function formatActiveRunAnchor(run: RunState | null): string | null {
+export function formatActiveRunAnchor(run: RunState | null, deferBatch = false): string | null {
   if (!run || run.status === "applied" || run.status === "cancelled" || run.status === "completed") return null;
   const { summary, waiting, due } = runProgress(run);
   const prefix = `后台步骤 ${summary}。\n`;
   if (waiting.length) {
+    if (deferBatch && due.length === 0) {
+      return `${prefix}共 ${waiting.length} 个暂缓问题，等并行步骤完成或用户自然交互时合并询问（本轮暂不提前打断）。`;
+    }
     const when = due.length ? `本次先问 ${due.length} 个` : "等自然交互或收尾时合并询问";
     const items = (due.length ? due : waiting).map(formatDecision).join("；");
     return `${prefix}共 ${waiting.length} 个问题，${when}。\n${items}。按对应 stepId 分别调用 dag_control(action="answer", stepId=..., answer=...)。`;
@@ -106,18 +110,19 @@ export function formatActiveRunAnchor(run: RunState | null): string | null {
   return prefix + formatDeliveryOutcome(run);
 }
 
-export function buildPlaybookBlock(
-  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null, directReason?: string | null,
-): string | null {
+export function isWakeupTailMessage(messages: unknown): boolean {
+  if (!Array.isArray(messages) || messages.length === 0) return false;
+  const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
+  if (!last) return false;
+  if (last.role === "custom") return true;
+  const text = typeof last.content === "string"
+    ? last.content
+    : (Array.isArray(last.content) ? last.content.map((b: any) => (b?.type === "text" && typeof b.text === "string" ? b.text : "")).join("\n") : "");
+  return text.includes("<system-notice>");
+}
+
+export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | null): string | null {
   if (mode === "off") return null;
-  if (mode === "assist" && directReason) {
-    return [
-      PLAYBOOK_OPEN_TAG,
-      `当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本与核验请直接使用原生工具处理，无需走 dag_run；`
-        + "受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须通过 dag_run 预览确认；若用户要求恢复隔离执行，调用 dag_control(action=\"layered\")。",
-      PLAYBOOK_CLOSE_TAG,
-    ].join("\n");
-  }
   const lines = [
     PLAYBOOK_OPEN_TAG,
     CORE_MODEL,
@@ -130,19 +135,44 @@ export function buildPlaybookBlock(
   if (specPath) {
     lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
   }
-  const recentBlock = formatRecentDeliveriesBlock(run);
-  if (recentBlock) lines.push("", recentBlock);
-  const anchor = formatActiveRunAnchor(run);
-  if (anchor) {
-    const phaseGuide = formatRunPhaseGuide(run!, mode);
-    lines.push("", `当前状态：${anchor}`);
-    if (phaseGuide) lines.push(phaseGuide);
-  }
-  if (maintenanceHint) {
-    lines.push("", `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。`);
-  }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");
+}
+
+export function buildDynamicRunStateBlock(
+  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, directReason?: string | null, deferBatch = false,
+): string | null {
+  if (mode === "off") return null;
+  if (mode === "assist" && directReason) {
+    return [
+      STATE_OPEN_TAG,
+      `当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本与核验请直接使用原生工具处理，无需走 dag_run；`
+        + "受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须通过 dag_run 预览确认；若用户要求恢复隔离执行，调用 dag_control(action=\"layered\")。",
+      STATE_CLOSE_TAG,
+    ].join("\n");
+  }
+  const sections: string[] = [];
+  const recentBlock = formatRecentDeliveriesBlock(run);
+  if (recentBlock) sections.push(recentBlock);
+  const anchor = formatActiveRunAnchor(run, deferBatch);
+  if (anchor) {
+    const phaseGuide = formatRunPhaseGuide(run!, mode, deferBatch);
+    sections.push(phaseGuide ? `当前状态：${anchor}\n${phaseGuide}` : `当前状态：${anchor}`);
+  }
+  if (maintenanceHint) {
+    sections.push(`项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。`);
+  }
+  if (sections.length === 0) return null;
+  return [STATE_OPEN_TAG, sections.join("\n\n"), STATE_CLOSE_TAG].join("\n");
+}
+
+export function buildPlaybookBlock(
+  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null, directReason?: string | null,
+): string | null {
+  if (mode === "off") return null;
+  const staticBlock = buildStaticPlaybookBlock(mode, specPath);
+  const dynamicBlock = buildDynamicRunStateBlock(mode, run, maintenanceHint, directReason);
+  return [staticBlock, dynamicBlock].filter(Boolean).join("\n\n") || null;
 }
 
 const PLAYBOOK_BLOCK_RE = /<omp-rails-playbook>[\s\S]*?<\/omp-rails-playbook>\s*/g;
