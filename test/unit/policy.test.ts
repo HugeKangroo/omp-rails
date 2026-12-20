@@ -109,10 +109,11 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         ui: { confirm: async () => { confirmCount++; return confirmResult; }, setStatus: () => undefined, notify: () => undefined },
       };
 
-      // L0: reads, env, quoted '>', /dev/null, /tmp/, local reversible git ops, reading/committing AGENTS.md
+      // L0: non-isolatable main-repo Git ops & lightweight host probes (quoted '>', /dev/null, /tmp/, piped filters, reading/committing AGENTS.md via git)
       for (const okCmd of [
         "git status",
         "git log -5 --oneline",
+        "git log -20 --oneline | head -n 5",
         "git commit -m 'fix: handle a > b cleanly'",
         "git add -A && git commit -m \"feat: sync\"",
         "git branch feat/test",
@@ -120,20 +121,29 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         "git push --dry-run origin main",
         "ls -la 2>&1 >/dev/null",
         "echo debug > /tmp/omp-rails-debug-note.log",
-        "cat AGENTS.md",
-        "sed -n '1,10p' AGENTS.md",
         "git diff AGENTS.md",
         "git add AGENTS.md",
         "git restore --staged .",
-        "echo hi | tee /dev/null",
+        "pwd && which git",
+        "lsof -i :3000 | grep LISTEN",
+        "gh pr view 42",
+        "gh auth status",
       ]) {
         expect(toolCall({ toolName: "bash", input: { command: okCmd } }, ctx)).toBeUndefined();
       }
       expect(confirmCount).toBe(0);
       expect(readFileSync(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain(".omp-rails/");
 
-      // L1: obvious workspace file mutations deflected to dag_run
-      for (const mutateCmd of [
+      // L1: ALL project execution (scripts, tests, builds, file reads/writes, gh writes, git rm) deflected to dag_run
+      for (const workCmd of [
+        "bun test",
+        "pytest -q",
+        "python3 analyze.py",
+        "node -e 'console.log(1)'",
+        "npm run build",
+        "curl -s https://example.com",
+        "cat README.md",
+        "sed -n '1,10p' AGENTS.md",
         "echo hi > src/a.ts",
         "echo hi>src/a.ts",
         "cat <<'EOF' > notes.md\nhello\nEOF",
@@ -143,16 +153,21 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         "mv README.md OLD.md",
         "rm README.md",
         "touch new-file.txt",
+        "gh pr create --title x",
+        "git rm README.md",
       ]) {
-        const res = toolCall({ toolName: "bash", input: { command: mutateCmd } }, ctx);
+        const res = toolCall({ toolName: "bash", input: { command: workCmd } }, ctx);
         expect(res?.block).toBe(true);
         expect(res?.reason).toContain("dag_run");
       }
 
-      // L2: protected files via bash blocked even AFTER unlocking direct mode (including symlink target & custom requireApproval)
+      // L2: protected files via bash blocked even AFTER unlocking direct mode (while reading AGENTS.md & ordinary scripts/edits pass in direct)
       confirmResult = true;
       await tools.get("dag_control")!.execute("dir-on", { action: "direct", reason: "test direct" }, undefined, undefined, ctx);
       expect(toolCall({ toolName: "bash", input: { command: "echo hi > README.md" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "bash", input: { command: "cat AGENTS.md" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "bash", input: { command: "sed -n '1,10p' AGENTS.md" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
       for (const protCmd of [
         "echo x >> AGENTS.md",
         "echo x >\"AGENTS.md\"",

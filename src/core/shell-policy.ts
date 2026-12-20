@@ -2,10 +2,22 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 
-export interface ParsedShellSegment { raw: string; cmd: string; args: string[]; redirects: string[]; }
+export interface ParsedShellSegment { raw: string; cmd: string; args: string[]; redirects: string[]; piped: boolean; }
 
 const TRANSPARENT_PREFIXES = new Set(["command", "env", "time", "nice", "nohup", "builtin", "sudo"]);
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
+const MAIN_GIT_SUBCMDS = new Set([
+  "status", "diff", "log", "show", "branch", "tag", "rev-parse", "remote", "symbolic-ref",
+  "merge-base", "ls-files", "shortlog", "describe", "reflog", "ls-remote", "for-each-ref",
+  "check-ignore", "add", "commit", "checkout", "switch", "stash", "reset", "restore", "fetch", "push",
+]);
+const MAIN_HOST_PROBE_CMDS = new Set([
+  "ls", "pwd", "which", "type", "whoami", "id", "uname", "date", "ps", "lsof",
+  "df", "du", "stat", "file", "wc", "env", "printenv", "echo", "printf", "true", "false",
+]);
+const MAIN_PIPE_FILTER_CMDS = new Set(["head", "tail", "grep", "egrep", "fgrep", "sort", "uniq", "cut", "tr"]);
+const GH_READ_RESOURCES = new Set(["pr", "issue", "run", "repo", "release", "workflow"]);
+const GH_READ_ACTIONS = new Set(["view", "list", "status", "checks", "diff"]);
 const SYSTEM_DANGER_DIRS = new Set([
   "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/opt", "/System", "/Library",
   "/Applications", "/Users", "/home", "/root", "/tmp", "/private/tmp", "/private/var",
@@ -13,9 +25,14 @@ const SYSTEM_DANGER_DIRS = new Set([
 const DIRECT_FS_MUTATORS = new Set(["mv", "cp", "rm", "touch", "mkdir", "install", "chmod", "ln", "truncate"]);
 const RAW_DEVICE_RE = /(?:^|\s)(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n]*\bof=\/dev\/|>\s*\/dev\/(?:disk|sd|nvme|hd))|chmod\s+-[a-zA-Z]*R[a-zA-Z]*\s+777\s+\/(?:\s|$)/;
 
-function splitShellSegments(command: string): string[] {
-  const out: string[] = [];
-  let cur = "", quote: "" | "'" | '"' = "";
+function splitShellSegments(command: string): Array<{ raw: string; piped: boolean }> {
+  const out: Array<{ raw: string; piped: boolean }> = [];
+  let cur = "", quote: "" | "'" | '"' = "", nextPiped = false;
+  const push = (pipedAfter: boolean) => {
+    if (cur.trim()) out.push({ raw: cur.trim(), piped: nextPiped });
+    cur = "";
+    nextPiped = pipedAfter;
+  };
   for (let i = 0; i < command.length; i += 1) {
     const ch = command[i]!, next = command[i + 1];
     if (quote === "'") { cur += ch; if (ch === "'") quote = ""; continue; }
@@ -25,16 +42,12 @@ function splitShellSegments(command: string): string[] {
     }
     if (ch === "\\" && next !== undefined) { cur += ch + next; i += 1; continue; }
     if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    if (ch === ";" || ch === "\n" || ch === "\r" || ch === "|") {
-      if (cur.trim()) out.push(cur.trim());
-      cur = "";
-      if (ch === "|" && next === "|") i += 1;
-      continue;
-    }
-    if (ch === "&" && next === "&") { if (cur.trim()) out.push(cur.trim()); cur = ""; i += 1; continue; }
+    if (ch === ";" || ch === "\n" || ch === "\r") { push(false); continue; }
+    if (ch === "|") { const isOr = next === "|"; push(!isOr); if (isOr) i += 1; continue; }
+    if (ch === "&" && next === "&") { push(false); i += 1; continue; }
     cur += ch;
   }
-  if (cur.trim()) out.push(cur.trim());
+  push(false);
   return out;
 }
 
@@ -57,7 +70,7 @@ function readToken(raw: string, start: number): { text: string; leadingQuoted: b
   return { text, leadingQuoted, end: i };
 }
 
-function parseShellSegment(raw: string): ParsedShellSegment {
+function parseShellSegment(raw: string, piped: boolean): ParsedShellSegment {
   const tokens: Array<{ text: string; leadingQuoted: boolean }> = [];
   for (let i = 0; i < raw.length; ) {
     if (/\s/.test(raw[i]!)) { i += 1; continue; }
@@ -91,11 +104,11 @@ function parseShellSegment(raw: string): ParsedShellSegment {
     }
     break;
   }
-  return { raw, cmd: path.posix.basename(words[idx] ?? "").toLowerCase(), args: words.slice(idx + 1), redirects };
+  return { raw, cmd: path.posix.basename(words[idx] ?? "").toLowerCase(), args: words.slice(idx + 1), redirects, piped };
 }
 
 export function parseShellCommandSegments(command: string): ParsedShellSegment[] {
-  return command.trim() ? splitShellSegments(command).map(parseShellSegment) : [];
+  return command.trim() ? splitShellSegments(command).map((s) => parseShellSegment(s.raw, s.piped)) : [];
 }
 
 export function parseGitCommand(args: readonly string[]): { subcmd: string; subArgs: string[] } | null {
@@ -218,4 +231,31 @@ export function isGitStageOrCommitCommand(command: unknown): boolean {
     const git = parseGitCommand(seg.args);
     return git?.subcmd === "add" || git?.subcmd === "commit";
   });
+}
+
+function isAllowedMainGitSegment(args: readonly string[]): boolean {
+  const git = parseGitCommand(args);
+  if (!git) return false;
+  if (MAIN_GIT_SUBCMDS.has(git.subcmd)) return true;
+  if (git.subcmd === "worktree") return git.subArgs[0]?.toLowerCase() === "list";
+  if (git.subcmd === "config") {
+    return hasShortFlag(git.subArgs, "l", "--list") || git.subArgs.some((a) => a === "--get" || a === "--get-all" || a === "--get-regexp");
+  }
+  return false;
+}
+
+function isAllowedMainGhSegment(args: readonly string[]): boolean {
+  const pos = nonFlagArgs(args).map((a) => a.toLowerCase());
+  if (pos[0] === "status") return true;
+  if (pos[0] === "auth") return pos[1] === "status";
+  return Boolean(pos[0] && pos[1] && GH_READ_RESOURCES.has(pos[0]) && GH_READ_ACTIONS.has(pos[1]));
+}
+
+export function isAllowedMainHostBashSegment(seg: ParsedShellSegment, cwd: string, repoRoot: string): boolean {
+  if (seg.redirects.some((t) => !isTempSubpath(cwd, t, repoRoot))) return false;
+  if (!seg.cmd) return true;
+  if (seg.cmd === "git") return isAllowedMainGitSegment(seg.args);
+  if (seg.cmd === "gh") return isAllowedMainGhSegment(seg.args);
+  if (MAIN_HOST_PROBE_CMDS.has(seg.cmd)) return true;
+  return seg.piped && MAIN_PIPE_FILTER_CMDS.has(seg.cmd);
 }

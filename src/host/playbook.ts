@@ -19,10 +19,10 @@ const CORE_MODEL = [
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
-  "当前为伴随模式（分层防错，异常自动回退原生）：",
-  "- 主会话保留读/宿主/技能/扩展工具与轻量 bash（目录短定位、环境查看、本地 Git commit/branch/stash 零弹窗，push 经确认）；",
-  "- 改写项目文件、通读多份文稿/长源码、跑完整测试或长脚本默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
-  "- 仅用户明示不用后台直改文件或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\")；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
+  "当前为伴随模式（默认走 dag_run 隔离交付，异常自动回退原生）：",
+  "- 一切实际工作（改写项目文件、通读多份文稿/长源码、跑测试、跑脚本、排查与外部操作）默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
+  "- 主会话仅做沟通、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git commit/branch/stash 零弹窗，push 经确认）；",
+  "- 仅在确有充分理由不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
 
 const STRICT_MODE_GUIDE = [

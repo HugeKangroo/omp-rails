@@ -3,8 +3,8 @@ import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-gover
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import {
-  collectBashWriteTargets, detectCatastrophicShellReason, hasShortFlag, isGitStageOrCommitCommand,
-  isTempSubpath, parseGitCommand, parseShellCommandSegments,
+  collectBashWriteTargets, detectCatastrophicShellReason, hasShortFlag, isAllowedMainHostBashSegment,
+  isGitStageOrCommitCommand, parseGitCommand, parseShellCommandSegments,
 } from "./shell-policy.ts";
 import { classifyToolCapability, extractDirectWritePaths, isHarnessToolCall, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 import type { RailsMode, RunState, StepMode } from "./types.ts";
@@ -101,7 +101,7 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   const command = typeof input.ev?.input?.command === "string" ? input.ev.input.command : "";
   if (!command.trim()) return ALLOW;
   let pushConfirm: PolicyDecision | null = null;
-  let workspaceMutate: PolicyDecision | null = null;
+  let dagDeflect: PolicyDecision | null = null;
   for (const seg of parseShellCommandSegments(command)) {
     const l3 = detectCatastrophicShellReason(seg, false, input.cwd, input.repoRoot);
     if (l3) return block("L3", l3);
@@ -109,15 +109,12 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
     if (writeInfo.mutating) {
       const prot = checkProtectedPaths(writeInfo.targets, input.cwd, input.repoRoot, input.trusted);
       if (prot) return prot;
-      if (!input.directActive && writeInfo.targets.some((t) => !isTempSubpath(input.cwd, t, input.repoRoot))) {
-        workspaceMutate ??= block(
-          "L1",
-          "本次命令已拦截，未执行。改写工作区文件请通过 dag_run 隔离执行以获得盲审与一键撤回；若用户明确要求直接在主目录改文件，请先调用 dag_control(action=\"direct\", reason=\"...\") 经确认后执行。",
-        );
-      }
     }
     if (seg.cmd === "git") {
       const git = parseGitCommand(seg.args);
+      if (git && GIT_DRIFT_SUBCMDS.has(git.subcmd) && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
+        return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${git.subcmd}，避免工作区基线漂移。`);
+      }
       if (git?.subcmd === "push" && !hasShortFlag(git.subArgs, "n", "--dry-run")) {
         pushConfirm ??= {
           action: "confirm", level: "L2", title: "确认推送到 Git 远端",
@@ -125,12 +122,16 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
           cancelReason: "远端推送已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中取消了 git push；请立即停轮告知用户，严禁重试。",
         };
       }
-      if (git && GIT_DRIFT_SUBCMDS.has(git.subcmd) && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
-        return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${git.subcmd}，避免工作区基线漂移。`);
-      }
+    }
+    if (!input.directActive && !isAllowedMainHostBashSegment(seg, input.cwd, input.repoRoot)) {
+      dagDeflect ??= block(
+        "L1",
+        "本次命令已拦截，未执行。伴随模式默认由 dag_run 隔离执行实际工作（改文件、跑测试、跑脚本、深读排查与外部操作），"
+          + "主会话 bash 仅放行无法隔离的本地 Git 与极轻环境查看；若确有充分理由不走后台，请先调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
+      );
     }
   }
-  return workspaceMutate ?? pushConfirm ?? ALLOW;
+  return dagDeflect ?? pushConfirm ?? ALLOW;
 }
 
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
