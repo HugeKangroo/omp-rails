@@ -42,7 +42,7 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
 const pausedStatusLine = (run: RunState, summary: string) =>
-  run.interrupted ? `后台任务因退出中断 · ${summary} · 按 F5、/dag resume 或在对话中继续` : `后台任务已暂停 · ${summary} · 可随时继续`;
+  run.interrupted ? `后台任务因退出中断 · ${summary} · 在对话中说「继续」恢复或「取消」结束` : `后台任务已暂停 · ${summary} · 在对话中说「继续」即可恢复`;
 export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) =>
   hostStatus(mode, run, directMode ? { directMode } : undefined).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {

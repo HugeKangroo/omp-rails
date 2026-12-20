@@ -11,11 +11,12 @@ import {
 import { evaluateRepairProgress, extractFeedbackIssues, recordRepairRound } from "../../src/core/repair-policy.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy } from "../../src/core/settings.ts";
 import { buildPlaybookBlock } from "../../src/host/playbook.ts";
-import { formatCompactStatus } from "../../src/host/status-ui.ts";
+import { formatCompactStatus, formatStatusLine } from "../../src/host/status-ui.ts";
 import { buildDagApplyTool } from "../../src/host/tool-apply.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
 import { formatDeliveryOutcome, formatDeliveryReport } from "../../src/runner/run-store.ts";
+import { buildIsolatedChildSettings, classifyTurnOutcome } from "../../src/runner/step-executor.ts";
 import { buildStepUserPrompt } from "../../src/runner/step-prompt.ts";
 
 const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
@@ -413,4 +414,63 @@ test("failed-run wakeup requires first-paragraph disclosure and native ask optio
   const report = formatDeliveryReport(failedRun);
   expect(report).toContain("Step 1 complete.");
   expect(report).toContain("原生 ask");
+});
+
+test("child sessions disable todo reminders, classifyTurnOutcome preserves completed reports across todo housekeeping, and interrupted status avoids F5 or /dag commands", () => {
+  let overrides: Record<string, unknown> | undefined;
+  buildIsolatedChildSettings({
+    pi: {
+      settings: {},
+      createSubagentSettings: (_b: unknown, ov: Record<string, unknown>) => { overrides = ov; return ov; },
+    },
+  });
+  expect(overrides?.["todo.reminders"]).toBe(false);
+
+  const fullReport = `## Summary\n${"Detailed verified evidence line.\n".repeat(120)}`;
+  const shortTodoAck = "已完成全部 5 项核查任务并同步更新清单状态（5/5）。";
+  const recoveredPureTodo = classifyTurnOutcome([
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fullReport }] },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "todo" }] },
+    { role: "toolResult", toolName: "todo", content: "5/5 done" },
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: shortTodoAck }] },
+  ], { externalAborted: false });
+  expect(recoveredPureTodo.assistantText).toBe(fullReport.trim());
+
+  const recoveredTodoAndCleanup = classifyTurnOutcome([
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fullReport }] },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "todo" }, { type: "toolCall", name: "bash" }] },
+    { role: "toolResult", toolName: "todo", content: "5/5 done" },
+    { role: "toolResult", toolName: "bash", content: "cleaned" },
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: shortTodoAck }] },
+  ], { externalAborted: false });
+  expect(recoveredTodoAndCleanup.assistantText).toBe(fullReport.trim());
+
+  const longerReplacement = `${fullReport}\n## Extra Verified Section\n${"More details.\n".repeat(40)}`;
+  const keptNewerFull = classifyTurnOutcome([
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: fullReport }] },
+    { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "todo" }] },
+    { role: "toolResult", toolName: "todo", content: "5/5 done" },
+    { role: "assistant", stopReason: "stop", content: [{ type: "text", text: longerReplacement }] },
+  ], { externalAborted: false });
+  expect(keptNewerFull.assistantText).toBe(longerReplacement.trim());
+
+  const interruptedLine = formatStatusLine("assist", {
+    runId: "r-int",
+    cwd: root,
+    goal: "Check status",
+    isGitRepo: false,
+    status: "paused",
+    interrupted: true,
+    steps: [
+      { id: "s1", title: "S1", goal: "G1", mode: "read", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+      { id: "s2", title: "S2", goal: "G2", mode: "read", dependsOn: [], join: "all", status: "paused", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+    ],
+    spentUsd: 0,
+    rigor: "balanced",
+    createdAt: 1,
+    updatedAt: 1,
+  })!;
+  expect(interruptedLine).toContain("在对话中说「继续」恢复");
+  expect(interruptedLine).not.toContain("F5");
+  expect(interruptedLine).not.toContain("/dag");
 });

@@ -832,6 +832,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         "memory.backend": "off",
         "autolearn.enabled": false,
         "advisor.enabled": false,
+        "todo.reminders": false,
       });
       expect((isolated as any)?.kind).toBe("derived");
 

@@ -67,7 +67,7 @@ export function buildIsolatedChildSettings(pi: any, servers?: string[], readSumm
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
   const overrides = {
-    "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false,
+    "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false, "todo.reminders": false,
     ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
     ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),
   };
@@ -204,18 +204,43 @@ function buildChildModeGuardExtension(
     });
   };
 }
+const TODO_HOUSEKEEPING_TOOLS = new Set(["todo", "todo_write"]);
+function recoverPreTodoCompletedText(messages: readonly any[], lastIdx: number, finalText: string): string {
+  const last = messages[lastIdx];
+  if (!last || last.stopReason !== "stop") return finalText;
+  let sawTodo = false, sawOtherTool = false;
+  for (let i = lastIdx - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+      for (const b of msg.content) {
+        if (b?.type !== "toolCall" || typeof b.name !== "string") continue;
+        if (TODO_HOUSEKEEPING_TOOLS.has(b.name.toLowerCase())) sawTodo = true;
+        else sawOtherTool = true;
+      }
+    }
+    if (msg?.role === "assistant" && msg.stopReason === "stop") {
+      const prevText = extractRawContentText(msg.content).trim();
+      if (sawTodo && prevText && (!sawOtherTool ? prevText.length > finalText.length : prevText.length > finalText.length * 2)) {
+        return prevText;
+      }
+      break;
+    }
+  }
+  return finalText;
+}
 export function classifyTurnOutcome(
   messages: readonly any[],
   flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
 ): ExecuteStepTurnResult {
   const usage = sumSessionUsage(messages);
-  let lastAssistant, unanswered = false;
+  let lastAssistant, lastAssistantIdx = -1, unanswered = false;
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message?.role === "assistant") { lastAssistant = message; break; }
+    if (message?.role === "assistant") { lastAssistant = message; lastAssistantIdx = i; break; }
     if (message?.role === "toolResult" || message?.role === "tool") unanswered = true;
   }
-  const finalText = extractRawContentText(lastAssistant?.content).trim();
+  const rawFinalText = extractRawContentText(lastAssistant?.content).trim();
+  const finalText = lastAssistantIdx >= 0 ? recoverPreTodoCompletedText(messages, lastAssistantIdx, rawFinalText) : rawFinalText;
   const assistantText = unanswered || lastAssistant?.stopReason === "toolUse" ? "" : finalText;
   const meta = { ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}), ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}) };
   if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
