@@ -307,7 +307,9 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区，尚未写回${why}。请先用 dag_apply(action="preview") 查看差异与范围说明，随后可调用 dag_apply(action="apply") 唤起宿主弹窗由用户确认写回，或用 discard 放弃。`;
+    return `改动暂存于隔离区，尚未写回${why}。请先用 dag_apply(action="preview") 核对差异；`
+      + "无多分支时在同一轮用自明人话讲清「为何需确认 + 即将生效要点」后直接调用 dag_apply(action=\"apply\") 确认写回"
+      + "（有可选分支时用原生 ask 弹选项，勿先让用户打字回“写回”，禁吐内部机制词），或用 discard 放弃。";
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;

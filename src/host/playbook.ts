@@ -43,8 +43,8 @@ const PLANNING_GUIDE = [
     + "在同一次 dag_run 用 steps + dependsOn 并行再合流（有契约依赖用 dependsOn 串联，自带盲审步后勿叠纯复述 read）。",
   "- 选模式与可逆性：静态查缺口用 read，跑测试/复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md（重要方案加只读核对：已证实/不符/未核实）；"
     + "查询/探针保持默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
-  "- 自然汇报与收口：用自然中文讲结论与风险，禁吐 DAG/worktree/commit hash/rigor 等术语（运行中用 `agent://<id>`）。"
-    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」汇报（缺细节再按行号 read），自动写回告知可说“撤回刚才的改动”。"
+  "- 自然汇报与收口：用人话讲清结论与风险，禁吐内部术语与弹窗黑话（运行中用 `agent://<id>`）。"
+    + "按「已生效成果 / 验证证据 / 默认假设与待目检项」自明汇报（区分纯知会说明与需用户拍板项，有 2+ 可选去向用 ask 点选，缺细节按行号 read），自动写回告知可说“撤回刚才的改动”。"
     + "后台仍在执行（含 wait 超时未完）只简报进度等自动唤醒，绝不拿主会话粗读提前下最终结论；拍板、交付或切话题时简短收口。",
 ].join("\n");
 
@@ -76,8 +76,10 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode): string | null {
       + "上游步骤通过后如需补充下游工作，可用 dag_control(action=\"extend\") 追加下游步骤。";
   }
   if (run.status === "ready_to_apply") {
-    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项；"
-      + "核对无误后可直接调用 dag_apply(action=\"apply\") 唤起宿主确认弹窗由用户拍板写回（受保护文件必须先执行过当前版本的 preview，弹窗会逐项高亮受保护路径，无需叠问额外聊天回合）。"
+    return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
+      + "向用户展示须符合自明性，用人话一眼讲清：① 为什么需确认（如会持久改变项目 AI 规则、盲审或自动校验命令 / 叠加到未提交改动），"
+      + "② 即将生效的核心内容，③ 纯知会未测说明与需拍板项彻底分开（禁吐“唤起宿主确认弹窗”“拍板落盘”或内部字段/函数名）。"
+      + "无额外可选分支时，在同一轮简述要点后直接调用 dag_apply(action=\"apply\") 弹出确认（勿先让用户打字回“写回”）；确有 2+ 可选去向时用原生 ask 弹选项点选。"
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {

@@ -59,7 +59,7 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
   if (input.inputEdits?.length) lines.push("将叠加到未提交的文件：" + formatFileList(input.inputEdits));
   if (hasSensitive) {
     const linkNote = input.sensitiveLinks?.length ? `（符号链接映射：${input.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 受保护规范/配置文件（全部 ${input.sensitiveFiles.length} 个）：${input.sensitiveFiles.join(", ")}${linkNote}`);
+    lines.push(`⚠️ 受保护规范/配置文件（全部 ${input.sensitiveFiles.length} 个，会持久影响后续 AI 规则、盲审或自动校验命令）：${input.sensitiveFiles.join(", ")}${linkNote}`);
   }
   if (input.docDriftSummary) lines.push(`文档同步提醒：${input.docDriftSummary}`);
   if (input.unverified?.length) lines.push(`⚠️ 待人工目检/未核验项（共 ${input.unverified.length} 项）：${formatFileList(input.unverified, 5)}`);

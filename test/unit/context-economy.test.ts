@@ -247,8 +247,14 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(runningPlaybook).toContain("接单评估与先对齐");
   expect(runningPlaybook).toContain("复述理解的目标、拟定计划与验收标准");
   expect(runningPlaybook).toContain("不人为限制问题数");
+  expect(runningPlaybook).toContain("自明汇报");
   expect(runningPlaybook).toContain("绝不拿主会话粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
+  const readyPlaybook = buildPlaybookBlock("assist", { ...run, status: "ready_to_apply", candidateCommit: "abc123" }, null, null)!;
+  expect(readyPlaybook).toContain("符合自明性");
+  expect(readyPlaybook).toContain("为什么需确认");
+  expect(readyPlaybook).toContain("直接调用 dag_apply(action=\"apply\")");
+  expect(readyPlaybook).not.toContain("唤起宿主弹窗由用户确认");
 });
 
 test("fail-safe layered assist auto-falls back to native OMP with JSONL trace log on isolation failure, ignores bad params, and supports direct/layered switch", async () => {

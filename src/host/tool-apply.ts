@@ -52,13 +52,20 @@ function handleApplyPreview(
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
   if (governance.sensitiveFiles.length > 0) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    lines.push(`⚠️ 重要提示：本次改动包含规范或配置受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。请向用户说明改动要点；在交互终端中可直接调用 dag_apply(action="apply") 唤起宿主确认弹窗由用户拍板写回。`);
+    lines.push(
+      `⚠️ 重要提示：本次改动包含会持久影响后续 AI 规则、盲审或自动命令的受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。`
+        + "请用自明人话说明「为什么需确认 + 即将生效的核心规则/命令」（纯知会备注与可选建议分开写，禁吐内部弹窗词或源码函数名）；"
+        + "无多分支时在同一轮直接调用 dag_apply(action=\"apply\") 确认，有可选加项时用原生 ask 弹选项，勿让用户先打字回“写回”。",
+    );
   } else if (run.status === "ready_to_apply" && preview?.changedFiles.length) {
-    lines.push("提示：本次仅含普通文件，核对差异与未核验项无误后，可直接调用 dag_apply(action=\"apply\") 唤起宿主确认弹窗一步写回。");
+    lines.push(
+      "提示：本次仅含普通文件，核对差异无误后，在同一轮用自明人话简述改动要点并直接调用 dag_apply(action=\"apply\") 确认写回"
+        + "（有可选分支时用原生 ask 弹选项，勿先让用户打字回“写回”，也勿吐内部弹窗词）。",
+    );
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
-  if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（请如实转告用户，勿称已自动通过）：\n- ${unverified.join("\n- ")}`);
+  if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（用人话如实转告未测范围，与可选加项分开写，勿照抄内部函数名或称已自动通过）：\n- ${unverified.join("\n- ")}`);
   const visualPreviews = collectPreviewVisualPaths(run);
   if (visualPreviews.length > 0) lines.push(`视觉预览路径（写回前可直接 read 查看）：${formatFileList(visualPreviews, 10)}`);
   if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
