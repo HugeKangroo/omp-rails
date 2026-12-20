@@ -83,7 +83,8 @@
     "test": "bun test test/unit",
     "check:loc": "bun run scripts/check-loc.ts",
     "check:quality": "bun run scripts/check-quality.ts",
-    "check:e2e": "bun run scripts/verify-release-gate.ts",
+    "check:omp": "bun run scripts/check-omp-compat.ts",
+    "check:e2e": "bun run scripts/check-omp-compat.ts && bun run scripts/verify-release-gate.ts",
     "check": "bun run typecheck && bun run check:loc && bun run check:quality && bun run test"
   },
   "devDependencies": {
