@@ -4,7 +4,7 @@
 
 | 要解决的问题 | 去哪里看 |
 | --- | --- |
-| 用户怎么安装、配置和用自然语言驱动任务 | [使用说明](README.md) |
+| 用户怎么安装、配置和用自然语言驱动任务 | [使用说明](README.md) · [OMP 推荐配置](docs/omp-recommended-config.md) |
 | v2 3 层架构、DAG 调度、worktree 隔离、Agent Hub 桥接与边界 | [运行架构](docs/architecture.md) |
 | 模型无关 Harness 哲学、知识沉淀阶梯与 OMP 治理边界 | [知识与执行治理](docs/knowledge-and-execution-governance.md) |
 

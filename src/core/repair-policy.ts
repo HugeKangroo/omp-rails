@@ -47,10 +47,31 @@ export function extractFeedbackIssues(feedback: string, reviewIssues?: readonly 
 export function recordRepairRound(
   history: readonly RepairRoundRecord[] | undefined,
   issues: readonly string[],
+  meta?: { tried?: string; zeroChange?: boolean },
 ): RepairRoundRecord[] {
   const issueKeys = extractIssueKeys(issues);
   const issueCount = Math.max(issues.filter((item) => item.trim().length > 0).length, issueKeys.length);
-  return [...(history ?? []), { issueCount, issueKeys }];
+  const entry: RepairRoundRecord = {
+    issueCount,
+    issueKeys,
+    ...(meta?.tried?.trim() ? { tried: meta.tried.trim().slice(0, 140) } : {}),
+    ...(meta?.zeroChange ? { zeroChange: true } : {}),
+  };
+  return [...(history ?? []), entry];
+}
+
+export function formatNegativeKnowledgeHistory(history?: readonly RepairRoundRecord[]): string | null {
+  if (!history || history.length < 2) return null;
+  const recent = history.slice(-4);
+  const offset = history.length - recent.length;
+  const rows = recent.map((rec, idx) => {
+    const attemptNum = offset + idx + 1;
+    const tried = rec.tried ? `${rec.tried} -> ` : "";
+    const stall = rec.zeroChange ? "zero-change stall; " : "";
+    const topIssues = rec.issueKeys.slice(0, 2).join(" | ").slice(0, 180) || "failed";
+    return `- Attempt ${attemptNum}: ${tried}${stall}rejected (${rec.issueCount}): ${topIssues}`;
+  });
+  return `Previous failed attempts (factual record — do NOT repeat an already-failed path):\n${rows.join("\n")}`;
 }
 
 function sameKeySet(a: readonly string[], b: readonly string[]): boolean {
@@ -75,13 +96,14 @@ export function evaluateRepairProgress(input: {
   const prev = input.history.length >= 2 ? input.history.at(-2) : undefined;
   const overlap = latest && prev ? overlapCount(latest.issueKeys, prev.issueKeys) : 0;
   const repeatedIssues = overlap > 0;
-  const stagnated = Boolean(latest && prev && sameKeySet(latest.issueKeys, prev.issueKeys));
+  const zeroStall = latest?.zeroChange === true;
+  const stagnated = Boolean(zeroStall || (latest && prev && sameKeySet(latest.issueKeys, prev.issueKeys)));
   const oscillating = Boolean(
     latest && input.history.length >= 3
       && input.history.slice(0, -1).some((past) => sameKeySet(past.issueKeys, latest.issueKeys)),
   );
   const converging = Boolean(
-    latest && prev && !stagnated && !oscillating
+    !zeroStall && latest && prev && !stagnated && !oscillating
       && (latest.issueCount < prev.issueCount || (overlap === 0 && latest.issueCount <= prev.issueCount + 1)),
   );
   if (input.attempt >= hardMax) {

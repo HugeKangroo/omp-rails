@@ -42,7 +42,32 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
 const pausedStatusLine = (run: RunState, summary: string) =>
-  run.interrupted ? `后台任务因退出中断 · ${summary} · 在对话中说「继续」恢复或「取消」结束` : `后台任务已暂停 · ${summary} · 在对话中说「继续」即可恢复`;
+  run.interrupted
+    ? `后台任务因退出中断 · ${summary} · 按 F5 或在对话中说「继续」恢复`
+    : `后台任务已暂停 · ${summary} · 在对话中说「继续」即可恢复`;
+const F5_KEY_RE = /^\x1b\[15(?:;1(?::[12])?)?~$/;
+const ALT_R_KEY_RE = /^(?:\x1br|\x1b\[114;3(?::[12])?u)$/;
+export function isHostRetryKeySequence(data: string, pi?: any): boolean {
+  if (typeof data !== "string" || !data) return false;
+  const rawKeys = pi?.pi?.getKeybindings?.()?.keysFor?.("app.retry");
+  const keys = Array.isArray(rawKeys) && rawKeys.length > 0 ? new Set(rawKeys.map((k: unknown) => String(k).toLowerCase())) : null;
+  if ((!keys || keys.has("f5")) && F5_KEY_RE.test(data)) return true;
+  return Boolean((!keys || keys.has("alt+r")) && ALT_R_KEY_RE.test(data));
+}
+export function bindInterruptedRetryKey(
+  pi: any, ctx: any,
+  canResume: () => boolean,
+  triggerResume: () => Promise<void>,
+): (() => void) | undefined {
+  if (ctx?.hasUI !== true || typeof ctx?.ui?.onTerminalInput !== "function") return undefined;
+  let inFlight = false;
+  return ctx.ui.onTerminalInput((data: string) => {
+    if (inFlight || ctx?.isIdle?.() === false || !isHostRetryKeySequence(data, pi) || !canResume()) return undefined;
+    inFlight = true;
+    void triggerResume().finally(() => { inFlight = false; });
+    return { consume: true };
+  });
+}
 export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) =>
   hostStatus(mode, run, directMode ? { directMode } : undefined).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {

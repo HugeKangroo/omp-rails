@@ -38,9 +38,11 @@ export interface RecentDeliveryAnchor {
   runId: string; goal: string; status: "completed" | "applied"; summary: string;
   appliedCount?: number; reportDir?: string; finishedAt: number;
 }
-export interface RepairRoundRecord { issueCount: number; issueKeys: string[]; }
+export interface RepairRoundRecord { issueCount: number; issueKeys: string[]; tried?: string; zeroChange?: boolean; }
+export type RepairFailureKind = "verify" | "review" | "other";
 export interface StepRepairState {
-  feedback: string; round: number; draft?: string; draftPath?: string; draftToc?: string[]; history?: RepairRoundRecord[];
+  feedback: string; round: number; draft?: string; draftPath?: string; draftToc?: string[];
+  history?: RepairRoundRecord[]; lastFailureKind?: RepairFailureKind; lastOutputHash?: string;
 }
 export interface StepState extends StepInput {
   dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number;

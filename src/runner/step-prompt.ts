@@ -3,6 +3,7 @@ import { createInlineBudget, tryConsumeInlineBudget, type InlineBudgetTracker } 
 import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
+import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
 import { normalizeModelSpec } from "../core/settings.ts";
 import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
@@ -180,6 +181,8 @@ export function buildStepUserPrompt(
   if (input.repairFeedback) {
     const draftSection = formatRepairDraftSection(input.step, budget);
     if (draftSection) parts.push(draftSection);
+    const negHistory = formatNegativeKnowledgeHistory(input.step.repair?.history);
+    if (negHistory) parts.push(negHistory);
     const repeated = !input.step.repair?.history?.length || hasRepeatedHistoryIssues(input.step.repair.history);
     const header = input.step.attempt >= 3
       ? (repeated

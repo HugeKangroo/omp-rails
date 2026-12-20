@@ -8,10 +8,15 @@ import {
   resolveInlineCharBudget,
   resolveModelContextWindow,
 } from "../../src/core/context-economy.ts";
-import { evaluateRepairProgress, extractFeedbackIssues, recordRepairRound } from "../../src/core/repair-policy.ts";
+import {
+  evaluateRepairProgress,
+  extractFeedbackIssues,
+  formatNegativeKnowledgeHistory,
+  recordRepairRound,
+} from "../../src/core/repair-policy.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy } from "../../src/core/settings.ts";
 import { buildPlaybookBlock } from "../../src/host/playbook.ts";
-import { formatCompactStatus, formatStatusLine } from "../../src/host/status-ui.ts";
+import { bindInterruptedRetryKey, formatCompactStatus, formatStatusLine, isHostRetryKeySequence } from "../../src/host/status-ui.ts";
 import { buildDagApplyTool } from "../../src/host/tool-apply.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
@@ -406,10 +411,13 @@ test("failed-run wakeup requires first-paragraph disclosure and native ask optio
   expect(failedPlaybook).toContain("首段用人话直接交代失败步骤");
   expect(failedPlaybook).toContain("绝不藏在底部注释");
   expect(failedPlaybook).toContain("原生 ask");
+  expect(failedPlaybook).toContain("自明性原则");
+  expect(failedPlaybook).toContain("推荐理由");
 
   const outcome = formatDeliveryOutcome(failedRun);
   expect(outcome).toContain("回复首段用人话直接交代失败步骤");
   expect(outcome).toContain("原生 ask");
+  expect(outcome).toContain("自明选项");
 
   const report = formatDeliveryReport(failedRun);
   expect(report).toContain("Step 1 complete.");
@@ -470,7 +478,103 @@ test("child sessions disable todo reminders, classifyTurnOutcome preserves compl
     createdAt: 1,
     updatedAt: 1,
   })!;
-  expect(interruptedLine).toContain("在对话中说「继续」恢复");
-  expect(interruptedLine).not.toContain("F5");
+  expect(interruptedLine).toContain("按 F5 或在对话中说「继续」恢复");
   expect(interruptedLine).not.toContain("/dag");
+
+  expect(isHostRetryKeySequence("\x1b[15~")).toBe(true);
+  expect(isHostRetryKeySequence("\x1b[15;1:1~")).toBe(true);
+  expect(isHostRetryKeySequence("\x1b[15;1:3~")).toBe(false);
+  expect(isHostRetryKeySequence("\x1br")).toBe(true);
+  expect(isHostRetryKeySequence("\x1br", { pi: { getKeybindings: () => ({ keysFor: () => ["f5"] }) } })).toBe(false);
+
+  let terminalCb: ((data: string) => { consume?: boolean } | undefined) | undefined;
+  let resumedCount = 0;
+  let hasInterrupted = false;
+  const fakeCtx = {
+    hasUI: true,
+    isIdle: () => true,
+    ui: {
+      onTerminalInput: (fn: (data: string) => { consume?: boolean } | undefined) => {
+        terminalCb = fn;
+        return () => { terminalCb = undefined; };
+      },
+    },
+  };
+  const unbind = bindInterruptedRetryKey({}, fakeCtx, () => hasInterrupted, async () => { resumedCount += 1; });
+  expect(terminalCb?.("\x1b[15~")).toBeUndefined();
+  expect(resumedCount).toBe(0);
+  hasInterrupted = true;
+  expect(terminalCb?.("\x1b[15~")).toEqual({ consume: true });
+  expect(resumedCount).toBe(1);
+  unbind?.();
+  expect(terminalCb).toBeUndefined();
+});
+
+test("write repair zero-change stall prevents false convergence grace on flaky defect drops, preserves verify evidence, and injects negative-knowledge history on attempt 3+", async () => {
+  const dirVerify = makeGitProject("zero-change-verify");
+  let attempts = 0;
+  let attempt3Prompt = "";
+  const sVerify = new DagScheduler();
+  sVerify.startRun({
+    cwd: dirVerify,
+    goal: "Fix verify check",
+    steps: [{ id: "fix", title: "Fix", goal: "Pass check", mode: "write", review: true }],
+    runtime: {
+      isProjectTrusted: true,
+      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+      executeTurn: async (req) => {
+        attempts += 1;
+        if (attempts === 1) writeFileSync(path.join(req.workDir, "00_ordinary.txt"), "broken\n");
+        if (attempts === 3) attempt3Prompt = buildStepUserPrompt(req);
+        return { outcome: "done", assistantText: "unchanged repair reply", usage };
+      },
+      reviewStep: async () => {
+        if (attempts === 1) return { result: { passed: false, verdict: "FAIL", issues: ["err 1", "err 2", "err 3"] }, usage };
+        if (attempts === 2) return { result: { passed: false, verdict: "FAIL", issues: ["err 2", "err 3"] }, usage };
+        return { result: { passed: false, verdict: "FAIL", issues: ["err 3"] }, usage };
+      },
+    },
+  });
+  await sVerify.waitForIdle();
+  expect(sVerify.getRun()!.status).toBe("failed");
+  expect(attempts).toBe(3);
+  expect(attempt3Prompt).toContain("Previous failed attempts");
+  expect(attempt3Prompt).toContain("zero-change stall");
+
+  const dirProse = makeGitProject("zero-change-prose");
+  let proseReviewCalls = 0;
+  const sProse = new DagScheduler();
+  sProse.startRun({
+    cwd: dirProse,
+    goal: "Fix prose summary only",
+    steps: [{ id: "doc", title: "Doc", goal: "Edit file and report accurately", mode: "write", review: true }],
+    runtime: {
+      isProjectTrusted: true,
+      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+      executeTurn: async (req) => {
+        if (req.step.attempt === 1) {
+          writeFileSync(path.join(req.workDir, "00_ordinary.txt"), "good code\n");
+          return { outcome: "done", assistantText: "## Summary\nWrong summary count: 99 tests.", usage };
+        }
+        return { outcome: "done", assistantText: "## Summary\nCorrected summary count: 1 test.", usage };
+      },
+      reviewStep: async ({ workerOutput }) => {
+        proseReviewCalls += 1;
+        const passed = workerOutput!.includes("Corrected summary count");
+        return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["Summary misstated test count"] }, usage };
+      },
+    },
+  });
+  await sProse.waitForIdle();
+  expect(sProse.getRun()!.status).toBe("ready_to_apply");
+  expect(proseReviewCalls).toBe(2);
+
+  const hist = recordRepairRound(
+    recordRepairRound(undefined, ["missing null guard"], { tried: "files=[a.ts]" }),
+    ["still fails null input"],
+    { tried: "no new edits", zeroChange: true },
+  );
+  const formatted = formatNegativeKnowledgeHistory(hist)!;
+  expect(formatted).toContain("Attempt 1: files=[a.ts] -> rejected (1)");
+  expect(formatted).toContain("Attempt 2: no new edits -> zero-change stall; rejected (1)");
 });

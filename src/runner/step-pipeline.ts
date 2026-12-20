@@ -9,7 +9,7 @@ import {
   extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
 } from "../core/repair-policy.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
-import { redactReceiptText } from "../core/tool-observation.ts";
+import { redactReceiptText, shortHash } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
@@ -172,12 +172,23 @@ function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | unde
   }
   return { passed: false, aborted: turn.outcome === "aborted", fatal: true, feedback: turn.error ?? `Step ended with ${turn.outcome}` };
 }
+function summarizeRepairAttempt(step: StepState, assistantText: string, zeroChange?: boolean): string {
+  if (step.mode === "write") {
+    const files = step.changedFiles.length ? step.changedFiles.slice(0, 5).join(", ") : "none";
+    const failCmd = step.verifyRuns.find((v) => v.exitCode !== 0)?.id;
+    const tag = zeroChange ? "no new edits" : `files=[${files}]`;
+    return failCmd ? `${tag}, verify failed (${failCmd})` : tag;
+  }
+  const firstLine = assistantText.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^#{1,3}\s*summary$/i.test(l)) ?? "";
+  return firstLine ? firstLine.slice(0, 90) : `output#${shortHash(assistantText.trim())}`;
+}
 function prepareNextRepairState(
   run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
   attempt: number, policy: RigorPolicy,
 ): { settled: boolean; progress: RepairProgressDecision } {
   const issues = extractFeedbackIssues(gate.feedback, gate.issues);
-  const history = recordRepairRound(step.repair?.history, issues);
+  const tried = summarizeRepairAttempt(step, assistantText, gate.zeroChange);
+  const history = recordRepairRound(step.repair?.history, issues, { tried, zeroChange: gate.zeroChange });
   const progress = evaluateRepairProgress({ attempt, policy, history });
   if (!progress.shouldContinue) {
     removeStepRepairDraft(step.repair?.draftPath);
@@ -191,7 +202,11 @@ function prepareNextRepairState(
   const draftFields = saved.draftPath
     ? { draftPath: saved.draftPath, ...(saved.draftToc ? { draftToc: saved.draftToc } : {}) }
     : (step.mode !== "write" && assistantText.trim() ? { draft: assistantText } : {});
-  step.repair = { feedback: gate.feedback, round: attempt, ...draftFields, history };
+  step.repair = {
+    feedback: gate.feedback, round: attempt, ...draftFields, history,
+    lastFailureKind: gate.failureKind ?? "other",
+    lastOutputHash: shortHash(assistantText.trim()),
+  };
   return { settled: false, progress };
 }
 function settleGateOutcome(

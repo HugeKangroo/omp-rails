@@ -9,7 +9,7 @@ import { extractAskHumanAnswers, extractDirectWritePaths, isHarnessToolCall } fr
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
 import { buildPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce } from "./host/playbook.ts";
-import { questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
+import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
@@ -255,6 +255,25 @@ async function autoResumeIfInterrupted(
   } catch (err) { void err; return run; }
 }
 
+function attachInterruptedRetryShortcut(
+  bindings: ToolBindingDeps, ctx: any, cwd: string,
+  loadSettings: (ctx: any, cwd: string) => RailsSettings,
+): (() => void) | undefined {
+  return bindInterruptedRetryKey(
+    bindings.pi, ctx,
+    () => {
+      if (loadSettings(ctx, cwd).mode === "off" || bindings.getScheduler(cwd, ctx).hasOwnedActiveRun()) return false;
+      const cur = bindings.getScheduler(cwd, ctx).hydrate(cwd);
+      return Boolean(cur && cur.status === "paused" && cur.interrupted);
+    },
+    async () => {
+      const curSettings = loadSettings(ctx, cwd);
+      const resumed = await autoResumeIfInterrupted(bindings, ctx, cwd, curSettings, bindings.getScheduler(cwd, ctx).hydrate(cwd));
+      if (resumed && resumed.status !== "paused") ctx?.ui?.notify?.("已按 F5 从中断现场恢复后台任务。", "info");
+    },
+  );
+}
+
 const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
 
 function registerMainToolHooks(
@@ -357,9 +376,12 @@ export default function railsExtension(pi: any): void {
   registerHarnessTools(bindings);
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode);
 
+  let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
+      unbindRetryKey?.();
       const { cwd, settings, run } = await syncSessionSurface(ctx, true);
+      unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
     });
   }
@@ -388,6 +410,8 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
+    unbindRetryKey?.();
+    unbindRetryKey = undefined;
     syncHostStatusUi(ctx, "off", null);
     await shutdownSchedulers(schedulers.values());
   });

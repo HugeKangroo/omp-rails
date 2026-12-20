@@ -1,0 +1,107 @@
+# OMP 推荐配置（搭配 `omp-rails`）
+
+本文档提供一份**脱敏、跨设备可直接复用**的 Oh My Pi（`omp`）宿主推荐配置，方便新设备迁移或其他用户开箱即用地配合 `omp-rails`。
+
+> [!IMPORTANT]
+> **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默覆盖全局配置。
+
+> [!NOTE]
+> `omp-rails` 只管理执行隔离、校验、独立盲审与交付写回（5 项插件意图设置），**不重造宿主记忆、压缩或模型路由**。主会话的长期记忆与知识沉淀完全交由 OMP 原生系统处理；后台子步骤由插件自动关闭 `memory`、`autolearn`、`advisor` 与 `todo.reminders`，保持主会话为唯一沉淀出口。
+
+---
+
+## 1. 全局推荐配置（`~/.omp/agent/config.yml`）
+
+可直接合并到 `~/.omp/agent/config.yml`（`modelRoles` 按你实际开通的供应商与模型替换，不建议写死单一供应商）：
+
+```yaml
+# 1) 长期记忆：个人主力推荐 mnemopi（多语言检索 + 可编辑 + 首轮固化护缓存）
+memory:
+  backend: mnemopi
+
+mnemopi:
+  scoping: per-project-tagged     # 跨项目带标签检索，同项目优先
+  embeddingVariant: multilingual  # 中文/中英混合项目强烈建议开启（默认英文模型对中文召回弱）
+  polyphonicRecall: true          # 多路融合召回
+  proactiveLinking: true          # 关联情景记忆
+  recallRelevance: auto           # 自动过滤低相关记忆
+  injectionTokenLimit: 2500       # 控在 2.5k 以内，避免首轮前缀膨胀（默认 5k）
+
+# 2) 自动经验沉淀（仅主会话生效，omp-rails 子步骤已自动禁用）
+autolearn:
+  enabled: true
+  autoContinue: true
+
+# 3) 上下文与交互体验
+compaction:
+  enabled: true
+  midTurnEnabled: true
+  supersedeReads: true            # 自动淘汰同一文件的旧读盘记录
+  dropUseless: true
+
+astGrep:
+  enabled: true                   # 结构化代码检索，减少主会话粗读
+
+doubleEscapeAction: rewind
+interruptMode: wait
+hideThinkingBlock: true
+
+# 4) 推荐状态栏（同时可见缓存命中、上下文占比与后台子代理）
+statusLine:
+  preset: custom
+  leftSegments:
+    - pi
+    - model
+    - mode
+    - path
+    - git
+    - pr
+    - subagents
+  rightSegments:
+    - session_name
+    - cache_hit
+    - cost
+    - context_pct
+    - time
+```
+
+### 模型角色分工建议（`modelRoles`）
+
+`omp-rails` 的 `brainModel` 和 `workerModel` 默认均为 `inherit`（直接继承主会话活跃模型，避免暗中切换模型消耗其他账号额度或意外降级）。
+
+如果你同时开通了**不同模型家族的强模型**，推荐在 `modelRoles` 中做清晰分工，然后按需在 `/settings → Plugins → omp-rails` 中显式指派：
+- **`default`**：主力强推理模型（主会话对齐、沟通与复杂调度）；
+- **`slow` / `plan`**：另一家族的高精度推理模型 —— 如希望盲审与执行消除同源盲区（异家族盲审），可在插件设置中将 `brainModel` 显式设为 `@slow`（**切勿把盲审设为 `smol`/`tiny` 等弱模型**）；
+- **`vision`**：具备原生图像输入能力的模型（有图片/PDF/截图待审时，`omp-rails` 在主模型无视觉能力时会自动尝试 `@vision`）。
+
+---
+
+## 2. 强约束长期单仓的项目级覆盖（`<repo>/.omp/config.yml`）
+
+对于长期迭代、核心架构与业务口径决策密集的单个仓库，可在仓库根目录覆盖为 `sharpshooter` 后端（高信噪比捕捉人类决策与纠偏，每 5 分钟归并至架构/产品/风格文档）：
+
+```yaml
+# <repo>/.omp/config.yml
+memory:
+  backend: sharpshooter
+
+sharpshooter:
+  minPromptLength: 4              # 关键：默认 16 字符会丢弃“选方案二”“先写测试”等中文短决策
+  intervalMinutes: 5
+  injectionTokenLimit: 3500       # 关键：压低默认 15,000 上限，避免撑爆每轮输入前缀
+```
+
+*(多人共享或多设备同步场景，可将 `memory.backend` 切为 `hindsight` 并启用 `globalScope: true`。)*
+
+---
+
+## 3. 新设备迁移最小清单
+
+1. 安装 `omp`（`>= 19.4.9`）与 `bun`（`>= 1.4.0`）；
+2. 将第 1 节配置写入 `~/.omp/agent/config.yml` 并完成模型供应商登录；
+3. 安装或挂载 `omp-rails`：
+   ```sh
+   omp plugin link /path/to/omp-rails
+   omp plugin doctor   # 确认 0 errors
+   ```
+4. 确认 `/settings → Plugins → omp-rails` 保持默认意图配置（`mode: assist`、`rigor: balanced`、`actionRetry: auto`，`brainModel`/`workerModel` 按需保持 `inherit` 或显式指派异家族强角色）。

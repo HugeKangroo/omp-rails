@@ -3,7 +3,8 @@ import { outputMismatch } from "./agent-method.ts";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import { safeLstat } from "../core/paths.ts";
-import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
+import { shortHash } from "../core/tool-observation.ts";
+import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MIN_OFFLOAD_DIFF_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
@@ -35,7 +36,8 @@ export interface SchedulerRuntime {
   reviewStep?: ReviewStepCallback;
 }
 export interface StepGateOutcome {
-  passed: boolean; feedback: string; issues?: string[]; aborted?: boolean; fatal?: boolean; infraPaused?: boolean;
+  passed: boolean; feedback: string; issues?: string[]; failureKind?: RepairFailureKind; zeroChange?: boolean;
+  aborted?: boolean; fatal?: boolean; infraPaused?: boolean;
   needsDecision?: StepDecisionRequest; pendingReview?: PendingReviewState;
 }
 export const isStepAbortedOrStopped = (step: StepState, signal: AbortSignal) =>
@@ -96,7 +98,7 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   }
   step.reviewResult = rev.result;
   if (rev.result.passed) return { passed: true, feedback: "" };
-  return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, issues: rev.result.issues };
+  return { passed: false, failureKind: "review", feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, issues: rev.result.issues };
 }
 export function executeVerification(
   runtime: Pick<SchedulerRuntime, "verifyStep" | "isProjectTrusted">, request: VerifyRequest,
@@ -126,10 +128,10 @@ async function runStepVerifyPhase(
     const { failed } = verifyRes;
     let feedback = failed ? formatFastVerifyFailure(failed) : "校验失败，校验器未提供失败详情。";
     if (project?.missing?.length) feedback += `\n（注意：工作树新增了被 .gitignore 忽略且不会随写回交付的文件：${project.missing.join(", ")}，校验已在干净候选树中执行）`;
-    return { passed: false, feedback, fatal: !failed || failed.configError };
+    return { passed: false, failureKind: "verify", feedback, fatal: !failed || failed.configError };
   }
   if (project?.cleanRef && !workspace.isWorkspaceClean(run, workDir, project.cleanRef)) {
-    return { passed: false, feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
+    return { passed: false, failureKind: "verify", feedback: "校验命令执行期间修改了工作树文件或提交，导致已校验版本与待交付快照不一致。请修复源码使校验在不改写文件的前提下通过，并重新验证。" };
   }
   return null;
 }
@@ -226,6 +228,14 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
   });
 }
 
+function detectWriteZeroChange(
+  step: StepState, prevCommitSha: string | undefined, prevOutputHash: string | undefined, workerOutput: string, isConflictRes: boolean,
+): boolean {
+  if (isConflictRes || !step.repair || !prevCommitSha) return false;
+  if (step.commitSha !== prevCommitSha) return false;
+  return !prevOutputHash || shortHash(workerOutput.trim()) === prevOutputHash;
+}
+
 export async function verifyAndReviewWriteStep(
   input: VerifyAttempt, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>, persist: () => void,
 ): Promise<StepGateOutcome> {
@@ -245,20 +255,25 @@ export async function verifyAndReviewWriteStep(
     step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...pending.newIgnored])];
     return runSealedWriteVerifyAndReview(input, expectedRef);
   }
+  const prevCommitSha = step.commitSha;
+  const prevOutputHash = step.repair?.lastOutputHash;
   const conflictFeedback = checkWriteStepConflicts(run, step, workDir, preConflictFps);
-  if (conflictFeedback) return { passed: false, feedback: conflictFeedback };
+  if (conflictFeedback) return { passed: false, failureKind: "verify", feedback: conflictFeedback };
   const isMergeRes = Boolean(step.allowConflictWorktree || step.conflictFiles?.length);
   const committed = workspace.sealWorkspaceStep(run, workDir, step.id, step.title, step.baseCommit, isMergeRes);
   step.changedFiles = committed.changedFiles;
   step.commitSha = (committed.changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
+  const zeroChange = detectWriteZeroChange(step, prevCommitSha, prevOutputHash, input.workerOutput, isMergeRes);
   const newIgnored = workspace.listWorkspaceIgnoredFiles(run, workDir).filter((f) => !baselineIgnored.has(f));
   step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...newIgnored])];
   if (newIgnored.length) persist();
   if (committed.changedFiles.length === 0 && step.omittedFiles.length > 0) {
     return {
       passed: false,
+      ...(zeroChange ? { zeroChange: true } : {}),
       feedback: `工作区中产生了被 .gitignore 忽略的文件或被忽略规则排除的文件（${step.omittedFiles.join(", ")}），未产生任何可纳入隔离交付的改动。请将交付物输出到非忽略目录或向用户说明忽略规则冲突，切勿静默交付空结果。`,
     };
   }
-  return runSealedWriteVerifyAndReview(input, committed.commitSha ?? step.baseCommit);
+  const gate = await runSealedWriteVerifyAndReview(input, committed.commitSha ?? step.baseCommit);
+  return !gate.passed && zeroChange ? { ...gate, zeroChange: true } : gate;
 }

@@ -2,7 +2,7 @@
 
 `omp-rails` 是 Oh My Pi（`omp >= 19.4.9`）的执行与复核插件。你在主会话用自然语言说明目标，复杂任务可以在后台分步执行。后台文件改动先放在独立工作区，通过校验和独立复核后再按写回规则交付。按 `Alt+A` 可以在 OMP 原生 Agent Hub 查看进度、日志或取消执行。
 
-[运行架构](docs/architecture.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发规范](AGENTS.md)
+[运行架构](docs/architecture.md) · [OMP 推荐配置](docs/omp-recommended-config.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发规范](AGENTS.md)
 
 ---
 
@@ -18,6 +18,8 @@ omp plugin doctor      # 确认 0 errors
 cd /path/to/your-project
 omp
 ```
+
+> **给协助安装的 Agent 的提示**：帮用户完成 `omp plugin link` 与 `omp plugin doctor` 后，请只读核对用户的 `~/.omp/agent/config.yml`，对照 [OMP 推荐配置](docs/omp-recommended-config.md) 列出关键差异项（如中文多语言记忆模型、注入上限、状态栏与压缩设置），并用清晰选项提醒用户**是否按推荐配置修改**——须经用户明确确认后再改写，切勿静默修改全局配置。
 
 默认使用 **`assist` 模式**。
 
@@ -120,8 +122,9 @@ omp
 
 可选诊断命令（日常无需记忆）：
 - **`Alt+A`**：OMP 原生 Agent Hub（查看每个后台子代理实时输出或单点中止）
-- **`/dag`**：打印当前会话后台任务计划的只读进度摘要；若因退出或中断暂停，重新进入会话后直接在对话中说「继续」即可从保留现场无缝恢复（崩溃后以 `omp --restore` 重启会自动接续，不同 OMP 会话各自隔离状态）
+- **`/dag`**：打印当前会话后台任务计划的只读进度摘要；若因退出或中断暂停，重新进入会话后按 **`F5`** 或在对话中说「继续」即可从保留现场无缝恢复（崩溃后以 `omp --restore` 重启会自动接续，不同 OMP 会话各自隔离状态）
 - **`/audit`**：立即执行一次零费用项目知识库只读体检
+- **OMP 宿主推荐配置**：设备迁移或首次搭配使用时，参见 [OMP 推荐配置](docs/omp-recommended-config.md)（含 `mnemopi` 多语言检索、`sharpshooter` 中文短指令阈值与异家族盲审角色分工建议）。
 - **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`sharpen` 动手前只读对齐、`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律），自然对话即可命中。
 
 ---
