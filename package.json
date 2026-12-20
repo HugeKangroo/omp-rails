@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.19",
+  "version": "0.5.20",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -32,36 +32,6 @@
         "default": "balanced",
         "description": "Verification rigor: fast (1 repair), balanced (default: 2 repairs + deliverable blind review), or strict (3 repairs + step-by-step review)"
       },
-      "brainModel": {
-        "type": "enum",
-        "values": [
-          "inherit",
-          "@default",
-          "@slow",
-          "@plan",
-          "@advisor",
-          "@task",
-          "@smol",
-          "@tiny"
-        ],
-        "default": "inherit",
-        "description": "OMP model role for read steps, blind review, and escalated repairs (inherit = active session model)"
-      },
-      "workerModel": {
-        "type": "enum",
-        "values": [
-          "inherit",
-          "@default",
-          "@task",
-          "@smol",
-          "@tiny",
-          "@slow",
-          "@plan",
-          "@advisor"
-        ],
-        "default": "inherit",
-        "description": "OMP model role for isolated write, check, and external action steps (inherit = active session model)"
-      },
       "actionRetry": {
         "type": "enum",
         "values": ["auto", "hold"],
@@ -86,6 +56,7 @@
     "check:quality": "bun run scripts/check-quality.ts",
     "check:omp": "bun run scripts/check-omp-compat.ts",
     "check:e2e": "bun run scripts/check-omp-compat.ts && bun run scripts/verify-release-gate.ts",
+    "eval:live": "bun run scripts/eval-live.ts",
     "check": "bun run typecheck && bun run check:loc && bun run check:quality && bun run test"
   },
   "devDependencies": {

@@ -137,11 +137,14 @@ function describeExternalHold(step: StepState, base: string): string {
   const ledger = step.actionLedger;
   const stats: string[] = [];
   if (ledger?.succeededCalls) stats.push(`成功 ${ledger.succeededCalls} 次`);
-  if (ledger?.failedCalls.length) stats.push(`失败 ${ledger.failedCalls.length} 次（${ledger.failedCalls.slice(-2).join(", ")}）`);
+  if (ledger?.failedCalls.length) {
+    const tools = [...new Set(ledger.failedCalls.map((c) => c.split(":")[0] || c))];
+    stats.push(`失败 ${ledger.failedCalls.length} 次（${tools.slice(-3).join(", ")}）`);
+  }
   if (ledger?.inFlight.length) stats.push(`未回执 ${ledger.inFlight.length} 次`);
   const errLine = (step.priorReceipt ?? "").split("\n").reverse().find((line) => line.includes(" ERROR: ") || line.includes("outcome unconfirmed"));
-  const parts = [base];
-  if (stats.length) parts.push(`回执统计：${stats.join("，")}。`);
+  const parts = [`${base}（该步骤设为不可自动重试的一次性外部操作，为防重复提交已暂停。）`];
+  if (stats.length) parts.push(`执行记录：${stats.join("，")}。`);
   if (errLine) parts.push(`最近异常：${errLine.slice(0, 180)}。`);
   if (step.receiptPath) parts.push(`完整回执日志：${step.receiptPath}`);
   return parts.join("");

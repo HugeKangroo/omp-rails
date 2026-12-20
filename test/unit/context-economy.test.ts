@@ -84,12 +84,14 @@ test("threshold-free context meter tracks usage, inline burn, delegation reset, 
   const c1 = contextHook({ messages: toolMsgs }, ctx);
   const tailText = c1.messages[2].content.map((b: any) => b.text).join("");
   expect(tailText).toContain("[context: 18k / 128k · turn +6.0k (2 inline)]");
+  expect(tailText).toContain("本轮主会话内联读取偏多");
   expect(toolMsgs[2]!.content).toHaveLength(1);
   expect(contextHook({ messages: c1.messages }, ctx)).toBeUndefined();
 
   toolResult({ toolName: "dag_run", content: [{ type: "text", text: "started" }] }, ctx);
   const c2 = contextHook({ messages: toolMsgs }, ctx);
   expect(c2.messages[2].content.map((b: any) => b.text).join("")).toBe("raw output\n[context: 18k / 128k · session +6.0k (2 inline)]");
+  expect(c2.messages[2].content.map((b: any) => b.text).join("")).not.toContain("本轮主会话内联读取偏多");
 
   const p2 = await beforeStart({ reason: "prompt", prompt: "Follow-up", systemPrompt: "BASE" }, ctx);
   expect(p2.systemPrompt).toBe(p1.systemPrompt);
@@ -243,7 +245,7 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(report).toContain("仅缺细节时");
   const runningPlaybook = buildPlaybookBlock("assist", run, null, null)!;
   expect(runningPlaybook).toContain("目录短定位");
-  expect(runningPlaybook).toContain("通读多份文稿/长源码");
+  expect(runningPlaybook).toContain("深读、多文件分析");
   expect(runningPlaybook).toContain("接单评估与先对齐");
   expect(runningPlaybook).toContain("复述理解的目标、拟定计划与验收标准");
   expect(runningPlaybook).toContain("不人为限题数");

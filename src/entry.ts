@@ -5,7 +5,7 @@ import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import { evaluateToolPolicy, isMainVisibleTool, type PolicyDecision } from "./core/policy.ts";
-import { loadRailsSettings } from "./core/settings.ts";
+import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
 import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand, isHarnessToolCall } from "./core/shell-policy.ts";
 import { extractAskHumanAnswers } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
@@ -263,6 +263,7 @@ export default function railsExtension(pi: any): void {
     return;
   }
 
+  ensureRailsModelTags(pi);
   const toolSurface = createToolSurfaceManager(pi);
   const contextEconomy = createContextEconomyTracker();
   const turns = createTurnTracker(pi, () => contextEconomy.onTurnEnd());

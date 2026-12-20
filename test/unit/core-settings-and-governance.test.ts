@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
@@ -538,5 +538,66 @@ describe("core/settings, governance & knowledge-audit", () => {
       { getModelRole: (r) => (r === "vision" ? "openai/unavailable-gpt-4o, google/gemini-2.5-pro" : undefined) },
     );
     expect(resolvedFallback.model).toEqual(fallbackModel);
+  });
+
+  test("resolves native OMP rails-brain / rails-worker roles ahead of legacy settings and registers missing modelTags idempotently", async () => {
+    const {
+      ensureRailsModelTags, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec,
+    } = await import("../../src/core/settings.ts");
+    const { pickModelSpec } = await import("../../src/runner/step-prompt.ts");
+    const { DEFAULT_SETTINGS } = await import("../../src/core/settings.ts");
+
+    const brainModel = { provider: "anthropic", id: "claude-opus-4-6" };
+    const workerModel = { provider: "deepseek", id: "deepseek-flash" };
+    const sessionModel = { provider: "openai", id: "gpt-5.4" };
+    const ompBound = {
+      getModelRole: (r: string) =>
+        r === RAILS_BRAIN_ROLE ? "anthropic/claude-opus-4-6:high" : (r === RAILS_WORKER_ROLE ? "deepseek/deepseek-flash" : undefined),
+    };
+    const ompEmpty = { getModelRole: () => undefined };
+    const hostCtx = { model: sessionModel, modelRegistry: { getAvailable: () => [brainModel, workerModel, sessionModel] } };
+
+    // Native OMP rails-brain/rails-worker beat stale legacy plugin lockfile settings:
+    expect(resolveRailsRoleModelSpec(ompBound, RAILS_BRAIN_ROLE, "@slow")).toBe("@rails-brain");
+    expect(resolveRailsRoleModelSpec(ompBound, RAILS_WORKER_ROLE, "@smol")).toBe("@rails-worker");
+    expect(resolveModelSpec("@rails-brain", hostCtx, ompBound)).toEqual({ model: brainModel, thinking: "high" });
+    expect(resolveModelSpec("@rails-worker", hostCtx, ompBound)).toEqual({ model: workerModel });
+
+    // Unassigned native roles fall back to legacy brainModel/workerModel, then inherit session model:
+    expect(resolveRailsRoleModelSpec(ompEmpty, RAILS_BRAIN_ROLE, "@slow")).toBe("@slow");
+    expect(resolveRailsRoleModelSpec(ompEmpty, RAILS_BRAIN_ROLE, "")).toBeUndefined();
+    const writeStep: any = { id: "w", title: "W", goal: "g", mode: "write", dependsOn: [], join: "all", status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+    expect(pickModelSpec({ step: writeStep, settings: { ...DEFAULT_SETTINGS, brainModel: "@slow", workerModel: "@smol" } }, null, ompBound)).toBe("@rails-worker");
+    expect(pickModelSpec({ step: writeStep, settings: { ...DEFAULT_SETTINGS, brainModel: "@slow", workerModel: "@smol" }, escalateModel: true }, null, ompBound)).toBe("@rails-brain");
+    expect(pickModelSpec({ step: writeStep, settings: { ...DEFAULT_SETTINGS, brainModel: "", workerModel: "" } }, null, ompEmpty)).toBeUndefined();
+
+    // ensureRailsModelTags skips when both tags exist or when disabled by env, and adds only missing tags via real omp config set:
+    const prevSkip = process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC;
+    const tempAgent = mkdtempSync(path.join(tmpdir(), "rails-v2-model-tags-"));
+    try {
+      process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC = "1";
+      expect(ensureRailsModelTags({ pi: { settings: { getAgentDir: () => tempAgent, getGlobalSettings: () => ({}) } } }, { sync: true })).toBe(false);
+
+      delete process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC;
+      expect(ensureRailsModelTags({
+        pi: { settings: { getAgentDir: () => tempAgent, getGlobalSettings: () => ({ modelTags: { [RAILS_BRAIN_ROLE]: { name: "Custom" }, [RAILS_WORKER_ROLE]: { name: "W", hidden: true } } }) } },
+      }, { sync: true })).toBe(false);
+
+      const triggered = ensureRailsModelTags({
+        pi: { settings: { getAgentDir: () => tempAgent, getGlobalSettings: () => ({ modelTags: { custom: { name: "Mine" }, [RAILS_BRAIN_ROLE]: { name: "My Brain", color: "success" } } }) } },
+      }, { sync: true });
+      expect(triggered).toBe(true);
+      const ymlPath = path.join(tempAgent, "config.yml");
+      if (existsSync(ymlPath)) {
+        const yml = readFileSync(ymlPath, "utf8");
+        expect(yml).toContain("custom:");
+        expect(yml).toContain("My Brain");
+        expect(yml).toContain("rails-worker:");
+      }
+    } finally {
+      if (prevSkip === undefined) delete process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC;
+      else process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC = prevSkip;
+      rmSync(tempAgent, { recursive: true, force: true });
+    }
   });
 });

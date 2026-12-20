@@ -11,7 +11,7 @@
 1. **同一套架构服务所有模型，不造“弱模型特供分支”。**
    强模型与次级模型（如 Flash / Mini 档）在长任务中面临**同性质的结构性失误**：长上下文漏项、同会话自我肯定盲点、跳过实跑验证、报错循环绕圈、在多份文档里无序堆砌重复或未核实信息。`omp-rails` 的目标不是“用奇技淫巧把次级模型改造成强模型”，而是用一套统一的确定性底座（入口能力与审批隔离、过程防空转、出口实盘证据与按需干净上下文复核、知识防腐），让**任意模型都在各自能力上限内稳定、可验证、不破坏项目**。
 2. **用户的模型选择完全自由。**
-   架构不假定用户必须持有强 `brainModel`，也不强制绑定某种大小模型搭配：单模型（含全次级模型）默认零配置继承 OMP 当前会话模型即可运行；说明文档只提供客观参考与取舍提示，最终模型组合完全由用户自主决定。
+   架构不假定用户必须持有强评审模型，也不强制绑定某种大小模型搭配：单模型（含全次级模型）默认零配置继承 OMP 当前会话模型即可运行；需要分工时直接在 OMP 原生 `/model` 中为 `Rails Brain` / `Rails Worker` 选模型，最终模型组合完全由用户自主决定。
 3. **极简意图配置与防参数膨胀铁律。**
    用户只表达**意图与风险偏好**，不手工调内部引擎旋钮。面向用户的设置面应收口为极少数一眼看懂的意图控件（如默认启用开关、通用严格档位 `rigor: fast | balanced | strict`、可选模型角色覆盖与一次性外部重试偏好），金额预算完全交由人工与渠道侧掌控；由单一策略表派生内部盲审/返修/督导参数，历史细分工程键仅作底层 JSON 兼容忽略。
    - **新增设置项三问闸门**：① 不能由现有 `rigor` 档位或上下文自动推导吗？② 不能做成项目内可复现脚本解决吗？③ 超过 20% 普通用户能用一句话说清改它有什么后果吗？**任一答“否”，禁止进入面向用户的设置面板。**
@@ -91,7 +91,7 @@
   - **3 个自动按需触发**（自然语言直达）：`sharpen`（只读：概念重构 + 逐题访谈 + 可执行契约 3 合 1）、`interrogate`（只读：对抗审计 + 影响面 5 级安全证明 + Git 历史 `why` 考古）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）；
   - **3 个低频手动触发**（`disable-model-invocation: true`，0 常驻上下文）：`doc-sync`（含重复错归类与红灯证伪转检查）、`skill-distill`、`unslop`。
 - **极薄确定性 Harness 与原生复用**：4 主工具 TypeBox 契约（[tools.ts](../src/host/tools.ts)）、宿主可核实确认写回与外部核实（[approval.ts](../src/host/approval.ts)）、原生 `ctx.startAgent` 接入 Agent Hub 并兼容原生 `wait`（[subagent-bridge.ts](../src/host/subagent-bridge.ts)）、通用冷启动 `<project-orientation>`（[orientation.ts](../src/core/orientation.ts)）、结构化 `acceptance` 与超长报告磁盘外置（[reports.ts](../src/runner/reports.ts)）、同构子工具边界与能力分类（[tool-observation.ts](../src/core/tool-observation.ts)）、角色模型不可用回退与非破坏性断点封存（[step-executor.ts](../src/runner/step-executor.ts)、[step-verify.ts](../src/runner/step-verify.ts)）、复用 OMP 原生 `toolCallLoopGuard` 防循环、受信任项目 `fastVerifyCommands`（[fast-verify.ts](../src/runner/fast-verify.ts)）、统一只追加 DAG 调度与桥接 `.gitignore` 环境的真实 Git worktree / CoW 隔离合并（[dag-scheduler.ts](../src/runner/dag-scheduler.ts)、[worktree.ts](../src/runner/worktree.ts)）、v2 严格 AST 质量门禁（含 0 `src/` 注释与 Skill 预算棘轮，`scripts/check-quality.ts`）与实机 OMP RPC 发布门禁（`scripts/verify-release-gate.ts`）。
-- **极简意图设置**。[插件配置](../package.json) 公开 `mode`、`rigor`、`brainModel`、`workerModel`、`actionRetry` 五项。`mode` 默认为 `assist`，`off` 停止接管新任务，`strict_coordinator` 将主会话限制为只读和调度。`rigor` 决定返修轮次、盲审策略和失败升级阈值。
+- **极简意图设置与原生模型角色**。[插件配置](../package.json) 仅公开 `mode`、`rigor`、`actionRetry` 三项意图控件，后台脑/执行模型直接归位 OMP 原生 `/model` 的 `Rails Brain`（`rails-brain`）与 `Rails Worker`（`rails-worker`）角色（自动注册缺失标签，未绑定则兼容旧版 `brainModel`/`workerModel` 并回退继承主会话活跃模型）。`mode` 默认为 `assist`，`off` 停止接管新任务，`strict_coordinator` 将主会话限制为只读和调度。`rigor` 决定返修轮次、盲审策略和失败升级阈值。
 - **一次性外部操作与重试偏好**。`actionRetry` 默认 `auto`，允许普通查询与可重试外部操作自由执行而不冻结；`hold`（或步骤显式设置 `retryable: false`）将该 `action` 步骤标记为一次性不可逆外部操作，在回执缺失或调用报错时暂停进入 `unconfirmed_action` 由真人核实，已执行外部调用后的说明返修自动锁定只读补证模式，绝不自动重放。
 
 ### 验证现状与缺口

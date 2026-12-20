@@ -1,5 +1,5 @@
 {
-  "ompVersion": "omp/19.8.4",
+  "ompVersion": "omp/19.8.6",
   "apiTypes": {
     "pi.registerTool": "function",
     "pi.registerCommand": "function",
@@ -132,5 +132,5 @@
     "- **Question or investigation:** read and answer; the output is the proof; execute nothing.",
     "- Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find."
   ],
-  "normalizedPromptHash": "2b0a655154d47c32"
+  "normalizedPromptHash": "7c51e64f88551a82"
 }

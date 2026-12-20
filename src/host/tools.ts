@@ -26,25 +26,18 @@ const errText = (err: unknown): string => err instanceof Error ? err.message : S
 const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Default execution engine in assist and strict modes. Keeps the main conversation context clean by running actual work "
-  + "in fresh, isolated worker sessions that inherit full native tools (bash, Python, browser/MCP), .gitignore data/virtualenvs, "
-  + "and current uncommitted files — supporting code, scripts, text/binary deliverables, audits/recomputation, and external actions. "
-  + "Automatically runs verification and zero-history blind review, then auto-applies verified ordinary files with 1-click undo.\n"
-  + "Before dispatching, assess the user's request for missing info, ambiguities, conflicts, or risky trade-offs: when repo context cannot uniquely settle intent, format, or conflicts, "
-  + "aligning first takes precedence over defaulting to action — pause, restate your understood goal and plan, and ask all genuine open questions with recommended defaults "
-  + "(via native `ask` or structured bullets; for heavy source docs, run read-only `template: \"investigate\"` first to surface gaps before confirming). If clear and conflict-free, dispatch immediately.\n"
-  + "Use by default for any deep reading/planning across multiple docs, PDFs, or source files, as well as execution, verification, or deliverable work — "
-  + "do NOT pre-read full documents in the main session just to plan a dispatch; pass the directory/paths and goal straight to `dag_run`. "
-  + "Skip only for pure Q&A, directory/index glances, tiny single-point lookups, local git commands (run directly via bash without switching to direct mode), or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
+  "Default execution & blind-review engine in assist and strict modes. Main session focuses on communication, planning, decomposition, and coordination — "
+  + "delegate deep reading, codebase exploration, audits, verification, edits, and external actions to fresh isolated worker sessions via `dag_run` "
+  + "(inherits native tools, .gitignore data/virtualenvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
+  + "Before dispatching, assess missing info, ambiguities, conflicts, or risky trade-offs: when intent or scope is genuinely unsettled, pause, restate your plan, and align first "
+  + "(delegate heavy source reading to `dag_run` rather than reading whole codebases or long docs in the main session just to plan a dispatch). If clear, plan and dispatch directly.\n"
+  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups, local git commands (run directly via bash without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
-  + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
-  + "- Multi-part or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step "
-  + "(`dependsOn: [...]`) in ONE `dag_run` call; chain contract-dependent steps via `dependsOn` instead of editing the same file in parallel.\n"
+  + "- Decompose to fit the task: pass `goal` for a single focused objective, or custom `steps` (`dependsOn`) to structure exploration, parallel modules, and downstream checks in ONE call.\n"
   + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
-  + "`read` (static analysis), `action` (browser/MCP/external ops).\n"
-  + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` (repeat while verifying/reviewing) to deliver in this turn, "
-  + "or brief the user and end your turn for automatic completion wakeup (never emit premature final conclusions from shallow main-session reads while running). "
-  + "Never kill running steps via `proc://.../kill`, and do not inspect unwritten outputs in main cwd or launch another `dag_run` while active.";
+  + "`read` (static analysis), `action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
+  + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` for quick single steps, "
+  + "or brief the user and end your turn for automatic wakeup (never emit premature final conclusions from shallow main-session reads while running, never kill running steps via `proc://.../kill`).";
 function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -75,7 +68,7 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
-    retryable: kit.bool("Optional (action only): keep default true for read-only external queries or probes; set false ONLY for irreversible one-time mutations (pay/send/remote write or delete). Ignored on write steps."),
+    retryable: kit.bool("Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation (payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent operations. Ignored on write steps."),
     join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),

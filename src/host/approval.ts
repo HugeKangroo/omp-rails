@@ -57,10 +57,29 @@ export async function promptHostConfirm(
   } catch { return { approved: false, reason: spec.errorReason }; }
 }
 
+function describeActionPauseCause(step: StepState): string {
+  const reasons: string[] = ["该步骤设为不可自动重试的一次性外部操作（为防重复提交已锁定重跑）"];
+  const feedback = step.repair?.feedback?.trim();
+  const question = step.decision?.question?.trim();
+  if (feedback) reasons.push(`上轮复核/校验未通过：${feedback.replace(/\s+/g, " ").slice(0, 200)}`);
+  else if (question) reasons.push(question.replace(/\s+/g, " ").slice(0, 200));
+  return reasons.join("；");
+}
+
+function summarizeActionReceipt(step: StepState): string {
+  const raw = step.priorReceipt?.trim();
+  if (!raw) return "";
+  const lines = raw.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("[assistant-summary] "));
+  const picked = lines.slice(-2).join(" | ") || raw;
+  return picked.replace(/\s+/g, " ").slice(0, 240);
+}
+
 function formatActionStepBody(run: RunState, step: StepState, answer: string, prompt: string, includePath = false): string {
-  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
+  const cause = describeActionPauseCause(step);
+  const receiptText = summarizeActionReceipt(step);
+  const receipt = receiptText ? `\n上轮外部回执：${receiptText}` : "";
   const pathNote = includePath && step.receiptPath ? `\n回执日志：${step.receiptPath}` : "";
-  return `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}${pathNote}\n\n${prompt}`;
+  return `任务：${run.goal}\n步骤：${step.title} (${step.id})\n触发原因：${cause}\n你的答复：${answer}${receipt}${pathNote}\n\n${prompt}`;
 }
 
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
@@ -89,8 +108,12 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
 }
 export async function verifyHostActionRetryApproval(ctx: any, run: RunState, step: StepState, answer: string): Promise<HostApplyApprovalResult> {
   return promptHostConfirm(ctx, {
-    title: "确认重新开放外部操作权限",
-    body: formatActionStepBody(run, step, answer, "确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）"),
+    title: "确认重新开放一次性外部操作重跑权限",
+    body: formatActionStepBody(
+      run, step, answer,
+      "点确认将重新开放外部/命令工具重做本步骤（若上次在外部系统已生效，可能造成重复提交）；点取消则保持暂停，绝不重跑。",
+      true,
+    ),
     noUiReason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。",
     cancelReason: "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。",
     errorReason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。",
@@ -120,7 +143,14 @@ export async function verifyHostExternalReconciliation(
   const optDone = "已人工核实完成（放行后续，不重放）";
   const optRetry = "已确认未成功，重新开放工具重跑（可能再次操作外部系统）", optKeep = "保持暂停（暂不放行）", optCancel = "取消本次任务";
   const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
-  const title = `请核实外部操作状态：${step.title} (${step.id}) · 任务：${run.goal}（用户答复：${answer.slice(0, 80)}）`;
+  const receiptText = summarizeActionReceipt(step);
+  const titleParts = [
+    `请核实一次性外部操作：${step.title} (${step.id}) · 任务：${run.goal}`,
+    `触发原因：${describeActionPauseCause(step)}`,
+    ...(receiptText ? [`上轮回执：${receiptText}`] : []),
+    `你的答复：${answer.slice(0, 80)}`,
+  ];
+  const title = titleParts.join("\n");
   try {
     if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, run, step, answer, allowRetry, kept);
     const choices = allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]);

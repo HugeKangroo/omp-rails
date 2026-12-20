@@ -7,7 +7,7 @@ import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy } from "../core/policy.ts";
 import {
   addUsage, isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
-  normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec, ZERO_USAGE,
+  normalizeModelSpec, normalizeUsageSummary, RAILS_BRAIN_ROLE, resetModelAvailabilityCache, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
 } from "../core/settings.ts";
 import {
   createToolLifecycleTracker, extractContentText, isToolAllowedInMode,
@@ -21,8 +21,7 @@ import {
 
 export { appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
-let activeChildCreates = 0;
-let savedChildReentryEnv: string | undefined;
+let activeChildCreates = 0, savedChildReentryEnv: string | undefined;
 export function isRailsManagedChild(rawPi: any): boolean {
   if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
   const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
@@ -261,8 +260,9 @@ function resolveHostThinkingLevel(pi: any): string | undefined {
   } catch { return undefined; }
 }
 function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
-  const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
-  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
+  const omp = input.pi?.pi?.settings, { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec, omp), input.hostCtx, omp);
+  const escalated = input.escalateModel && resolveRailsRoleModelSpec(omp, RAILS_BRAIN_ROLE, input.settings.brainModel);
+  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !escalated);
   return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? resolveHostThinkingLevel(input.pi) };
 }
 async function runSingleChildAttempt(

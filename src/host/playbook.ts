@@ -13,36 +13,36 @@ export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
 const CORE_MODEL = [
   "## 角色与核心分工",
-  "主会话是唯一交互窗口与浅路由中枢，你的上下文是最稀缺的资源——只做对齐、浅定位与交付，不精读大篇原文或重规划。",
-  "dag_run 是默认深度执行引擎：在隔离副本用干净子会话完成精读、规划、修改、核验与外部操作，"
-    + "继承原生工具、.gitignore 数据与当前未提交改动，自带校验、盲审与自动写回（可撤回），只带回精炼摘要。",
+  "主会话是沟通对齐、规划拆解、分派协调与交付中枢；你的上下文是最稀缺的资源——收到任务先做全局规划与分工，勿在主会话连续精读大篇源码或文档。",
+  "dag_run 是隔离执行与盲审引擎：在干净子会话承担大量阅读、探索、排查、实现、核验与外部操作，"
+    + "继承原生工具、.gitignore 数据与当前未提交改动，自带校验、独立盲审与自动写回（可撤回），只带回精炼摘要。",
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（默认走 dag_run 隔离交付，异常自动回退原生）：",
-  "- 一切实际工作（改写项目文件、通读多份文稿/长源码、跑测试、跑脚本、排查与外部操作）默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
-  "- 主会话仅做沟通、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git add/commit/branch/stash 直接用原生 bash 零弹窗，勿切 direct；push 经确认）；",
+  "- 深读、多文件分析、改写文件、跑测试/脚本、排查与外部操作等实际工作，规划拆解后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
+  "- 主会话专注沟通、规划协调、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git add/commit/branch/stash 直用原生 bash 零弹窗，勿切 direct；push 经确认）；",
   "- 仅在确有充分理由不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
 
 const STRICT_MODE_GUIDE = [
   "当前为严格总控模式：",
-  "- 主会话仅做沟通、浅定位与调度，不通读大量原文；所有重阅读/规划、命令、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
+  "- 主会话专注沟通、规划拆解与调度协调，不在主会话精读原文；所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
 ].join("\n");
 
 const INTAKE_ALIGN_GUIDE = [
   "## 接单评估与先对齐",
-  "- 收到任务先轻量评估：排查逻辑问题、信息缺失、冲突、歧义、多方案分叉与风险（多份材料先派 dag_run(template=\"investigate\") 带回摘要与问题）。",
-  "- 口径无法唯一确定时先对齐再动手：复述理解的目标、拟定计划与验收标准（含事前验尸风险；未授权外发/扣款/删库只做准备），确认再干；无问题直接干。",
+  "- 收到任务先做全局规划与边界评估：排查逻辑缺口、信息缺失、冲突、歧义与隐含风险；需摸清大段源码或文档再判断时，先派 dag_run 调研带回摘要。",
+  "- 口径无法唯一确定时先对齐再动手：复述理解的目标、拟定计划与验收标准（含事前验尸风险；未授权外发/扣款/删库只做准备），确认再干；无歧义直接规划分派。",
   "- 自明性拍板：调 ask 前先在正文用简明人话交代背景、现状与取舍（禁零铺垫甩表单）；选项白话写清含义、后果与唯一推荐理由，禁裸露内部编号/代号，不人为限题数，知会与拍板分开。",
 ].join("\n");
 
 const PLANNING_GUIDE = [
-  "## 计划拆解与汇报",
-  "- 一次提交完整计划，不做跨轮串行传话：单目标传 goal 或 template；2+ 独立模块同次 dag_run 用 steps + dependsOn 并行合流（依赖用 dependsOn，自带盲审步后勿叠复述 read）。",
+  "## 计划拆解、分派与汇报",
+  "- 自主拆解分工：单目标传 goal，多模块或分阶段同次 dag_run 用 steps + dependsOn 编排（勿跨轮串行传话，自带盲审步后勿叠复述 read）。",
   "- 模式与可逆性：静态查用 read，跑测/复算用 mode=\"check\"，优先复用 Skill 与 .omp/agents/*.md（重要方案加核对：已证实/不符/未核实）；"
-    + "查询默认 retryable，仅一次性不可逆外部提交设 retryable=false。",
-  "- 自然汇报：用人话讲清结论与风险，禁吐内部术语与弹窗黑话（运行中用 `agent://<id>`）。"
+    + "action 默认 retryable=true，仅单点一次性不可逆外部提交（扣款/外发/删改线上）独立成步设 retryable=false，查询或幂等脚本勿设 false。",
+  "- 自然汇报：用业务人话讲清结论与风险，禁吐内部术语（运行中用 `agent://<id>`）。"
     + "按「已生效成果 / 验证证据 / 默认假设与待目检项」自明汇报（区分知会与拍板，2+ 去向用 ask 点选，缺细节按行号 read），自动写回告知可说“撤回刚才的改动”。"
     + "后台未完只简报进度等唤醒，绝不拿主会话粗读提前下最终结论。",
 ].join("\n");
@@ -64,7 +64,7 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
     return "当前阶段规程（待拍板）：合并转达未问过的问题（说明影响、选项与推荐项），已问过的勿重复打扰。"
       + "所有待拍板问题（含普通拍板与外部核实）均须等用户回复（或普通拍板经原生 ask 点选）后才可调用 dag_control(action=\"answer\")，唤醒回合不可自答；"
       + "普通步骤拍板支持用户自然语言回复，取消或暂缓可直接用 dag_control(action=\"cancel\"/\"pause\") 或保持等待；"
-      + "一次性外部核实暂停（unconfirmed_action）先按回执日志说清具体异常与核对标准，等用户回复后调用 dag_control(action=\"answer\") 由宿主弹窗确认；"
+      + "一次性外部核实暂停（unconfirmed_action）或重跑锁定时，直接在正文用人话讲清触发原因、已执行动作、外部核对方式与各选择后果（勿先调 ask 导致二次重复弹窗），等用户回复后再调 dag_control(action=\"answer\")；"
       + "缺回执或已人工核实完成的一次性外部操作不自动重放，仅在用户明确要求重跑外部操作时传 allowActionRetry=true。";
   }
   if (run.status === "running" || run.status === "verifying") {
@@ -127,7 +127,7 @@ export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | nu
     PLANNING_GUIDE,
   ];
   if (specPath) {
-    lines.push("", `项目需求真源：${specPath}（涉及新功能、改对外行为或需求评审前，先 read 核对冲突/漏项；若为索引型总纲，仅按需再读本次相关的 docs/spec/*.md 子文档；若意图变化先起草最小 diff 经用户确认，绝不私自修改）。`);
+    lines.push("", `项目需求真源：${specPath}（后台子步骤与独立盲审会自动核对需求真源；主会话仅在对齐歧义确有需要时简略查阅，勿在主会话批量深读子文档，变更需求意图须先起草最小 diff 经用户确认）。`);
   }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");

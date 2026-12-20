@@ -9,6 +9,7 @@
  *   INV-4: Catastrophic mistake safety parity on BOTH main session and background workers (without false positives)
  *   INV-5: Harness housekeeping cleanup never clobbers already-verified deliverables
  *   INV-6: Prompt KV Cache stability & zero-modal local Git with confirmed remote push
+ *   INV-7: Prompt contract & drift guardrail (planner/coordinator mental model, zero pink-elephant leaks, budget ratchet)
  *
  * RULE FOR FUTURE CHANGES:
  * NEVER silently weaken, skip, or delete an assertion here to make a refactor pass.
@@ -22,6 +23,7 @@ import path from "node:path";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import railsExtension from "../../src/entry.ts";
+import { buildPlaybookBlock, buildStaticPlaybookBlock } from "../../src/host/playbook.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -283,6 +285,44 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       expect(pDirect).toBe(pIdle);
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("INV-7 [Prompt contract & drift guardrail]: locks main-session planner/coordinator identity, forbids pink-elephant jargon leaks, and enforces prompt size budgets", () => {
+    const assistStatic = buildStaticPlaybookBlock("assist", "SPEC.md")!;
+    const strictStatic = buildStaticPlaybookBlock("strict_coordinator", "SPEC.md")!;
+    expect(assistStatic).toContain("规划拆解");
+    expect(assistStatic).not.toContain("不精读大篇原文或重规划");
+    expect(assistStatic).not.toContain("仅按需再读本次相关的 docs/spec/*.md");
+    expect(assistStatic).toContain("原生 bash");
+    expect(assistStatic).toContain("retryable=false");
+    expect(assistStatic.length).toBeLessThanOrEqual(2_200);
+    expect(strictStatic.length).toBeLessThanOrEqual(2_200);
+
+    const { tools } = mountHost(["read", "bash"], new Set(["read"]));
+    const dagRunDesc = String(tools.get("dag_run")?.description ?? "");
+    expect(dagRunDesc).toContain("planning, decomposition, and coordination");
+    expect(dagRunDesc).toContain("local git commands");
+    expect(dagRunDesc.length).toBeLessThanOrEqual(2_200);
+
+    const readyBlock = buildPlaybookBlock("assist", {
+      runId: "r-inv7", cwd: "/tmp", goal: "g", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc",
+      steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["AGENTS.md"], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    const waitingBlock = buildPlaybookBlock("assist", {
+      runId: "r-inv7w", cwd: "/tmp", goal: "g", isGitRepo: true, status: "waiting_decision",
+      steps: [{ id: "a", title: "A", goal: "A", mode: "action", retryable: false, dependsOn: [], join: "all", status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "q", askedAt: 1 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+      spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+    })!;
+    const surfaceTexts = [
+      assistStatic, strictStatic, readyBlock, waitingBlock, dagRunDesc,
+      readFileSync(path.resolve(import.meta.dir, "../../src/host/tool-apply.ts"), "utf8"),
+      readFileSync(path.resolve(import.meta.dir, "../../src/host/approval.ts"), "utf8"),
+      readFileSync(path.resolve(import.meta.dir, "../../src/runner/run-store.ts"), "utf8"),
+    ].join("\n");
+    for (const banned of ["唤起宿主确认弹窗", "拍板落盘", "回“写回”", "宿主确认框", 'dag_apply(action="git")']) {
+      expect(surfaceTexts).not.toContain(banned);
     }
   });
 });

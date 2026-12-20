@@ -1,3 +1,4 @@
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -8,6 +9,8 @@ import {
 } from "./types.ts";
 
 export const PLUGIN_NAME = "omp-rails";
+export const RAILS_BRAIN_ROLE = "rails-brain";
+export const RAILS_WORKER_ROLE = "rails-worker";
 
 export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "" };
 
@@ -20,7 +23,7 @@ const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
 
 const MODE_SET = new Set<string>(RAILS_MODES), RIGOR_SET = new Set<string>(RIGOR_MODES);
-const MODEL_ROLE_SET = new Set(["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "judge"]);
+const MODEL_ROLE_SET = new Set(["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "judge", RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE]);
 const THINKING_SET = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
 
 function resolveDefaultPluginLockPath(explicitProfile?: string): string {
@@ -169,6 +172,47 @@ export function normalizeModelSpec(spec: string | undefined): string | undefined
 export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?: string | string[] } | null): string | undefined {
   if (!agentSpec || agentSpec.source === "bundled") return undefined;
   return normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
+}
+
+export function resolveRailsRoleModelSpec(
+  ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined,
+  role: string,
+  legacySpec?: string,
+): string | undefined {
+  const bound = typeof ompSettings?.getModelRole === "function" ? ompSettings.getModelRole(role) : undefined;
+  if (typeof bound === "string" && bound.trim()) return `@${role}`;
+  return normalizeModelSpec(legacySpec);
+}
+
+export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boolean {
+  if (process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC === "1") return false;
+  const ompSettings = pi?.pi?.settings;
+  if (typeof ompSettings?.getGlobalSettings !== "function" || typeof ompSettings?.getAgentDir !== "function") return false;
+  const agentDir = ompSettings.getAgentDir();
+  if (typeof agentDir !== "string" || !agentDir.trim()) return false;
+  const rawTags = ompSettings.getGlobalSettings()?.modelTags;
+  const existing = rawTags && typeof rawTags === "object" && !Array.isArray(rawTags) ? rawTags as Record<string, unknown> : {};
+  const hasBrain = Object.hasOwn(existing, RAILS_BRAIN_ROLE), hasWorker = Object.hasOwn(existing, RAILS_WORKER_ROLE);
+  if (hasBrain && hasWorker) return false;
+  const merged = {
+    ...existing,
+    ...(hasBrain ? {} : { [RAILS_BRAIN_ROLE]: { name: "Rails Brain", color: "accent" } }),
+    ...(hasWorker ? {} : { [RAILS_WORKER_ROLE]: { name: "Rails Worker", color: "warning" } }),
+  };
+  const exe = path.basename(process.execPath).toLowerCase();
+  const bin = exe && !exe.startsWith("bun") && !exe.startsWith("node") ? process.execPath : (process.env.OMP_COMMAND?.trim() || "omp");
+  const args = ["config", "set", "modelTags", JSON.stringify(merged)];
+  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  try {
+    if (options?.sync) {
+      spawnSync(bin, args, { env, stdio: "ignore" });
+    } else {
+      const child = spawn(bin, args, { env, stdio: "ignore" });
+      child.on("error", () => undefined);
+      child.unref();
+    }
+    return true;
+  } catch (err) { void err; return false; }
 }
 
 export function listHostModels(hostCtx: any): any[] {

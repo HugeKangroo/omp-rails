@@ -3,7 +3,10 @@ import { consumeInlineOrForce, createInlineBudget, resolveInlineCharBudget, tryC
 import { checkEvidence, extractMarkdownToc, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
-import { addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, resolveExplicitModelSpec, resolveModelSpec, ZERO_USAGE } from "../core/settings.ts";
+import {
+  addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
+  resolveExplicitModelSpec, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
+} from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { offloadDiffPatch, planContext, upstreamEvidence } from "./reports.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
@@ -83,7 +86,8 @@ export function selectBlindReviewModelSpec(input: {
   primaryModelSpec?: string;
 }): { modelSpec?: string; visionCapable?: boolean } {
   if (!input.hasVisualArtifacts) return {};
-  const primary = resolveModelSpec(input.primaryModelSpec ?? input.settings.brainModel, input.hostCtx, input.ompSettings);
+  const brain = resolveRailsRoleModelSpec(input.ompSettings, RAILS_BRAIN_ROLE, input.settings.brainModel);
+  const primary = resolveModelSpec(input.primaryModelSpec ?? brain, input.hostCtx, input.ompSettings);
   const primaryCap = modelSupportsImage(primary.model);
   if (primaryCap !== false) return { visionCapable: primaryCap };
   const vision = resolveExplicitModelSpec("@vision", input.hostCtx, input.ompSettings);
@@ -201,7 +205,7 @@ function appendDeliverableReviewSections(
 }
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
-    & Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
+    & Partial<Pick<StepState, "mode" | "retryable" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
   visionCapable?: boolean;
   specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
@@ -243,16 +247,21 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     }
     sections.push(lines.join("\n"));
   }
+  const oneShotSucceeded = input.step.mode === "action" && input.step.retryable === false
+    && (input.step.actionLedger?.succeededCalls ?? 0) > 0 && !input.step.actionLedger?.failedCalls.length && !input.step.externalOutcomeUnconfirmed;
   sections.push(
     "When checking claims against external execution receipts, verify the original target, timeframe, and figures from actual tool outputs (FAIL if outputs contradict claims, omit required facts, or lack required evidence).",
-    "Use UNVERIFIED only for optional human or media checks, never for required facts. Report missing mandatory inputs as blockers, not completed deliverables.",
+    "Use UNVERIFIED ONLY for things a human can actually verify and the machine cannot (visual/media/layout quality, subjective taste, real-world external UI/account outcomes, or hard tool-access limits). NEVER dump internal code/source-audit gaps or runnable script checks onto humans under UNVERIFIED (verify them yourself or FAIL if required; omit minor non-blocking trivia).",
+    ...(oneShotSucceeded ? [
+      "This step is a non-retryable one-time external action that already succeeded per the receipt above; do NOT FAIL for minor prose tweaks or optional extra checks that would force re-running an irreversible external action (FAIL only if the actual external result violates the goal or lacks required factual proof).",
+    ] : []),
     "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. "
       + "For no-commit requests, check only actual user-branch or worker-created commits — NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED.",
     "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
     canProbe
       ? 'When code, scripts, calculations, or tests are added or changed, check whether existing tests truly falsify a degenerate implementation; if an edge case, boundary input, or numerical claim remains unproven by the listed checks, run 1–2 fast (<5s) non-mutating local probes via bash/eval/lsp ("reasoning a case through is not running it").'
       : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint (avoid coincidental inputs where broken logic still passes).",
-    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only (plain user-facing wording, no internal API/config identifiers):\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing requires genuine human sign-off. Never list an empty item. Plain user-facing wording only, no internal API/config identifiers:\nUNVERIFIED:\n- <human-verifiable visual/real-world item with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
   return sections.join("\n\n");
@@ -289,7 +298,7 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
 }
 
 function resolveReviewerRouting(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
-  const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? input.settings.brainModel;
+  const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? resolveRailsRoleModelSpec(input.pi?.pi?.settings, RAILS_BRAIN_ROLE, input.settings.brainModel);
   const routing = selectBlindReviewModelSpec({
     hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,
     hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec,

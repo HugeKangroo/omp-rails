@@ -4,7 +4,7 @@ import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { readOptionalText } from "../core/paths.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
-import { normalizeCustomAgentModel, normalizeModelSpec } from "../core/settings.ts";
+import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
@@ -184,11 +184,18 @@ export function buildStepUserPrompt(
   const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
   return parts.join("\n\n");
 }
-export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel" | "noContextFiles">, agentSpec: DiscoveredAgentSpec | null): string | undefined {
+export function pickModelSpec(
+  input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel" | "noContextFiles">,
+  agentSpec: DiscoveredAgentSpec | null,
+  ompSettings?: { getModelRole?: (role: string) => string | undefined },
+): string | undefined {
   const stepModel = normalizeModelSpec(input.step.model);
   if (stepModel) return stepModel;
-  if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
+  const brain = resolveRailsRoleModelSpec(ompSettings, RAILS_BRAIN_ROLE, input.settings.brainModel);
+  if (input.escalateModel) return brain;
   const customModel = normalizeCustomAgentModel(agentSpec);
   if (customModel) return customModel;
-  return normalizeModelSpec(input.step.mode === "read" || input.noContextFiles ? input.settings.brainModel : input.settings.workerModel);
+  return input.step.mode === "read" || input.noContextFiles
+    ? brain
+    : resolveRailsRoleModelSpec(ompSettings, RAILS_WORKER_ROLE, input.settings.workerModel);
 }

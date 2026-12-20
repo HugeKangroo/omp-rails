@@ -12,6 +12,7 @@ const MAX_INLINE_BUDGET_CHARS = 300_000;
 const INLINE_BUDGET_RATIO = 0.25;
 const CONSERVATIVE_CHARS_PER_TOKEN = 2.5;
 const METER_PREFIX = "[context:";
+const HIGH_INLINE_READ_CHARS = 16_000;
 const TAIL_ELIGIBLE_ROLES = new Set(["user", "toolResult", "tool", "custom"]);
 const DELEGATE_TOOLS = new Set(["dag_run", "task"]);
 const EXCLUDED_INLINE_TOOLS = new Set(["dag_run", "dag_control", "dag_apply", "project_audit", "task", "ask", "wait"]);
@@ -113,7 +114,11 @@ export function createContextEconomyTracker() {
       const sessTokens = Math.max(Math.round(sessionInlineChars / 3.5), turnTokens);
       parts.push(`session +${formatKTokens(sessTokens)} (${sessionInlineCalls} inline)`);
     }
-    return parts.length ? `${METER_PREFIX} ${parts.join(" · ")}]` : null;
+    if (!parts.length) return null;
+    const nudge = turnInlineChars >= HIGH_INLINE_READ_CHARS
+      ? " — 本轮主会话内联读取偏多，深读与分析交由 dag_run 可保持主上下文精炼并获得独立盲审"
+      : "";
+    return `${METER_PREFIX} ${parts.join(" · ")}]${nudge}`;
   };
 
   return {

@@ -21,7 +21,7 @@
    - **外部操作**。一次性不可逆外部操作须独立成步并设 `retryable: false`（或 `actionRetry: "hold"`）；此类操作在回执缺失或调用异常时暂停人工核实，不得自动重放已执行的操作。默认可重试查询/探针与本地 `write` 步骤不触发外部重放锁。
 4. **零热会话复用，主会话零污染，完整继承 OMP 执行能力。** 每个子步骤每次尝试都是干净短命 `createAgentSession`（受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills、原生 `toolCallLoopGuard` 与其他已启用扩展；零历史盲审、本地核验 `check` 与不可信项目保持精简隔离，其中 `check` 禁用写文件、MCP、浏览器与扩展发现，仅保留只读与本地计算/检验工具；所有子步骤通过原生 `createSubagentSettings` / `overlay` 强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 后台调度器）；工具返回严守紧凑 L1 摘要，前台每轮最多注入 1 块 `<omp-rails-playbook>`。
 5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止直接覆写（含原生 `task` 子代理）与自动写回。必须经 `dag_run` 隔离修改后先调用 `dag_apply(action="preview")` 展示差异并说明，再调用 `dag_apply(action="apply")` 唤起宿主确认弹窗由真人确认写回（无 UI 环境自动阻断）。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
-6. **面向用户的设置只留极简 5 项意图控件。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`brainModel`、`workerModel`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门。
+6. **面向用户的设置只留极简 3 项意图控件，模型选择归位 OMP 原生 `/model`。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门；后台脑/执行模型由插件自动注册 OMP 原生 `modelTags`（`rails-brain` / `rails-worker`），用户在 `/model` 中直接指派，未绑定时兼容旧版 `brainModel`/`workerModel` 并回退继承主会话活跃模型。
 
 ## 2. 开发纪律与投入重心（硬性红线）
 
@@ -32,7 +32,7 @@
    - **第二重心（关键文件硬边界与高发真缺陷）**：守住关键文件/文件夹（内建受保护路径 + 项目自定义 `requireApproval`）的前后台一致强审批，以及真实使用中会导致丢编辑、交草稿、重复提交的高发缺陷。
    - **第三重心（真实模型与真实任务验证）**：优先用真实云端模型与日常任务（代码、运维/脚本、调研方案、文档素材）的实盘对照结果指导取舍与删改，而非仅凭理论推演迭代。
    - **明确停止线（极端边缘防御）**：对人为构造的多进程精确交错、极低概率目录破坏等极端理论竞态，做到清晰报错或保守降级即止，禁止陷入无休止的纯对抗边缘探针加固循环（已复现会静默丢编辑、漏交成品或重复外部提交的缺陷不在豁免内，须先阻断）。
-4. **默认产品口径与哲学不变量防退化红线。** 任何改变默认用户体感或风险/摩擦边界的策略切换（默认走 DAG 极性、普通文件默认写回方式、外部操作默认重试策略、受保护路径范围、增删用户设置），必须经负责人明确批准后才可改动，禁止在缺陷修复或重构中单方面悄悄改写默认口径。`test/unit/philosophy-invariants.test.ts` 锁死了 6 条不可退化的行为底线，严禁为让重构通过而静默删改或放松其中的断言；凡策略/提示词改动须使用非前沿快模型（如 `deepseek/deepseek-flash`）做实盘回归验证，防止强模型掩盖代码护栏漏洞。
+4. **默认产品口径与哲学不变量防退化红线。** 任何改变默认用户体感或风险/摩擦边界的策略切换（默认走 DAG 极性、普通文件默认写回方式、外部操作默认重试策略、受保护路径范围、增删用户设置），必须经负责人明确批准后才可改动，禁止在缺陷修复或重构中单方面悄悄改写默认口径。`test/unit/philosophy-invariants.test.ts` 锁死了 7 条不可退化的行为与提示词契约底线（含 `INV-7` 角色心智、禁词与体积棘轮），严禁为让重构通过而静默删改或放松其中的断言；凡策略/提示词改动须使用非前沿快模型（`bun run eval:live`，默认 `deepseek/deepseek-flash`）做实盘回归验证，防止强模型掩盖代码护栏漏洞。
 
 ## 3. 工程约束与提交前门禁
 

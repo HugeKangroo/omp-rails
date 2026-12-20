@@ -64,7 +64,7 @@ omp
 
   需要你选方案、补材料或确认时，直接在主会话回答即可。关键问题会优先提，普通问题尽量合并，互不依赖的工作继续。你可以只回答其中一项，其余问题继续等。无需切换到后台逐个找人。
 
-  你可以按步骤精确控制范围，例如说“只恢复本地分析，先别导出”。若所配可选副模型（如 `brainModel` / `workerModel`）配额耗尽或服务异常，插件会自动回退到当前主会话活跃模型完成执行或独立复核；若连主会话模型也暂时断网或无可用额度，已完成步骤和待复核快照会原地封存为暂停状态，恢复网络或切换可用模型后继续即可直接从断点补审或续跑，不会作废已完成成果。
+  你可以按步骤精确控制范围，例如说“只恢复本地分析，先别导出”。若所配可选角色模型（OMP `/model` 中的 `Rails Brain` / `Rails Worker` 或旧版 `brainModel` / `workerModel`）配额耗尽或服务异常，插件会自动回退到当前主会话活跃模型完成执行或独立复核；若连主会话模型也暂时断网或无可用额度，已完成步骤和待复核快照会原地封存为暂停状态，恢复网络或切换可用模型后继续即可直接从断点补审或续跑，不会作废已完成成果。
 
   并行执行的分支可在 Agent Hub 查看。合并发生冲突时保留分支快照和冲突文件清单，解决后还需重新验收。
 
@@ -110,14 +110,12 @@ omp
 
 ## 4. 极简设置与可选诊断命令
 
-在 OMP 的 **`/settings → Plugins → omp-rails`** 设置全局偏好。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands` 和 `docSyncRules`。
+在 OMP 的 **`/settings → Plugins → omp-rails`** 设置 3 项全局意图偏好，在 OMP 原生 **`/model`** 选择器中按需为 **`Rails Brain`**（只读分析、独立盲审与升级返修）和 **`Rails Worker`**（文件修改、本地核验与外部操作）绑定模型（插件启动时自动注册这两个原生角色标签，未绑定则自动继承当前主会话活跃模型，无需手改配置；已有的旧版 `brainModel`/`workerModel` 覆盖仍自动向后兼容）。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands` 和 `docSyncRules`。
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `mode` | `"assist"` | 默认分层伴随模式（路线 A：主会话保留全部读/宿主/技能/扩展工具与轻量 `bash` 本地 Git，文件改动自动交 `dag_run` 隔离盲审与备份撤回，前后台共享 L2/L3 防错底线；遇隔离或写回异常自动回退原生并记录 `~/.omp/rails-fallback.jsonl`）。`strict_coordinator` 无回退锁只读调度，`off` 停止接管新任务。 |
 | `rigor` | `"balanced"` | `fast`、`balanced`、`strict` 分别最多自动返修 1、2、3 轮。`balanced` 强制复核最终交付，中间步骤可按需跳过。`strict` 强制逐步复核。受保护文件始终要审。 |
-| `brainModel` | `"inherit"` | 只读步骤、盲审和升级返修的默认模型，不切换主会话模型。可在 OMP 中选择角色，项目覆盖也支持 `@role` 或 `provider/model`。 |
-| `workerModel` | `"inherit"` | 后台文件修改、本地核验与外部操作的默认模型。两项模型设置的 `inherit` 均表示继承当前 OMP 模型。 |
 | `actionRetry` | `"auto"` | 外部步骤仅收到匹配的失败回执时允许重试。`hold` 遇错暂停。显式的步骤设置优先，修改偏好不会改变已创建的步骤。 |
 
 可选诊断命令（日常无需记忆）：

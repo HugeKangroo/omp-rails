@@ -147,7 +147,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(block).toContain("不用后台");
     expect(block).toContain("原生 task");
     for (const guide of [block, strictBlock]) {
-      for (const cue of ["主会话是唯一交互窗口", "一次提交完整计划，不做跨轮串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
+      for (const cue of ["规划拆解", "勿跨轮串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
         expect(guide).toContain(cue);
       }
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
@@ -449,7 +449,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const res = await before({ systemPrompt: ["Native OMP"] }, { cwd: dir, isProjectTrusted: true });
       expect(Array.isArray(res?.systemPrompt)).toBe(true);
       expect(res.systemPrompt.join("\n")).toContain("<omp-rails-playbook>");
-      expect(res.systemPrompt.join("\n")).toContain("主会话是唯一交互窗口");
+      expect(res.systemPrompt.join("\n")).toContain("规划拆解");
       expect(res.systemPrompt.join("\n")).toContain("验收标准");
       expect(res.systemPrompt.join("\n")).toContain("已生效成果 / 验证证据 / 默认假设与待目检项");
       expect(res.systemPrompt.join("\n")).toContain("撤回刚才的改动");
@@ -1661,5 +1661,38 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
+  });
+
+  test("external retry & reconciliation confirmations include trigger cause, review feedback, and receipt without leaking tool call IDs", async () => {
+    const { verifyHostActionRetryApproval, verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");
+    const confirmCalls: Array<{ title: string; body: string }> = [];
+    const selectCalls: Array<{ title: string; choices: string[] }> = [];
+    const run: any = { runId: "r-act", cwd: "/tmp", goal: "发布工单通知" };
+    const step: any = {
+      id: "notify", title: "发送外部通知", mode: "action", retryable: false,
+      repair: { feedback: "独立盲审发现问题：\n- 回执缺少目标工单编号证明", round: 1 },
+      priorReceipt: "[mcp_ticket] OK: created ticket\n[assistant-summary] 已发送",
+      receiptPath: "/tmp/notify.receipt.log",
+      decision: { kind: "unconfirmed_action", question: "一次性外部操作调用返回失败", askedAt: 1 },
+    };
+
+    const resConfirm = await verifyHostActionRetryApproval(
+      { hasUI: true, ui: { confirm: async (title: string, body: string) => { confirmCalls.push({ title, body }); return true; } } },
+      run, step, "重新跑一次",
+    );
+    expect(resConfirm.approved).toBe(true);
+    expect(confirmCalls[0]!.body).toContain("触发原因：");
+    expect(confirmCalls[0]!.body).toContain("回执缺少目标工单编号证明");
+    expect(confirmCalls[0]!.body).toContain("[mcp_ticket] OK: created ticket");
+    expect(confirmCalls[0]!.body).toContain("点确认将重新开放外部/命令工具重做本步骤");
+
+    const resSelect = await verifyHostExternalReconciliation(
+      { hasUI: true, ui: { select: async (title: string, choices: string[]) => { selectCalls.push({ title, choices }); return choices[0]; } } },
+      run, step, "已核实", false, true,
+    );
+    expect(resSelect.decision).toBe("confirmed");
+    expect(selectCalls[0]!.title).toContain("触发原因：");
+    expect(selectCalls[0]!.title).toContain("回执缺少目标工单编号证明");
+    expect(selectCalls[0]!.title).toContain("[mcp_ticket] OK: created ticket");
   });
 });
