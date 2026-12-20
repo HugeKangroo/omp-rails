@@ -1,4 +1,4 @@
-import type { AgentLaneCallbacks, AgentLaneLauncher } from "../runner/dag-scheduler.ts";
+import type { AgentLaneCallbacks, AgentLaneLauncher } from "../runner/step-verify.ts";
 
 interface StartAgentCtxLike { id?: string; signal?: AbortSignal; setActivity?: (label: string) => void; append?: (msg: unknown) => void; }
 

@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import type { RunState } from "../../src/core/types.ts";
+import { externalIssue, requiresReconciliation } from "../../src/core/receipts.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
-import { externalIssue, requiresReconciliation } from "../../src/runner/run-store.ts";
 import type { SchedulerRuntime } from "../../src/runner/step-verify.ts";
 
 const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };

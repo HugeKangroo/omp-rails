@@ -28,7 +28,7 @@ function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { o
   };
 }
 
-export interface GitRepoInfo { isGit: boolean; root: string; headSha?: string; gitBaseline?: string; }
+interface GitRepoInfo { isGit: boolean; root: string; headSha?: string; gitBaseline?: string; }
 
 export function inspectGitRepo(cwd: string, captureRef = false): GitRepoInfo {
   const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
@@ -52,9 +52,7 @@ export function ensureWorktreeExcluded(repoRoot: string): void {
     if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-rails/")) {
       appendFileSync(excludeFile, `${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-rails/\n`, "utf8");
     }
-  } catch {
-    return;
-  }
+  } catch (err) { void err; }
 }
 
 export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; stageRoot?: string; }
@@ -65,6 +63,7 @@ function listGitIgnoredRoots(repoRoot: string): string[] {
 }
 
 function addGitWorktree(repoRoot: string, branchName: string, worktreePath: string, baseCommit: string, label: string): WorktreeHandle {
+  ensureWorktreeExcluded(repoRoot);
   mkdirSync(path.dirname(worktreePath), { recursive: true });
   runGit(repoRoot, ["worktree", "prune"]);
   const add = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, baseCommit]);
@@ -74,7 +73,6 @@ function addGitWorktree(repoRoot: string, branchName: string, worktreePath: stri
 }
 
 export function createStepWorktree(input: { repoRoot: string; runId: string; stepId: string; baseCommit: string }): WorktreeHandle {
-  ensureWorktreeExcluded(input.repoRoot);
   const safeStep = input.stepId.replace(/[^a-zA-Z0-9_-]/g, "-");
   const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, safeStep);
   const branchName = `omp-rails/${input.runId}/${safeStep}`;
@@ -86,7 +84,6 @@ export function createStepWorktree(input: { repoRoot: string; runId: string; ste
 export function createInternalWorktree(input: {
   repoRoot: string; runId: string; kind: "clean" | "verify" | "integrate"; tag?: string; baseCommit: string;
 }): WorktreeHandle {
-  ensureWorktreeExcluded(input.repoRoot);
   const safeTag = input.tag ? `-${input.tag.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 32)}` : "";
   const leaf = `${input.kind}${safeTag}-${randomUUID().slice(0, 8)}`;
   const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, "_internal", leaf);
@@ -217,7 +214,7 @@ export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeR
   return { gitFiles, edits: [...edits, ...others] };
 }
 
-export interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
+interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
 
 export function prepareApplyCandidate(repoRoot: string, baseCommit: string, candidateCommit: string): PreparedApplyCandidate {
   const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
@@ -254,16 +251,26 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
   if (branchName && branchName.startsWith("omp-rails/")) runGit(repoRoot, ["branch", "-D", branchName]);
 }
 
+function listRegisteredWorktrees(repoRoot: string): Array<{ rawPath: string; realPath: string; branch?: string }> {
+  const list = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+  if (!list.ok) return [];
+  const entries: Array<{ rawPath: string; realPath: string; branch?: string }> = [];
+  for (const line of list.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      const rawPath = line.slice("worktree ".length).trim();
+      entries.push({ rawPath, realPath: safeRealpath(rawPath) });
+    } else if (entries.length && line.startsWith("branch refs/heads/")) {
+      entries[entries.length - 1]!.branch = line.slice("branch refs/heads/".length).trim();
+    }
+  }
+  return entries;
+}
+
 export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: readonly string[]): void {
   const runDir = path.resolve(repoRoot, ".omp-rails", "worktrees", runId), runDirReal = safeRealpath(runDir);
   if (existsSync(runDir)) {
-    const list = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
-    if (list.ok) {
-      for (const line of list.stdout.split(/\r?\n/)) {
-        if (!line.startsWith("worktree ")) continue;
-        const rawWt = line.slice("worktree ".length).trim(), wtReal = safeRealpath(rawWt);
-        if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
-      }
+    for (const wt of listRegisteredWorktrees(repoRoot)) {
+      if (wt.realPath === runDirReal || wt.realPath.startsWith(runDirReal + path.sep)) runGit(repoRoot, ["worktree", "remove", "--force", wt.rawPath]);
     }
     safeRemoveTree(runDir);
   }
@@ -278,26 +285,14 @@ export function pruneOrphanWorktrees(repoRoot: string, keepRunIds: ReadonlySet<s
   const orphanBranches = new Map<string, string[]>();
   const wtRoot = path.resolve(repoRoot, ".omp-rails", "worktrees"), wtRootReal = safeRealpath(wtRoot);
   if (existsSync(wtRoot)) {
-    try {
-      for (const name of readdirSync(wtRoot)) {
-        if (SAFE_RUN_ID_RE.test(name) && !keepRunIds.has(name)) orphanBranches.set(name, []);
-      }
-    } catch (err) { void err; }
+    try { for (const name of readdirSync(wtRoot)) if (SAFE_RUN_ID_RE.test(name) && !keepRunIds.has(name)) orphanBranches.set(name, []); }
+    catch (err) { void err; }
   }
-  const list = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
-  if (list.ok) {
-    let curRunId: string | undefined;
-    for (const line of list.stdout.split(/\r?\n/)) {
-      if (!line.trim()) { curRunId = undefined; continue; }
-      if (line.startsWith("worktree ")) {
-        const wtReal = safeRealpath(line.slice("worktree ".length).trim());
-        const rel = wtReal.startsWith(wtRootReal + path.sep) ? wtReal.slice(wtRootReal.length + 1).split(path.sep)[0] : undefined;
-        curRunId = rel && SAFE_RUN_ID_RE.test(rel) && !keepRunIds.has(rel) ? rel : undefined;
-        if (curRunId && !orphanBranches.has(curRunId)) orphanBranches.set(curRunId, []);
-      } else if (curRunId && line.startsWith("branch refs/heads/")) {
-        orphanBranches.get(curRunId)!.push(line.slice("branch refs/heads/".length).trim());
-      }
-    }
+  for (const wt of listRegisteredWorktrees(repoRoot)) {
+    const rel = wt.realPath.startsWith(wtRootReal + path.sep) ? wt.realPath.slice(wtRootReal.length + 1).split(path.sep)[0] : undefined;
+    if (!rel || !SAFE_RUN_ID_RE.test(rel) || keepRunIds.has(rel)) continue;
+    if (!orphanBranches.has(rel)) orphanBranches.set(rel, []);
+    if (wt.branch) orphanBranches.get(rel)!.push(wt.branch);
   }
   for (const [id, branches] of orphanBranches) cleanupRunWorktrees(repoRoot, id, branches);
   if (orphanBranches.size > 0) runGit(repoRoot, ["worktree", "prune"]);

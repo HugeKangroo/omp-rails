@@ -1,16 +1,15 @@
-import { readdirSync } from "node:fs";
 import path from "node:path";
-import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
-import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "./settings.ts";
+import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { forEachProjectOverride, readPluginOverrideSettings } from "./settings.ts";
 
-export const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
+const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
 
-export interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
+interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 
 export interface GovernanceHighlight {
   sensitiveFiles: string[]; sensitiveLinks?: string[]; docDriftSummary?: string; specHint?: string; suggestedDocs: string[];
 }
-export interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: boolean; }
+interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: boolean; }
 
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
 const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
@@ -24,7 +23,7 @@ const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**",
 const ORDINARY_DOCS = ["README.md", "docs/**"];
 const NON_TRIGGERS = [...ORDINARY_DOCS, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
 
-export function isInstructionBasename(relPath: string): boolean {
+function isInstructionBasename(relPath: string): boolean {
   const base = path.posix.basename(normalizeRelPath(relPath)).toLowerCase();
   return INSTRUCTION_BASENAMES.includes(base as (typeof INSTRUCTION_BASENAMES)[number]);
 }
@@ -68,7 +67,7 @@ function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
   let rules: DocSyncRule[] | undefined;
   forEachProjectOverride(cwd, isProjectTrusted, "docSyncRules", onWarning, (file, root) => {
-    const raw = (readJsonRecord(file, onWarning)?.settings as Record<string, { docSyncRules?: unknown } | undefined> | undefined)?.[PLUGIN_NAME]?.docSyncRules;
+    const raw = readPluginOverrideSettings(file, onWarning).section?.docSyncRules;
     if (raw === undefined) return;
     if (!Array.isArray(raw)) { onWarning?.(`Ignored docSyncRules in ${file}: expected an array.`); return; }
     rules = raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null);
@@ -86,9 +85,7 @@ function scanNestedProtectedSymlinks(inspectDir: string, custom: boolean): { rel
   let visited = 0;
   const walk = (absDir: string, relDir: string, depth: number): void => {
     if (depth > 12 || visited >= 600) return;
-    let ents;
-    try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
-    for (const ent of ents) {
+    for (const ent of readSortedDirEntries(absDir)) {
       if (++visited > 600) return;
       const rel = relDir ? `${relDir}/${ent.name}` : ent.name;
       if (ent.isSymbolicLink()) {

@@ -13,7 +13,6 @@ const EXPLICIT_CONFIRMED_RE = /^(?:已人工核实完成|已核实完成|已确�
 const OPT_MARKER_RE = /^(?:[（(]\s*([a-z]|\d+)\s*[）)]|([a-z]|\d+)\s*(?:[.)、:：,，\-—]|\s+))\s*/i;
 
 const INTERROGATIVE_LEAD_RE = /^(?:请问|能否|能不能|可否|可以吗|为什么|怎么|是不是|是否)/i;
-export const isConfirmedFailed = (text: string): boolean => CONFIRMED_FAILED_RE.test(text.trim());
 function isCompoundOrdinaryAnswer(text: string): boolean {
   const clauses = text.split(/[,，;；。\n]+/).map((c) => c.trim()).filter(Boolean);
   if (clauses.length < 2) return false;

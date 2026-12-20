@@ -404,4 +404,33 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       rmSync(cacheRoot, { recursive: true, force: true });
     }
   });
+
+  test("allows quoted heredoc git commit directly in assist mode while keeping non-git/unquoted/chained heredocs guarded", () => {
+    const dir = makeTempGitRepo();
+    try {
+      const { handlers } = mountExtension(["read", "bash"], new Set(["read"]));
+      const call = handlers.get("tool_call")!;
+      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
+
+      expect(call({ toolName: "bash", input: { command: "git commit -F - <<'EOF'\nchore: baseline\n\ndetails\nEOF" } }, ctx)).toBeUndefined();
+      expect(call({ toolName: "bash", input: { command: "git add -A\ngit commit -F - <<'EOF'\nchore: baseline\nEOF\ngit status" } }, ctx)).toBeUndefined();
+
+      for (const bad of [
+        "cat <<'EOF' > AGENTS.md\nhack\nEOF",
+        "git commit -F - <<'EOF' > AGENTS.md\nmsg\nEOF",
+        "git commit -F - <<EOF\n$(rm -rf /)\nEOF",
+        "git commit -F - <<'EOF' && rm -rf /\nmsg\nEOF",
+        "sh <<'EOF'\nrm -rf /\nEOF",
+      ]) {
+        expect(call({ toolName: "bash", input: { command: bad } }, ctx)?.block).toBe(true);
+      }
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: { pi: { isReadOnlyAgent: () => false } },
+        ev: { toolName: "bash", input: { command: "sh <<'EOF'\nrm -rf /\nEOF" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", stepMode: "write",
+      }).action).toBe("block");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

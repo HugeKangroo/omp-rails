@@ -1,11 +1,12 @@
 import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
+import { requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import type { RailsMode, RailsSettings, RunState, StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { collectRunUnverifiedNotes, requiresExternalConfirmation, requiresReconciliation, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };

@@ -1,10 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
-import { createInlineBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { consumeInlineOrForce, createInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
+import { readOptionalText } from "../core/paths.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
-import { normalizeModelSpec } from "../core/settings.ts";
+import { normalizeCustomAgentModel, normalizeModelSpec } from "../core/settings.ts";
 import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
@@ -83,28 +83,19 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   if (agentSpec?.output !== undefined) blocks.push(`Return only JSON matching this OMP output schema (JTD or JSON Schema):\n${JSON.stringify(agentSpec.output)}`);
   return blocks.join("\n\n");
 }
-function readOptionalText(filePath?: string): string | undefined {
-  if (!filePath || !existsSync(filePath)) return undefined;
-  try {
-    const raw = readFileSync(filePath, "utf8").trim();
-    return raw || undefined;
-  } catch { return undefined; }
-}
 function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boolean {
   if (!history || history.length < 2) return false;
   const latest = history.at(-1)!, prev = new Set(history.at(-2)!.issueKeys);
   return latest.issueKeys.some((key) => prev.has(key));
 }
 function formatReceiptPrompt(step: StepState, budget?: InlineBudgetTracker): string | null {
-  const diskLog = readOptionalText(step.receiptPath);
-  const inlineText = diskLog ?? step.priorReceipt?.trim();
+  const inlineText = readOptionalText(step.receiptPath) ?? step.priorReceipt?.trim();
   if (!inlineText && !step.receiptPath && !step.hadExternalSideEffect) return null;
   const head = step.hadExternalSideEffect
     ? "Previous execution output / receipt (one-time external tools ALREADY happened; do NOT repeat external submissions, sends, or creates — revise the report, verify read-only, or call need_decision):"
     : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
   const logHint = step.receiptPath ? `\nCaptured receipt log (redacted; may be capped on disk): ${step.receiptPath}` : "";
-  if (inlineText && (!step.receiptPath || tryConsumeInlineBudget(budget, inlineText))) {
-    if (!step.receiptPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - inlineText.length);
+  if (inlineText && consumeInlineOrForce(budget, inlineText, Boolean(step.receiptPath))) {
     return `${head}${logHint}\n~~~~\n${inlineText}\n~~~~`;
   }
   if (step.receiptPath) {
@@ -117,8 +108,7 @@ function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker)
   const draftText = readOptionalText(draftPath) ?? step.repair?.draft?.trim();
   if (!draftText && !draftPath) return null;
   const head = "Previous draft (rejected — preserve all already-accurate sections intact and fix ONLY the rejected items after re-verifying original sources; do NOT rewrite unrelated verified sections from scratch):";
-  if (draftText && (!draftPath || tryConsumeInlineBudget(budget, draftText))) {
-    if (!draftPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - draftText.length);
+  if (draftText && consumeInlineOrForce(budget, draftText, Boolean(draftPath))) {
     const refLine = draftPath ? `\nSaved verbatim at ${draftPath}.` : "";
     return `${head}${refLine}\n~~~~\n${draftText}\n~~~~`;
   }
@@ -198,9 +188,7 @@ export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settin
   const stepModel = normalizeModelSpec(input.step.model);
   if (stepModel) return stepModel;
   if (input.escalateModel) return normalizeModelSpec(input.settings.brainModel);
-  if (agentSpec && agentSpec.source !== "bundled") {
-    const customModel = normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
-    if (customModel) return customModel;
-  }
+  const customModel = normalizeCustomAgentModel(agentSpec);
+  if (customModel) return customModel;
   return normalizeModelSpec(input.step.mode === "read" || input.noContextFiles ? input.settings.brainModel : input.settings.workerModel);
 }

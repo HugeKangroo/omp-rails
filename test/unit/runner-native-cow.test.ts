@@ -8,11 +8,11 @@ import { inspectChangedGovernance } from "../../src/core/doc-governance.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
-import { cowSnapshotTreePath, captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts, cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
+import { cowBuildPreview, cowSnapshotTreePath, captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts, cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
+import { cowListPendingConflictMarkers, cowMergeSnapshots } from "../../src/runner/cow-merge.ts";
 import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import {
-  cowBuildPreview, cowCaptureBaseline, cowCreateWorkspace, cowListPendingConflictMarkers,
-  cowMergeSnapshots, cowPrepareApply, cowRemoveWorkspace, cowSealStepChanges,
+  cowCaptureBaseline, cowCreateWorkspace, cowPrepareApply, cowRemoveWorkspace, cowSealStepChanges,
   isAllowedCowCacheDir, resolveCowProjectCacheBase,
 } from "../../src/runner/native-cow.ts";
 import { buildRunApplyPreview, executeRunApply } from "../../src/runner/run-delivery.ts";

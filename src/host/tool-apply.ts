@@ -1,13 +1,12 @@
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
 import type { RailsSettings, RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
-import { computeRunVerifyConfigHash } from "../runner/run-delivery.ts";
+import { offloadPreviewPatch } from "../runner/reports.ts";
+import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
+import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
+import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
 import {
-  collectRunUnverifiedNotes, isCandidateVerified, offloadPreviewPatch, persistPreviewedCandidateSig,
-  resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE,
-} from "../runner/run-store.ts";
-import {
-  checkSensitiveApplyBarrier, confirmCandidateApply, formatFileList, recordSensitivePreview,
+  checkSensitiveApplyBarrier, confirmCandidateApply, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
   type DirectModeController, type SensitivePreviewRecord,
 } from "./approval.ts";
 import { syncHostStatusUi } from "./status-ui.ts";
@@ -63,21 +62,21 @@ function handleApplyPreview(
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
     lines.push(
       `⚠️ 重要提示：本次改动包含会持久影响后续 AI 规则、盲审或自动命令的受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。`
-        + "请用自明人话说明「为什么需确认 + 即将生效的核心规则/命令」（纯知会备注与可选建议分开写，禁吐内部弹窗词或源码函数名）；"
-        + "无多分支时在同一轮直接调用 dag_apply(action=\"apply\") 确认，有可选加项时用原生 ask 弹选项，勿让用户先打字回“写回”。",
+        + "请用业务人话说明「为什么需确认 + 即将生效的核心规则/命令」（纯知会备注与可选去向彻底分节，不露底层函数名、配置字段名或确认机制词）；"
+        + "无附加分支时在同一轮简述后直接调用 dag_apply(action=\"apply\") 一轮完成确认，若附带可选加项则立刻用原生 ask 给选项点选，不要停轮让用户手打文字确认。",
     );
   } else if (run.status === "ready_to_apply" && preview?.changedFiles.length) {
     lines.push(
-      "提示：本次仅含普通文件，核对差异无误后，在同一轮用自明人话简述改动要点并直接调用 dag_apply(action=\"apply\") 确认写回"
-        + "（有可选分支时用原生 ask 弹选项，勿先让用户打字回“写回”，也勿吐内部弹窗词）。",
+      "提示：本次仅含普通文件，核对差异无误后，在同一轮用人话简述改动要点并直接调用 dag_apply(action=\"apply\") 一轮完成确认"
+        + "（若有可选分支则立刻用原生 ask 给选项点选，不要停轮让用户手打确认，也不提内部机制词）。",
     );
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
-  if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（用人话如实转告未测范围，与可选加项分开写，勿照抄内部函数名或称已自动通过）：\n- ${unverified.join("\n- ")}`);
+  if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（纯知会，用业务人话如实转告未测范围，与可选加项彻底分节，不照抄内部函数名或称已自动通过）：\n- ${unverified.join("\n- ")}`);
   const visualPreviews = collectPreviewVisualPaths(run);
   if (visualPreviews.length > 0) lines.push(`视觉预览路径（写回前可直接 read 查看）：${formatFileList(visualPreviews, 10)}`);
-  if (governance.docDriftSummary) lines.push(`文档同步提示：${governance.docDriftSummary}`);
+  if (governance.docDriftSummary) lines.push(`可选后续 · 文档同步（若向用户提供是否顺便补改的选择，请单独成节并用原生 ask 点选）：${governance.docDriftSummary}`);
   if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
   if (preview) lines.push(...formatPreviewDiffLines(run, preview, governance));
   else if (run.status === "apply_failed") lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
@@ -114,10 +113,7 @@ async function handleApplyCommit(
     syncHostStatusUi(ctx, mode, latest, { directMode: deps.directMode?.state() });
     if (latest?.status === "apply_failed" && mode === "assist" && deps.directMode) {
       const fb = await deps.directMode.triggerAutoFallback(ctx, { source: "apply_failed", reason: res.error ?? "写回工作区中断", runId: cur.runId });
-      const note = fb.unlocked
-        ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，可直接核查或处理工作区（受保护文件仍禁直写）。`
-        : "";
-      return textResult(`写回失败：${res.error}${note}`);
+      return textResult(`写回失败：${res.error}${formatFallbackUnlockNote(fb, "可直接核查或处理工作区")}`);
     }
     return textResult(`写回失败：${res.error}`);
   }

@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
-import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, writeFileAtomic } from "../core/paths.ts";
+import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { RunState, StepState } from "../core/types.ts";
 
@@ -10,6 +10,24 @@ const REPORT_DIR = ".omp-rails/reports";
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_FILE_CHARS = 1_200, MAX_INLINE_BRIEF_STATE_CHARS = 16_000, MAX_RETAINED_REPORT_DIRS = 6;
 const SEMANTIC_SUMMARY_MAX_CHARS = 2_400, INLINE_SHORT_REPORT_CHARS = 1_200;
 export const trimSummary = (text: string): string => extractControlPlaneSummary(text, MAX_SUMMARY_CHARS);
+
+function writeReportFile(
+  cwd: string, runId: string, relFile: string, content: string, action: string, dedupe = false,
+): { path?: string; offloadError?: string } {
+  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法${action}。` };
+  const dir = path.join(cwd, REPORT_DIR, runId);
+  let abs = path.join(dir, relFile);
+  try {
+    if (dedupe && existsSync(abs) && readFileSync(abs, "utf8") !== content) {
+      const ext = path.extname(relFile), stem = relFile.slice(0, relFile.length - ext.length);
+      abs = path.join(dir, `${stem}.${shortHash(content)}${ext}`);
+    }
+    writeFileAtomic(abs, content);
+    return { path: abs };
+  } catch (err) {
+    return { offloadError: `无法${action} (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
 
 export function offloadPreviewPatch(cwd: string, runId: string, diffPatch: string): string | undefined {
   return offloadDiffPatch(cwd, runId, "_preview", diffPatch).diffPath;
@@ -19,30 +37,18 @@ export function offloadDiffPatch(
   cwd: string, runId: string, fileBase: string, diffPatch: string,
 ): { diffPath?: string; offloadError?: string } {
   if (!diffPatch.trim()) return {};
-  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入差异文件。` };
-  const abs = path.join(cwd, REPORT_DIR, runId, `${fileBase}.diff`);
-  try {
-    writeFileAtomic(abs, diffPatch);
-    return { diffPath: abs };
-  } catch (err) {
-    return { offloadError: `无法写入差异文件 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
-  }
+  const res = writeReportFile(cwd, runId, `${fileBase}.diff`, diffPatch, "写入差异文件");
+  return res.path ? { diffPath: res.path } : { offloadError: res.offloadError };
 }
 
 export function saveStepRepairDraft(
   run: RunState, step: StepState, text: string,
 ): { draftPath?: string; draftToc?: string[]; offloadError?: string } {
   if (!text.trim()) return {};
-  if (!SAFE_RUN_ID_RE.test(run.runId)) return { offloadError: `runId "${run.runId}" 非法，无法保存返工草稿。` };
-  const safeBase = step.id.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const abs = path.join(run.cwd, REPORT_DIR, run.runId, `${safeBase}.draft.md`);
-  try {
-    writeFileAtomic(abs, text);
-    const toc = extractMarkdownToc(text, Infinity);
-    return { draftPath: abs, ...(toc.length > 0 ? { draftToc: toc } : {}) };
-  } catch (err) {
-    return { offloadError: `无法保存返工草稿 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
-  }
+  const res = writeReportFile(run.cwd, run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.draft.md`, text, "保存返工草稿");
+  if (!res.path) return { offloadError: res.offloadError };
+  const toc = extractMarkdownToc(text, Infinity);
+  return { draftPath: res.path, ...(toc.length > 0 ? { draftToc: toc } : {}) };
 }
 
 export function removeStepRepairDraft(draftPath?: string): void {
@@ -54,15 +60,10 @@ export function offloadMarkdownReport(
   cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,
 ): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
   if (text.length <= threshold) return {};
-  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入完整报告。` };
-  const dir = path.join(cwd, REPORT_DIR, runId);
-  let abs = path.join(dir, `${fileBase}.md`);
-  try {
-    if (existsSync(abs) && readFileSync(abs, "utf8") !== text) abs = path.join(dir, `${fileBase}.${shortHash(text)}.md`);
-    writeFileAtomic(abs, text);
-    const toc = extractMarkdownToc(text);
-    return { reportPath: abs, ...(toc.length > 0 ? { reportToc: toc } : {}) };
-  } catch (err) { return { offloadError: `无法写入完整报告 (${abs}): ${err instanceof Error ? err.message : String(err)}` }; }
+  const res = writeReportFile(cwd, runId, `${fileBase}.md`, text, "写入完整报告", true);
+  if (!res.path) return { offloadError: res.offloadError };
+  const toc = extractMarkdownToc(text);
+  return { reportPath: res.path, ...(toc.length > 0 ? { reportToc: toc } : {}) };
 }
 
 export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]): void {
@@ -116,7 +117,7 @@ export function cleanupReports(prior: RunState, keepRecentCompleted = false): vo
   const dirRel = `${REPORT_DIR}/${prior.runId}`;
   if (hasSymlinkAncestor(cwd, dirRel) || safeLstat(path.join(cwd, dirRel))?.isSymbolicLink()) return;
   if (!keepRecentCompleted || (prior.status !== "completed" && prior.status !== "applied")) {
-    rmSync(path.join(cwd, dirRel), { recursive: true, force: true });
+    safeRemoveTree(path.join(cwd, dirRel));
     return;
   }
   const rootAbs = path.join(cwd, REPORT_DIR);
@@ -126,8 +127,6 @@ export function cleanupReports(prior: RunState, keepRecentCompleted = false): vo
       .filter((e) => e.isDirectory() && !e.isSymbolicLink() && SAFE_RUN_ID_RE.test(e.name))
       .map((e) => ({ name: e.name, mtimeMs: safeLstat(path.join(rootAbs, e.name))?.mtimeMs ?? 0 }))
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
-    for (const old of dirs.slice(MAX_RETAINED_REPORT_DIRS)) {
-      rmSync(path.join(rootAbs, old.name), { recursive: true, force: true });
-    }
+    for (const old of dirs.slice(MAX_RETAINED_REPORT_DIRS)) safeRemoveTree(path.join(rootAbs, old.name));
   } catch (err) { void err; }
 }

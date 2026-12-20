@@ -2,7 +2,7 @@ import type { ActionRetry, RunStatus, StepInput, StepMode, StepState } from "./t
 
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
-export const MAX_VERIFY_COMMAND_CHARS = 500;
+const MAX_VERIFY_COMMAND_CHARS = 500;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const STEP_MODES = new Set<StepMode>(["read", "check", "action", "write"]);
 
@@ -20,7 +20,7 @@ export function stepCommands(step: Pick<StepInput, "verify" | "handoff">) {
   return extra?.length ? [...(step.verify ?? []), ...new Set(extra)] : step.verify;
 }
 
-export function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): StepState {
+function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): StepState {
   if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
@@ -125,12 +125,6 @@ export function isStepReady(step: StepState, byId: ReadonlyMap<string, StepState
   return step.status === "pending" && deps.length === step.dependsOn.length && deps.every(passed);
 }
 
-export function isStepRetired(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
-  if (step.status === "cancelled") return true;
-  const deps = dependencies(step, byId);
-  return deps.length !== step.dependsOn.length || deps.some(dep => isStepRetired(dep, byId));
-}
-
 export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   if (step.status !== "pending" && step.status !== "paused") return false;
   const deps = dependencies(step, byId);
@@ -142,7 +136,7 @@ export function findReadySteps(steps: readonly StepState[]): StepState[] {
   return steps.filter((s) => isStepReady(s, byId));
 }
 
-export function ancestorDistances<T>(
+function ancestorDistances<T>(
   startIds: readonly string[], byId: ReadonlyMap<string, T>, parents: (step: T) => readonly string[],
 ): Map<string, number> {
   const dist = new Map(startIds.map(id => [id, 0]));

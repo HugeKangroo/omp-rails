@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import type { StepInput } from "../../src/core/types.ts";
+import { externalIssue } from "../../src/core/receipts.ts";
 import { DagScheduler, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
-import { collectRunUnverifiedNotes, externalIssue } from "../../src/runner/run-store.ts";
+import { collectRunUnverifiedNotes } from "../../src/runner/run-store.ts";
 
 let root: string, cwd: string, previousCache: string | undefined;
 beforeEach(() => {

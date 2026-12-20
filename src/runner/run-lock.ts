@@ -49,6 +49,11 @@ function tryCreateLockFile(lockFile: string, payload: string): boolean {
 function releaseOwnedLock(lockFile: string, payload: string): void {
   try { if (readFileSync(lockFile, "utf8").trim() === payload) unlinkSync(lockFile); } catch (err) { void err; }
 }
+function parseLockHolderPid(raw: string): { valid: boolean; alive: boolean } {
+  const pid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(raw.trim())?.[1]);
+  const valid = Number.isSafeInteger(pid) && pid <= 0x7fffffff;
+  return { valid, alive: valid && isPidAlive(pid) };
+}
 function evictStaleLockIfDead(lockFile: string): void {
   const st = safeLstat(lockFile);
   if (!st) return;
@@ -58,18 +63,15 @@ function evictStaleLockIfDead(lockFile: string): void {
   }
   let raw = "";
   try { raw = readFileSync(lockFile, "utf8"); } catch (err: any) { if (err?.code === "ENOENT") return; }
-  const holderPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(raw.trim())?.[1]);
-  const validPid = Number.isSafeInteger(holderPid) && holderPid <= 0x7fffffff;
-  if (validPid && isPidAlive(holderPid)) return;
-  if (!validPid && Date.now() - st.mtimeMs < STALE_MALFORMED_LOCK_MS) {
+  const holder = parseLockHolderPid(raw);
+  if (holder.alive) return;
+  if (!holder.valid && Date.now() - st.mtimeMs < STALE_MALFORMED_LOCK_MS) {
     throw new StaleRunStateError("当前项目状态锁格式异常，请稍后重试。");
   }
   const tomb = `${lockFile}.evict-${process.pid}-${randomUUID().slice(0, 8)}`;
   try { renameSync(lockFile, tomb); } catch (err) { void err; return; }
   try {
-    const movedRaw = readFileSync(tomb, "utf8");
-    const movedPid = Number(/^([1-9]\d*):[\w-]+:\d+$/.exec(movedRaw.trim())?.[1]);
-    if (Number.isSafeInteger(movedPid) && movedPid <= 0x7fffffff && isPidAlive(movedPid)) {
+    if (parseLockHolderPid(readFileSync(tomb, "utf8")).alive) {
       try { linkSync(tomb, lockFile); } catch (err) { void err; }
     }
   } catch (err) { void err; }
@@ -133,11 +135,15 @@ export function loadActiveRun(cwd: string, sessionId?: string): RunState | null 
   const repo = inspectGitRepo(cwd), sid = normalizeSessionId(sessionId);
   return parseValidatedRun(runStateFilePath(repo.root, sid), repo.root, sid);
 }
-export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
+function withLockedRunFile(run: RunState, fn: (file: string, disk: RunState | null, sid?: string) => void): void {
   const sid = normalizeSessionId(run.sessionId);
   withRunLock(run.cwd, () => {
     const file = runStateFilePath(run.cwd, sid);
-    const disk = readJsonRecord(file) as RunState | null;
+    fn(file, readJsonRecord(file) as RunState | null, sid);
+  }, sid);
+}
+export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
+  withLockedRunFile(run, (file, disk, sid) => {
     if (disk && typeof disk.runId === "string") {
       if (disk.runId === run.runId && (disk.revision ?? 0) > (run.revision ?? 0)) {
         throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${disk.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
@@ -152,19 +158,16 @@ export function saveActiveRun(run: RunState, options?: { replaceExisting?: boole
     run.schemaVersion = RUN_SCHEMA_VERSION; run.revision = (run.revision ?? 0) + 1;
     if (sid) run.sessionId = sid;
     writeFileAtomic(file, JSON.stringify(run, null, 2));
-  }, sid);
+  });
 }
 export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
-  const sid = normalizeSessionId(run.sessionId);
-  withRunLock(run.cwd, () => {
-    const file = runStateFilePath(run.cwd, sid);
-    const disk = readJsonRecord(file) as RunState | null;
+  withLockedRunFile(run, (file, disk) => {
     if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
     run.previewedCandidateSig = sig;
     if (disk.previewedCandidateSig === sig) return;
     disk.previewedCandidateSig = sig;
     writeFileAtomic(file, JSON.stringify(disk, null, 2));
-  }, sid);
+  });
 }
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
 const isDriftedReadyGitRun = (run: RunState, currentBaseline?: string): boolean =>

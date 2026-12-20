@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { safeLstat } from "./paths.ts";
+import { readSortedDirEntries, safeLstat } from "./paths.ts";
 
 const MAX_ORIENTATION_CHARS = 1_200, MAX_TOP_ENTRIES = 14, MAX_MANIFEST_READ_BYTES = 64 * 1024;
 const KEY_ENTRY_FILES = [
@@ -40,15 +40,13 @@ function detectPyprojectTools(raw: string | null): string | null {
   return tools.size > 0 ? `pyproject tools: [${[...tools].join(", ")}]` : null;
 }
 function readGitQuickBranch(cwd: string): string | null {
-  const headPath = path.join(cwd, ".git", "HEAD");
-  if (!existsSync(headPath)) return null;
-  const raw = readSmallUtf8(headPath)?.trim();
+  const raw = readSmallUtf8(path.join(cwd, ".git", "HEAD"))?.trim();
   if (!raw) return null;
   const ref = /^ref:\s*refs\/heads\/(.+)$/.exec(raw)?.[1];
   return `Git: ${ref ?? raw.slice(0, 12)}`;
 }
 
-export function buildWorkspaceOrientation(cwd: string, baseline: Pick<ReadonlySet<string>, "size" | "keys" | "has">): string {
+function buildWorkspaceOrientation(cwd: string, baseline: Pick<ReadonlySet<string>, "size" | "keys" | "has">): string {
   if (baseline.size === 0) return "Workspace orientation: empty directory (0 files).";
   const dirCounts = new Map<string, number>(), extCounts = new Map<string, number>(), rootFiles: string[] = [];
   for (const rel of baseline.keys()) {
@@ -82,9 +80,7 @@ export function buildProjectOrientation(cwd: string): string {
   const queue: Array<{ dir: string; relBase: string; depth: number }> = [{ dir: cwd, relBase: "", depth: 0 }];
   while (queue.length > 0 && entries.size < 160) {
     const { dir, relBase, depth } = queue.shift()!;
-    let items;
-    try { items = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); } catch { continue; }
-    for (const item of items) {
+    for (const item of readSortedDirEntries(dir)) {
       if (entries.size >= 160) break;
       const rel = relBase ? `${relBase}/${item.name}` : item.name;
       if (item.isFile()) entries.add(rel);

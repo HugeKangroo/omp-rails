@@ -3,14 +3,20 @@ import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
 import type { RunState, StepInput, StepState } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
+import { applyUserBrief } from "./reports.ts";
 import * as delivery from "./run-delivery.ts";
+import * as lock from "./run-lock.ts";
 import * as store from "./run-store.ts";
-import { prepareStepWorkDir, runStepPipeline, type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime } from "./step-pipeline.ts";
+import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, verifyIntegratedCandidate } from "./run-verify.ts";
+import { prepareStepWorkDir, runStepPipeline } from "./step-pipeline.ts";
+import type { AgentLaneCallbacks, SchedulerRuntime } from "./step-verify.ts";
 import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 import { inspectGitRepo } from "./worktree.ts";
-export type { ApplyPreviewResult, ApprovedApplyTarget } from "./run-delivery.ts";
-export { isRunActive, loadActiveRun, runNeedsDeliveryTools, runStateFilePath, type DecisionAnswerOptions } from "./run-store.ts";
-export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime } from "./step-pipeline.ts";
+export type { ApprovedApplyTarget } from "./run-delivery.ts";
+export { loadActiveRun, runStateFilePath } from "./run-lock.ts";
+export type { SchedulerRuntime };
+
+const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
 
 export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
 export class DagScheduler {
@@ -24,22 +30,28 @@ export class DagScheduler {
   private finalizing: Promise<void> | null = null;
   private verifyAbort: AbortController | null = null;
 
-  constructor(sessionId?: string) { this.sessionId = store.normalizeSessionId(sessionId); }
+  constructor(sessionId?: string) { this.sessionId = lock.normalizeSessionId(sessionId); }
   getRun(): RunState | null { return this.run; }
   hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying" || this.run.status === "applying")); }
   hydrate(cwd: string): RunState | null {
     if (this.activeTasks.size > 0 && this.run) return this.run;
-    const loaded = store.loadActiveRun(cwd, this.sessionId);
+    const loaded = lock.loadActiveRun(cwd, this.sessionId);
     this.run = loaded ? store.normalizeHydratedRun(loaded) : null;
     return this.run;
   }
   private refreshIdleRun(): void { if (this.activeTasks.size === 0 && this.run) this.hydrate(this.run.cwd); }
   private assertNotOwnedElsewhere(run: RunState, verb: string): void {
-    if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(run)) throw new Error(`当前计划 (${run.runId}) 正由另一执行者运行中，无法在当前窗口${verb}。`);
+    if (this.activeTasks.size === 0 && lock.isActivelyOwnedElsewhere(run)) throw new Error(`当前计划 (${run.runId}) 正由另一执行者运行中，无法在当前窗口${verb}。`);
+  }
+  private prepareMutableRun(verb: string, blockCompleted = true): RunState {
+    this.refreshIdleRun();
+    const run = store.assertRunMutable(this.run, verb, blockCompleted);
+    this.assertNotOwnedElsewhere(run, verb);
+    return run;
   }
   private syncLiveOwner(): void {
     if (!this.run) return;
-    if (this.activeTasks.size > 0) store.LIVE_RUN_OWNERS.add(this.run.runId); else store.LIVE_RUN_OWNERS.delete(this.run.runId);
+    if (this.activeTasks.size > 0) lock.LIVE_RUN_OWNERS.add(this.run.runId); else lock.LIVE_RUN_OWNERS.delete(this.run.runId);
   }
   async waitForIdle(): Promise<void> { while (this.activeTasks.size) await Promise.allSettled(this.activeTasks.keys()); }
   private async waitForStepIdle(stepId: string): Promise<void> {
@@ -50,14 +62,21 @@ export class DagScheduler {
     if (!this.run) return false;
     if (this.run.applyMode === "auto" && !this.runtime?.canAutoApply?.(this.run)) this.run.applyMode = "confirm";
     this.run.updatedAt = Date.now();
-    try { store.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
-    catch (err) { if (options?.background && err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
+    try { lock.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
+    catch (err) { if (options?.background && err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
+  }
+  private isTrusted(override?: boolean): boolean { return override ?? this.runtime?.isProjectTrusted ?? false; }
+  private abortTargets(steps: Iterable<StepState>, abortVerify: boolean, stepId?: string): void {
+    for (const step of steps) this.controllers.get(step.id)?.abort();
+    if (abortVerify) this.verifyAbort?.abort();
+    this.closeLaneHandles(stepId);
   }
   private yieldStaleOwnership(): void {
     const stale = this.run;
-    this.run = null; this.verifyAbort?.abort();
+    this.run = null;
     for (const controller of this.controllers.values()) controller.abort();
-    this.closeLaneHandles(); if (stale) store.LIVE_RUN_OWNERS.delete(stale.runId);
+    this.abortTargets([], true);
+    if (stale) lock.LIVE_RUN_OWNERS.delete(stale.runId);
   }
 
   startRun(input: StartRunInput): RunState {
@@ -68,7 +87,7 @@ export class DagScheduler {
       throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     }
     let prior: RunState | null = null;
-    const nextRun = store.withRunLock(probe.root, () => {
+    const nextRun = lock.withRunLock(probe.root, () => {
       this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
       const created = store.createInitialRunState({
         ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
@@ -85,9 +104,7 @@ export class DagScheduler {
   }
 
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
-    this.refreshIdleRun();
-    const run = store.assertRunMutable(this.run, "追加步骤", false);
-    this.assertNotOwnedElsewhere(run, "追加步骤");
+    const run = this.prepareMutableRun("追加步骤", false);
     store.appendExtendedSteps(run, additions, extraHumanPrompts, (runtime ?? this.runtime)?.settings.actionRetry);
     if (runtime) this.runtime = runtime;
     if (restrictMode === "confirm") run.applyMode = "confirm";
@@ -113,7 +130,7 @@ export class DagScheduler {
     if (store.isRunTerminalOrStale(this.run, runRef) || !question || target.decision !== question) {
       throw new Error("等待期间计划状态已变更，无法应用该拍板。");
     }
-    store.applyUserBrief(runRef, options?.humanPrompts);
+    applyUserBrief(runRef, options?.humanPrompts);
     const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry, options?.reconciliationDecision);
     if (outcome === "cancel_run") { this.persist(); return this.cancelRun(); }
     if (outcome === "cancelled") { await this.settleAfterStepCancel(runRef, [target]); return runRef; }
@@ -123,38 +140,31 @@ export class DagScheduler {
   }
 
   private async settleAfterStepCancel(runRef: RunState, cancelled: readonly StepState[]): Promise<void> {
+    const staleWts = delivery.detachCancelledStepWorktrees(cancelled);
     if (runRef.status === "cancelled") {
       const branches = store.collectRunBranches(runRef);
-      delivery.detachCancelledStepWorktrees(cancelled); store.clearRunCandidate(runRef);
-      runRef.summary = store.formatDeliveryReport(runRef); this.persist();
-      cleanupRunWorkspaces(runRef, branches);
+      store.clearRunCandidate(runRef); runRef.summary = store.formatDeliveryReport(runRef);
+      this.persist(); cleanupRunWorkspaces(runRef, branches);
       return;
     }
-    const staleWts = delivery.detachCancelledStepWorktrees(cancelled);
     if (runRef.status === "failed" || runRef.status === "completed") runRef.summary = store.formatDeliveryReport(runRef);
     this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
     await this.kickSchedule(runRef);
   }
   pauseRun(stepId?: string, interrupted = false): RunState {
-    this.refreshIdleRun();
-    const run = store.assertRunMutable(this.run, "暂停");
-    this.assertNotOwnedElsewhere(run, "暂停");
+    const run = this.prepareMutableRun("暂停");
     if (run.status === "failed") throw new Error("当前计划已处于失败状态，无需暂停（可直接 resume 重试、extend 补修或 cancel 取消）。");
     if (stepId && run.status === "verifying") throw new Error("候选改动正在集成校验中，无法按单个步骤暂停；如需中止请暂停或取消整个计划。");
     const pausingWholeVerify = !stepId && run.status === "verifying", pausedSteps = store.markTargetStepsPaused(run, stepId);
     if (pausedSteps.length === 0 && !pausingWholeVerify) throw new Error("当前计划没有处于运行中或等待中的步骤可暂停。");
-    for (const step of pausedSteps) this.controllers.get(step.id)?.abort();
-    if (pausingWholeVerify) this.verifyAbort?.abort();
-    this.closeLaneHandles(stepId);
+    this.abortTargets(pausedSteps, pausingWholeVerify, stepId);
     run.status = pausingWholeVerify ? "paused" : store.projectSafeRunStatus(run);
     run.interrupted = !stepId && interrupted && run.status === "paused" ? true : undefined;
     this.persist(); return run;
   }
 
   async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[]): Promise<RunState> {
-    this.refreshIdleRun();
-    const run = store.assertRunMutable(this.run, "恢复");
-    this.assertNotOwnedElsewhere(run, "恢复");
+    const run = this.prepareMutableRun("恢复");
     if (runtime) this.runtime = runtime;
     const toWait = store.resumeTargets(run, retryFailed, stepId);
     if (run.steps.some((s) => s.status === "running")) { for (const s of toWait) await this.waitForStepIdle(s.id); } else await this.waitForIdle();
@@ -163,15 +173,13 @@ export class DagScheduler {
     const ready = store.resumeTargets(run, retryFailed, stepId).filter(s => toWait.includes(s) && !activeIds.has(s.id));
     if (stepId && !ready.length) throw new Error(`步骤 "${stepId}" 当前不可恢复。`);
     const hasReadyPending = findReadySteps(run.steps).length > 0;
-    const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
-    const needsCandidateRebuild = store.needsCandidateVerificationOrRebuild(run, expectedHash);
-    if (!ready.length && !hasReadyPending && !needsCandidateRebuild) {
+    if (!ready.length && !hasReadyPending && !store.needsCandidateVerificationOrRebuild(run, computeRunVerifyConfigHash(run, this.isTrusted()))) {
       if (run.status === "failed" && run.steps.every((s) => s.status === "passed" || s.status === "skipped")) {
         throw new Error('所有前置步骤均已通过，无可重跑的失败步骤；请调用 dag_control(action="extend") 追加补修步骤。');
       }
       throw new Error("当前计划没有处于暂停或失败状态的步骤可恢复。");
     }
-    store.applyUserBrief(run, humanPrompts);
+    applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
     run.ownerPid = process.pid; run.error = undefined; run.interrupted = undefined; run.status = "running";
@@ -185,14 +193,9 @@ export class DagScheduler {
     const runRef = store.assertCancellableRun(this.run, stepId);
     this.assertNotOwnedElsewhere(runRef, "取消");
     const changed = store.markTargetStepsCancelled(runRef, stepId);
-    for (const step of changed) this.controllers.get(step.id)?.abort();
-    if (!stepId) {
-      runRef.interrupted = undefined; runRef.status = "cancelled";
-      this.verifyAbort?.abort();
-    }
-    this.closeLaneHandles(stepId);
-    if (stepId) await this.waitForStepIdle(stepId);
-    else await this.waitForIdle();
+    if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; }
+    this.abortTargets(changed, !stepId, stepId);
+    await (stepId ? this.waitForStepIdle(stepId) : this.waitForIdle());
     if (this.run !== runRef) return runRef;
     store.markUnsatisfiableRunSteps(runRef);
     runRef.status = stepId ? store.projectSafeRunStatus(runRef) : "cancelled";
@@ -203,25 +206,25 @@ export class DagScheduler {
   previewApply(isProjectTrusted?: boolean): delivery.ApplyPreviewResult {
     this.refreshIdleRun();
     if (!this.run) throw new Error("当前项目没有可预览的任务计划。");
-    return delivery.buildRunApplyPreview(this.run, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false);
+    return delivery.buildRunApplyPreview(this.run, this.isTrusted(isProjectTrusted));
   }
   applyChanges(isProjectTrusted: boolean | undefined, approved: delivery.ApprovedApplyTarget): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
     if (!delivery.isValidApprovedTarget(approved)) return { ok: false, appliedFiles: [], error: "写回已拦截：缺少有效的写回批准对象，禁止未经确认直接写回。" };
     this.refreshIdleRun();
     if (!this.run) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
-    return store.withRunLock(this.run.cwd, () => {
+    return lock.withRunLock(this.run.cwd, () => {
       this.refreshIdleRun();
       const cur = this.run;
       if (!cur) return { ok: false, appliedFiles: [], error: "当前项目没有可应用的任务计划。" };
-      if (this.activeTasks.size === 0 && store.isActivelyOwnedElsewhere(cur)) return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
-      const res = delivery.executeRunApply(cur, isProjectTrusted ?? this.runtime?.isProjectTrusted ?? false, () => { this.persist(); }, approved);
+      if (this.activeTasks.size === 0 && lock.isActivelyOwnedElsewhere(cur)) return { ok: false, appliedFiles: [], error: `当前计划 (${cur.runId}) 正由另一会话运行或校验中，请稍后再试。` };
+      const res = delivery.executeRunApply(cur, this.isTrusted(isProjectTrusted), () => { this.persist(); }, approved);
       if (res.ok || cur.status === "apply_failed") this.persist();
       return res;
     });
   }
   undoLastApply(cwd?: string): RestoreUndoResult {
     const lockRoot = this.run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
-    return store.withRunLock(lockRoot, () => {
+    return lock.withRunLock(lockRoot, () => {
       if (this.activeTasks.size === 0 && !this.run && cwd) this.hydrate(cwd); else this.refreshIdleRun();
       const res = delivery.executeRunUndo(this.run, cwd);
       if (res.ok && this.run) this.persist();
@@ -286,8 +289,7 @@ export class DagScheduler {
       return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
     const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
-    if (linear) this.trackLaneTask(agent, run.goal, run.runId, laneWork, run.steps.map(s => s.id));
-    else this.trackLaneTask(agent, `${first.title}: ${first.goal}`, first.id, laneWork, [first.id]);
+    this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, linear ? run.runId : first.id, laneWork, linear ? run.steps.map(s => s.id) : [first.id]);
   }
 
   private trackLaneTask(
@@ -307,11 +309,8 @@ export class DagScheduler {
           await started.done;
         } else await work(undefined);
       } catch (err) {
-        if (err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return; }
-        if (run && this.run === run) {
-          store.failRunningSteps(run, err instanceof Error ? err.message : String(err), laneKeys);
-          this.persist({ background: true }); await this.kickSchedule(run);
-        }
+        if (err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return; }
+        if (run && this.run === run) { store.failRunningSteps(run, errText(err), laneKeys); this.persist({ background: true }); await this.kickSchedule(run); }
       } finally {
         if (cancelFn) for (const k of laneKeys) if (this.laneCancels.get(k) === cancelFn) this.laneCancels.delete(k);
         this.activeTasks.delete(task); this.syncLiveOwner();
@@ -334,9 +333,9 @@ export class DagScheduler {
       if (!prep.ok) { step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now(); this.persist({ background: true }); return; }
       await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal, lane, persist: () => { this.persist({ background: true }); } });
     } catch (err) {
-      if (err instanceof store.StaleRunStateError) { this.yieldStaleOwnership(); return; }
+      if (err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return; }
       const st = step.status as StepState["status"];
-      if (st !== "paused" && st !== "cancelled" && st !== "skipped") { step.status = "failed"; step.error = err instanceof Error ? err.message : String(err); step.finishedAt = Date.now(); this.persist({ background: true }); }
+      if (st !== "paused" && st !== "cancelled" && st !== "skipped") { step.status = "failed"; step.error = errText(err); step.finishedAt = Date.now(); this.persist({ background: true }); }
     } finally {
       if (this.controllers.get(step.id) === ctrl) this.controllers.delete(step.id);
       for (const info of this.activeTasks.values()) if (info.runningId === step.id) info.runningId = undefined;
@@ -353,24 +352,23 @@ export class DagScheduler {
       if ((next === "waiting_decision" || next === "paused") && run.status !== next) { run.status = next; this.persist({ background: true }); }
       return;
     }
-    const expectedHash = delivery.computeRunVerifyConfigHash(run, this.runtime?.isProjectTrusted ?? false);
-    if (run.status === "ready_to_apply" && store.isCandidateVerified(run, expectedHash)) return;
+    if (run.status === "ready_to_apply" && store.isCandidateVerified(run, computeRunVerifyConfigHash(run, this.isTrusted()))) return;
     const task = this.runIntegrateAndVerify(run);
     this.finalizing = task; this.activeTasks.set(task, { laneKeys: [] }); this.syncLiveOwner();
     try { await task; } finally { this.activeTasks.delete(task); if (this.finalizing === task) this.finalizing = null; this.syncLiveOwner(); }
   }
 
   private async runIntegrateAndVerify(run: RunState): Promise<void> {
-    await Promise.resolve(); const isTrusted = this.runtime?.isProjectTrusted ?? false;
+    await Promise.resolve(); const isTrusted = this.isTrusted();
     delivery.integrateSettledRun(run, isTrusted);
     if (!this.persist({ background: true }) || this.run !== run) return;
     if (run.status === "verifying" && run.candidateCommit && this.runtime) {
       const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
       this.verifyAbort = ctrl;
       try {
-        const check = await delivery.verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
+        const check = await verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
         if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-        delivery.applyIntegratedVerifyOutcome(run, expectedCandidate, check, isTrusted);
+        applyIntegratedVerifyOutcome(run, expectedCandidate, check, isTrusted);
         if (!this.persist({ background: true }) || this.run !== run) return;
       } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
     }

@@ -1,4 +1,5 @@
-import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import path from "node:path";
 
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
@@ -11,6 +12,21 @@ export const normalizeSessionId = (sessionId?: string): string | undefined => {
   return trimmed && SAFE_SESSION_ID_RE.test(trimmed) ? trimmed : undefined;
 };
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+export const cleanDiskRelPath = (raw: string): string =>
+  process.platform === "win32" ? normalizeRelPath(raw) : raw.replace(/^\.\//, "").replace(/\/+/g, "/");
+export function readOptionalText(filePath?: string): string | undefined {
+  if (!filePath || !existsSync(filePath)) return undefined;
+  try { return readFileSync(filePath, "utf8").trim() || undefined; } catch { return undefined; }
+}
+export function readSortedDirEntries(dir: string): Dirent[] {
+  try { return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
+  catch { return []; }
+}
+export function withTempEmptyFile<T>(dir: string, fn: (emptyPath: string) => T): T {
+  const empty = path.join(dir, `.empty-${process.pid}-${randomUUID().slice(0, 6)}`);
+  writeFileSync(empty, "", "utf8");
+  try { return fn(empty); } finally { rmSync(empty, { force: true }); }
+}
 function getCompiledGlob(pattern: string): Bun.Glob | null {
   const existing = compiledGlobCache.get(pattern);
   if (existing !== undefined) return existing;
@@ -29,7 +45,7 @@ export function matchesGlobList(relPath: string, globs: readonly string[]): bool
     return Boolean(getCompiledGlob(CASE_INSENSITIVE_FS ? raw.toLowerCase() : raw)?.match(norm));
   });
 }
-export function staticPrefixOfGlob(pattern: string): string {
+function staticPrefixOfGlob(pattern: string): string {
   const prefix: string[] = [];
   for (const seg of normalizeRelPath(pattern).split("/")) {
     if (!seg || /[*?[\]{}!]/.test(seg)) break;
@@ -123,6 +139,12 @@ export function resolveSafeTargetRealpath(cwd: string, targetPath: string, preRe
   const rawRel = path.relative(realCwd, resolvedPath).replaceAll("\\", "/");
   const escapesWorkspace = rawRel === ".." || rawRel.startsWith("../") || path.isAbsolute(rawRel);
   return { resolvedPath, relPath: normalizeRelPath(rawRel), escapesWorkspace };
+}
+export function parentEscapesWorkspace(cwd: string, relPath: string): boolean {
+  const raw = cleanDiskRelPath(relPath);
+  if (isProtectedRepoRelPath(raw)) return true;
+  const parent = path.posix.dirname(raw);
+  return parent !== "." && resolveSafeTargetRealpath(cwd, parent).escapesWorkspace;
 }
 export function resolveSafeScopeDir(cwd: string, scopeDir: string): string | null {
   const norm = normalizeRelPath(scopeDir).replace(/\/+$/, "");

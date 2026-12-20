@@ -1,9 +1,9 @@
 import path from "node:path";
 import { normalizeRelPath } from "./paths.ts";
-import { isUnexecutedToolResult } from "./tool-observation.ts";
+import { extractContentText, isUnexecutedToolResult } from "./tool-observation.ts";
 import type { RecentDeliveryAnchor, RunState } from "./types.ts";
 
-export interface ContextUsageSnapshot { tokens: number; contextWindow: number; percent: number; }
+interface ContextUsageSnapshot { tokens: number; contextWindow: number; percent: number; }
 export interface InlineBudgetTracker { readonly totalChars: number; remainingChars: number; }
 
 const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000;
@@ -21,26 +21,23 @@ const REPORT_MARKER_RE = /\n?\[完整报告:\s*[^\]]+\]\s*$/g;
 const DIFF_CHUNK_SPLIT_RE = /^(?=diff --(?:git|cow) )/m;
 const DIFF_HEADER_RE = /^diff --(?:git|cow) ("(?:\\.|[^"\\])*"|\S+) ("(?:\\.|[^"\\])*"|\S+)/;
 
+const finiteNum = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) ? v : undefined;
+const positiveNum = (v: unknown): number | undefined => { const n = finiteNum(v); return n && n > 0 ? n : undefined; };
+
 function readHostContextUsage(ctx: any): ContextUsageSnapshot | null {
   if (typeof ctx?.getContextUsage !== "function") return null;
   try {
     const raw = ctx.getContextUsage();
-    const tokens = typeof raw?.tokens === "number" && Number.isFinite(raw.tokens) ? Math.max(0, raw.tokens) : -1;
-    const contextWindow = typeof raw?.contextWindow === "number" && Number.isFinite(raw.contextWindow) ? raw.contextWindow : 0;
-    if (tokens < 0 || contextWindow <= 0) return null;
-    const percent = typeof raw?.percent === "number" && Number.isFinite(raw.percent)
-      ? Math.max(0, raw.percent)
-      : (tokens / contextWindow) * 100;
+    const tokens = finiteNum(raw?.tokens), contextWindow = positiveNum(raw?.contextWindow);
+    if (tokens === undefined || tokens < 0 || !contextWindow) return null;
+    const percent = Math.max(0, finiteNum(raw?.percent) ?? (tokens / contextWindow) * 100);
     return { tokens, contextWindow, percent };
   } catch { return null; }
 }
 
 function readCompactionCount(ctx: any): number | undefined {
   if (typeof ctx?.sessionManager?.getCompactionCount !== "function") return undefined;
-  try {
-    const n = ctx.sessionManager.getCompactionCount();
-    return typeof n === "number" && Number.isFinite(n) ? n : undefined;
-  } catch { return undefined; }
+  try { return finiteNum(ctx.sessionManager.getCompactionCount()); } catch { return undefined; }
 }
 
 function measureContentChars(content: unknown): number {
@@ -64,9 +61,7 @@ function formatKTokens(tokens: number): string {
 }
 
 function messageContainsMarker(msg: any, marker: string): boolean {
-  const content = msg?.content;
-  if (typeof content === "string") return content.includes(marker);
-  return Array.isArray(content) && content.some((b: any) => b?.type === "text" && typeof b.text === "string" && b.text.includes(marker));
+  return extractContentText(msg?.content).includes(marker);
 }
 
 function appendMeterToMessage(msg: any, line: string): any {
@@ -91,31 +86,15 @@ function appendTailBlocksToMessages(messages: unknown, additions: readonly strin
 }
 
 export function createContextEconomyTracker() {
-  let compactionCount: number | undefined;
-  let lastUsage: ContextUsageSnapshot | null = null;
-  let turnStartTokens: number | undefined;
-  let turnInlineCalls = 0;
-  let turnInlineChars = 0;
-  let sessionInlineCalls = 0;
-  let sessionInlineChars = 0;
-
-  const resetTurn = (): void => {
-    turnInlineCalls = 0;
-    turnInlineChars = 0;
-    turnStartTokens = undefined;
-  };
-
-  const resetSessionInline = (): void => {
-    sessionInlineCalls = 0;
-    sessionInlineChars = 0;
-  };
+  let compactionCount: number | undefined, lastUsage: ContextUsageSnapshot | null = null, turnStartTokens: number | undefined;
+  let turnInlineCalls = 0, turnInlineChars = 0, sessionInlineCalls = 0, sessionInlineChars = 0;
+  const resetTurn = (): void => { turnInlineCalls = 0; turnInlineChars = 0; turnStartTokens = undefined; };
+  const resetSessionInline = (): void => { sessionInlineCalls = 0; sessionInlineChars = 0; };
 
   const syncCompaction = (ctx: any): void => {
     const next = readCompactionCount(ctx);
     if (next !== undefined && compactionCount !== undefined && next !== compactionCount) {
-      lastUsage = null;
-      resetTurn();
-      resetSessionInline();
+      lastUsage = null; resetTurn(); resetSessionInline();
     }
     if (next !== undefined) compactionCount = next;
   };
@@ -138,43 +117,23 @@ export function createContextEconomyTracker() {
   };
 
   return {
-    reset(): void {
-      compactionCount = undefined;
-      lastUsage = null;
-      resetTurn();
-      resetSessionInline();
-    },
+    reset(): void { compactionCount = undefined; lastUsage = null; resetTurn(); resetSessionInline(); },
     onTurnStart(ctx: any): void {
-      syncCompaction(ctx);
-      resetTurn();
+      syncCompaction(ctx); resetTurn();
       const usage = readHostContextUsage(ctx);
-      if (usage) {
-        lastUsage = usage;
-        turnStartTokens = usage.tokens;
-      }
+      if (usage) { lastUsage = usage; turnStartTokens = usage.tokens; }
     },
     onToolResult(ev: any, isHarnessCall: boolean): void {
       const low = String(ev?.toolName ?? "").trim().toLowerCase();
       if (!low) return;
-      if (DELEGATE_TOOLS.has(low)) {
-        turnInlineCalls = 0;
-        turnInlineChars = 0;
-        return;
-      }
+      if (DELEGATE_TOOLS.has(low)) { turnInlineCalls = 0; turnInlineChars = 0; return; }
       if (isHarnessCall || EXCLUDED_INLINE_TOOLS.has(low)) return;
-      const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details)
-        ? ev.details as Record<string, unknown>
-        : undefined;
+      const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
       if (isUnexecutedToolResult(details)) return;
       const chars = measureContentChars(ev?.content);
-      turnInlineCalls += 1;
-      turnInlineChars += chars;
-      sessionInlineCalls += 1;
-      sessionInlineChars += chars;
+      turnInlineCalls += 1; turnInlineChars += chars; sessionInlineCalls += 1; sessionInlineChars += chars;
     },
-    onTurnEnd(): void {
-      resetTurn();
-    },
+    onTurnEnd(): void { resetTurn(); },
     formatMeterLine,
     attachContextMeter(messages: unknown, ctx: any, extraBlocks?: readonly string[]): { messages: unknown[] } | undefined {
       const additions = [...(extraBlocks ?? [])];
@@ -194,23 +153,19 @@ function trimCleanly(text: string, maxChars: number): string {
 }
 
 export function resolveModelContextWindow(model?: unknown, hostCtx?: any): number {
-  const fromModel = model && typeof model === "object" ? (model as { contextWindow?: unknown }).contextWindow : undefined;
-  if (typeof fromModel === "number" && Number.isFinite(fromModel) && fromModel > 0) return fromModel;
-  const fromHost = hostCtx?.model && typeof hostCtx.model === "object" ? (hostCtx.model as { contextWindow?: unknown }).contextWindow : undefined;
-  if (typeof fromHost === "number" && Number.isFinite(fromHost) && fromHost > 0) return fromHost;
-  const fromUsage = readHostContextUsage(hostCtx)?.contextWindow;
-  if (typeof fromUsage === "number" && Number.isFinite(fromUsage) && fromUsage > 0) return fromUsage;
-  return DEFAULT_MODEL_CONTEXT_WINDOW;
+  return positiveNum((model as any)?.contextWindow)
+    ?? positiveNum(hostCtx?.model?.contextWindow)
+    ?? positiveNum(readHostContextUsage(hostCtx)?.contextWindow)
+    ?? DEFAULT_MODEL_CONTEXT_WINDOW;
 }
 
 export function resolveInlineCharBudget(model?: unknown, hostCtx?: any): number {
-  const windowTokens = resolveModelContextWindow(model, hostCtx);
-  const computed = Math.floor(windowTokens * INLINE_BUDGET_RATIO * CONSERVATIVE_CHARS_PER_TOKEN);
+  const computed = Math.floor(resolveModelContextWindow(model, hostCtx) * INLINE_BUDGET_RATIO * CONSERVATIVE_CHARS_PER_TOKEN);
   return Math.max(MIN_INLINE_BUDGET_CHARS, Math.min(MAX_INLINE_BUDGET_CHARS, computed));
 }
 
 export function createInlineBudget(maxChars = resolveInlineCharBudget()): InlineBudgetTracker {
-  const safe = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : resolveInlineCharBudget();
+  const safe = Math.floor(positiveNum(maxChars) ?? resolveInlineCharBudget());
   return { totalChars: safe, remainingChars: safe };
 }
 
@@ -218,6 +173,12 @@ export function tryConsumeInlineBudget(budget: InlineBudgetTracker | undefined, 
   if (!budget) return true;
   if (text.length > budget.remainingChars) return false;
   budget.remainingChars -= text.length;
+  return true;
+}
+
+export function consumeInlineOrForce(budget: InlineBudgetTracker | undefined, text: string, hasDiskCopy: boolean): boolean {
+  if (hasDiskCopy) return tryConsumeInlineBudget(budget, text);
+  if (budget) budget.remainingChars = Math.max(0, budget.remainingChars - text.length);
   return true;
 }
 
@@ -300,7 +261,7 @@ export function filterApprovalDiffPatch(diffPatch: string, mustReviewPaths: read
   return kept.join("\n\n").trim();
 }
 
-export function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null {
+function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null {
   if (!run || run.undone || (run.status !== "completed" && run.status !== "applied")) return null;
   const passed = run.steps.filter((s) => s.status === "passed");
   const lastStep = passed.at(-1);

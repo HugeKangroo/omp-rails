@@ -1,5 +1,6 @@
 import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
 import { formatDecision, runProgress } from "../core/deliverable.ts";
+import { extractContentText } from "../core/tool-observation.ts";
 import type { RailsMode, RunState } from "../core/types.ts";
 import { formatDeliveryOutcome } from "../runner/run-store.ts";
 
@@ -8,7 +9,6 @@ export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 export const STATE_OPEN_TAG = "<omp-rails-state>";
 export const STATE_CLOSE_TAG = "</omp-rails-state>";
 
-export { HARNESS_TOOL_NAMES } from "../core/tool-observation.ts";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 
 const CORE_MODEL = [
@@ -21,7 +21,7 @@ const CORE_MODEL = [
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（默认走 dag_run 隔离交付，异常自动回退原生）：",
   "- 一切实际工作（改写项目文件、通读多份文稿/长源码、跑测试、跑脚本、排查与外部操作）默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
-  "- 主会话仅做沟通、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git commit/branch/stash 零弹窗，push 经确认）；",
+  "- 主会话仅做沟通、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git add/commit/branch/stash 直接用原生 bash 零弹窗，勿切 direct；push 经确认）；",
   "- 仅在确有充分理由不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
 
@@ -76,9 +76,9 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
-      + "向用户展示须符合自明性，用人话一眼讲清：① 为什么需确认（如会持久改变项目 AI 规则、盲审或自动校验命令 / 叠加到未提交改动），"
-      + "② 即将生效的核心内容，③ 纯知会未测说明与需拍板项彻底分开（禁吐“唤起宿主确认弹窗”“拍板落盘”或内部字段/函数名）。"
-      + "无额外可选分支时，在同一轮简述要点后直接调用 dag_apply(action=\"apply\") 弹出确认（勿先让用户打字回“写回”）；确有 2+ 可选去向时用原生 ask 弹选项点选。"
+      + "向用户展示须符合自明性，用业务人话一眼讲清：① 为什么需确认（如会持久改变项目 AI 规则、盲审或自动校验命令 / 叠加到未提交改动），"
+      + "② 即将生效的核心内容，③ 纯知会未测说明与可选去向彻底分节（不露内部机制词、源码函数名或配置字段名）。"
+      + "只有确认写回一条路径时，同一轮简述要点后直接调用 dag_apply(action=\"apply\") 一轮完成确认（不要停轮让用户手打确认）；确有 2+ 可选去向（如直接写回 vs 先补文档或规则）时立刻用原生 ask 给选项点选。"
       + "若返回 rejected_by_user（用户主动取消），审批拒批高于任务完成，必须立即停轮告知用户，严禁重试或从隔离目录手动复制文件绕过；需补修可 extend 或 resume。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
@@ -112,11 +112,7 @@ export function isWakeupTailMessage(messages: unknown): boolean {
   if (!Array.isArray(messages) || messages.length === 0) return false;
   const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
   if (!last) return false;
-  if (last.role === "custom") return true;
-  const text = typeof last.content === "string"
-    ? last.content
-    : (Array.isArray(last.content) ? last.content.map((b: any) => (b?.type === "text" && typeof b.text === "string" ? b.text : "")).join("\n") : "");
-  return text.includes("<system-notice>");
+  return last.role === "custom" || extractContentText(last.content).includes("<system-notice>");
 }
 
 export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | null): string | null {

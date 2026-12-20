@@ -1,37 +1,26 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, constants, copyFileSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import {
-  findBlockingNonDirAncestor, hasSymlinkAncestor, isProtectedRepoRelPath, pruneEmptyParents, safeLstat, writeFileAtomic,
+  findBlockingNonDirAncestor, hasSymlinkAncestor, isProtectedRepoRelPath, pruneEmptyParents, safeLstat, withTempEmptyFile, writeFileAtomic,
 } from "../core/paths.ts";
+import { readJsonRecord } from "../core/settings.ts";
 import {
   captureCowManifest, cowEntriesEqual, cowSnapshotTreePath, diffCowManifests, isBinaryFile,
-  readCowSnapshotManifest, SMALL_EAGER_HASH_BYTES, type CowManifest, type CowManifestEntry,
+  readCowSnapshotManifest, SMALL_EAGER_HASH_BYTES, unmergedPath, type CowManifest, type CowManifestEntry,
 } from "./cow-manifest.ts";
-import type { CommitStepResult, MergeResult } from "./worktree.ts";
+import { assertAllowedCowCacheDir, copyEntryInto, cowSealStepChanges, readRunMeta } from "./native-cow.ts";
+import type { MergeResult } from "./worktree.ts";
 
 const CONFLICT_THEIRS_SUFFIX = ".omp-conflict-theirs";
 const CONFLICT_DELETED_SUFFIX = ".omp-conflict-theirs-deleted";
-export const unmergedPath = (workDir: string): string => path.join(path.dirname(workDir), "unmerged.json");
-
-export interface CowMergeCallbacks {
-  assertCache: (cacheDir: string) => void;
-  readIgnoreGlobs: (cacheDir: string) => string[];
-  copyEntry: (srcRoot: string, dstRoot: string, rel: string, entry: CowManifestEntry | undefined) => void;
-  sealStep: (cacheDir: string, workDir: string, baseRef: string, isMerge: boolean) => CommitStepResult;
-}
 
 export function cowListPendingConflictMarkers(workDir: string): string[] {
-  const file = unmergedPath(workDir);
-  if (!existsSync(file)) return [];
-  try {
-    const rec = JSON.parse(readFileSync(file, "utf8")) as { markers?: Array<{ rel: string; marker: string }> };
-    return (rec.markers ?? [])
-      .filter((m) => typeof m.marker === "string" && !isProtectedRepoRelPath(m.marker)
-        && (hasSymlinkAncestor(workDir, m.marker) || Boolean(safeLstat(path.join(workDir, m.marker)))))
-      .map((m) => m.rel).sort();
-  } catch (err) { void err; return []; }
+  const rec = readJsonRecord(unmergedPath(workDir)) as { markers?: Array<{ rel: string; marker: string }> } | null;
+  return (rec?.markers ?? [])
+    .filter((m) => typeof m.marker === "string" && !isProtectedRepoRelPath(m.marker)
+      && (hasSymlinkAncestor(workDir, m.marker) || Boolean(safeLstat(path.join(workDir, m.marker)))))
+    .map((m) => m.rel).sort();
 }
 
 function collectDirPrefixes(entries: Record<string, CowManifestEntry>): Set<string> {
@@ -51,15 +40,14 @@ function hasPrefixCollision(rel: string, otherEntries: Record<string, CowManifes
 }
 
 function runThreeWayTextMerge(oursAbs: string, baseAbs: string | null, theirsAbs: string, cacheDir: string): { ok: boolean; content?: Buffer } {
-  const emptyBase = baseAbs ? null : path.join(cacheDir, `.empty-base-${process.pid}-${randomUUID().slice(0, 6)}`);
-  if (emptyBase) writeFileSync(emptyBase, "", "utf8");
-  try {
-    const res = spawnSync("git", ["merge-file", "-p", "-L", "ours", "-L", "base", "-L", "theirs", oursAbs, baseAbs ?? emptyBase!, theirsAbs], { maxBuffer: 32 * 1024 * 1024 });
+  const execMerge = (basePath: string) => {
+    const res = spawnSync("git", ["merge-file", "-p", "-L", "ours", "-L", "base", "-L", "theirs", oursAbs, basePath, theirsAbs], { maxBuffer: 32 * 1024 * 1024 });
     if (res.error) return { ok: false };
     const out = Buffer.isBuffer(res.stdout) ? res.stdout : Buffer.from(res.stdout ?? "");
     if (res.status === 0) return { ok: true, content: out };
     return typeof res.status === "number" && res.status > 0 && res.status <= 127 && out.length > 0 ? { ok: false, content: out } : { ok: false };
-  } finally { if (emptyBase) rmSync(emptyBase, { force: true }); }
+  };
+  return baseAbs ? execMerge(baseAbs) : withTempEmptyFile(cacheDir, execMerge);
 }
 
 function pickSafeConflictMarkerRel(targetWorkDir: string, preferred: string, idx: number): string {
@@ -90,7 +78,6 @@ interface MergeStepCtx {
   baseManifest: CowManifest; oursManifest: CowManifest; theirsManifest: CowManifest;
   oursPrefixes: Set<string>; oursChanged: ReadonlySet<string>;
   conflictSet: Set<string>; nonTextMarkers: Array<{ rel: string; marker: string }>;
-  copyEntry: CowMergeCallbacks["copyEntry"];
 }
 
 function mergeTextAndMode(
@@ -122,7 +109,7 @@ function mergeSingleRelPath(ctx: MergeStepCtx, rel: string): void {
   if (hasSymlinkAncestor(ctx.targetWorkDir, rel)
     || (theirsEnt && hasPrefixCollision(rel, ctx.oursManifest.entries, ctx.oursPrefixes))) { markNonText(); return; }
   if (!ctx.oursChanged.has(rel)) {
-    ctx.copyEntry(ctx.theirsTree, ctx.targetWorkDir, rel, theirsEnt);
+    copyEntryInto(ctx.theirsTree, ctx.targetWorkDir, rel, theirsEnt);
     if (!theirsEnt) {
       pruneEmptyParents(ctx.targetWorkDir, rel);
       delete ctx.oursManifest.entries[rel];
@@ -135,12 +122,12 @@ function mergeSingleRelPath(ctx: MergeStepCtx, rel: string): void {
   mergeTextAndMode(ctx, rel, oursEnt, theirsEnt, baseEnt, markNonText);
 }
 
-export function runCowMergeSnapshots(
-  cb: CowMergeCallbacks, cacheDir: string, targetWorkDir: string, commonBaseRef: string,
+export function cowMergeSnapshots(
+  cacheDir: string, targetWorkDir: string, commonBaseRef: string,
   parentRefs: readonly string[], options: { keepConflicts?: boolean } = {},
 ): MergeResult {
-  cb.assertCache(cacheDir);
-  const ignoreGlobs = cb.readIgnoreGlobs(cacheDir);
+  assertAllowedCowCacheDir(cacheDir);
+  const { ignoreGlobs } = readRunMeta(cacheDir);
   const baseManifest = readCowSnapshotManifest(cacheDir, commonBaseRef), baseTree = cowSnapshotTreePath(cacheDir, commonBaseRef);
   const conflictSet = new Set<string>(), nonTextMarkers: Array<{ rel: string; marker: string }> = [];
   for (const theirsRef of parentRefs) {
@@ -151,7 +138,7 @@ export function runCowMergeSnapshots(
       cacheDir, targetWorkDir, baseTree, theirsTree, keepConflicts: options.keepConflicts === true,
       baseManifest, oursManifest, theirsManifest, oursPrefixes: collectDirPrefixes(oursManifest.entries),
       oursChanged: new Set(diffCowManifests(baseTree, baseManifest, targetWorkDir, oursManifest, oursForce).changedFiles),
-      conflictSet, nonTextMarkers, copyEntry: cb.copyEntry,
+      conflictSet, nonTextMarkers,
     };
     const theirsDiff = diffCowManifests(baseTree, baseManifest, theirsTree, theirsManifest);
     for (const rel of [...theirsDiff.deleted].sort((a, b) => b.length - a.length)) mergeSingleRelPath(ctx, rel);
@@ -162,6 +149,6 @@ export function runCowMergeSnapshots(
     if (options.keepConflicts && nonTextMarkers.length > 0) writeFileAtomic(unmergedPath(targetWorkDir), JSON.stringify({ markers: nonTextMarkers }));
     return { ok: false, conflictFiles, error: `Merge conflict on ${conflictFiles.join(", ")}` };
   }
-  const sealed = cb.sealStep(cacheDir, targetWorkDir, commonBaseRef, true);
+  const sealed = cowSealStepChanges(cacheDir, targetWorkDir, commonBaseRef, true);
   return { ok: true, headSha: sealed.commitSha, conflictFiles: [] };
 }

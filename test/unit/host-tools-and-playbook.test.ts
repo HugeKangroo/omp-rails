@@ -171,6 +171,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(readyGuide).toContain("当前阶段规程（待确认写回）");
     expect(readyGuide).toContain('dag_apply(action="preview")');
     expect(readyGuide).not.toContain("allowActionRetry=true");
+    expect(readyGuide).not.toContain("唤起宿主确认弹窗");
+    expect(readyGuide).not.toContain("拍板落盘");
+    expect(readyGuide).not.toContain("回“写回”");
     const runningGuide = buildPlaybookBlock("assist", {
       runId: "r-run", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],

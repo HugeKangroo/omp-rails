@@ -4,36 +4,30 @@ import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./pat
 import { isHostReadOnlyTool } from "./settings.ts";
 import {
   collectBashWriteTargets, detectCatastrophicShellReason, hasShortFlag, isAllowedMainHostBashSegment,
-  isGitStageOrCommitCommand, parseGitCommand, parseShellCommandSegments,
+  isHarnessToolCall, parseGitCommand, parseShellCommandSegments,
 } from "./shell-policy.ts";
-import { classifyToolCapability, extractDirectWritePaths, isHarnessToolCall, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
+import { classifyToolCapability, extractDirectWritePaths, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 import type { RailsMode, RunState, StepMode } from "./types.ts";
 
-export { isGitStageOrCommitCommand };
-export const MAIN_HIDDEN_PRODUCER_TOOLS = new Set<string>([...LOCAL_FILE_MUTATE_TOOLS, "task", "eval"]);
+const MAIN_HIDDEN_PRODUCER_TOOLS = new Set<string>([...LOCAL_FILE_MUTATE_TOOLS, "task", "eval"]);
 
-export type PolicyActor = "main" | "recursive" | "worker";
+type PolicyActor = "main" | "recursive" | "worker";
 export type PolicyDecision =
   | { action: "allow" }
   | { action: "block"; level: "L1" | "L2" | "L3"; reason: string }
   | { action: "confirm"; level: "L2" | "L3"; title: string; body: string; cancelReason: string };
 
-export interface PolicyEvalInput {
-  actor: PolicyActor;
-  pi: any;
-  ev: any;
-  cwd: string;
-  repoRoot: string;
-  trusted: boolean;
-  mode: RailsMode;
-  directActive?: boolean;
-  run?: RunState | null;
-  stepMode?: StepMode;
-  readOnlyRepair?: boolean;
+interface PolicyEvalInput {
+  actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
+  directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean;
 }
 
 const ALLOW: PolicyDecision = { action: "allow" };
 const block = (level: "L1" | "L2" | "L3", reason: string): PolicyDecision => ({ action: "block", level, reason });
+const strictBlock = (name: string): PolicyDecision =>
+  block("L1", `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`);
+const isLiveGitPush = (git: ReturnType<typeof parseGitCommand>): boolean =>
+  git?.subcmd === "push" && !hasShortFlag(git.subArgs, "n", "--dry-run");
 
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
@@ -115,7 +109,7 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
       if (git && GIT_DRIFT_SUBCMDS.has(git.subcmd) && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
         return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${git.subcmd}，避免工作区基线漂移。`);
       }
-      if (git?.subcmd === "push" && !hasShortFlag(git.subArgs, "n", "--dry-run")) {
+      if (isLiveGitPush(git)) {
         pushConfirm ??= {
           action: "confirm", level: "L2", title: "确认推送到 Git 远端",
           body: `仓库：${input.repoRoot}\n命令：${seg.raw.slice(0, 240)}\n\n确认执行 git push 推送到远端吗？（推送离开本机后不可自动撤回）`,
@@ -141,11 +135,8 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
     for (const seg of parseShellCommandSegments(input.ev.input.command)) {
       const l3 = detectCatastrophicShellReason(seg, true, input.cwd, input.repoRoot);
       if (l3) return block("L3", l3);
-      if (seg.cmd === "git" && (stepMode === "write" || stepMode === "check")) {
-        const git = parseGitCommand(seg.args);
-        if (git?.subcmd === "push" && !hasShortFlag(git.subArgs, "n", "--dry-run")) {
-          return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
-        }
+      if (seg.cmd === "git" && (stepMode === "write" || stepMode === "check") && isLiveGitPush(parseGitCommand(seg.args))) {
+        return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
       }
     }
   }
@@ -177,20 +168,14 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (harnessCall) return ALLOW;
   const low = name.toLowerCase();
   if (low === "bash") {
-    if (input.actor === "main" && input.mode === "strict_coordinator") {
-      return block("L1", "本次 bash 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。");
-    }
-    return evaluateMainBashPolicy(input);
+    return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);
   }
   if (!isHostReadOnlyTool(input.pi, name)) {
     const prot = checkProtectedPaths(extractDirectWritePaths(input.ev), input.cwd, input.repoRoot, input.trusted);
     if (prot) return prot;
   }
-  if (input.actor === "recursive") return ALLOW;
-  if (isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
-  if (input.mode === "strict_coordinator") {
-    return block("L1", `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`);
-  }
+  if (input.actor === "recursive" || isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
+  if (input.mode === "strict_coordinator") return strictBlock(name);
   if (!input.directActive) {
     return block(
       "L1",

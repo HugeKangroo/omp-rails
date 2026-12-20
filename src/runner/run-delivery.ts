@@ -1,23 +1,21 @@
 import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
 import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
-import { resolveSafeScopeDir } from "../core/paths.ts";
+import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import { COPY_MAX_BYTES, cowSnapshotTreePath, MAX_VERIFIED_HASH_BYTES } from "./cow-manifest.ts";
 import {
-  capturePreApplyBackups, captureWorkspaceFingerprint, fingerprintsEqual, listUnrestorableUndoFiles, parentEscapesWorkspace, readUndoRecordRaw,
+  capturePreApplyBackups, captureWorkspaceFingerprint, fingerprintsEqual, listUnrestorableUndoFiles, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, isRunActive, loadActiveRun, projectSafeRunStatus, withRunLock } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
+import { isRunActive, loadActiveRun, withRunLock } from "./run-lock.ts";
 import {
-  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
-  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
-  type IntegratedVerifyOptions, type IntegratedVerifyResult,
+  computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
+  isAlreadyFullyVerifiedSingleStep, passedWriteSteps,
 } from "./run-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
-
-export { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, verifyIntegratedCandidate, type IntegratedVerifyOptions, type IntegratedVerifyResult };
 export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
 export interface ApprovedApplyTarget {
   runId: string; revision: number; baseCommit?: string; candidateCommit?: string;
@@ -43,7 +41,7 @@ function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
   finally { workspace.removeWorkspaceHandle(run, copy.worktreePath, copy.branchName); }
 }
 function enterZeroDiffPlanVerify(run: RunState): void {
-  if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+  workspace.releaseInternalCandidateWorkspace(run);
   run.candidateCommit = run.baseCommit; run.candidateBranch = undefined; run.candidateWorktree = undefined;
   run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.status = "verifying";
 }
@@ -61,7 +59,7 @@ function buildIntegratedCandidate(
   ) {
     return { commit: run.candidateCommit, branch: run.candidateBranch, worktree: run.candidateWorktree };
   }
-  if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+  workspace.releaseInternalCandidateWorkspace(run);
   const wt = workspace.createInternalWorkspace(run, "integrate", terminalWrites[0]!.commitSha!);
   const merged = workspace.mergeStepsIntoWorkDir(run, wt.worktreePath, terminalWrites, false);
   if (!merged.ok || !merged.headSha) {
@@ -207,10 +205,7 @@ function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, appl
       const after = touched ? expected.get(b.relPath)! : b.pre!;
       if (!fingerprintsEqual(current, after)) unknown.push(b.relPath);
       else if (!touched) untouched.push(b.relPath);
-      else {
-        b.after = after;
-        written.push(b.relPath);
-      }
+      else { b.after = after; written.push(b.relPath); }
     }
     if (!unknown.length) saveApplyUndoRecord(run.cwd, meta, preBackups.filter((b) => b.after), true);
     if (applied.ok && !unknown.length) workspace.cleanupRunWorkspaces(run, collectRunBranches(run));
@@ -279,11 +274,9 @@ function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): st
   const single = step?.verifiedCommitSha === run.candidateCommit && step?.verifiedConfigHash === run.verifiedConfigHash ? step : undefined;
   if (!(run.integratedReview ?? single?.reviewResult)?.passed) return "最终改动缺少通过的独立复核记录";
   const checks = run.integratedVerifyRuns ?? single?.verifyRuns ?? [];
-  const verified = hasVerifiedCommands({
-    cwd: run.launchCwd ?? run.cwd, isProjectTrusted: true, changedFiles,
-    ...integratedVerifyPlan(run, writes),
-  }, checks);
-  if (!verified) return "部分校验命令缺少成功执行记录";
+  if (!hasVerifiedCommands({ cwd: run.launchCwd ?? run.cwd, isProjectTrusted: true, changedFiles, ...integratedVerifyPlan(run, writes) }, checks)) {
+    return "部分校验命令缺少成功执行记录";
+  }
 }
 export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, onPersist: () => void, isCurrent: () => boolean): void {
   if (run.applyMode !== "auto" || run.status !== "ready_to_apply" || !run.candidateCommit) return;
@@ -322,12 +315,9 @@ export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoR
   const targetRoot = run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
   const delivered = run?.status === "applied" || run?.status === "apply_failed";
   const res = restoreLastApplyUndo(targetRoot, delivered ? run.runId : undefined);
-  if (res.ok) {
-    if (delivered) {
-      run.status = run.status === "applied" ? "completed" : "cancelled";
-      run.undone = true; run.error = undefined; run.autoApplied = undefined; run.appliedFiles = undefined;
-      run.summary = formatDeliveryReport(run);
-    }
+  if (res.ok && delivered) {
+    Object.assign(run, { status: run.status === "applied" ? "completed" : "cancelled", undone: true, error: undefined, autoApplied: undefined, appliedFiles: undefined });
+    run.summary = formatDeliveryReport(run);
   }
   return res;
 }

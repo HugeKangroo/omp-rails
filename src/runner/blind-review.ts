@@ -1,15 +1,14 @@
-import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { createInlineBudget, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { consumeInlineOrForce, createInlineBudget, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { checkEvidence, extractMarkdownToc, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
-import { safeRealpath } from "../core/paths.ts";
-import { getRigorPolicy, modelSupportsImage, normalizeModelSpec, resolveExplicitModelSpec, resolveModelSpec } from "../core/settings.ts";
+import { readOptionalText, safeRealpath } from "../core/paths.ts";
+import { addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, resolveExplicitModelSpec, resolveModelSpec, ZERO_USAGE } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
-import { planContext, upstreamEvidence } from "./reports.ts";
+import { offloadDiffPatch, planContext, upstreamEvidence } from "./reports.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
-export const MIN_OFFLOAD_DIFF_CHARS = 16_000;
+const MIN_OFFLOAD_DIFF_CHARS = 16_000;
 const UNVERIFIED_NONE_RE = /^(?:none(?: required)?|n\/a|nil|nothing|无|没有|暂无|\(none\)|（无）)\s*(?:[(（](.+)[)）]|[;；—–-]\s*(.+))?[.。]?$/i;
 const ZERO_FAILURES_RE = /\b(?:0|no|zero)\s+fail(?:ed|ures?|s)?\b/gi;
 const INLINE_FAILURE_RE = /(?:VERDICT|结论|判定|裁决)\s*[:：]\s*(?:FAIL|未通过|不通过|失败|驳回)|(?:\/|\||\()\s*FAIL\b|\bFAIL\s*[:：]|\b[1-9]\d*\s+fail(?:ed|ures?|s)?\b/i;
@@ -97,7 +96,7 @@ export const EMPTY_REVIEW_DIFF = {
   truncated: false,
 } as const;
 export interface BlindReviewExecutorResult {
-  result: StepReviewResult; usage: UsageSummary; infraError?: boolean; attemptsUsed?: number; modelFallbackNote?: string;
+  result: StepReviewResult; usage: UsageSummary; infraError?: boolean; attemptsUsed?: number; modelFallbackNote?: string; offloadError?: string;
 }
 interface ReviewMaterials extends PlanContext {
   diffStat?: string; diffPatch?: string; diffPath?: string; truncated?: boolean; inlineBudget?: number;
@@ -120,30 +119,33 @@ export async function invokeBlindReviewWithBilling(
   run: RunState, host: ReviewHost, settings: RailsSettings, maxReviewAttempts: number, input: Omit<ReviewWithDiff, "repoRoot">,
 ): Promise<BlindReviewExecutorResult> {
   const { step } = input;
+  let diffPath = input.diffPath;
+  if (!diffPath && input.diffPatch.trim().length > MIN_OFFLOAD_DIFF_CHARS) {
+    const offDiff = offloadDiffPatch(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), input.diffPatch);
+    if (offDiff.offloadError) {
+      return { result: { passed: false, verdict: "FAIL", issues: [offDiff.offloadError] }, usage: ZERO_USAGE, offloadError: offDiff.offloadError };
+    }
+    diffPath = offDiff.diffPath;
+  }
   const request = {
-    ...planContext(run), ...input, repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
+    ...planContext(run), ...input, ...(diffPath ? { diffPath } : {}), repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
     upstreamDeliverables: upstreamEvidence(run, step),
   };
-  const onUsage = (usage: UsageSummary) => {
-    run.spentUsd += usage.costUsd;
-    step.spentUsd += usage.costUsd;
-  };
-  if (!host.reviewStep) return runBlindReview({
-    ...request, pi: host.pi, hostCtx: host.hostCtx, isProjectTrusted: host.isProjectTrusted, settings, launchCwd: run.launchCwd,
-    verifyRuns: step.verifyRuns, maxReviewAttempts, onUsage,
-  });
-  const review = await host.reviewStep(request);
-  onUsage(review.usage);
+  const onUsage = (usage: UsageSummary) => { run.spentUsd += usage.costUsd; step.spentUsd += usage.costUsd; };
+  const review = host.reviewStep
+    ? await host.reviewStep(request)
+    : await runBlindReview({
+        ...request, pi: host.pi, hostCtx: host.hostCtx, isProjectTrusted: host.isProjectTrusted, settings, launchCwd: run.launchCwd,
+        verifyRuns: step.verifyRuns, maxReviewAttempts, onUsage,
+      });
+  if (host.reviewStep) onUsage(review.usage);
+  if (review.modelFallbackNote) {
+    run.modelFallbackNote = review.modelFallbackNote;
+    if (step.id !== "_integrate") step.modelFallbackNote = review.modelFallbackNote;
+  }
   return review;
 }
-export const canBlindReviewProbe = (mode?: StepState["mode"]): boolean => mode === "write" || mode === "check";
-function readOptionalReceiptFile(receiptPath?: string): string | undefined {
-  if (!receiptPath || !existsSync(receiptPath)) return undefined;
-  try {
-    const raw = readFileSync(receiptPath, "utf8").trim();
-    return raw || undefined;
-  } catch { return undefined; }
-}
+const canBlindReviewProbe = (mode?: StepState["mode"]): boolean => mode === "write" || mode === "check";
 function appendDeliverableReviewSections(
   sections: string[],
   input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; canProbe: boolean; visionCapable?: boolean; budget: InlineBudgetTracker },
@@ -163,8 +165,7 @@ function appendDeliverableReviewSections(
   }
   const trimmed = input.workerOutput?.trim();
   if (trimmed) {
-    if (!input.reportPath || tryConsumeInlineBudget(input.budget, trimmed)) {
-      if (!input.reportPath) input.budget.remainingChars = Math.max(0, input.budget.remainingChars - trimmed.length);
+    if (consumeInlineOrForce(input.budget, trimmed, Boolean(input.reportPath))) {
       const refLine = input.reportPath ? `\nSaved verbatim at ${input.reportPath}.` : "";
       sections.push(`Worker deliverable / report:${refLine}\n~~~~\n${trimmed}\n~~~~`);
     } else {
@@ -226,7 +227,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   }
   appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe, budget });
   const { receiptPath, actionLedger } = input.step;
-  const fullReceipt = readOptionalReceiptFile(receiptPath) ?? input.step.priorReceipt?.trim();
+  const fullReceipt = readOptionalText(receiptPath) ?? input.step.priorReceipt?.trim();
   if (fullReceipt || receiptPath || actionLedger) {
     const lines = ["Captured external execution receipt & prior output ([assistant-summary] is worker prose, NOT raw tool evidence; FAIL if claims lack real tool receipts):"];
     if (actionLedger) {
@@ -235,8 +236,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
       lines.push(`Structured call ledger: succeeded=${succeededCalls}, failed=${failedCalls.length}${detail}, inFlight=${inFlight.length}`);
     }
     if (receiptPath) lines.push(`Receipt log (may be truncated): ${receiptPath} (use \`read\` for complete tool call evidence).`);
-    if (fullReceipt && (!receiptPath || tryConsumeInlineBudget(budget, fullReceipt))) {
-      if (!receiptPath) budget.remainingChars = Math.max(0, budget.remainingChars - fullReceipt.length);
+    if (fullReceipt && consumeInlineOrForce(budget, fullReceipt, Boolean(receiptPath))) {
       lines.push(`~~~~\n${fullReceipt}\n~~~~`);
     } else if (fullReceipt && receiptPath) {
       lines.push(`Receipt content (${fullReceipt.length} chars) exceeds single-prompt inline budget; use \`read\` on ${receiptPath} before concluding evidence is missing.`);
@@ -252,7 +252,7 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     canProbe
       ? 'When code, scripts, calculations, or tests are added or changed, check whether existing tests truly falsify a degenerate implementation; if an edge case, boundary input, or numerical claim remains unproven by the listed checks, run 1–2 fast (<5s) non-mutating local probes via bash/eval/lsp ("reasoning a case through is not running it").'
       : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint (avoid coincidental inputs where broken logic still passes).",
-    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only:\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
+    "Respond strictly with either:\nVERDICT: PASS\n(1 sentence summary)\n[Omit this entire section if nothing is unresolved. Never list an empty item. For unresolved upstream caveats, subjective taste, or unobservable visual/media/runtime items only (plain user-facing wording, no internal API/config identifiers):\nUNVERIFIED:\n- <item requiring human verification or sign-off with path/source>]\n\nOR:\nVERDICT: FAIL\n- <specific discrepancy, expected vs observed, exact evidence or file:line and a reproducible next check>",
     "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style preferences.",
   );
   return sections.join("\n\n");
@@ -289,10 +289,7 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
 }
 
 function resolveReviewerRouting(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
-  const rawCustom = reviewerSpec && reviewerSpec.source !== "bundled"
-    ? (Array.isArray(reviewerSpec.model) ? reviewerSpec.model[0] : reviewerSpec.model)
-    : undefined;
-  const primaryModelSpec = normalizeModelSpec(rawCustom) ?? input.settings.brainModel;
+  const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? input.settings.brainModel;
   const routing = selectBlindReviewModelSpec({
     hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,
     hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec,
@@ -318,7 +315,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
       : "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
-  const usage: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+  let usage = ZERO_USAGE;
   const maxAttempts = (input.maxReviewAttempts ?? 2) > 1 ? 2 : 1;
   let modelFallbackNote: string | undefined;
   for (let attemptsUsed = 1; ; attemptsUsed++) {
@@ -329,9 +326,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
       signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
     });
     if (turn.modelFallbackNote) modelFallbackNote = turn.modelFallbackNote;
-    usage.inputTokens += turn.usage.inputTokens;
-    usage.outputTokens += turn.usage.outputTokens;
-    usage.costUsd += turn.usage.costUsd;
+    usage = addUsage(usage, turn.usage);
     input.onUsage?.(turn.usage);
     if (turn.outcome !== "done") {
       const verdict = `独立复核${attemptsUsed > 1 ? "重试" : ""}未完成 (${turn.outcome})`;

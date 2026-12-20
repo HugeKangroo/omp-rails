@@ -1,36 +1,21 @@
 import type { RepairRoundRecord, RigorPolicy } from "./types.ts";
 
 export const CONVERGENCE_GRACE_ROUNDS = 2;
-
-export type RepairStopReason = "stagnated" | "oscillating" | "not_converging" | "hard_cap";
-
+type RepairStopReason = "stagnated" | "oscillating" | "not_converging" | "hard_cap";
 export interface RepairProgressDecision {
-  shouldContinue: boolean;
-  reason?: RepairStopReason;
-  converging: boolean;
-  repeatedIssues: boolean;
-  maxAttempts: number;
+  shouldContinue: boolean; reason?: RepairStopReason; converging: boolean; repeatedIssues: boolean; maxAttempts: number;
 }
 
 const FEEDBACK_HEADER_RE = /^(?:独立盲审发现问题|校验失败|candidate|review)\s*[:：]?$/i;
 const BULLET_PREFIX_RE = /^(?:[-*•]+|\d+[.)、])\s*/;
 
-export function normalizeIssueKey(raw: string): string {
-  return raw
-    .trim()
-    .replace(BULLET_PREFIX_RE, "")
-    .replace(/\s+/g, " ")
-    .replace(/[.。;；,，!！]+$/g, "")
-    .toLowerCase()
-    .slice(0, 160);
+function normalizeIssueKey(raw: string): string {
+  return raw.trim().replace(BULLET_PREFIX_RE, "").replace(/\s+/g, " ").replace(/[.。;；,，!！]+$/g, "").toLowerCase().slice(0, 160);
 }
 
-export function extractIssueKeys(issues: readonly string[]): string[] {
+function extractIssueKeys(issues: readonly string[]): string[] {
   const keys = new Set<string>();
-  for (const item of issues) {
-    const key = normalizeIssueKey(item);
-    if (key) keys.add(key);
-  }
+  for (const item of issues) { const key = normalizeIssueKey(item); if (key) keys.add(key); }
   return [...keys].sort();
 }
 
@@ -45,15 +30,12 @@ export function extractFeedbackIssues(feedback: string, reviewIssues?: readonly 
 }
 
 export function recordRepairRound(
-  history: readonly RepairRoundRecord[] | undefined,
-  issues: readonly string[],
-  meta?: { tried?: string; zeroChange?: boolean },
+  history: readonly RepairRoundRecord[] | undefined, issues: readonly string[], meta?: { tried?: string; zeroChange?: boolean },
 ): RepairRoundRecord[] {
   const issueKeys = extractIssueKeys(issues);
   const issueCount = Math.max(issues.filter((item) => item.trim().length > 0).length, issueKeys.length);
   const entry: RepairRoundRecord = {
-    issueCount,
-    issueKeys,
+    issueCount, issueKeys,
     ...(meta?.tried?.trim() ? { tried: meta.tried.trim().slice(0, 140) } : {}),
     ...(meta?.zeroChange ? { zeroChange: true } : {}),
   };
@@ -85,30 +67,15 @@ function overlapCount(a: readonly string[], b: readonly string[]): number {
   return count;
 }
 
-export function evaluateRepairProgress(input: {
-  attempt: number;
-  policy: RigorPolicy;
-  history: readonly RepairRoundRecord[];
-}): RepairProgressDecision {
-  const baseMax = input.policy.maxRepairRounds + 1;
-  const hardMax = baseMax + CONVERGENCE_GRACE_ROUNDS;
-  const latest = input.history.at(-1);
-  const prev = input.history.length >= 2 ? input.history.at(-2) : undefined;
-  const overlap = latest && prev ? overlapCount(latest.issueKeys, prev.issueKeys) : 0;
-  const repeatedIssues = overlap > 0;
+export function evaluateRepairProgress(input: { attempt: number; policy: RigorPolicy; history: readonly RepairRoundRecord[] }): RepairProgressDecision {
+  const baseMax = input.policy.maxRepairRounds + 1, hardMax = baseMax + CONVERGENCE_GRACE_ROUNDS;
+  const latest = input.history.at(-1), prev = input.history.length >= 2 ? input.history.at(-2) : undefined;
+  const overlap = latest && prev ? overlapCount(latest.issueKeys, prev.issueKeys) : 0, repeatedIssues = overlap > 0;
   const zeroStall = latest?.zeroChange === true;
   const stagnated = Boolean(zeroStall || (latest && prev && sameKeySet(latest.issueKeys, prev.issueKeys)));
-  const oscillating = Boolean(
-    latest && input.history.length >= 3
-      && input.history.slice(0, -1).some((past) => sameKeySet(past.issueKeys, latest.issueKeys)),
-  );
-  const converging = Boolean(
-    !zeroStall && latest && prev && !stagnated && !oscillating
-      && (latest.issueCount < prev.issueCount || (overlap === 0 && latest.issueCount <= prev.issueCount + 1)),
-  );
-  if (input.attempt >= hardMax) {
-    return { shouldContinue: false, reason: "hard_cap", converging, repeatedIssues, maxAttempts: hardMax };
-  }
+  const oscillating = Boolean(latest && input.history.length >= 3 && input.history.slice(0, -1).some((past) => sameKeySet(past.issueKeys, latest.issueKeys)));
+  const converging = Boolean(!zeroStall && latest && prev && !stagnated && !oscillating && (latest.issueCount < prev.issueCount || (overlap === 0 && latest.issueCount <= prev.issueCount + 1)));
+  if (input.attempt >= hardMax) return { shouldContinue: false, reason: "hard_cap", converging, repeatedIssues, maxAttempts: hardMax };
   if (input.attempt < baseMax) {
     if (input.attempt >= 3 && input.attempt > input.policy.escalateAfterFailures) {
       if (stagnated) return { shouldContinue: false, reason: "stagnated", converging: false, repeatedIssues: true, maxAttempts: baseMax };

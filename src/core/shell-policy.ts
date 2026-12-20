@@ -2,34 +2,36 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 
-export interface ParsedShellSegment { raw: string; cmd: string; args: string[]; redirects: string[]; piped: boolean; }
+export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
+export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 
+interface ParsedShellSegment { raw: string; cmd: string; args: string[]; redirects: string[]; piped: boolean; }
+interface RawShellToken { text: string; rawSlice: string; leadingQuoted: boolean; unsafe: boolean; end: number; }
+
+const HARNESS_PIPE_SINKS = new Set(["head", "tail", "cat", "wc", "grep"]);
+const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=$|[\s|;&>)])/;
 const TRANSPARENT_PREFIXES = new Set(["command", "env", "time", "nice", "nohup", "builtin", "sudo"]);
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"]);
 const MAIN_GIT_SUBCMDS = new Set([
-  "status", "diff", "log", "show", "branch", "tag", "rev-parse", "remote", "symbolic-ref",
-  "merge-base", "ls-files", "shortlog", "describe", "reflog", "ls-remote", "for-each-ref",
-  "check-ignore", "add", "commit", "checkout", "switch", "stash", "reset", "restore", "fetch", "push",
+  "status", "diff", "log", "show", "branch", "tag", "rev-parse", "remote", "symbolic-ref", "merge-base", "ls-files", "shortlog",
+  "describe", "reflog", "ls-remote", "for-each-ref", "check-ignore", "add", "commit", "checkout", "switch", "stash", "reset", "restore", "fetch", "push",
 ]);
 const MAIN_HOST_PROBE_CMDS = new Set([
-  "ls", "pwd", "which", "type", "whoami", "id", "uname", "date", "ps", "lsof",
-  "df", "du", "stat", "file", "wc", "env", "printenv", "echo", "printf", "true", "false",
+  "ls", "pwd", "which", "type", "whoami", "id", "uname", "date", "ps", "lsof", "df", "du", "stat", "file", "wc", "env", "printenv", "echo", "printf", "true", "false",
 ]);
 const MAIN_PIPE_FILTER_CMDS = new Set(["head", "tail", "grep", "egrep", "fgrep", "sort", "uniq", "cut", "tr"]);
-const GH_READ_RESOURCES = new Set(["pr", "issue", "run", "repo", "release", "workflow"]);
-const GH_READ_ACTIONS = new Set(["view", "list", "status", "checks", "diff"]);
-const SYSTEM_DANGER_DIRS = new Set([
-  "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/opt", "/System", "/Library",
-  "/Applications", "/Users", "/home", "/root", "/tmp", "/private/tmp", "/private/var",
-]);
+const GH_READ_RESOURCES = new Set(["pr", "issue", "run", "repo", "release", "workflow"]), GH_READ_ACTIONS = new Set(["view", "list", "status", "checks", "diff"]);
+const SYSTEM_DANGER_DIRS = new Set(["/", "/etc", "/usr", "/bin", "/sbin", "/var", "/opt", "/System", "/Library", "/Applications", "/Users", "/home", "/root", "/tmp", "/private/tmp", "/private/var"]);
 const DIRECT_FS_MUTATORS = new Set(["mv", "cp", "rm", "touch", "mkdir", "install", "chmod", "ln", "truncate"]);
 const RAW_DEVICE_RE = /(?:^|\s)(?:mkfs(?:\.[a-z0-9]+)?\b|dd\b[^\n]*\bof=\/dev\/|>\s*\/dev\/(?:disk|sd|nvme|hd))|chmod\s+-[a-zA-Z]*R[a-zA-Z]*\s+777\s+\/(?:\s|$)/;
 
-function splitShellSegments(command: string): Array<{ raw: string; piped: boolean }> {
-  const out: Array<{ raw: string; piped: boolean }> = [];
-  let cur = "", quote: "" | "'" | '"' = "", nextPiped = false;
+function splitShellSegments(command: string): { segments: Array<{ raw: string; piped: boolean }>; pipeOnly: boolean } {
+  const segments: Array<{ raw: string; piped: boolean }> = [];
+  let cur = "", quote: "" | "'" | '"' = "", nextPiped = false, pipeOnly = true;
   const push = (pipedAfter: boolean) => {
-    if (cur.trim()) out.push({ raw: cur.trim(), piped: nextPiped });
+    const trimmed = cur.trim();
+    if (trimmed) segments.push({ raw: trimmed, piped: nextPiped });
+    else if (pipedAfter || nextPiped) pipeOnly = false;
     cur = "";
     nextPiped = pipedAfter;
   };
@@ -42,42 +44,52 @@ function splitShellSegments(command: string): Array<{ raw: string; piped: boolea
     }
     if (ch === "\\" && next !== undefined) { cur += ch + next; i += 1; continue; }
     if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
-    if (ch === ";" || ch === "\n" || ch === "\r") { push(false); continue; }
-    if (ch === "|") { const isOr = next === "|"; push(!isOr); if (isOr) i += 1; continue; }
-    if (ch === "&" && next === "&") { push(false); i += 1; continue; }
+    if (ch === ";" || ch === "\n" || ch === "\r") { pipeOnly = false; push(false); continue; }
+    if (ch === "|") { const isOr = next === "|"; if (isOr) pipeOnly = false; push(!isOr); if (isOr) i += 1; continue; }
+    if (ch === "&" && next === "&") { pipeOnly = false; push(false); i += 1; continue; }
     cur += ch;
   }
+  if (quote !== "") pipeOnly = false;
   push(false);
-  return out;
+  return { segments, pipeOnly };
 }
 
-function readToken(raw: string, start: number): { text: string; leadingQuoted: boolean; end: number } {
-  let text = "", quote: "" | "'" | '"' = "", i = start;
+function readToken(raw: string, start: number): RawShellToken {
+  let text = "", quote: "" | "'" | '"' = "", unsafe = false, i = start;
   const leadingQuoted = raw[start] === "'" || raw[start] === '"';
   for (; i < raw.length; i += 1) {
     const ch = raw[i]!, next = raw[i + 1];
     if (quote === "'") { if (ch === "'") quote = ""; else text += ch; continue; }
-    if (quote === '"') {
-      if (ch === "\\" && next !== undefined) { text += next; i += 1; continue; }
-      if (ch === '"') quote = ""; else text += ch; continue;
-    }
-    if (/\s/.test(ch)) break;
-    if (ch === ">" && text && !/^(?:\d|&|(?:\d|&)?>)$/.test(text)) break;
-    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (!quote && /\s/.test(ch)) break;
+    if (!quote && ch === ">" && text && !/^(?:\d|&|(?:\d|&)?>)$/.test(text)) break;
+    if (!quote && (ch === "'" || ch === '"')) { quote = ch; continue; }
     if (ch === "\\" && next !== undefined) { text += next; i += 1; continue; }
+    if (ch === "\\") { unsafe = true; break; }
+    if (quote === '"') {
+      if (ch === "$" || ch === "`") unsafe = true;
+      if (ch === '"') quote = ""; else text += ch;
+      continue;
+    }
+    if (/[;&<>`$]/.test(ch)) unsafe = true;
     text += ch;
   }
-  return { text, leadingQuoted, end: i };
+  if (quote !== "") unsafe = true;
+  return { text, rawSlice: raw.slice(start, i), leadingQuoted, unsafe, end: i };
 }
 
-function parseShellSegment(raw: string, piped: boolean): ParsedShellSegment {
-  const tokens: Array<{ text: string; leadingQuoted: boolean }> = [];
+function tokenizeRawSegment(raw: string): RawShellToken[] {
+  const tokens: RawShellToken[] = [];
   for (let i = 0; i < raw.length; ) {
     if (/\s/.test(raw[i]!)) { i += 1; continue; }
     const tok = readToken(raw, i);
-    tokens.push({ text: tok.text, leadingQuoted: tok.leadingQuoted });
+    tokens.push(tok);
     i = tok.end;
   }
+  return tokens;
+}
+
+function parseShellSegment(raw: string, piped: boolean): ParsedShellSegment {
+  const tokens = tokenizeRawSegment(raw);
   const words: string[] = [], redirects: string[] = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]!;
@@ -107,8 +119,77 @@ function parseShellSegment(raw: string, piped: boolean): ParsedShellSegment {
   return { raw, cmd: path.posix.basename(words[idx] ?? "").toLowerCase(), args: words.slice(idx + 1), redirects, piped };
 }
 
+function scanQuotedHeredocLine(line: string, quote: "" | "'" | '"') {
+  let op: { start: number; len: number; delim: string; stripTabs: boolean } | undefined;
+  let invalid = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (quote === "'") { if (ch === "'") quote = ""; continue; }
+    if (quote === '"') { if (ch === "\\") { i += 1; continue; } if (ch === '"') quote = ""; continue; }
+    if (ch === "\\") { i += 1; continue; }
+    if (ch === "'" || ch === '"') { quote = ch; continue; }
+    if (ch === "#" && (i === 0 || /\s/.test(line[i - 1]!))) break;
+    if (ch === "<" && line[i + 1] === "<") {
+      const m = !op && line[i + 2] !== "<" ? HEREDOC_OP_RE.exec(line.slice(i)) : null;
+      if (!m) { invalid = true; break; }
+      op = { start: i, len: m[0].length, delim: m[2] ?? m[3] ?? m[4]!, stripTabs: m[1] === "-" };
+      i += m[0].length - 1;
+    }
+  }
+  if (!op || invalid || quote !== "") return { quote };
+  return { quote, stripped: `${line.slice(0, op.start)} ${line.slice(op.start + op.len)}`, delim: op.delim, stripTabs: op.stripTabs };
+}
+
+const findHeredocEnd = (lines: readonly string[], start: number, delim: string, stripTabs?: boolean): number =>
+  lines.findIndex((l, j) => j > start && (stripTabs ? l.replace(/^\t+/, "") : l) === delim);
+
+function stripGitQuotedHeredocs(command: string): string {
+  if (!command.includes("<<") || !command.includes("\n")) return command;
+  const lines = command.split(/\r?\n/), out: string[] = [];
+  let quote: "" | "'" | '"' = "";
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!, res = scanQuotedHeredocLine(line, quote);
+    quote = res.quote;
+    const endIdx = res.delim ? findHeredocEnd(lines, i, res.delim, res.stripTabs) : -1;
+    const segs = endIdx > i ? splitShellSegments(res.stripped!).segments.map((s) => parseShellSegment(s.raw, s.piped)) : [];
+    if (segs.length > 0 && segs.every((s) => s.cmd === "git")) { out.push(res.stripped!); i = endIdx; }
+    else out.push(line);
+  }
+  return out.join("\n");
+}
+
 export function parseShellCommandSegments(command: string): ParsedShellSegment[] {
-  return command.trim() ? splitShellSegments(command).map((s) => parseShellSegment(s.raw, s.piped)) : [];
+  return command.trim() ? splitShellSegments(stripGitQuotedHeredocs(command)).segments.map((s) => parseShellSegment(s.raw, s.piped)) : [];
+}
+
+function stripQuotedHeredoc(command: string): string | undefined {
+  const lines = command.split(/\r?\n/);
+  const res = lines.length >= 2 ? scanQuotedHeredocLine(lines[0]!, "") : undefined;
+  const endIdx = res?.delim ? findHeredocEnd(lines, 0, res.delim, res.stripTabs) : -1;
+  return endIdx < 0 || lines.slice(endIdx + 1).some((l) => l.trim() !== "") ? undefined : res!.stripped;
+}
+
+function isSafeHarnessHeader(header: string): boolean {
+  const { segments, pipeOnly } = splitShellSegments(header);
+  if (!pipeOnly || !segments.length) return false;
+  return segments.every((seg, idx) => {
+    const words: string[] = [];
+    for (const tok of tokenizeRawSegment(seg.raw)) {
+      if (tok.rawSlice === "2>&1" || tok.rawSlice === "2>/dev/null") continue;
+      if (tok.unsafe) return false;
+      words.push(tok.text);
+    }
+    const head = words[0];
+    return Boolean(head && (idx === 0 ? HARNESS_TOOL_SET.has(head) : HARNESS_PIPE_SINKS.has(head)));
+  });
+}
+
+export function isHarnessToolCall(toolName: string, ev: any): boolean {
+  if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
+  const raw = typeof ev?.input?.command === "string" ? ev.input.command.trim() : "";
+  if (!raw) return false;
+  const header = raw.includes("\n") ? stripQuotedHeredoc(raw) : raw;
+  return Boolean(header && isSafeHarnessHeader(header));
 }
 
 export function parseGitCommand(args: readonly string[]): { subcmd: string; subArgs: string[] } | null {
@@ -129,7 +210,7 @@ export function hasShortFlag(args: readonly string[], letter: string, longFlag?:
   return false;
 }
 
-export function nonFlagArgs(args: readonly string[]): string[] {
+function nonFlagArgs(args: readonly string[]): string[] {
   const out: string[] = [];
   let rawMode = false;
   for (const a of args) {
@@ -140,7 +221,7 @@ export function nonFlagArgs(args: readonly string[]): string[] {
   return out;
 }
 
-export function isTempSubpath(cwd: string, rawTarget: string, workspaceRoot?: string): boolean {
+function isTempSubpath(cwd: string, rawTarget: string, workspaceRoot?: string): boolean {
   if (!rawTarget || /[*?[\]]/.test(rawTarget)) return false;
   const abs = path.resolve(cwd, rawTarget);
   if (workspaceRoot) {
@@ -226,11 +307,7 @@ export function collectBashWriteTargets(seg: ParsedShellSegment): { mutating: bo
 
 export function isGitStageOrCommitCommand(command: unknown): boolean {
   if (typeof command !== "string" || !command.trim()) return false;
-  return parseShellCommandSegments(command).some((seg) => {
-    if (seg.cmd !== "git") return false;
-    const git = parseGitCommand(seg.args);
-    return git?.subcmd === "add" || git?.subcmd === "commit";
-  });
+  return parseShellCommandSegments(command).some((seg) => seg.cmd === "git" && ["add", "commit"].includes(parseGitCommand(seg.args)?.subcmd ?? ""));
 }
 
 function isAllowedMainGitSegment(args: readonly string[]): boolean {
@@ -238,16 +315,12 @@ function isAllowedMainGitSegment(args: readonly string[]): boolean {
   if (!git) return false;
   if (MAIN_GIT_SUBCMDS.has(git.subcmd)) return true;
   if (git.subcmd === "worktree") return git.subArgs[0]?.toLowerCase() === "list";
-  if (git.subcmd === "config") {
-    return hasShortFlag(git.subArgs, "l", "--list") || git.subArgs.some((a) => a === "--get" || a === "--get-all" || a === "--get-regexp");
-  }
-  return false;
+  return git.subcmd === "config" && (hasShortFlag(git.subArgs, "l", "--list") || git.subArgs.some((a) => a === "--get" || a === "--get-all" || a === "--get-regexp"));
 }
 
 function isAllowedMainGhSegment(args: readonly string[]): boolean {
   const pos = nonFlagArgs(args).map((a) => a.toLowerCase());
-  if (pos[0] === "status") return true;
-  if (pos[0] === "auth") return pos[1] === "status";
+  if (pos[0] === "status" || (pos[0] === "auth" && pos[1] === "status")) return true;
   return Boolean(pos[0] && pos[1] && GH_READ_RESOURCES.has(pos[0]) && GH_READ_ACTIONS.has(pos[1]));
 }
 

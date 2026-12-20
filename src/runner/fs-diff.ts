@@ -4,8 +4,8 @@ import {
 } from "node:fs";
 import path from "node:path";
 import {
-  everyDescendant, hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, pruneEmptyParents,
-  resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic,
+  cleanDiskRelPath, everyDescendant, hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath,
+  parentEscapesWorkspace, pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
 } from "../core/paths.ts";
 import { hashFileStreaming, MAX_VERIFIED_HASH_BYTES } from "./cow-manifest.ts";
 import { resolveCowProjectCacheBase } from "./native-cow.ts";
@@ -13,21 +13,19 @@ import { gitPathAbsentAtCommit, readGitBlobAtCommit } from "./worktree.ts";
 const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;
 const UNDO_FILE_REL = ".omp-rails/last-apply-undo.json";
-const cleanDiskRelPath = (raw: string): string =>
-  process.platform === "win32" ? normalizeRelPath(raw) : raw.replace(/^\.\//, "").replace(/\/+/g, "/");
 export interface FileFingerprint { exists: boolean; kind?: "file" | "symlink" | "dir" | "too_large" | "other"; sha256?: string; size?: number; mode?: number; symlinkTarget?: string; }
-export interface UndoFileBackup {
+interface UndoFileBackup {
   relPath: string; existed: boolean; isDir?: boolean; isSymlink?: boolean; symlinkTarget?: string;
   mode?: number; contentBase64?: string; blobPath?: string; restoreFromGitBase?: boolean; skippedTooLarge?: boolean;
   keepParentDir?: string; pre?: FileFingerprint; after?: FileFingerprint;
 }
-export interface StaleUndoBlobRef { dir: string; targetRoot?: string; }
-export interface ApplyUndoRecord {
+interface StaleUndoBlobRef { dir: string; targetRoot?: string; }
+interface ApplyUndoRecord {
   version: 2; runId: string; baseCommit?: string; candidateCommit?: string; targetRoot?: string;
   undoBlobDir?: string; prevUndoBlobDirs?: StaleUndoBlobRef[]; appliedAt: number; files: UndoFileBackup[];
 }
 export interface RestoreUndoResult { ok: boolean; restoredFiles: string[]; skippedFiles: string[]; driftedFiles: string[]; error?: string; }
-export function captureFileFingerprint(absPath: string, maxHashBytes = MAX_VERIFIED_HASH_BYTES): FileFingerprint {
+function captureFileFingerprint(absPath: string, maxHashBytes = MAX_VERIFIED_HASH_BYTES): FileFingerprint {
   const st = safeLstat(absPath);
   if (!st) return { exists: false };
   if (st.isSymbolicLink()) {
@@ -81,12 +79,6 @@ function resolveSafeUndoTargetRoot(cwd: string, rawTargetRoot?: string): string 
   if (safeLstat(path.join(realCwd, rawRel))?.isSymbolicLink()) return null;
   const resolved = resolveSafeTargetRealpath(realCwd, rawRel, realCwd);
   return resolved.escapesWorkspace || isProtectedRepoRelPath(resolved.relPath) ? null : resolved.resolvedPath;
-}
-export function parentEscapesWorkspace(cwd: string, relPath: string): boolean {
-  const raw = cleanDiskRelPath(relPath);
-  if (isProtectedRepoRelPath(raw)) return true;
-  const parent = path.posix.dirname(raw);
-  return parent !== "." && resolveSafeTargetRealpath(cwd, parent).escapesWorkspace;
 }
 function gitBaseMatchesDiskBytes(cwd: string, baseCommit: string | undefined, relPath: string, abs: string): boolean {
   if (!baseCommit) return false;
@@ -172,7 +164,7 @@ function cleanupStaleBlobRefs(cwd: string, refs: readonly StaleUndoBlobRef[], ke
   for (const ref of refs) {
     if (!ref.dir || ref.dir === keepDir) continue;
     const safeTarget = resolveSafeUndoTargetRoot(cwd, ref.targetRoot);
-    if (safeTarget && isSafeUndoBlobDir(safeTarget, ref.dir) && existsSync(ref.dir)) rmSync(ref.dir, { recursive: true, force: true });
+    if (safeTarget && isSafeUndoBlobDir(safeTarget, ref.dir)) safeRemoveTree(ref.dir);
   }
 }
 export function saveApplyUndoRecord(
@@ -262,9 +254,8 @@ function restoreSingleContentEntry(targetRoot: string, entry: UndoFileBackup, gi
 export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): RestoreUndoResult {
   const undoFile = path.join(cwd, UNDO_FILE_REL);
   if (!existsSync(undoFile)) return failUndo("当前项目没有可撤回的最近一次写回记录。");
-  let record: ApplyUndoRecord;
-  try { record = JSON.parse(readFileSync(undoFile, "utf8")) as ApplyUndoRecord; }
-  catch { return failUndo("撤回记录文件已损坏，无法自动撤回。"); }
+  const record = parseUndoJson(readUndoRecordRaw(cwd)) as ApplyUndoRecord | null;
+  if (!record || typeof record.runId !== "string" || !Array.isArray(record.files)) return failUndo("撤回记录文件已损坏，无法自动撤回。");
   if (expectedRunId && record.runId !== expectedRunId) return failUndo("撤回记录不属于当前计划，已跳过恢复。");
   const targetRoot = resolveSafeUndoTargetRoot(cwd, record.targetRoot);
   if (!targetRoot) return failUndo("撤回已中止：撤回记录中的 targetRoot 越界当前工作区。");
@@ -300,7 +291,7 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
   }
   const mismatched = check.safeEntries.filter((e) => e.pre && !fingerprintsEqual(captureWorkspaceFingerprint(targetRoot, e.relPath), e.pre)).map((e) => e.relPath);
   if (mismatched.length > 0) return failUndo(`撤回校验未通过：恢复后的文件指纹与写前原件不一致（${mismatched.sort().join(", ")}），已保留 ${UNDO_FILE_REL} 供核对。`, mismatched);
-  if (safeBlobDir && existsSync(safeBlobDir)) rmSync(safeBlobDir, { recursive: true, force: true });
+  if (safeBlobDir) safeRemoveTree(safeBlobDir);
   rmSync(undoFile, { force: true });
   return { ok: true, restoredFiles: restoredFiles.sort(), skippedFiles: [], driftedFiles: [] };
 }

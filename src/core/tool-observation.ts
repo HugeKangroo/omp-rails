@@ -2,90 +2,15 @@ import { createHash } from "node:crypto";
 import { isHostReadOnlyTool } from "./settings.ts";
 import type { StepMode } from "./types.ts";
 
-export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
-const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
-const HARNESS_PIPE_SINKS = new Set(["head", "tail", "cat", "wc", "grep"]);
-const HEREDOC_OP_RE = /^<<(-?)\s*(?:'([A-Za-z_][A-Za-z0-9_-]*)'|"([A-Za-z_][A-Za-z0-9_-]*)"|\\([A-Za-z_][A-Za-z0-9_-]*))(?=$|[\s|])/;
-const SAFE_STDERR_RE = /^(?:2>&1|2>\/dev\/null)(?=$|[\s|])/;
-
 export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 
-function readSafeQuote(cmd: string, start: number, quote: "'" | '"'): { text: string; end: number } | null {
-  let out = "";
-  for (let i = start + 1; i < cmd.length; i += 1) {
-    const ch = cmd[i]!;
-    if (quote === "'") { if (ch === "'") return { text: out, end: i }; out += ch; continue; }
-    if (ch === "$" || ch === "`") return null;
-    if (ch === "\\") { if (++i >= cmd.length) return null; out += cmd[i]!; continue; }
-    if (ch === '"') return { text: out, end: i };
-    out += ch;
-  }
-  return null;
-}
-
-function stripQuotedHeredoc(command: string): string | undefined {
-  const nl = command.indexOf("\n");
-  if (nl < 0) return undefined;
-  const first = command.slice(0, nl).replace(/\r$/, ""), rest = command.slice(nl + 1);
-  for (let i = 0; i < first.length; i += 1) {
-    const ch = first[i]!;
-    if (ch === "\\") { i += 1; continue; }
-    if (ch === "'" || ch === '"') { const span = readSafeQuote(first, i, ch); if (!span) return undefined; i = span.end; continue; }
-    if (ch !== "<" || first[i + 1] !== "<") continue;
-    const m = HEREDOC_OP_RE.exec(first.slice(i));
-    if (!m) return undefined;
-    const stripTabs = m[1] === "-", delim = m[2] ?? m[3] ?? m[4]!, lines = rest.split(/\r?\n/);
-    const endIdx = lines.findIndex((line) => (stripTabs ? line.replace(/^\t+/, "") : line) === delim);
-    if (endIdx < 0 || lines.slice(endIdx + 1).some((line) => line.trim() !== "")) return undefined;
-    return `${first.slice(0, i)} ${first.slice(i + m[0].length)}`;
-  }
-  return undefined;
-}
-
-function tokenizeHarnessHeader(cmd: string): string[][] {
-  const segments: string[][] = [];
-  let args: string[] = [], token: string | undefined;
-  const flush = () => { if (token !== undefined) { args.push(token); token = undefined; } };
-  for (let i = 0; i < cmd.length; i += 1) {
-    const ch = cmd[i]!;
-    if (/[\n\r;&<>`$]/.test(ch)) return [];
-    if (token === undefined && ch === "2") { const m = SAFE_STDERR_RE.exec(cmd.slice(i)); if (m) { i += m[0].length - 1; continue; } }
-    if (/\s/.test(ch)) { flush(); continue; }
-    if (ch === "|") { flush(); if (cmd[i + 1] === "|" || !args.length) return []; segments.push(args); args = []; continue; }
-    if (ch === "'" || ch === '"') { const span = readSafeQuote(cmd, i, ch); if (!span) return []; token = (token ?? "") + span.text; i = span.end; continue; }
-    if (ch === "\\") { if (++i >= cmd.length) return []; token = (token ?? "") + cmd[i]!; continue; }
-    token = (token ?? "") + ch;
-  }
-  flush();
-  if (!args.length) return [];
-  segments.push(args);
-  return segments;
-}
-
-export function extractSafeHarnessCommand(command: string, allowed: ReadonlySet<string> = HARNESS_TOOL_SET): string | undefined {
-  const trimmed = command.trim();
-  const check = (header: string): string | undefined => {
-    const segs = tokenizeHarnessHeader(header), head = segs[0]?.[0];
-    return head && allowed.has(head) && segs.slice(1).every(([c]) => Boolean(c && HARNESS_PIPE_SINKS.has(c))) ? head : undefined;
-  };
-  return check(trimmed) ?? (stripQuotedHeredoc(trimmed) ? check(stripQuotedHeredoc(trimmed)!) : undefined);
-}
-
-export function isHarnessToolCall(toolName: string, ev: any): boolean {
-  if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
-  const command = ev?.input?.command;
-  return typeof command === "string" && Boolean(extractSafeHarnessCommand(command, HARNESS_TOOL_SET));
-}
-
-export interface ToolResultObservationInput {
+interface ToolResultObservationInput {
   toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
 }
-export type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
+type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 
-export const LOCAL_FILE_MUTATE_TOOLS = new Set([
-  "write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit",
-]);
-export const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
+export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
+const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
 
 interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; }
 
@@ -138,14 +63,11 @@ export function extractDirectWritePaths(ev: ToolResultObservationInput): string[
     const cleaned = raw.trim().replace(/^["']|["']$/g, "");
     if (cleaned && cleaned !== "/dev/null") out.add(cleaned);
   };
-  add(inp.path); add(inp.file_path); add(inp.rename); add(inp.move);
+  const addFields = (rec: Record<string, unknown>): void => { add(rec.path); add(rec.file_path); add(rec.rename); add(rec.move); };
+  addFields(inp);
   for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
   if (Array.isArray(inp.edits)) {
-    for (const item of inp.edits) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      add(rec.path); add(rec.file_path); add(rec.rename); add(rec.move);
-    }
+    for (const item of inp.edits) if (item && typeof item === "object") addFields(item as Record<string, unknown>);
   }
   const lowTool = String(ev?.toolName ?? "").toLowerCase();
   if (out.size > 0 && lowTool !== "patch" && lowTool !== "apply_patch") return [...out];
@@ -159,6 +81,12 @@ export function extractDirectWritePaths(ev: ToolResultObservationInput): string[
 
 export const cleanToolResultText = (text: string): string =>
   text.replace(/\x1b\[[0-9;:?]*[A-Za-z]/g, "").trim();
+
+export function extractContentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
+}
 
 export function isUnexecutedToolResult(details?: Record<string, unknown>): boolean {
   return details?.__synthetic === true || details?.executed === false;
@@ -202,8 +130,8 @@ export function queryHint(input: any): string {
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
 }
 
-export interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
-export interface ObservedSideEffectEvent extends ObservedSideEffectPayload {
+interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
+interface ObservedSideEffectEvent extends ObservedSideEffectPayload {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
 }
 export interface ToolLifecycleTracker {
@@ -227,6 +155,10 @@ export function createToolLifecycleTracker(
     const idx = pending.findIndex(e => !e.callId && e.toolName === toolName);
     return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
   };
+  const emitUnexecuted = (toolName: string, callId?: string) => {
+    const tracked = take(toolName, callId);
+    if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+  };
   return {
     onStart(toolName, callId) {
       if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
@@ -234,21 +166,13 @@ export function createToolLifecycleTracker(
       emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
     },
     onResult(toolName, callId, _input, details, build) {
-      if (isUnexecutedToolResult(details)) {
-        const tracked = take(toolName, callId);
-        if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
-        return;
-      }
+      if (isUnexecutedToolResult(details)) { emitUnexecuted(toolName, callId); return; }
       if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
       take(toolName, callId);
       executed = true;
       emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
     },
-    onEnd(toolName, callId, isError) {
-      if (!isError) return;
-      const tracked = take(toolName, callId);
-      if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
-    },
+    onEnd(toolName, callId, isError) { if (isError) emitUnexecuted(toolName, callId); },
     hadExternalSideEffect: () => executed || pending.length > 0,
   };
 }

@@ -6,6 +6,11 @@ import {
   SAFE_RUN_ID_RE, safeLstat, safeRealpath,
 } from "../core/paths.ts";
 import type { ConflictSources, RunState, StepState, WorkspaceDriverKind } from "../core/types.ts";
+import {
+  cowBuildPreview, cowCheckBaselineDrift, cowFindUnresolvedConflicts,
+  cowListChangedFilesBetween, cowSnapshotExists, cowSnapshotTreePath,
+} from "./cow-manifest.ts";
+import { cowListPendingConflictMarkers, cowMergeSnapshots } from "./cow-merge.ts";
 import * as snapshots from "./native-cow.ts";
 import * as worktrees from "./worktree.ts";
 
@@ -55,7 +60,7 @@ export function initializeRunWorkspace(
 }
 export function ensureRunWorkspaceBaseline(run: RunState): void {
   if (run.isGitRepo && run.baseCommit) return;
-  if (run.workspaceCacheDir && run.baseCommit && snapshots.cowSnapshotExists(run.workspaceCacheDir, run.baseCommit)) return;
+  if (run.workspaceCacheDir && run.baseCommit && cowSnapshotExists(run.workspaceCacheDir, run.baseCommit)) return;
   if (run.steps.some((s) => s.commitSha && !workspaceSnapshotExists(run, s.commitSha))) {
     throw new Error("已完成计划的历史隔离快照已回收，无法基于已清理写步骤继续追加，请启动新计划。");
   }
@@ -77,7 +82,7 @@ export const createInternalWorkspace = (
       })
     : worktrees.createInternalWorktree({ repoRoot: run.cwd, runId: run.runId, kind, tag, baseCommit: baseRef });
 export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): worktrees.MergeResult =>
-  isCowRun(run) ? snapshots.cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : worktrees.mergeCommitsIntoWorktree(workDir, parentRefs, options);
+  isCowRun(run) ? cowMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options) : worktrees.mergeCommitsIntoWorktree(workDir, parentRefs, options);
 export function mergeStepsIntoWorkDir(
   run: RunState, workDir: string, branchSteps: readonly StepState[], keepConflicts = false,
 ): worktrees.MergeResult & { conflictSources?: ConflictSources } {
@@ -103,19 +108,19 @@ export function mergeStepsIntoWorkDir(
 export const sealWorkspaceStep = (run: RunState, workDir: string, stepId: string, title: string, baseRef?: string, isMerge = false): worktrees.CommitStepResult =>
   isCowRun(run) ? snapshots.cowSealStepChanges(run.workspaceCacheDir!, workDir, baseRef ?? run.baseCommit ?? "cow-base", isMerge) : worktrees.commitStepChanges(workDir, stepId, title, baseRef);
 export const findWorkspaceConflicts = (run: RunState, workDir: string, files: readonly string[], baseRef?: string): string[] =>
-  isCowRun(run) ? snapshots.cowFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef) : worktrees.findUnresolvedConflictFiles(workDir, files, baseRef);
+  isCowRun(run) ? cowFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef) : worktrees.findUnresolvedConflictFiles(workDir, files, baseRef);
 export const listWorkspaceUnmergedPaths = (run: RunState, workDir: string): string[] =>
-  isCowRun(run) ? snapshots.cowListPendingConflictMarkers(workDir) : worktrees.listUnmergedConflictPaths(workDir);
+  isCowRun(run) ? cowListPendingConflictMarkers(workDir) : worktrees.listUnmergedConflictPaths(workDir);
 export const listWorkspaceIgnoredFiles = (run: RunState, workDir: string): string[] =>
   isCowRun(run) ? snapshots.cowListIgnoredInWorkspace(run.workspaceCacheDir!, workDir) : worktrees.listIgnoredUntrackedFiles(workDir);
 export const isWorkspaceClean = (run: RunState, verifyDir: string, expectedRef?: string): boolean =>
   isCowRun(run) ? snapshots.cowIsWorkspaceCleanAt(run.workspaceCacheDir!, verifyDir, expectedRef) : worktrees.isWorktreeCleanAt(verifyDir, expectedRef);
 export const workspaceSnapshotExists = (run: RunState, ref?: string): boolean =>
-  Boolean(ref) && (isCowRun(run) ? snapshots.cowSnapshotExists(run.workspaceCacheDir!, ref!) : worktrees.commitExists(run.cwd, ref!));
+  Boolean(ref) && (isCowRun(run) ? cowSnapshotExists(run.workspaceCacheDir!, ref!) : worktrees.commitExists(run.cwd, ref!));
 export const listWorkspaceChangedFiles = (run: RunState, baseRef: string, headRef: string): string[] =>
-  isCowRun(run) ? snapshots.cowListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef) : worktrees.listChangedFilesBetween(run.cwd, baseRef, headRef);
+  isCowRun(run) ? cowListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef) : worktrees.listChangedFilesBetween(run.cwd, baseRef, headRef);
 export const buildWorkspacePreview = (run: RunState, baseRef: string, candidateRef: string): worktrees.CandidatePreview =>
-  isCowRun(run) ? snapshots.cowBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef) : worktrees.buildCandidatePreview(run.cwd, baseRef, candidateRef);
+  isCowRun(run) ? cowBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef) : worktrees.buildCandidatePreview(run.cwd, baseRef, candidateRef);
 export const prepareWorkspaceApply = (run: RunState, baseRef: string, candidateRef: string): PreparedWorkspaceApply =>
   isCowRun(run) ? snapshots.cowPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef) : worktrees.prepareApplyCandidate(run.cwd, baseRef, candidateRef);
 export function gitBaselineDrift(run: RunState): string | undefined {
@@ -135,7 +140,7 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
     }
     const pfx = run.scopeDir ? `${run.scopeDir}/` : "";
     const targetRel = pfx ? changedFiles.map((f) => (f.startsWith(pfx) ? f.slice(pfx.length) : f)) : changedFiles;
-    const drifted = snapshots.cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
+    const drifted = cowCheckBaselineDrift(resolveRunTargetDir(run), run.workspaceCacheDir!, run.baseCommit, targetRel);
     return drifted.length > 0 ? `任务输入或原件已变化（${toProjectRelPaths(run, drifted).join(", ")}），请重新验证后再写回。` : null;
   }
   return null;
@@ -171,8 +176,8 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
   let source: string | Buffer;
   if (isCowRun(run)) {
-    if (!snapshots.cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
-    const snapTree = snapshots.cowSnapshotTreePath(run.workspaceCacheDir!, ref);
+    if (!cowSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
+    const snapTree = cowSnapshotTreePath(run.workspaceCacheDir!, ref);
     if (hasSymlinkAncestor(snapTree, rel)) return null;
     const abs = path.join(snapTree, rel), st = safeLstat(abs);
     if (!st || !st.isFile()) return null;
@@ -190,6 +195,9 @@ export function removeWorkspaceHandle(run: RunState, workDir?: string, branchNam
     if (isCowRun(run)) snapshots.cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
     else if (run.isGitRepo) worktrees.removeStepWorktree(run.cwd, workDir, branchName);
   } catch (err) { void err; }
+}
+export function releaseInternalCandidateWorkspace(run: RunState): void {
+  if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
 }
 export function cleanupRunWorkspaces(run: RunState, branches: readonly string[]): void {
   try {

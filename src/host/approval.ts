@@ -1,22 +1,24 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { ReconciliationDecision } from "../core/decisions.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
-import { approvePreview, computeRunVerifyConfigHash, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
-import { isCandidateVerified, type ReconciliationDecision } from "../runner/run-store.ts";
+import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
+import { isCandidateVerified } from "../runner/run-store.ts";
+import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
-export interface HostApplyApprovalInput extends SensitiveScope {
+interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[];
   docDriftSummary?: string; inputEdits?: readonly string[]; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
-export interface HostApplyApprovalResult { approved: boolean; reason?: string; }
-export interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
+interface HostApplyApprovalResult { approved: boolean; reason?: string; }
+interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 export interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
-export const candidateApprovalSig = (run: RunState, scope: SensitiveScope, changed: readonly string[]): string =>
+const candidateApprovalSig = (run: RunState, scope: SensitiveScope, changed: readonly string[]): string =>
   JSON.stringify([run.cwd, run.runId, run.revision ?? 0, run.baseCommit, run.candidateCommit, sensitiveKey(scope), changed]);
 export function recordSensitivePreview(
   previewTurns: Map<string, SensitivePreviewRecord>, turnState: { epoch: number; turn: number } | undefined,
@@ -39,20 +41,29 @@ export function checkSensitiveApplyBarrier(
   if (scope.sensitiveFiles.length > 0) {
     const files = scope.sensitiveFiles.join(", ");
     if ((sameRun && rec!.sig === sig) || run.previewedCandidateSig === sig) return null;
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 dag_apply(action="preview") 查看并向用户说明差异后，再调用 dag_apply(action="apply") 经宿主确认框写回。`;
+    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 dag_apply(action="preview") 核对并向用户简述差异，再在同一轮调用 dag_apply(action="apply") 发起确认。`;
   }
   if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
 }
 
+export async function promptHostConfirm(
+  ctx: any,
+  spec: { title: string; body: string; noUiReason: string; cancelReason: string; errorReason: string },
+): Promise<HostApplyApprovalResult> {
+  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") return { approved: false, reason: spec.noUiReason };
+  try {
+    return (await ctx.ui.confirm(spec.title, spec.body)) === true ? { approved: true } : { approved: false, reason: spec.cancelReason };
+  } catch { return { approved: false, reason: spec.errorReason }; }
+}
+
+function formatActionStepBody(run: RunState, step: StepState, answer: string, prompt: string, includePath = false): string {
+  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
+  const pathNote = includePath && step.receiptPath ? `\n回执日志：${step.receiptPath}` : "";
+  return `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}${pathNote}\n\n${prompt}`;
+}
+
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
-  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return {
-      approved: false,
-      reason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
-        + "请立即停轮告知用户在交互式 OMP 终端中确认写回，严禁从隔离目录直接复制文件绕过确认。",
-    };
-  }
   const hasSensitive = input.sensitiveFiles.length > 0;
   const title = hasSensitive ? "确认写回改动（含受保护规范/配置文件）" : "确认写回后台任务改动";
   const lines = [`项目：${input.repoKey}`, `任务：${input.run.goal}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 15)}`];
@@ -63,50 +74,36 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
   }
   if (input.docDriftSummary) lines.push(`文档同步提醒：${input.docDriftSummary}`);
   if (input.unverified?.length) lines.push(`⚠️ 待人工目检/未核验项（共 ${input.unverified.length} 项）：${formatFileList(input.unverified, 5)}`);
-  const undoNote = input.unrestorableFiles?.length
+  lines.push(input.unrestorableFiles?.length
     ? `⚠️ 注意：以下文件无法支持一键自动撤回（${input.unrestorableFiles.join(", ")}），请确认前自行保留备份。`
-    : "确认将这些改动写回当前工作区吗？（写回后如未二次编辑可一键撤回）";
-  lines.push(undoNote);
-  try {
-    const ok = (await ctx.ui.confirm(title, lines.join("\n"))) === true;
-    return ok
-      ? { approved: true }
-      : {
-          approved: false,
-          reason: "写回已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了写回（并非缺少 confirm 参数，也不是工具故障）。"
-            + "候选改动保留在隔离区，工作区未作任何修改。审批拒批高于任务完成，请立即停止并结束本轮向用户汇报；"
-            + "严禁重试 apply、严禁从隔离目录或 .omp-rails/ 复制文件绕过确认。",
-        };
-  } catch { return { approved: false, reason: "写回已中止：宿主确认交互失败，工作区未作任何修改。" }; }
+    : "确认将这些改动写回当前工作区吗？（写回后如未二次编辑可一键撤回）");
+  return promptHostConfirm(ctx, {
+    title, body: lines.join("\n"),
+    noUiReason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
+      + "请立即停轮告知用户在交互式 OMP 终端中确认写回，严禁从隔离目录直接复制文件绕过确认。",
+    cancelReason: "写回已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了写回（并非缺少 confirm 参数，也不是工具故障）。"
+      + "候选改动保留在隔离区，工作区未作任何修改。审批拒批高于任务完成，请立即停止并结束本轮向用户汇报；"
+      + "严禁重试 apply、严禁从隔离目录或 .omp-rails/ 复制文件绕过确认。",
+    errorReason: "写回已中止：宿主确认交互失败，工作区未作任何修改。",
+  });
 }
 export async function verifyHostActionRetryApproval(ctx: any, run: RunState, step: StepState, answer: string): Promise<HostApplyApprovalResult> {
-  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return { approved: false, reason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。" };
-  }
-  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
-  const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}\n\n确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）`;
-  try {
-    const ok = (await ctx.ui.confirm("确认重新开放外部操作权限", body)) === true;
-    return ok
-      ? { approved: true }
-      : {
-          approved: false,
-          reason: "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。"
-            + "步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。",
-        };
-  } catch { return { approved: false, reason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。" }; }
+  return promptHostConfirm(ctx, {
+    title: "确认重新开放外部操作权限",
+    body: formatActionStepBody(run, step, answer, "确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）"),
+    noUiReason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。",
+    cancelReason: "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。",
+    errorReason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。",
+  });
 }
 async function confirmExternalFallback(
   ctx: any, run: RunState, step: StepState, answer: string, allowRetry: boolean, kept: (msg?: string) => HostReconciliationResult,
 ): Promise<HostReconciliationResult> {
-  const receipt = step.priorReceipt?.trim() ? `\n已有回执摘要：${step.priorReceipt.trim().slice(0, 240)}` : "";
-  const pathNote = step.receiptPath ? `\n回执日志：${step.receiptPath}` : "";
   const prompt = allowRetry
     ? "确认重新开放外部/命令工具执行权限吗？（可能导致外部系统被再次操作）"
     : "确认该外部操作已人工核实完成，并放行后续步骤吗？（不会重放该操作）";
   const title = allowRetry ? "确认重新开放外部操作权限" : "确认外部操作已核实完成";
-  const body = `任务：${run.goal}\n步骤：${step.title} (${step.id})\n用户答复：${answer}${receipt}${pathNote}\n\n${prompt}`;
-  if ((await ctx.ui.confirm(title, body)) === true) return { decision: allowRetry ? "retry" : "confirmed" };
+  if ((await ctx.ui.confirm(title, formatActionStepBody(run, step, answer, prompt, true))) === true) return { decision: allowRetry ? "retry" : "confirmed" };
   return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权；请立即停轮告知用户，严禁重试或绕过。" : undefined);
 }
 export async function verifyHostExternalReconciliation(
@@ -160,7 +157,9 @@ export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, 
   return { ok: true, approved: approvePreview({ ...recheck, unrestorableFiles }) };
 }
 export interface DirectModeState { active: boolean; source?: "auto_fallback" | "user_confirm"; reason?: string; logPath?: string; }
-export interface FallbackLogInput { source: string; cwd: string; sessionId?: string; runId?: string; reason: string; error?: unknown; }
+export const formatFallbackUnlockNote = (fb: { unlocked: boolean; logPath?: string }, tail: string): string =>
+  fb.unlocked ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，${tail}（受保护文件仍禁直写）。` : "";
+interface FallbackLogInput { source: string; cwd: string; sessionId?: string; runId?: string; reason: string; error?: unknown; }
 export interface DirectModeController {
   state: () => DirectModeState;
   isActive: () => boolean;
@@ -169,21 +168,13 @@ export interface DirectModeController {
   requestDirect: (ctx: any, reason: string) => Promise<{ ok: boolean; message: string }>;
   restoreLayered: (ctx: any) => Promise<{ ok: boolean; message: string }>;
 }
-export function resolveFallbackLogPath(): string {
-  const custom = process.env.OMP_RAILS_FALLBACK_LOG_PATH?.trim();
-  return custom || path.join(homedir(), ".omp", "rails-fallback.jsonl");
-}
-export function appendFallbackLog(input: FallbackLogInput): string | undefined {
-  const logPath = resolveFallbackLogPath();
+function appendFallbackLog(input: FallbackLogInput): string | undefined {
+  const logPath = process.env.OMP_RAILS_FALLBACK_LOG_PATH?.trim() || path.join(homedir(), ".omp", "rails-fallback.jsonl");
   const stack = input.error instanceof Error && input.error.stack ? input.error.stack.slice(0, 1200) : undefined;
   const record = {
-    timestamp: new Date().toISOString(),
-    source: input.source,
-    cwd: input.cwd,
-    ...(input.sessionId ? { sessionId: input.sessionId } : {}),
-    ...(input.runId ? { runId: input.runId } : {}),
-    reason: input.reason.slice(0, 500),
-    ...(stack ? { stack } : {}),
+    timestamp: new Date().toISOString(), source: input.source, cwd: input.cwd,
+    ...(input.sessionId ? { sessionId: input.sessionId } : {}), ...(input.runId ? { runId: input.runId } : {}),
+    reason: input.reason.slice(0, 500), ...(stack ? { stack } : {}),
   };
   try {
     mkdirSync(path.dirname(logPath), { recursive: true });
@@ -191,20 +182,17 @@ export function appendFallbackLog(input: FallbackLogInput): string | undefined {
     return logPath;
   } catch { return undefined; }
 }
-export async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
-  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return { approved: false, reason: "临时切回原生模式已拦截：当前会话无宿主交互确认界面（无 UI 模式）。" };
-  }
+async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
   const detail = reason.trim() ? `\n原因：${reason.trim().slice(0, 200)}` : "";
   const body = `确认将当前会话切回原生执行模式吗？${detail}\n`
     + "切回后普通文件与命令将直接执行（无隔离与一键撤回），受保护规范与配置文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写。\n"
     + "随时在对话中说“恢复隔离”或新开会话即可恢复。";
-  try {
-    const ok = (await ctx.ui.confirm("确认切回原生执行模式", body)) === true;
-    return ok
-      ? { approved: true }
-      : { approved: false, reason: "切回原生模式已取消（rejected_by_user）：用户未确认，继续保持隔离执行。" };
-  } catch { return { approved: false, reason: "切回原生模式已中止：宿主确认交互失败，继续保持隔离执行。" }; }
+  return promptHostConfirm(ctx, {
+    title: "确认切回原生执行模式", body,
+    noUiReason: "临时切回原生模式已拦截：当前会话无宿主交互确认界面（无 UI 模式）。",
+    cancelReason: "切回原生模式已取消（rejected_by_user）：用户未确认，继续保持隔离执行。",
+    errorReason: "切回原生模式已中止：宿主确认交互失败，继续保持隔离执行。",
+  });
 }
 export function createDirectModeController(deps: {
   resolveTrust: (ctx: any, cwd: string) => boolean;

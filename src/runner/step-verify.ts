@@ -5,11 +5,11 @@ import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import { safeLstat } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
-import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MIN_OFFLOAD_DIFF_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
+import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { changesSince, offloadDiffPatch } from "./reports.ts";
-import { externalIssue, offloadStepSummary } from "./run-store.ts";
+import { externalIssue } from "../core/receipts.ts";
+import { changesSince, offloadStepSummary } from "./reports.ts";
 import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
@@ -70,19 +70,13 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
     const off = offloadStepSummary(run, step, workerOutput);
     if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对内容：${off.offloadError}`, fatal: true };
   }
-  let diffPath: string | undefined;
-  if (diffPatch.trim().length > MIN_OFFLOAD_DIFF_CHARS) {
-    const offDiff = offloadDiffPatch(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), diffPatch);
-    if (offDiff.offloadError) return { passed: false, feedback: `完整差异落盘失败，盲审无法核对变更：${offDiff.offloadError}`, fatal: true };
-    diffPath = offDiff.diffPath;
-  }
   lane?.setActivity(`${step.title}: 独立盲审中`);
   const rev = await invokeBlindReviewWithBilling(run, runtime, effectiveSettings, remainingReviewAttempts(retriesUsed), {
-    step, workDir, diffStat, diffPatch, diffPath, truncated, workerOutput, signal, changes: changesSince(run, step),
+    step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step),
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
-  if (rev.modelFallbackNote) { step.modelFallbackNote = rev.modelFallbackNote; run.modelFallbackNote = rev.modelFallbackNote; }
+  if (rev.offloadError) return { passed: false, feedback: `完整差异落盘失败，盲审无法核对变更：${rev.offloadError}`, fatal: true };
   if (isStepAbortedOrStopped(step, signal)) return { passed: false, feedback: "", aborted: true };
   if (rev.infraError) {
     return {

@@ -85,17 +85,31 @@ flowchart TB
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
-| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath、glob 与带重试/权限解锁的非致命 `safeRemoveTree`）、`policy` & `shell-policy`（路线 A 统一四级权限策略与轻命令解析，覆盖主会话、递归子代理与后台 Worker）、`settings`（5 项意图设置 + 读盘缓存 + 模型多模态与瞬时/持久故障分类）、`context-economy`（无阈值上下文本体感知计量、结论前置蒸馏、受保护/未提交差异过滤与跨单交付锚点）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
+| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath、glob、越界判定、可选文本读取、有序目录枚举、临时空文件与带重试/权限解锁的非致命 `safeRemoveTree`）、`policy` & `shell-policy`（路线 A 统一四级权限策略；`shell-policy` 是唯一的 Shell 分段/分词器，同时负责识别 harness 工具命令，覆盖主会话、递归子代理与后台 Worker）、`settings`（5 项意图设置 + 插件配置段读取与读盘缓存 + 用量累加 + 模型多模态与瞬时/持久故障分类）、`context-economy`（无阈值上下文本体感知计量、结论前置蒸馏、受保护/未提交差异过滤与跨单交付锚点）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取、消息正文提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
 | `src/runner/` | `core`, `runner` | `dag-scheduler` 负责受控并发调度。工作区、执行和交付模块按下表分工。 |
-| `src/host/` | `core`, `runner`, `host` | `approval`（宿主 `ctx.ui.confirm`/`select` 写回、受保护文件 preview 签名校验、外部核实与原生回退控制）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（静态 `<omp-rails-playbook>` 规则、自明性对话约束与瞬态 `<omp-rails-state>` 动态状态块）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
+| `src/host/` | `core`, `runner`, `host` | `approval`（唯一宿主确认原语 `promptHostConfirm`，供写回、外部重放、切回原生与 L2 `git push` 确认共用；受保护文件 preview 签名校验、`ctx.ui.select` 外部核实与原生回退控制）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（静态 `<omp-rails-playbook>` 规则、自明性对话约束与瞬态 `<omp-rails-state>` 动态状态块）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
 | `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、统一接入 `evaluateToolPolicy`（主会话与递归原生 `task` 子代理共享 L0–L3 策略与异步 `git push` 确认）、注册 4 工具与 `/dag`、`/audit`、原生 `ask` 提交捕获、经 `before_agent_start` 注入静态手册、经原生 `context` 钩子在尾消息注入瞬态 `<omp-rails-state>` 与 `[context]` 读数、同步黑名单工具可见性 |
 
 | 执行环节 | 主要模块 |
 | --- | --- |
-| 工作区与合并 | `workspace-driver` 选择 `worktree` 或 `native-cow`（含非致命收尾清理保护）。`cow-manifest` 记录交付文件清单、指纹并桥接 `.gitignore` 环境资产，`cow-merge` 处理非 Git 快照的合并与冲突。 |
+| 工作区与合并 | `workspace-driver` 选择 `worktree` 或 `native-cow`（含非致命收尾清理保护）。`cow-manifest` 记录交付文件清单、指纹并桥接 `.gitignore` 环境资产，`cow-merge` 处理非 Git 快照的合并与冲突。依赖单向为 `cow-manifest → native-cow → cow-merge → workspace-driver`，不使用回调注入规避循环。 |
 | 单步执行 | `step-prompt` 向执行与复核提供同一份要求，`agent-method` 即时解析并预载 OMP 专员与技能，`step-executor` 创建短期会话并观测调用，`step-pipeline` 记录回执并管理自动返修（含长度截断自愈）。 |
-| 证据与验收 | `reports` 持久化长报告、用户原话并追踪补充输入变化，`fast-verify` 执行命令，`blind-review` 独立复核。`step-verify` 处理步骤验收，`run-verify` 负责最终候选的整单校验和单次集成盲审。 |
-| 状态与交付 | `run-lock` 管理自愈文件锁和修订，`run-store` 应用恢复和答复决定并生成报告。`run-delivery` 负责集成和写回，`fs-diff` 负责指纹、备份与撤回。 |
+| 证据与验收 | `reports` 经单一原子落盘函数持久化长报告、差异、返工草稿与用户原话，并追踪补充输入变化；`fast-verify` 执行命令；`blind-review` 独立复核，并统一负责超长差异外置、计费与模型回退记录。`step-verify` 处理步骤验收，`run-verify` 负责最终候选的整单校验和单次集成盲审，两者只保留各自的状态转换。 |
+| 状态与交付 | `run-lock` 管理自愈文件锁、修订与任务记录读写，`run-store` 应用恢复和答复决定并生成报告。`run-delivery` 负责集成和写回，`fs-diff` 负责指纹、备份与撤回。 |
+
+**共享原语以单一真源为准**。新增调用点先复用下列实现，不在调用处另写一份；调用方直接导入真源模块，不经中间模块转手导出。
+
+| 判断或操作 | 唯一实现 |
+| --- | --- |
+| Shell 分段、分词与 harness 工具命令识别 | `core/shell-policy` |
+| 工具能力分类、文件目标提取、消息正文提取 | `core/tool-observation` |
+| 路径越界、可选文本读取、有序目录枚举、临时空文件、安全删除目录 | `core/paths` |
+| 插件配置段读取、用量累加、自定义专员模型解析 | `core/settings` |
+| 内联预算扣减（有落盘副本时按预算、无副本时强制内联） | `core/context-economy` |
+| 宿主确认弹窗（无 UI、拒批、异常三种结果） | `host/approval` |
+| 报告与差异原子落盘 | `runner/reports` |
+| 盲审前的超长差异外置与模型回退记录 | `runner/blind-review` |
+| 释放内部候选工作区 | `runner/workspace-driver` |
 
 ---
 

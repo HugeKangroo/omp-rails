@@ -7,10 +7,12 @@ import { buildDagSteps, cleanStringList } from "../core/dag-graph.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
-import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
-import { isRunActive, resolveWaitingDecisionStep } from "../runner/run-store.ts";
+import type { DagScheduler } from "../runner/dag-scheduler.ts";
+import { isRunActive } from "../runner/run-lock.ts";
+import { resolveWaitingDecisionStep } from "../runner/run-store.ts";
+import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
-import { verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
+import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
 import { formatCompactStatus, formatStepDetail, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
@@ -20,6 +22,8 @@ export interface ReplyScope {
   paused: Set<string | undefined>;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
+const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
+const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
   "Default execution engine in assist and strict modes. Keeps the main conversation context clean by running actual work "
@@ -31,7 +35,7 @@ const DAG_RUN_DESCRIPTION =
   + "(via native `ask` or structured bullets; for heavy source docs, run read-only `template: \"investigate\"` first to surface gaps before confirming). If clear and conflict-free, dispatch immediately.\n"
   + "Use by default for any deep reading/planning across multiple docs, PDFs, or source files, as well as execution, verification, or deliverable work — "
   + "do NOT pre-read full documents in the main session just to plan a dispatch; pass the directory/paths and goal straight to `dag_run`. "
-  + "Skip only for pure Q&A, directory/index glances, tiny single-point lookups, or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
+  + "Skip only for pure Q&A, directory/index glances, tiny single-point lookups, local git commands (run directly via bash without switching to direct mode), or when the user asks to execute directly via `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Single goal: `dag_run({ goal: \"...\" })` (or `template: \"investigate\"` for read-only audit + local verification).\n"
   + "- Multi-part or staged work: split 2+ independent files/modules into parallel `steps` (`dependsOn: []`) plus a downstream check/summary step "
@@ -65,11 +69,8 @@ function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     id: kit.str("Short step id (alphanumeric, '-', '_')."),
     title: kit.str("Short plain-language title."),
     goal: kit.str("Concrete goal for this step."),
-    mode: kit.en(
-      ["read", "check", "action", "write"],
-      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), "
-      + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops).",
-    ),
+    mode: kit.en(["read", "check", "action", "write"],
+      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), 'read' (static read-only, no verify), or 'action' (browser/MCP/external ops)."),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
@@ -120,11 +121,11 @@ function parseStepsParam(raw: unknown): StepInput[] {
   return raw;
 }
 function parseDagRunOptions(params: Record<string, unknown>) {
-  const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
+  const goal = trimStr(params?.goal);
   if (!goal) throw new Error("请提供清晰的 goal。");
   return {
     goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
-    scopeDir: typeof params.scopeDir === "string" ? params.scopeDir.trim() || undefined : undefined,
+    scopeDir: trimStr(params.scopeDir) || undefined,
     template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
     branchMode: parseEnumParam(params.branchMode, ["read", "check", "action"], " branchMode"),
     applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
@@ -132,19 +133,33 @@ function parseDagRunOptions(params: Record<string, unknown>) {
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
 }
+function runningWaitGuidance(mode: RailsSettings["mode"] | undefined, forLaunch = false): string {
+  if (mode === "strict_coordinator") {
+    return forLaunch ? "请简报进度并结束本轮等待自动唤醒" : "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。";
+  }
+  return forLaunch
+    ? "短任务可调用 wait 等待完成并直接交付；多步并行或单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）"
+    : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等自动唤醒（wait 超时未完时直接简报进度结束本轮，勿拿粗读提前下最终结论）。";
+}
 function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   const { due } = runProgress(run);
   if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
-  if (run.status === "running" || run.status === "verifying") {
-    return mode === "strict_coordinator"
-      ? "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。"
-      : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等自动唤醒（wait 超时未完时直接简报进度结束本轮，勿拿粗读提前下最终结论）。";
-  }
-  return "";
+  return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(mode) : "";
 }
-function buildDagRunTool(
-  deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown,
-) {
+function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unknown>, cwd: string, settings: RailsSettings, ctx: any) {
+  const opt = parseDagRunOptions(params);
+  if (settings.mode === "off") return { blockedResult: textResult("后台模式已关闭，无法启动新任务。", { blocked: true }) };
+  const template = opt.template ?? "implement";
+  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir).canWrite;
+  const steps = opt.customSteps
+    ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
+    : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
+  buildDagSteps(steps, settings.actionRetry);
+  const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
+  if (isRunActive(existing)) throw new Error(`当前项目已有进行中的后台计划 (${existing!.runId})，请先处理或取消。`);
+  return { opt, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
+}
+function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   const option = (values: readonly string[], description: string) =>
     deps.pi.arktype?.withJsonSchema?.(kit.str(), { type: "string", enum: [...values], description }) ?? kit.en(values, description);
   return {
@@ -166,25 +181,11 @@ function buildDagRunTool(
     }, ["goal"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const { cwd, settings, runtime } = buildRuntime(deps, ctx);
-      let opt: ReturnType<typeof parseDagRunOptions>;
-      let template: NonNullable<ReturnType<typeof parseDagRunOptions>["template"]>;
-      let steps: StepInput[];
-      let scheduler: DagScheduler;
-      let brief: ReturnType<NonNullable<HostBindings["currentPrompts"]>> | undefined;
-      try {
-        opt = parseDagRunOptions(params);
-        if (settings.mode === "off") return textResult("后台模式已关闭，无法启动新任务。", { blocked: true });
-        template = opt.template ?? "implement";
-        const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir).canWrite;
-        steps = opt.customSteps
-          ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
-          : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
-        buildDagSteps(steps, settings.actionRetry);
-        scheduler = deps.getScheduler(cwd, ctx);
-        const existing = scheduler.hydrate(cwd);
-        if (isRunActive(existing)) throw new Error(`当前项目已有进行中的后台计划 (${existing!.runId})，请先处理或取消。`);
-        brief = deps.currentPrompts?.(cwd, params, existing);
-      } catch (err) { return textResult(`启动失败：${err instanceof Error ? err.message : String(err)}`); }
+      let prepared: ReturnType<typeof prepareDagRunLaunch>;
+      try { prepared = prepareDagRunLaunch(deps, params, cwd, settings, ctx); }
+      catch (err) { return textResult(`启动失败：${errText(err)}`); }
+      if ("blockedResult" in prepared && prepared.blockedResult) return prepared.blockedResult;
+      const { opt, template, steps, scheduler, brief } = prepared;
       try {
         const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
         const autoApplySession = auto ? currentSession(deps) : undefined;
@@ -193,22 +194,16 @@ function buildDagRunTool(
           applyMode: autoApplySession ? "auto" : "confirm", autoApplySession,
         });
         brief?.consume(run.runId);
-        const waitHint = settings.mode === "strict_coordinator"
-          ? "请简报进度并结束本轮等待自动唤醒"
-          : "短任务可调用 wait 等待完成并直接交付；多步并行或单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）";
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true)}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = errText(err);
         const fb = settings.mode === "assist" && deps.directMode
           ? await deps.directMode.triggerAutoFallback(ctx, { source: "dag_run_launch_error", reason: msg, error: err })
           : { unlocked: false };
-        const note = fb.unlocked
-          ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，请直接使用原生工具继续完成任务（受保护文件仍禁直写）。`
-          : "";
-        return textResult(`启动失败：${msg}${note}`);
+        return textResult(`启动失败：${msg}${formatFallbackUnlockNote(fb, "请直接使用原生工具继续完成任务")}`);
       }
     },
   };
@@ -234,33 +229,28 @@ interface PlanControl {
 async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
 ): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
+  const blocked = (msg: string) => ({ direct: textResult(msg, { blocked: true }) });
   const priorKey = questionKey(waitTarget), priorOpts = waitTarget.decision?.options;
   const isUnconfirmed = requiresExternalConfirmation(waitTarget);
   const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
-  let verified: ReconciliationDecision | undefined;
-  let allowActionRetry = wantRetry;
+  let verified: ReconciliationDecision | undefined, allowActionRetry = wantRetry;
   if (isUnconfirmed) {
-    const resolved = resolveOptionIndex(ans, priorOpts);
-    const meaning = resolved?.meaning ?? ans;
+    const resolved = resolveOptionIndex(ans, priorOpts), meaning = resolved?.meaning ?? ans;
     if (resolved?.outOfRange || isPauseOrQuestion(ans) || isPauseOrQuestion(meaning)) {
-      return { direct: textResult("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。", { blocked: true }) };
+      return blocked("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。");
     }
     if (cancelsRun(ans) || cancelsRun(meaning)) verified = "cancel_run";
     else {
       const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
-      if (hostRes.decision === "keep_paused") {
-        return { direct: textResult(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。", { blocked: true }) };
-      }
+      if (hostRes.decision === "keep_paused") return blocked(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。");
       verified = hostRes.decision;
       allowActionRetry = verified === "retry";
     }
   } else {
-    if (!interpretDecision(waitTarget, ans, allowActionRetry)) {
-      return { direct: textResult("拍板回复已拦截：请核对本题选项编号与用户答复。", { blocked: true }) };
-    }
+    if (!interpretDecision(waitTarget, ans, allowActionRetry)) return blocked("拍板回复已拦截：请核对本题选项编号与用户答复。");
     if (allowActionRetry) {
       const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
-      if (!approval.approved) return { direct: textResult(approval.reason ?? "重新开放外部操作已取消。", { blocked: true }) };
+      if (!approval.approved) return blocked(approval.reason ?? "重新开放外部操作已取消。");
     }
   }
   const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, {
@@ -272,14 +262,11 @@ async function answerWaitingStep(
 }
 
 async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
-  const { scheduler, runtime, params, stepId, scope, brief } = req, ctx = runtime.hostCtx;
-  const ans = typeof params?.answer === "string" ? params.answer.trim() : "";
+  const { scheduler, runtime, params, stepId, scope, brief } = req, ctx = runtime.hostCtx, ans = trimStr(params?.answer);
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
   const curRun = scheduler.getRun();
   if (!curRun) return textResult("当前项目没有任务计划。");
-  if (deps.currentReply && !scope) {
-    return textResult("拍板回复已拦截：尚未收到用户答复（请先用 ask 或在对话中向用户提问，收到用户回复后再调用 answer）。", { blocked: true });
-  }
+  if (deps.currentReply && !scope) return textResult("拍板回复已拦截：尚未收到用户答复（请先用 ask 或在对话中向用户提问，收到用户回复后再调用 answer）。", { blocked: true });
   const waitTarget = resolveWaitingDecisionStep(curRun, stepId ?? "");
   const blocked = checkReply(scope, curRun, waitTarget, deps.getTurnState?.().lastPromptAt);
   if (blocked) return textResult("拍板回复已拦截：" + blocked, { blocked: true });
@@ -320,26 +307,19 @@ async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params,
 
 async function handleModeSwitchAction(deps: ToolBindingDeps, ctx: any, action: "direct" | "layered", params: Record<string, unknown>) {
   if (!deps.directMode) return textResult("当前运行环境不支持模式切换。", { blocked: true });
-  if (action === "layered") {
-    const res = await deps.directMode.restoreLayered(ctx);
-    return textResult(res.message, { directMode: false });
-  }
-  const reason = typeof params.reason === "string" ? params.reason : "";
-  const res = await deps.directMode.requestDirect(ctx, reason);
+  if (action === "layered") return textResult((await deps.directMode.restoreLayered(ctx)).message, { directMode: false });
+  const res = await deps.directMode.requestDirect(ctx, typeof params.reason === "string" ? params.reason : "");
   return textResult(res.message, res.ok ? { directMode: true } : { blocked: true });
 }
-function buildDagControlTool(
-  deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown,
-) {
+function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   return {
-    name: "dag_control",
-    label: "Control Background Plan",
+    name: "dag_control", label: "Control Background Plan",
     description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend, answer, cancel, or switch to 'direct' (native OMP with user confirmation) / 'layered' (restore isolated mode) in assist mode.",
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
       stepId: kit.str("Target step id for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
-      reason: kit.str("Optional reason for action='direct' (assist mode only: asks user confirmation to switch this session to native direct execution)."),
+      reason: kit.str("Optional reason for action='direct' (assist mode only: asks user confirmation for native direct execution; NOT needed for local git add/commit/branch/stash — run those directly via bash)."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),
@@ -371,9 +351,7 @@ function buildDagControlTool(
         if (scope) scope.answering = true;
         try { return await handleControlAnswer(deps, request); }
         finally { if (scope) scope.answering = false; }
-      } catch (err) {
-        return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`);
-      }
+      } catch (err) { return textResult(`操作失败：${errText(err)}`); }
     },
   };
 }

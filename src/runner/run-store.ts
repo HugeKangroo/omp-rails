@@ -1,11 +1,8 @@
 import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
-export type { ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
-export { externalIssue, externalWarning, requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports } from "./reports.ts";
-export { applyUserBrief, offloadMarkdownReport, offloadPreviewPatch, offloadStepSummary, trimSummary } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
@@ -15,12 +12,12 @@ import {
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, removeWorkspaceHandle, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
+import {
+  cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace,
+  resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths,
+} from "./workspace-driver.ts";
 
-export {
-  isActivelyOwnedElsewhere, isRunActive, isRunOwnerAlive, LIVE_RUN_OWNERS, loadActiveRun, normalizeSessionId,
-  persistPreviewedCandidateSig, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, runStateFilePath, saveActiveRun, StaleRunStateError, withRunLock,
-} from "./run-lock.ts";
+export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
   humanPrompts?: readonly string[]; reconciliationDecision?: ReconciliationDecision;
   expectedRunId?: string; expectedRevision?: number; expectedQuestionKey?: string; allowActionRetry?: boolean;
@@ -130,10 +127,7 @@ export function resumeStep(step: StepState): void {
     if (!step.worktreePath) { step.commitSha = undefined; step.changedFiles = []; }
   }
   if ((step.status === "failed" || step.status === "cancelled") && !step.allowConflictWorktree) step.conflictFiles = undefined;
-  step.status = "pending";
-  step.blockedByReceipt = undefined;
-  step.error = undefined;
-  step.finishedAt = undefined;
+  Object.assign(step, { status: "pending", blockedByReceipt: undefined, error: undefined, finishedAt: undefined });
 }
 export function markUnsatisfiableRunSteps(run: RunState): void {
   const byId = new Map(run.steps.map((s) => [s.id, s]));
@@ -160,7 +154,7 @@ export function appendExtendedSteps(run: RunState, additions: readonly StepInput
   const writes = additions.filter(s => s.mode === "write");
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
-    if (run.status !== "verifying" && run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+    if (run.status !== "verifying") releaseInternalCandidateWorkspace(run);
     clearRunCandidate(run);
   } else invalidateCandidateVerification(run);
   Object.assign(run, { steps, error: undefined, ownerPid: process.pid, status: "running" });
@@ -191,10 +185,7 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   return changed;
 }
 function invalidateCandidateVerification(run: RunState): void {
-  run.verifiedCandidateCommit = undefined;
-  run.verifiedConfigHash = undefined;
-  run.autoApplyHoldReason = undefined;
-  run.previewedCandidateSig = undefined;
+  Object.assign(run, { verifiedCandidateCommit: undefined, verifiedConfigHash: undefined, autoApplyHoldReason: undefined, previewedCandidateSig: undefined });
 }
 export function clearRunCandidate(run: RunState): void {
   invalidateCandidateVerification(run);
@@ -233,10 +224,7 @@ export function applyStepDecisionAnswer(
   target.answer = reply.text;
   target.status = "pending";
   if (reply.held || allowActionRetry) {
-    target.externalOutcomeUnconfirmed = false;
-    target.lastExternalFailed = undefined;
-    target.actionLedger = undefined;
-    target.hadExternalSideEffect = !allowActionRetry || reply.confirmed;
+    Object.assign(target, { externalOutcomeUnconfirmed: false, lastExternalFailed: undefined, actionLedger: undefined, hadExternalSideEffect: !allowActionRetry || reply.confirmed });
   }
   const released = resumeTargets(run, true).filter(s => releasedByReceipt(run.steps, s, target));
   released.forEach(resumeStep);
@@ -308,8 +296,8 @@ export function formatDeliveryOutcome(run: RunState): string {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
     return `改动暂存于隔离区，尚未写回${why}。请先用 dag_apply(action="preview") 核对差异；`
-      + "无多分支时在同一轮用自明人话讲清「为何需确认 + 即将生效要点」后直接调用 dag_apply(action=\"apply\") 确认写回"
-      + "（有可选分支时用原生 ask 弹选项，勿先让用户打字回“写回”，禁吐内部机制词），或用 discard 放弃。";
+      + "只有确认写回一条路径时，在同一轮用业务人话讲清「为何需确认 + 即将生效要点」后直接调用 dag_apply(action=\"apply\") 一轮完成确认"
+      + "（若有可选分支则立刻用原生 ask 给选项点选，不要停轮让用户手打文字确认，也不提内部机制词），或用 discard 放弃。";
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;

@@ -1,10 +1,10 @@
 import { collectTerminalWriteSteps, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
-import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MIN_OFFLOAD_DIFF_CHARS, shouldTriggerBlindReview } from "./blind-review.ts";
+import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
-import { offloadDiffPatch } from "./reports.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, offloadMarkdownReport } from "./run-store.ts";
+import { offloadMarkdownReport } from "./reports.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
 import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 
@@ -97,17 +97,11 @@ async function maybeReviewIntegratedCandidate(
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true);
   const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
-  let diffPath: string | undefined;
-  if (diff.diffPatch.trim().length > MIN_OFFLOAD_DIFF_CHARS) {
-    const offDiff = offloadDiffPatch(run.cwd, run.runId, "_integrate", diff.diffPatch);
-    if (offDiff.offloadError) return { ok: false, reason: `集成复核完整差异落盘失败：${offDiff.offloadError}` };
-    diffPath = offDiff.diffPath;
-  }
   const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {
-    step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, diffPath, truncated: diff.truncated,
+    step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
     workerOutput: workerOutput || undefined, ...offloaded, artifacts, signal: options.signal,
   });
-  if (rev.modelFallbackNote) run.modelFallbackNote = rev.modelFallbackNote;
+  if (rev.offloadError) return { ok: false, reason: `集成复核完整差异落盘失败：${rev.offloadError}` };
   if (rev.infraError) {
     return {
       ok: false, reviewPaused: true, configHash, verifyRuns,
@@ -184,7 +178,7 @@ export function applyIntegratedVerifyOutcome(
     };
     run.integratedVerifyRuns = savedVerify; run.status = "paused"; run.error = check.reason;
   } else {
-    if (run.candidateBranch?.includes("_internal/")) workspace.removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);
+    workspace.releaseInternalCandidateWorkspace(run);
     clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed";
     run.error = `${check.reason ?? "集成复验失败。"}\n（已完成步骤的隔离成果均已保留；请调用 dag_control(action="extend") 追加依赖终点写步骤的补修步骤，无需重开整单。）`;
   }

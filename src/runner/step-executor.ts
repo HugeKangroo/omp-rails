@@ -6,24 +6,21 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy } from "../core/policy.ts";
 import {
-  isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
-  normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec,
+  addUsage, isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
+  normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec, ZERO_USAGE,
 } from "../core/settings.ts";
 import {
-  createToolLifecycleTracker, isToolAllowedInMode,
+  createToolLifecycleTracker, extractContentText, isToolAllowedInMode,
   isUnexecutedToolResult, queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker,
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
 } from "./step-prompt.ts";
 
-export {
-  resetModelAvailabilityCache, sanitizeReceiptText, appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type ExternalSideEffectEvent,
-};
-export const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
+export { appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
+const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 let activeChildCreates = 0;
 let savedChildReentryEnv: string | undefined;
 export function isRailsManagedChild(rawPi: any): boolean {
@@ -53,12 +50,11 @@ export async function resolveNativeAgentSpec(input: {
     const discovered = await input.pi.pi.discoverAgents(input.cwd);
     const list: DiscoveredAgentSpec[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
     const target = input.agentName.trim().toLowerCase(), match = list.find((a) => a?.name?.toLowerCase() === target);
-    if (input.projectOnly) return match && match.source === "project" && input.isProjectTrusted ? match : null;
-    if (input.customOnly) return match && match.source !== "bundled" && (match.source !== "project" || input.isProjectTrusted) ? match : null;
     if (!match) return null;
+    if (input.projectOnly) return match.source === "project" && input.isProjectTrusted ? match : null;
+    if (input.customOnly) return match.source !== "bundled" && (match.source !== "project" || input.isProjectTrusted) ? match : null;
     if (!input.isProjectTrusted && match.source === "project") {
-      const rawBundled = input.pi?.pi?.BUNDLED_AGENTS;
-      const bundled = typeof rawBundled === "function" ? rawBundled() : rawBundled;
+      const raw = input.pi?.pi?.BUNDLED_AGENTS, bundled = typeof raw === "function" ? raw() : raw;
       return Array.isArray(bundled) ? (bundled as DiscoveredAgentSpec[]).find((a) => a?.name?.toLowerCase() === target) ?? null : null;
     }
     return match;
@@ -88,12 +84,9 @@ function childCapabilities(pi: any, fullOmp: boolean, agent: DiscoveredAgentSpec
   return { settings, enableMCP, spawns: agent ? spawns ?? "" : undefined };
 }
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
-  let inputTokens = 0, outputTokens = 0, costUsd = 0;
-  for (const m of messages) {
-    const u = m?.role === "assistant" ? normalizeUsageSummary(m.usage) : null;
-    if (u) { inputTokens += u.inputTokens; outputTokens += u.outputTokens; costUsd += u.costUsd; }
-  }
-  return { inputTokens, outputTokens, costUsd };
+  let total = ZERO_USAGE;
+  for (const m of messages) if (m?.role === "assistant") { const u = normalizeUsageSummary(m.usage); if (u) total = addUsage(total, u); }
+  return total;
 }
 
 export async function applyChildToolScope(
@@ -137,15 +130,11 @@ function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
       const q = typeof params?.question === "string" ? params.question.trim() : "";
-      const opts = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
-      onDecision({ question: q || "需要你确认下一步做法。", options: opts, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
+      const options = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
+      onDecision({ question: q || "需要你确认下一步做法。", options, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
       return { content: [{ type: "text", text: "Paused for user decision." }] };
     },
   };
-}
-function extractRawContentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  return Array.isArray(content) ? content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n") : "";
 }
 const normalizeCallId = (raw: unknown): string | undefined =>
   typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
@@ -156,7 +145,7 @@ function observeChildToolSideEffects(
   const rawName = String(ev?.toolName ?? ""), low = rawName.toLowerCase();
   const callId = normalizeCallId(ev?.toolCallId);
   if (onReadPath && !isUnexecutedToolResult(details) && ev?.isError !== true && low === "read" && !ev?.input?.rev) {
-    const body = extractRawContentText(ev.content);
+    const body = extractContentText(ev.content);
     const partial = /\b\d+ln elided\b|lines truncated to \d+ chars/i.test(body);
     const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
     if (!partial && rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
@@ -166,7 +155,7 @@ function observeChildToolSideEffects(
   }
   tracker.onResult(rawName, callId, ev?.input, details, () => {
     const hint = sanitizeReceiptText(queryHint(ev.input), 260);
-    const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
+    const rawText = (hint ? `target=${hint} • ` : "") + extractContentText(ev.content);
     const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = redactReceiptText(rawText);
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
     return { ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}) };
@@ -206,10 +195,8 @@ function recoverPreTodoCompletedText(messages: readonly any[], lastIdx: number, 
       }
     }
     if (msg?.role === "assistant" && msg.stopReason === "stop") {
-      const prevText = extractRawContentText(msg.content).trim();
-      if (sawTodo && prevText && (!sawOtherTool ? prevText.length > finalText.length : prevText.length > finalText.length * 2)) {
-        return prevText;
-      }
+      const prevText = extractContentText(msg.content).trim();
+      if (sawTodo && prevText && (!sawOtherTool ? prevText.length > finalText.length : prevText.length > finalText.length * 2)) return prevText;
       break;
     }
   }
@@ -226,7 +213,7 @@ export function classifyTurnOutcome(
     if (message?.role === "assistant") { lastAssistant = message; lastAssistantIdx = i; break; }
     if (message?.role === "toolResult" || message?.role === "tool") unanswered = true;
   }
-  const rawFinalText = extractRawContentText(lastAssistant?.content).trim();
+  const rawFinalText = extractContentText(lastAssistant?.content).trim();
   const finalText = lastAssistantIdx >= 0 ? recoverPreTodoCompletedText(messages, lastAssistantIdx, rawFinalText) : rawFinalText;
   const assistantText = unanswered || lastAssistant?.stopReason === "toolUse" ? "" : finalText;
   const meta = { ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}), ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}) };
@@ -244,10 +231,6 @@ export function classifyTurnOutcome(
   if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
   return { outcome: "done", assistantText, usage, ...meta };
 }
-const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
-const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
-  inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, costUsd: a.costUsd + b.costUsd,
-});
 function resolveRepairLock(input: ExecuteStepTurnInput) {
   const repairLock = (input.step.mode === "action" || input.step.mode === "write") && (input.readOnlyRepair === true || requiresReconciliation(input.step));
   const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
@@ -275,19 +258,12 @@ function resolveHostThinkingLevel(pi: any): string | undefined {
   try {
     const raw = pi.getThinkingLevel();
     return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
-  } catch (err) {
-    void err;
-    return undefined;
-  }
+  } catch { return undefined; }
 }
 function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
   const { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec), input.hostCtx, input.pi?.pi?.settings);
-  const usedAgentModel = Boolean(
-    agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model)
-      && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)),
-  );
-  const thinkingLevel = thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? resolveHostThinkingLevel(input.pi);
-  return { model, thinkingLevel };
+  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !(input.escalateModel && normalizeModelSpec(input.settings.brainModel)));
+  return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? resolveHostThinkingLevel(input.pi) };
 }
 async function runSingleChildAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined,
@@ -347,9 +323,8 @@ async function runSingleChildAttempt(
   }
 }
 function transientRetryDelayMs(): number {
-  const raw = process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
-  if (raw !== undefined && raw.trim() !== "" && Number.isFinite(Number(raw))) return Math.max(0, Number(raw));
-  return 1_500;
+  const raw = process.env.OMP_RAILS_TRANSIENT_RETRY_MS?.trim();
+  return raw && Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 1_500;
 }
 function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) return Promise.resolve(false);
@@ -360,6 +335,7 @@ function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
     signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
+const formatFallbackNote = (from: string, to: string): string => `所配模型 (${from}) 不可用，已自动回退当前会话模型 (${to})`;
 async function recoverModelInfraError(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null,
   primary: { model: unknown; thinkingLevel?: string }, primaryId: string,
@@ -372,7 +348,7 @@ async function recoverModelInfraError(
     if (!safeToRetry || input.signal?.aborted) return res;
     input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
     const fallback = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
-    return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${host.id})` };
+    return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: formatFallbackNote(primaryId, host.id) };
   }
   if (!safeToRetry || input.signal?.aborted || !isTransientModelInfraError(res.error)) return res;
   input.onActivity?.(`${input.step.title}: 模型服务瞬时波动，短退避后重试一次`);
@@ -386,18 +362,17 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent,
   });
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
-  if (input.reviewerSpec === undefined && input.step.agent?.trim() && !agentSpec) {
+  const agentName = input.step.agent?.trim();
+  if (input.reviewerSpec === undefined && agentName && !agentSpec) {
     const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";
-    return {
-      outcome: "error", assistantText: "", usage: ZERO_USAGE,
-      error: `未找到指定的专员定义 "${input.step.agent.trim()}"${missingApi}（请确认 .omp/agents/${input.step.agent.trim()}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`,
-    };
+    const error = `未找到指定的专员定义 "${agentName}"${missingApi}（请确认 .omp/agents/${agentName}.md 存在或为内置专员名；临时视角请改用内联 instructions）。`;
+    return { outcome: "error", assistantText: "", usage: ZERO_USAGE, error };
   }
   const primary = resolveChildModelAndThinking(input, agentSpec), primaryId = modelIdentity(primary.model);
   const host = { model: input.hostCtx?.model, id: modelIdentity(input.hostCtx?.model), thinking: resolveHostThinkingLevel(input.pi) };
   if (host.model && primaryId && host.id && primaryId !== host.id && isModelCoolingDown(primaryId)) {
     const direct = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
-    return { ...direct, modelFallbackNote: `所配模型 (${primaryId}) 不可用，已自动回退当前会话模型 (${host.id})` };
+    return { ...direct, modelFallbackNote: formatFallbackNote(primaryId, host.id) };
   }
   const res = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
   return recoverModelInfraError(input, agentSpec, primary, primaryId, host, res);

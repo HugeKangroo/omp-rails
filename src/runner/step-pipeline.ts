@@ -3,25 +3,23 @@ import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
-import { blockingReceipt } from "../core/receipts.ts";
+import { blockingReceipt, requiresReconciliation } from "../core/receipts.ts";
 import {
   CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
   extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
 } from "../core/repair-policy.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
-import { redactReceiptText, shortHash } from "../core/tool-observation.ts";
+import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
-import { briefVersion, changesSince, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
-import { offloadStepSummary, requiresReconciliation } from "./run-store.ts";
-import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
+import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
+import { executeStepTurn } from "./step-executor.ts";
+import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-prompt.ts";
 import {
   isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
-  type AgentLaneCallbacks, type AgentLaneLauncher, type SchedulerRuntime, type StepGateOutcome,
+  type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome,
 } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
-
-export type { AgentLaneCallbacks, AgentLaneLauncher, SchedulerRuntime };
 function assertActionPrerequisites(run: RunState, step: StepState): void {
   step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
   if (step.blockedByReceipt) throw new Error(`外部操作未启动。请先核对上游 ${step.blockedByReceipt} 的外部回执，勿重复提交。`);
@@ -182,20 +180,20 @@ function summarizeRepairAttempt(step: StepState, assistantText: string, zeroChan
   const firstLine = assistantText.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^#{1,3}\s*summary$/i.test(l)) ?? "";
   return firstLine ? firstLine.slice(0, 90) : `output#${shortHash(assistantText.trim())}`;
 }
+function clearStepRepair(step: StepState): void {
+  removeStepRepairDraft(step.repair?.draftPath);
+  step.repair = undefined;
+}
 function prepareNextRepairState(
   run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
   attempt: number, policy: RigorPolicy,
 ): { settled: boolean; progress: RepairProgressDecision } {
   const issues = extractFeedbackIssues(gate.feedback, gate.issues);
-  const tried = summarizeRepairAttempt(step, assistantText, gate.zeroChange);
-  const history = recordRepairRound(step.repair?.history, issues, { tried, zeroChange: gate.zeroChange });
+  const history = recordRepairRound(step.repair?.history, issues, { tried: summarizeRepairAttempt(step, assistantText, gate.zeroChange), zeroChange: gate.zeroChange });
   const progress = evaluateRepairProgress({ attempt, policy, history });
   if (!progress.shouldContinue) {
-    removeStepRepairDraft(step.repair?.draftPath);
-    step.repair = undefined;
-    step.status = "failed";
-    step.error = `${gate.feedback}${describeRepairStopReason(progress.reason, attempt)}`;
-    step.finishedAt = Date.now();
+    clearStepRepair(step);
+    step.status = "failed"; step.error = `${gate.feedback}${describeRepairStopReason(progress.reason, attempt)}`; step.finishedAt = Date.now();
     return { settled: true, progress };
   }
   const saved = step.mode !== "write" ? saveStepRepairDraft(run, step, assistantText) : {};
@@ -204,8 +202,7 @@ function prepareNextRepairState(
     : (step.mode !== "write" && assistantText.trim() ? { draft: assistantText } : {});
   step.repair = {
     feedback: gate.feedback, round: attempt, ...draftFields, history,
-    lastFailureKind: gate.failureKind ?? "other",
-    lastOutputHash: shortHash(assistantText.trim()),
+    lastFailureKind: gate.failureKind ?? "other", lastOutputHash: shortHash(assistantText.trim()),
   };
   return { settled: false, progress };
 }
@@ -225,8 +222,7 @@ function settleGateOutcome(
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
   } else if (gate.passed) {
-    removeStepRepairDraft(step.repair?.draftPath);
-    step.repair = undefined;
+    clearStepRepair(step);
     const off = offloadStepSummary(run, step, assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
     step.summary = off.summary;
     if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }

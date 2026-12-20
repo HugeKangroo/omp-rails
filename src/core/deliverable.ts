@@ -1,8 +1,8 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import { tryConsumeInlineBudget, type InlineBudgetTracker } from "./context-economy.ts";
+import { consumeInlineOrForce, type InlineBudgetTracker } from "./context-economy.ts";
 import { collectAncestorDistances, isStepReady } from "./dag-graph.ts";
-import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
+import { normalizeRelPath, readOptionalText, resolveSafeTargetRealpath } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
 import { sanitizeReceiptText } from "./tool-observation.ts";
 
@@ -54,21 +54,13 @@ export function formatDecision(step: StepState): string {
   const { question, options } = step.decision!;
   return `步骤 ${step.id}「${step.title}」：${question}${options?.length ? `（选项：${options.join(" / ")}）` : ""}`;
 }
-function readLosslessText(filePath: string | undefined): string | undefined {
-  if (!filePath || !existsSync(filePath)) return undefined;
-  try {
-    const raw = readFileSync(filePath, "utf8").trim();
-    return raw || undefined;
-  } catch { return undefined; }
-}
 export function formatUserBriefSection(
   userBrief?: string, userBriefPath?: string, budget?: InlineBudgetTracker,
 ): string | null {
-  const fullBody = readLosslessText(userBriefPath) ?? userBrief?.trim();
+  const fullBody = readOptionalText(userBriefPath) ?? userBrief?.trim();
   if (!fullBody && !userBriefPath) return null;
   const head = "Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):";
-  if (fullBody && (!userBriefPath || tryConsumeInlineBudget(budget, fullBody))) {
-    if (!userBriefPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - fullBody.length);
+  if (fullBody && consumeInlineOrForce(budget, fullBody, Boolean(userBriefPath))) {
     const refLine = userBriefPath ? `\nSaved verbatim at ${userBriefPath}.` : "";
     return `${head}${refLine}\n~~~~\n${fullBody}\n~~~~`;
   }

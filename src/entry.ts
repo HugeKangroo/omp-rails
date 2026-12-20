@@ -4,19 +4,19 @@ import { createContextEconomyTracker } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
-import { evaluateToolPolicy, isGitStageOrCommitCommand, isMainVisibleTool, type PolicyDecision } from "./core/policy.ts";
+import { evaluateToolPolicy, isMainVisibleTool, type PolicyDecision } from "./core/policy.ts";
 import { loadRailsSettings } from "./core/settings.ts";
-import { extractAskHumanAnswers, isHarnessToolCall } from "./core/tool-observation.ts";
+import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand, isHarnessToolCall } from "./core/shell-policy.ts";
+import { extractAskHumanAnswers } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
-import { createDirectModeController } from "./host/approval.ts";
-import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
+import { createDirectModeController, promptHostConfirm } from "./host/approval.ts";
+import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
-import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
+import { DagScheduler } from "./runner/dag-scheduler.ts";
+import { runNeedsDeliveryTools } from "./runner/run-store.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
-
-const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
@@ -34,15 +34,18 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
 async function resolvePolicyConfirm(
   ctx: any, decision: Extract<PolicyDecision, { action: "confirm" }>,
 ): Promise<{ block: true; reason: string } | undefined> {
-  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
-    return { block: true, reason: `${decision.title}已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。` };
-  }
-  try {
-    return (await ctx.ui.confirm(decision.title, decision.body)) === true ? undefined : { block: true, reason: decision.cancelReason };
-  } catch (err) {
-    void err;
-    return { block: true, reason: `${decision.title}已中止：宿主确认交互失败，未执行。` };
-  }
+  const res = await promptHostConfirm(ctx, {
+    title: decision.title, body: decision.body, cancelReason: decision.cancelReason,
+    noUiReason: `${decision.title}已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。`,
+    errorReason: `${decision.title}已中止：宿主确认交互失败，未执行。`,
+  });
+  return res.approved ? undefined : { block: true, reason: res.reason! };
+}
+
+function dispatchPolicyDecision(ctx: any, decision: PolicyDecision): { block: true; reason: string } | Promise<{ block: true; reason: string } | undefined> | undefined {
+  if (decision.action === "block") return { block: true, reason: decision.reason };
+  if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
+  return undefined;
 }
 
 function createToolSurfaceManager(pi: any) {
@@ -97,14 +100,11 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
 }
 
 function createTurnTracker(pi: any, onAgentEnd?: () => void) {
-  let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false;
-  let reply: ReplyScope | undefined;
-  let prompt: { cwd: string; texts: string[] } | undefined;
-  let handoff: { cwd: string; runId: string; texts: string[] } | undefined;
+  let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
+  let prompt: { cwd: string; texts: string[] } | undefined, handoff: { cwd: string; runId: string; texts: string[] } | undefined;
   const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
     if (advanceTurn) turn++;
-    lastPromptAt = 0;
-    handoff = undefined;
+    lastPromptAt = 0; handoff = undefined;
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
     lastPromptAt = Date.now();
@@ -112,31 +112,17 @@ function createTurnTracker(pi: any, onAgentEnd?: () => void) {
     if (prompt.texts.length > 6) prompt.texts = prompt.texts.slice(-6);
   };
   pi.on("input", (ev: any, ctx: any) => {
-    sawInput = true;
-    reply = undefined;
-    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd);
-    else lastPromptAt = 0;
+    sawInput = true; reply = undefined;
+    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else lastPromptAt = 0;
   });
-  const endAgent = () => {
-    reply = undefined;
-    sawInput = false;
-    lastPromptAt = 0;
-    onAgentEnd?.();
-  };
+  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; onAgentEnd?.(); };
   pi.on("agent_end", endAgent);
   return {
-    reset() {
-      epoch++;
-      endAgent();
-      prompt = undefined;
-      handoff = undefined;
-    },
+    reset() { epoch++; endAgent(); prompt = undefined; handoff = undefined; },
     beforeAgentStart(ev: any, ctx: any, run: RunState | null) {
       if (handoff && (handoff.cwd !== ctx?.cwd || handoff.runId !== run?.runId || run.status === "completed" || run.status === "applied")) handoff = undefined;
-      if (ev?.reason !== "prompt") {
-        lastPromptAt = 0;
-        prompt = undefined;
-      } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
+      if (ev?.reason !== "prompt") { lastPromptAt = 0; prompt = undefined; }
+      else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
       reply = buildReplyScope(run, Boolean(lastPromptAt));
     },
@@ -150,9 +136,7 @@ function createTurnTracker(pi: any, onAgentEnd?: () => void) {
     isRetryContinuation: (ev: any) => !sawInput && ev?.reason === undefined && ev?.prompt === "",
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
     currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | null) {
-      const pending = prompt?.cwd === cwd ? prompt.texts : [];
-      const count = pending.length;
-      const turns = params?.briefTurns;
+      const pending = prompt?.cwd === cwd ? prompt.texts : [], count = pending.length, turns = params?.briefTurns;
       if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1)) {
         throw new Error("briefTurns 必须为正整数，省略或超出条数时使用全部待交接原话。");
       }
@@ -161,8 +145,7 @@ function createTurnTracker(pi: any, onAgentEnd?: () => void) {
       const humanPrompts = texts.slice(turns === undefined ? 0 : -turns);
       const consume = (runId?: string) => {
         pending.splice(0, count);
-        if (!runId) handoff = undefined;
-        else if (previous !== undefined) handoff = { cwd, runId, texts: humanPrompts };
+        if (!runId) handoff = undefined; else if (previous !== undefined) handoff = { cwd, runId, texts: humanPrompts };
       };
       return { humanPrompts, consume };
     },
@@ -256,8 +239,8 @@ function registerMainToolHooks(
       actor: "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
       directActive: deps.isDirectActive(), run: scheduler.getRun(),
     });
-    if (decision.action === "block") return { block: true, reason: decision.reason };
-    if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
+    const gated = dispatchPolicyDecision(ctx, decision);
+    if (gated) return gated;
     if (name === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
       && existsSync(path.join(repoRoot, ".git")) && existsSync(path.join(repoRoot, ".omp-rails"))) {
       ensureWorktreeExcluded(repoRoot);
@@ -273,13 +256,9 @@ export default function railsExtension(pi: any): void {
 
   if (isRecursiveExtensionReentry(pi)) {
     pi.on("tool_call", (ev: any, ctx: any) => {
-      const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
-      const trusted = resolveProjectTrust(ctx, cwd);
+      const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
       const mode = loadSettings(ctx, cwd, trusted).mode;
-      const decision = evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true });
-      if (decision.action === "block") return { block: true, reason: decision.reason };
-      if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
-      return undefined;
+      return dispatchPolicyDecision(ctx, evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true }));
     });
     return;
   }
@@ -349,8 +328,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
-    unbindRetryKey?.();
-    unbindRetryKey = undefined;
+    unbindRetryKey?.(); unbindRetryKey = undefined;
     syncHostStatusUi(ctx, "off", null);
     await shutdownSchedulers(schedulers.values());
   });

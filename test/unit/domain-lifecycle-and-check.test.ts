@@ -1751,7 +1751,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
 
   test("interrupted F5 / /dag resume auto-recovery, self-recovered intermediate action call non-lock, and quoted-question / option-prefix decision answers", async () => {
     const { interpretDecision, resolveOptionIndex } = await import("../../src/core/decisions.ts");
-    const { externalIssue, normalizeHydratedRun } = await import("../../src/runner/run-store.ts");
+    const { externalIssue } = await import("../../src/core/receipts.ts");
+    const { normalizeHydratedRun } = await import("../../src/runner/run-store.ts");
 
     // 1. Natural option prefixes ("选 C", "方案 C", "选项 3", "C: ...") + quoted question marks in multi-clause answers:
     const opts = ["A 跳过异常行", "B 使用默认值", "C 先只读采样核对格式"];

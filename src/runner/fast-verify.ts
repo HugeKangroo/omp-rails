@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isValidVerifyCommand } from "../core/dag-graph.ts";
 import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
-import { forEachProjectOverride, PLUGIN_NAME, readJsonRecord } from "../core/settings.ts";
+import { forEachProjectOverride, readPluginOverrideSettings } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
 
@@ -46,9 +46,9 @@ export function loadProjectFastVerifyRulesStrict(
 ): { rules: FastVerifyRule[]; error?: string } {
   let rules: FastVerifyRule[] | undefined, configError: string | undefined;
   forEachProjectOverride(cwd, isProjectTrusted, "fastVerifyCommands", onWarning, (file, root) => {
-    const json = readJsonRecord(file, onWarning);
-    if (!json) { configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`; rules = []; return; }
-    const raw = (json.settings as Record<string, { fastVerifyCommands?: unknown } | undefined> | undefined)?.[PLUGIN_NAME]?.fastVerifyCommands;
+    const { validJson, section } = readPluginOverrideSettings(file, onWarning);
+    if (!validJson) { configError = `项目配置 ${file} JSON 语法无效，已拒绝静默跳过 fastVerifyCommands。`; rules = []; return; }
+    const raw = section?.fastVerifyCommands;
     if (raw === undefined) return;
     if (!Array.isArray(raw)) { configError = `项目配置 ${file} 中的 fastVerifyCommands 格式无效（须为数组）。`; rules = []; return; }
     if (raw.length > MAX_PROJECT_RULES) { configError = `项目配置 fastVerifyCommands 数量 (${raw.length}) 超过上限 (${MAX_PROJECT_RULES})，已拒绝静默跳过多余校验。`; rules = []; return; }

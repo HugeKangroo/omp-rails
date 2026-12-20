@@ -11,7 +11,7 @@ export const PLUGIN_NAME = "omp-rails";
 
 export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "" };
 
-export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
+const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
   balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2 },
   strict: { maxRepairRounds: 3, blindReviewMode: "always", escalateAfterFailures: 1 },
@@ -19,33 +19,20 @@ export const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
 
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
 
-const MODE_SET = new Set<string>(RAILS_MODES);
-const RIGOR_SET = new Set<string>(RIGOR_MODES);
-const MODEL_ROLE_SET = new Set([
-  "default", "smol", "slow", "vision", "plan", "commit", "tiny",
-  "memory", "task", "advisor", "widget", "image", "web", "judge",
-]);
+const MODE_SET = new Set<string>(RAILS_MODES), RIGOR_SET = new Set<string>(RIGOR_MODES);
+const MODEL_ROLE_SET = new Set(["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "judge"]);
 const THINKING_SET = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
 
-export function resolveActiveOmpProfile(explicitProfile?: string): string | undefined {
-  const trimmed = (explicitProfile ?? process.env.OMP_PROFILE ?? process.env.PI_PROFILE)?.trim();
-  return trimmed || undefined;
-}
-
-export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
+function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   const envLock = process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim();
   if (envLock) return envLock;
-  const profile = resolveActiveOmpProfile(explicitProfile);
+  const profile = (explicitProfile ?? process.env.OMP_PROFILE ?? process.env.PI_PROFILE)?.trim();
   if (profile) return path.join(homedir(), ".omp", "profiles", profile, "plugins", "omp-plugins.lock.json");
   const agentDir = (process.env.OMP_CODING_AGENT_DIR ?? process.env.PI_CODING_AGENT_DIR)?.trim();
-  if (agentDir) {
-    const candidate = path.join(path.resolve(agentDir, ".."), "plugins", "omp-plugins.lock.json");
-    if (existsSync(candidate)) return candidate;
-  }
   const xdgData = process.env.XDG_DATA_HOME?.trim();
-  if (xdgData) {
-    const xdgCandidate = path.join(xdgData, "omp", "plugins", "omp-plugins.lock.json");
-    if (existsSync(xdgCandidate)) return xdgCandidate;
+  for (const base of [agentDir && path.resolve(agentDir, ".."), xdgData && path.join(xdgData, "omp")]) {
+    const candidate = base && path.join(base, "plugins", "omp-plugins.lock.json");
+    if (candidate && existsSync(candidate)) return candidate;
   }
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
@@ -61,7 +48,16 @@ export function readJsonRecord(filePath: string, onWarning?: (msg: string) => vo
   }
 }
 
-export function collectProjectOverrideFiles(cwd: string): string[] {
+export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: string) => void): {
+  validJson: boolean; section: Record<string, unknown> | undefined;
+} {
+  const json = readJsonRecord(filePath, onWarning);
+  const raw = (json?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME];
+  const section = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+  return { validJson: json !== null, section };
+}
+
+function collectProjectOverrideFiles(cwd: string): string[] {
   const start = path.resolve(cwd), stopRoots = new Set([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]);
   const dirs: string[] = [];
   for (let current = start; ; ) {
@@ -104,7 +100,7 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (workerVal !== undefined) target.workerModel = workerVal;
 }
 
-export interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
+interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
 
 export function forEachProjectOverride(
   cwd: string, isProjectTrusted: boolean, label: string,
@@ -133,19 +129,15 @@ function settingsFileSig(files: readonly string[]): string {
 
 export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
-  const trusted = options.isProjectTrusted === true;
-  const useCache = !options.onWarning;
+  const trusted = options.isProjectTrusted === true, useCache = !options.onWarning;
   const sig = useCache ? settingsFileSig([lockPath, ...(trusted ? collectProjectOverrideFiles(options.cwd) : [])]) : "";
   const cacheKey = useCache ? `${path.resolve(options.cwd)}::${trusted}::${lockPath}` : "";
-  if (useCache) {
-    const hit = settingsCache.get(cacheKey);
-    if (hit && hit.sig === sig) return { ...hit.value };
-  }
+  const hit = useCache ? settingsCache.get(cacheKey) : undefined;
+  if (hit && hit.sig === sig) return { ...hit.value };
   const effective: RailsSettings = { ...DEFAULT_SETTINGS };
-  const lock = readJsonRecord(lockPath, options.onWarning);
-  applyRawSettings(effective, (lock?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
+  applyRawSettings(effective, readPluginOverrideSettings(lockPath, options.onWarning).section);
   forEachProjectOverride(options.cwd, trusted, "settings", options.onWarning, (file) => {
-    applyRawSettings(effective, (readJsonRecord(file, options.onWarning)?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME]);
+    applyRawSettings(effective, readPluginOverrideSettings(file, options.onWarning).section);
   });
   if (useCache) {
     if (settingsCache.size >= 32) settingsCache.clear();
@@ -154,7 +146,7 @@ export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   return effective;
 }
 
-export function splitModelThinkingSuffix(spec: string): { base: string; thinking?: string } {
+function splitModelThinkingSuffix(spec: string): { base: string; thinking?: string } {
   const trimmed = spec.trim();
   const idx = trimmed.lastIndexOf(":");
   if (idx <= 0) return { base: trimmed };
@@ -172,6 +164,11 @@ export function normalizeModelSpec(spec: string | undefined): string | undefined
   const lower = base.toLowerCase();
   const normBase = base.startsWith("@") || !MODEL_ROLE_SET.has(lower) ? base : `@${lower}`;
   return thinking ? `${normBase}:${thinking}` : normBase;
+}
+
+export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?: string | string[] } | null): string | undefined {
+  if (!agentSpec || agentSpec.source === "bundled") return undefined;
+  return normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
 }
 
 export function listHostModels(hostCtx: any): any[] {
@@ -239,6 +236,11 @@ export function resolveModelSpec(
   return { model: hostCtx?.model, ...(thinking ? { thinking } : {}) };
 }
 
+export const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+export const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
+  inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, costUsd: a.costUsd + b.costUsd,
+});
+
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const u = raw as Record<string, unknown>;
@@ -257,36 +259,30 @@ export function modelSupportsImage(model: unknown): boolean | undefined {
 
 export function modelIdentity(model: unknown): string {
   if (!model || typeof model !== "object") return "";
-  const m = model as { provider?: unknown; id?: unknown };
-  const id = typeof m.id === "string" ? m.id.trim() : "";
+  const m = model as { provider?: unknown; id?: unknown }, id = typeof m.id === "string" ? m.id.trim() : "";
   if (!id) return "";
-  const provider = typeof m.provider === "string" && m.provider.trim() ? m.provider.trim() : "";
+  const provider = typeof m.provider === "string" ? m.provider.trim() : "";
   return provider ? `${provider}/${id}` : id;
 }
 
 const TRANSIENT_MODEL_INFRA_RE = new RegExp([
-  "rate[_\\s-]limit", "too many requests", "overloaded_error", "server_error", "internal server error",
-  "service[_\\s-]unavailable", "bad gateway", "gateway timeout", "temporarily unavailable",
-  "econnreset", "econnrefused", "etimedout", "enotfound", "ehostunreach", "enetunreach",
-  "fetch failed", "network error", "socket hang up", "connection reset", "tls handshake",
+  "rate[_\\s-]limit|too many requests|overloaded_error|server_error|internal server error",
+  "service[_\\s-]unavailable|bad gateway|gateway timeout|temporarily unavailable",
+  "econnreset|econnrefused|etimedout|enotfound|ehostunreach|enetunreach",
+  "fetch failed|network error|socket hang up|connection reset|tls handshake",
   "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:408|429|500|502|503|504|529)\\b",
 ].join("|"), "i");
 
 const PERMANENT_MODEL_INFRA_RE = new RegExp([
-  "usage_limit_reached", "usage limit has been reached", "insufficient_quota", "quota[_\\s-]exceeded",
-  "exceeded your current quota", "billing_hard_limit", "credit balance is too low", "insufficient balance",
-  "authentication_error", "invalid[_\\s-]api[_\\s-]key", "api key not found", "no api key",
-  "model_not_found", "model not found", "does not exist or you do not have access",
+  "usage_limit_reached|usage limit has been reached|insufficient_quota|quota[_\\s-]exceeded",
+  "exceeded your current quota|billing_hard_limit|credit balance is too low|insufficient balance",
+  "authentication_error|invalid[_\\s-]api[_\\s-]key|api key not found|no api key",
+  "model_not_found|model not found|does not exist or you do not have access",
   "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403)\\b",
 ].join("|"), "i");
 
-export function isTransientModelInfraError(raw: string | undefined): boolean {
-  return Boolean(raw && TRANSIENT_MODEL_INFRA_RE.test(raw));
-}
-
-export function isModelInfraError(raw: string | undefined): boolean {
-  return Boolean(raw && (TRANSIENT_MODEL_INFRA_RE.test(raw) || PERMANENT_MODEL_INFRA_RE.test(raw)));
-}
+export const isTransientModelInfraError = (raw?: string): boolean => Boolean(raw && TRANSIENT_MODEL_INFRA_RE.test(raw));
+export const isModelInfraError = (raw?: string): boolean => Boolean(raw && (TRANSIENT_MODEL_INFRA_RE.test(raw) || PERMANENT_MODEL_INFRA_RE.test(raw)));
 
 const MODEL_COOLDOWN_MS = 60_000;
 const unavailableModels = new Map<string, number>();
@@ -304,8 +300,7 @@ export function markModelUnavailable(id: string): void {
   unavailableModels.set(id, Date.now() + MODEL_COOLDOWN_MS);
 }
 
-export const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
-
+const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
