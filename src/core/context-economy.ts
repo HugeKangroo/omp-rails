@@ -4,7 +4,13 @@ import { isUnexecutedToolResult } from "./tool-observation.ts";
 import type { RecentDeliveryAnchor, RunState } from "./types.ts";
 
 export interface ContextUsageSnapshot { tokens: number; contextWindow: number; percent: number; }
+export interface InlineBudgetTracker { readonly totalChars: number; remainingChars: number; }
 
+const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000;
+const MIN_INLINE_BUDGET_CHARS = 16_000;
+const MAX_INLINE_BUDGET_CHARS = 300_000;
+const INLINE_BUDGET_RATIO = 0.25;
+const CONSERVATIVE_CHARS_PER_TOKEN = 2.5;
 const METER_PREFIX = "[context:";
 const DELEGATE_TOOLS = new Set(["dag_run", "task"]);
 const EXCLUDED_INLINE_TOOLS = new Set(["dag_run", "dag_control", "dag_apply", "project_audit", "task", "ask", "wait"]);
@@ -175,9 +181,35 @@ function trimCleanly(text: string, maxChars: number): string {
   return `${(cut > Math.floor(maxChars * 0.55) ? slice.slice(0, cut + 1) : slice).trimEnd()}…`;
 }
 
-export function extractControlPlaneSummary(rawText: string, maxChars = 420): string {
-  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
-  if (!cleaned) return "";
+export function resolveModelContextWindow(model?: unknown, hostCtx?: any): number {
+  const fromModel = model && typeof model === "object" ? (model as { contextWindow?: unknown }).contextWindow : undefined;
+  if (typeof fromModel === "number" && Number.isFinite(fromModel) && fromModel > 0) return fromModel;
+  const fromHost = hostCtx?.model && typeof hostCtx.model === "object" ? (hostCtx.model as { contextWindow?: unknown }).contextWindow : undefined;
+  if (typeof fromHost === "number" && Number.isFinite(fromHost) && fromHost > 0) return fromHost;
+  const fromUsage = readHostContextUsage(hostCtx)?.contextWindow;
+  if (typeof fromUsage === "number" && Number.isFinite(fromUsage) && fromUsage > 0) return fromUsage;
+  return DEFAULT_MODEL_CONTEXT_WINDOW;
+}
+
+export function resolveInlineCharBudget(model?: unknown, hostCtx?: any): number {
+  const windowTokens = resolveModelContextWindow(model, hostCtx);
+  const computed = Math.floor(windowTokens * INLINE_BUDGET_RATIO * CONSERVATIVE_CHARS_PER_TOKEN);
+  return Math.max(MIN_INLINE_BUDGET_CHARS, Math.min(MAX_INLINE_BUDGET_CHARS, computed));
+}
+
+export function createInlineBudget(maxChars = resolveInlineCharBudget()): InlineBudgetTracker {
+  const safe = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : resolveInlineCharBudget();
+  return { totalChars: safe, remainingChars: safe };
+}
+
+export function tryConsumeInlineBudget(budget: InlineBudgetTracker | undefined, text: string): boolean {
+  if (!budget) return true;
+  if (text.length > budget.remainingChars) return false;
+  budget.remainingChars -= text.length;
+  return true;
+}
+
+function findSummaryHeadingBody(cleaned: string): string | null {
   const lines = cleaned.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
     const m = SUMMARY_HEADING_RE.exec(lines[i]!.trim());
@@ -190,8 +222,34 @@ export function extractControlPlaneSummary(rawText: string, maxChars = 420): str
       body.push(lines[j]!);
     }
     const distilled = body.join("\n").trim();
-    if (distilled) return trimCleanly(distilled, maxChars);
+    if (distilled) return distilled;
   }
+  return null;
+}
+
+export function extractSemanticSummarySection(
+  rawText: string,
+  options: { headingMaxChars?: number; inlineMaxChars?: number } = {},
+): { text: string; fromHeading: boolean; complete: boolean } {
+  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
+  if (!cleaned) return { text: "", fromHeading: false, complete: true };
+  const headingMax = options.headingMaxChars ?? 2_400;
+  const inlineMax = options.inlineMaxChars ?? 1_200;
+  const headingBody = findSummaryHeadingBody(cleaned);
+  if (headingBody) {
+    return headingBody.length <= headingMax
+      ? { text: headingBody, fromHeading: true, complete: true }
+      : { text: trimCleanly(headingBody, headingMax), fromHeading: true, complete: false };
+  }
+  if (cleaned.length <= inlineMax) return { text: cleaned, fromHeading: false, complete: true };
+  return { text: "", fromHeading: false, complete: false };
+}
+
+export function extractControlPlaneSummary(rawText: string, maxChars = 420): string {
+  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
+  if (!cleaned) return "";
+  const headingBody = findSummaryHeadingBody(cleaned);
+  if (headingBody) return trimCleanly(headingBody, maxChars);
   return trimCleanly(cleaned, maxChars);
 }
 

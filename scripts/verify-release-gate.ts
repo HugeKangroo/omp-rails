@@ -1121,8 +1121,9 @@ async function checkReviewPolicy(mode: "assist" | "strict_coordinator", rigor: "
       assert.equal(run.rigor, rigor);
       if (reject) {
         assert.equal(run.steps[0].reviewResult.passed, false);
-        assert.equal(reviews, 4);
-        assert.deepEqual(run.steps.map((step: StepState) => step.attempt), [4, 0, 0, 0]);
+        assert.equal(reviews, 3);
+        assert.deepEqual(run.steps.map((step: StepState) => step.attempt), [3, 0, 0, 0]);
+        assert.match(String(run.steps[0].error ?? ""), /提前停下避免空转/);
         return;
       }
       assert.deepEqual(run.steps.map((s: StepState) => s.reviewResult?.passed ?? false), expected);

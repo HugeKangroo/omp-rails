@@ -2895,8 +2895,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     });
     expect(alreadyMultimodal).toEqual({ visionCapable: true });
 
-    // 3. Blind review prompt: autonomous rubric derivation, TOC progressive read hint & visual capability branch:
-    const noVisionGoal = buildBlindReviewGoal({
+    // 3. Blind review prompt: autonomous rubric derivation, dynamic inline vs TOC pointer & visual capability branch:
+    const inlineGoal = buildBlindReviewGoal({
       step: { goal: "Render hero preview", mode: "write" },
       workerOutput: "X".repeat(8_200),
       reportPath: "/tmp/hero.md",
@@ -2905,8 +2905,24 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       verifyRuns: [],
       visionCapable: false,
     });
+    expect(inlineGoal).toContain("X".repeat(8_200));
+    expect(inlineGoal).toContain("Saved verbatim at /tmp/hero.md.");
+    expect(inlineGoal).not.toContain("…(truncated)");
+
+    const noVisionGoal = buildBlindReviewGoal({
+      step: { goal: "Render hero preview", mode: "write" },
+      workerOutput: "X".repeat(8_200),
+      reportPath: "/tmp/hero.md",
+      reportToc: ["L1-L20 # Overview", "L21-L50 ## Lighting"],
+      artifacts: { visual: ["renders/preview.png"], media3d: ["assets/hero.glb"] },
+      verifyRuns: [],
+      visionCapable: false,
+      inlineBudget: 4_000,
+    });
     expect(noVisionGoal).toContain("Autonomous rubric derivation");
     expect(noVisionGoal).toContain("Outline (TOC): L1-L20 # Overview");
+    expect(noVisionGoal).toContain("exceeds single-prompt inline budget");
+    expect(noVisionGoal).not.toContain("XXXX");
     expect(noVisionGoal).toContain("lacks image input capability");
     expect(noVisionGoal).toContain("assets/hero.glb");
 
@@ -5705,7 +5721,9 @@ if (mode === "crash") {
       expect(logText).toContain("START [mcp_crm_register]");
       expect(logText).toContain("START_RECEIPT_001");
       expect(logText).toContain("END_RECEIPT_111");
-      expect(logText).toContain("[已截断");
+      expect(logText).not.toContain("HEAD_SECRET_777");
+      expect(logText).not.toContain("TAIL_SECRET_888");
+      expect(logText).not.toContain("[已截断");
       expect(logText).not.toContain("START [write]");
       expect(logText).not.toContain("START [bash]");
       expect(sWrite.previewApply(true).preview?.diffPatch).toContain("attempt-2 END_RECEIPT_111");
@@ -5759,7 +5777,7 @@ if (mode === "crash") {
       expect(retryExtCalls).toBe(1);
       await sRetryW.discardRun();
 
-      // 4. Receipt log 256 KiB cap writes an explicit truncation marker once and stops growing:
+      // 4. Receipt log 4 MiB safety cap writes an explicit truncation marker once and stops growing:
       let capReceiptPath = "";
       const sCap = new DagScheduler();
       sCap.startRun({
@@ -5768,8 +5786,8 @@ if (mode === "crash") {
         runtime: {
           isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
           executeTurn: async ({ step, onExternalSideEffect }) => {
-            const chunk = "A".repeat(3_900);
-            for (let i = 0; i < 80; i += 1) {
+            const chunk = "A".repeat(260_000);
+            for (let i = 0; i < 20; i += 1) {
               onExternalSideEffect?.({ toolName: "mcp_log", callId: `c-${i}`, phase: "start" });
               onExternalSideEffect?.({ toolName: "mcp_log", callId: `c-${i}`, phase: "result", fullReceipt: `ITEM_${i} ${chunk}` });
             }
@@ -5782,7 +5800,7 @@ if (mode === "crash") {
       expect(capReceiptPath).toBeTruthy();
       const capLog = readFileSync(capReceiptPath, "utf8");
       expect(capLog).toContain("[已截断：回执日志达到");
-      expect(capLog).not.toContain("ITEM_79");
+      expect(capLog).not.toContain("ITEM_19");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

@@ -22,7 +22,7 @@ export const SMALL_EAGER_HASH_BYTES = 2 * 1024 * 1024;
 export const MAX_SCOPED_ANCESTOR_FILES = 128;
 const VALID_COW_SNAP_RE = /^cow-[a-f0-9]{8}$/;
 export const isValidCowSnapRef = (ref?: string): boolean => Boolean(ref && (ref === "cow-base" || VALID_COW_SNAP_RE.test(ref)));
-const MAX_DIFF_PREVIEW_CHARS = 12_000;
+const MAX_SINGLE_COW_DIFF_BYTES = 2 * 1024 * 1024;
 const DEFAULT_COW_IGNORED_DIRS = new Set([
   ".git", ".omp-rails", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".cache",
   "Library", "Intermediate", "Saved", "DerivedData", "target", "dist", "build",
@@ -348,6 +348,25 @@ function diffSingleTextFile(baseAbs: string | null, candAbs: string | null, rel:
       .replace(/\n$/, "");
   } finally { if (empty) rmSync(empty, { force: true }); }
 }
+function formatCowEntryDiff(
+  rel: string, bEnt: CowManifestEntry | undefined, cEnt: CowManifestEntry | undefined,
+  baseTree: string, candTree: string, cacheDir: string,
+): { stat: string; chunk: string; truncated: boolean } {
+  const bAbs = bEnt?.kind === "file" ? path.join(baseTree, rel) : null;
+  const cAbs = cEnt?.kind === "file" ? path.join(candTree, rel) : null;
+  const tag = !bEnt ? "added" : (!cEnt ? "deleted" : "modified");
+  const isBin = Boolean((bAbs && isBinaryFile(bAbs)) || (cAbs && isBinaryFile(cAbs)));
+  const sizeSpan = `${bEnt?.size ?? 0}B -> ${cEnt?.size ?? 0}B`;
+  const stat = ` ${rel} | ${isBin ? `binary (${tag}, ${sizeSpan})` : tag}`;
+  if (isBin) return { stat, chunk: `diff --cow a/${rel} b/${rel}\nBinary file ${tag} (${sizeSpan})`, truncated: false };
+  if (bEnt?.kind === "symlink" || cEnt?.kind === "symlink") {
+    return { stat, chunk: `diff --cow a/${rel} b/${rel}\nsymlink ${bEnt?.symlinkTarget ?? "(none)"} -> ${cEnt?.symlinkTarget ?? "(none)"}`, truncated: false };
+  }
+  if ((bEnt?.size ?? 0) > MAX_SINGLE_COW_DIFF_BYTES || (cEnt?.size ?? 0) > MAX_SINGLE_COW_DIFF_BYTES) {
+    return { stat, chunk: `diff --cow a/${rel} b/${rel}\nLarge text file ${tag} (${sizeSpan}; inspect directly)`, truncated: true };
+  }
+  return { stat, chunk: diffSingleTextFile(bAbs, cAbs, rel, cacheDir), truncated: false };
+}
 export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef: string): CandidatePreview {
   const baseTree = cowSnapshotTreePath(cacheDir, baseRef), candTree = cowSnapshotTreePath(cacheDir, candidateRef);
   const baseManifest = readCowSnapshotManifest(cacheDir, baseRef), candManifest = readCowSnapshotManifest(cacheDir, candidateRef);
@@ -356,24 +375,14 @@ export function cowBuildPreview(cacheDir: string, baseRef: string, candidateRef:
   const inputEdits = diff.changedFiles.filter(file => edits.has(file));
   const statLines: string[] = [], patchChunks: string[] = [];
   if (inputEdits.length) statLines.push(`叠加到未提交的文件，需确认：${inputEdits.join(", ")}`);
-  let patchLen = 0;
+  let truncated = false;
   for (const rel of diff.changedFiles) {
-    const bEnt = baseManifest.entries[rel], cEnt = candManifest.entries[rel];
-    const bAbs = bEnt?.kind === "file" ? path.join(baseTree, rel) : null, cAbs = cEnt?.kind === "file" ? path.join(candTree, rel) : null;
-    const tag = !bEnt ? "added" : (!cEnt ? "deleted" : "modified");
-    const isBin = Boolean((bAbs && isBinaryFile(bAbs)) || (cAbs && isBinaryFile(cAbs)));
-    statLines.push(` ${rel} | ${isBin ? `binary (${tag}, ${bEnt?.size ?? 0}B -> ${cEnt?.size ?? 0}B)` : tag}`);
-    if (patchLen <= MAX_DIFF_PREVIEW_CHARS) {
-      const chunk = isBin ? `diff --cow a/${rel} b/${rel}\nBinary file ${tag} (${bEnt?.size ?? 0}B -> ${cEnt?.size ?? 0}B)`
-        : (bEnt?.kind === "symlink" || cEnt?.kind === "symlink"
-            ? `diff --cow a/${rel} b/${rel}\nsymlink ${bEnt?.symlinkTarget ?? "(none)"} -> ${cEnt?.symlinkTarget ?? "(none)"}`
-            : diffSingleTextFile(bAbs, cAbs, rel, cacheDir));
-      patchChunks.push(chunk); patchLen += chunk.length + 2;
-    }
+    const entry = formatCowEntryDiff(rel, baseManifest.entries[rel], candManifest.entries[rel], baseTree, candTree, cacheDir);
+    statLines.push(entry.stat);
+    patchChunks.push(entry.chunk);
+    if (entry.truncated) truncated = true;
   }
-  const rawPatch = patchChunks.join("\n\n"), truncated = rawPatch.length > MAX_DIFF_PREVIEW_CHARS;
-  const diffPatch = truncated ? `${rawPatch.slice(0, MAX_DIFF_PREVIEW_CHARS)}\n… (diff truncated)` : rawPatch;
-  return { changedFiles: diff.changedFiles, inputEdits, diffStat: statLines.join("\n"), diffPatch, truncated };
+  return { changedFiles: diff.changedFiles, inputEdits, diffStat: statLines.join("\n"), diffPatch: patchChunks.join("\n\n"), truncated };
 }
 function isBaselineDirSafeToReplace(targetRoot: string, dirRel: string, baseEntries: Record<string, CowManifestEntry>, plannedFiles: ReadonlySet<string>): boolean {
   if (!Object.keys(baseEntries).some((k) => k.startsWith(`${dirRel}/`))) return false;

@@ -13,8 +13,6 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "omp-rails", GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "omp-rails@local",
 };
 
-const MAX_DIFF_PREVIEW_CHARS = 12_000;
-
 function runGit(cwd: string, args: readonly string[]) {
   const res = runGitBuffer(cwd, args);
   return { ...res, stdout: res.stdout.toString("utf8") };
@@ -199,10 +197,9 @@ export const listChangedFilesBetween = (cwd: string, baseCommit: string, headCom
 export function buildCandidatePreview(repoRoot: string, baseCommit: string, candidateCommit: string): CandidatePreview {
   const changedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
   const stat = runGit(repoRoot, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
-  const rawPatch = runGit(repoRoot, ["diff", baseCommit, candidateCommit]).stdout;
-  const truncated = rawPatch.length > MAX_DIFF_PREVIEW_CHARS;
-  const diffPatch = truncated ? `${rawPatch.slice(0, MAX_DIFF_PREVIEW_CHARS)}\n… (diff truncated)` : rawPatch;
-  return { changedFiles, diffStat: stat, diffPatch, truncated };
+  const patchRes = runGit(repoRoot, ["diff", baseCommit, candidateCommit]);
+  const diffPatch = patchRes.stdout;
+  return { changedFiles, diffStat: stat, diffPatch, truncated: !patchRes.ok };
 }
 
 function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {

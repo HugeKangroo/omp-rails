@@ -1,5 +1,6 @@
 import path from "node:path";
 import { prepareMethod } from "./agent-method.ts";
+import { resolveInlineCharBudget } from "../core/context-economy.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
@@ -9,7 +10,7 @@ import {
 } from "../core/settings.ts";
 import {
   classifyToolCapability, createToolLifecycleTracker, extractDirectWritePaths, isToolAllowedInMode,
-  isUnexecutedToolResult, queryHint, sanitizeReceiptText, type ToolLifecycleTracker,
+  isUnexecutedToolResult, queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker,
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
@@ -165,7 +166,7 @@ function observeChildToolSideEffects(
   tracker.onResult(rawName, callId, ev?.input, details, () => {
     const hint = sanitizeReceiptText(queryHint(ev.input), 260);
     const rawText = (hint ? `target=${hint} • ` : "") + extractRawContentText(ev.content);
-    const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = sanitizeReceiptText(rawText, 4_000);
+    const snippet = sanitizeReceiptText(rawText, 600), fullReceipt = redactReceiptText(rawText);
     const isErr = ev?.isError === true || (typeof details?.exitCode === "number" && details.exitCode !== 0);
     return { ...(isErr ? { isError: true } : {}), ...(snippet ? { receipt: snippet } : {}), ...(fullReceipt ? { fullReceipt } : {}) };
   });
@@ -315,7 +316,8 @@ async function runSingleChildAttempt(
     const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, input.onActivity, input.onMessage);
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
-      await childSession.prompt(buildStepUserPrompt(effectiveInput));
+      const inlineBudget = effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx);
+      await childSession.prompt(buildStepUserPrompt({ ...effectiveInput, inlineBudget }));
     } finally { unsubscribe?.(); }
     return finish();
   } catch (err) {

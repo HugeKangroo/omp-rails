@@ -164,20 +164,23 @@ export function isUnexecutedToolResult(details?: Record<string, unknown>): boole
   return details?.__synthetic === true || details?.executed === false;
 }
 
-const SECRET_KEY_ALT = "(?:api[_-]?key|(?:[a-z0-9]+[_-])?token|secret|password|passwd|cookie)";
+const SECRET_KEY_ALT = "(?:api[_-]?key|(?<![a-z0-9])(?:[a-z0-9]{1,32}[_-])?token|secret|password|passwd|cookie)";
 const RECEIPT_SECRET_RE = new RegExp(`((?:authorization\\s*:\\s*(?:bearer|basic)\\s+|${SECRET_KEY_ALT}\\s*[:=]\\s*["']?))[^\\s"'&,;}{]+`, "gi");
 const RECEIPT_JSON_SECRET_RE = new RegExp(`("${SECRET_KEY_ALT}"\\s*:\\s*")[^"]*(")`, "gi");
 const URL_BASIC_AUTH_RE = /(\bhttps?:\/\/[^/\s:@]+:)[^/\s@]+(@)/gi;
 const CLI_USER_AUTH_RE = /((?:^|\s)(?:-u|--user)\s+["']?[^:\s"']+:)[^\s"']+/gi;
 const CLI_HEADER_VALUE_RE = /((?:^|\s)(?:-H|--header)\s+["'][^:"']+:\s*)[^"']+(["'])/gi;
-export function sanitizeReceiptText(raw: string, maxChars = 600): string {
-  const cleaned = cleanToolResultText(raw)
+export function redactReceiptText(raw: string): string {
+  return cleanToolResultText(raw)
     .replace(URL_BASIC_AUTH_RE, "$1[REDACTED]$2")
     .replace(CLI_USER_AUTH_RE, "$1[REDACTED]")
     .replace(CLI_HEADER_VALUE_RE, "$1[REDACTED]$2")
     .replace(RECEIPT_JSON_SECRET_RE, "$1[REDACTED]$2")
     .replace(RECEIPT_SECRET_RE, "$1[REDACTED]")
     .trim();
+}
+export function sanitizeReceiptText(raw: string, maxChars = 600): string {
+  const cleaned = redactReceiptText(raw);
   if (cleaned.length <= maxChars) return cleaned;
   const tailLen = Math.min(1_000, Math.floor(maxChars * 0.35)), headLen = Math.max(0, maxChars - tailLen - 24);
   const omitted = Math.max(1, cleaned.length - headLen - tailLen);

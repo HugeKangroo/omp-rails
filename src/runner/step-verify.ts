@@ -4,10 +4,10 @@ import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import { safeLstat } from "../core/paths.ts";
 import type { PendingReviewState, RailsSettings, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
-import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MAX_INLINE_WORKER_OUTPUT_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
+import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, MIN_OFFLOAD_DIFF_CHARS, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { changesSince } from "./reports.ts";
+import { changesSince, offloadDiffPatch } from "./reports.ts";
 import { externalIssue, offloadStepSummary } from "./run-store.ts";
 import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -35,7 +35,7 @@ export interface SchedulerRuntime {
   reviewStep?: ReviewStepCallback;
 }
 export interface StepGateOutcome {
-  passed: boolean; feedback: string; aborted?: boolean; fatal?: boolean; infraPaused?: boolean;
+  passed: boolean; feedback: string; issues?: string[]; aborted?: boolean; fatal?: boolean; infraPaused?: boolean;
   needsDecision?: StepDecisionRequest; pendingReview?: PendingReviewState;
 }
 export const isStepAbortedOrStopped = (step: StepState, signal: AbortSignal) =>
@@ -64,13 +64,19 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
 }): Promise<StepGateOutcome> {
   const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, lane } = input;
   const retriesUsed = input.pending?.retriesUsed ?? 0;
-  if (workerOutput.trim().length > MAX_INLINE_WORKER_OUTPUT_CHARS) {
+  if (workerOutput.trim().length > 600) {
     const off = offloadStepSummary(run, step, workerOutput);
-    if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对截断内容：${off.offloadError}`, fatal: true };
+    if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对内容：${off.offloadError}`, fatal: true };
+  }
+  let diffPath: string | undefined;
+  if (diffPatch.trim().length > MIN_OFFLOAD_DIFF_CHARS) {
+    const offDiff = offloadDiffPatch(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), diffPatch);
+    if (offDiff.offloadError) return { passed: false, feedback: `完整差异落盘失败，盲审无法核对变更：${offDiff.offloadError}`, fatal: true };
+    diffPath = offDiff.diffPath;
   }
   lane?.setActivity(`${step.title}: 独立盲审中`);
   const rev = await invokeBlindReviewWithBilling(run, runtime, effectiveSettings, remainingReviewAttempts(retriesUsed), {
-    step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step),
+    step, workDir, diffStat, diffPatch, diffPath, truncated, workerOutput, signal, changes: changesSince(run, step),
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });
@@ -90,7 +96,7 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   }
   step.reviewResult = rev.result;
   if (rev.result.passed) return { passed: true, feedback: "" };
-  return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+  return { passed: false, feedback: `独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}`, issues: rev.result.issues };
 }
 export function executeVerification(
   runtime: Pick<SchedulerRuntime, "verifyStep" | "isProjectTrusted">, request: VerifyRequest,

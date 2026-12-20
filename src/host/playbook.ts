@@ -85,7 +85,9 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode): string | null {
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
     const intr = run.status === "paused" && run.interrupted ? "（上次运行因会话退出或中断暂停，可直接调用 dag_control(action=\"resume\") 继续）" : "";
     const nextHint = run.status === "failed"
-      ? "已通过分支的隔离成果均已保留，可传 stepId 调用 dag_control(action=\"resume\") 仅重跑受阻步骤、extend 追加补修，或对用户新任务直接调用 dag_run 开启新计划。"
+      ? "必须在回复首段用人话直接交代失败步骤、具体原因与已通过步骤的可用成果（绝不藏在底部注释），"
+        + "并立即调用原生 ask 提供明确选项（如：仅重试受阻步骤（保留已通过成果） / 基于已有通过结果继续 / 取消本次任务）。"
+        + "已通过分支的隔离成果均已保留，用户选择重试时仅传 stepId 调用 dag_control(action=\"resume\")，勿整单取消重做。"
       : "已完成步骤与待复核断点均已保留，调用 dag_control(action=\"resume\", stepId=...) 或整单 resume 可直接从断点接续，无需重跑已完成步骤；写回中断须先核对磁盘或撤回，勿重复写回。";
     return `当前阶段规程（已暂停/失败）：如实说明未完成项、暂停/失败原因或磁盘影响，切勿汇报已完成。${intr}${nextHint}`;
   }

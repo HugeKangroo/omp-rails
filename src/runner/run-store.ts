@@ -1,4 +1,4 @@
-import { collectRecentDeliveryAnchors, extractControlPlaneSummary } from "../core/context-economy.ts";
+import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
 export type { ReconciliationDecision } from "../core/decisions.ts";
 import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
@@ -323,7 +323,9 @@ export function formatDeliveryOutcome(run: RunState): string {
     const partial = passedIds.length && failedIds.length
       ? `（已通过分支 [${passedIds.join(", ")}] 的成果快照已完整保留，可仅传 stepId="${failedIds[0]}" 调用 dag_control(action="resume") 单独重试受阻步骤，勿整单取消重做）`
       : "";
-    return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。${sealed}`;
+    return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。`
+      + "请在回复首段用人话直接交代失败步骤、原因与已通过步骤的可用成果（勿藏到末尾注释），并立刻用原生 ask 弹出明确选项（仅重试受阻步骤 / 基于已有结果继续 / 取消）。"
+      + `${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。${sealed}`;
   }
   if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";
   return `计划仍在运行中，尚未完成交付；用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。${sealed}`;
@@ -345,10 +347,12 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   if (s.verifyRuns?.length) out.push(`  命令校验：${formatExitCodes(s.verifyRuns)}`);
   else if (s.mode === "write") out.push(stepCommands(s)?.length ? "  命令校验：无执行记录" : "  命令校验：未声明命令");
   const clean = s.summary?.trim() ?? "";
-  const distilled = clean ? extractControlPlaneSummary(clean, 500) : "";
-  const excerpt = distilled && s.reportPath ? `${distilled}（已摘录结论；仅缺细节时按目录行号 read ${s.reportPath}）` : distilled;
+  const semantic = clean ? extractSemanticSummarySection(clean) : { text: "", fromHeading: false, complete: true };
+  const excerpt = semantic.text
+    ? (s.reportPath ? `${semantic.text}（仅缺细节时按目录行号 read ${s.reportPath}）` : semantic.text)
+    : (s.reportPath ? `完整报告已无损落盘（按目录行号 read ${s.reportPath}）` : "");
   if (excerpt) out.push(`  结论摘要：${excerpt}`);
-  if (s.reportToc?.length) out.push(`  报告目录：${s.reportToc.slice(0, 6).join(" | ")}`);
+  if (s.reportToc?.length) out.push(`  报告目录：${s.reportToc.slice(0, 12).join(" | ")}`);
   if (s.artifacts?.visual?.length) out.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
   if (s.artifacts?.media3d?.length) out.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
   return out;

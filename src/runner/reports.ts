@@ -1,22 +1,53 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { extractControlPlaneSummary } from "../core/context-economy.ts";
+import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { RunState, StepState } from "../core/types.ts";
 
 const REPORT_DIR = ".omp-rails/reports";
-const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_CHARS = 1_200, MAX_RETAINED_REPORT_DIRS = 6;
+const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_FILE_CHARS = 1_200, MAX_INLINE_BRIEF_STATE_CHARS = 16_000, MAX_RETAINED_REPORT_DIRS = 6;
+const SEMANTIC_SUMMARY_MAX_CHARS = 2_400, INLINE_SHORT_REPORT_CHARS = 1_200;
 export const trimSummary = (text: string): string => extractControlPlaneSummary(text, MAX_SUMMARY_CHARS);
 
 export function offloadPreviewPatch(cwd: string, runId: string, diffPatch: string): string | undefined {
-  if (!diffPatch.trim() || !SAFE_RUN_ID_RE.test(runId)) return undefined;
-  const abs = path.join(cwd, REPORT_DIR, runId, "_preview.diff");
+  return offloadDiffPatch(cwd, runId, "_preview", diffPatch).diffPath;
+}
+
+export function offloadDiffPatch(
+  cwd: string, runId: string, fileBase: string, diffPatch: string,
+): { diffPath?: string; offloadError?: string } {
+  if (!diffPatch.trim()) return {};
+  if (!SAFE_RUN_ID_RE.test(runId)) return { offloadError: `runId "${runId}" 非法，无法写入差异文件。` };
+  const abs = path.join(cwd, REPORT_DIR, runId, `${fileBase}.diff`);
   try {
     writeFileAtomic(abs, diffPatch);
-    return abs;
-  } catch { return undefined; }
+    return { diffPath: abs };
+  } catch (err) {
+    return { offloadError: `无法写入差异文件 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export function saveStepRepairDraft(
+  run: RunState, step: StepState, text: string,
+): { draftPath?: string; draftToc?: string[]; offloadError?: string } {
+  if (!text.trim()) return {};
+  if (!SAFE_RUN_ID_RE.test(run.runId)) return { offloadError: `runId "${run.runId}" 非法，无法保存返工草稿。` };
+  const safeBase = step.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const abs = path.join(run.cwd, REPORT_DIR, run.runId, `${safeBase}.draft.md`);
+  try {
+    writeFileAtomic(abs, text);
+    const toc = extractMarkdownToc(text, Infinity);
+    return { draftPath: abs, ...(toc.length > 0 ? { draftToc: toc } : {}) };
+  } catch (err) {
+    return { offloadError: `无法保存返工草稿 (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+export function removeStepRepairDraft(draftPath?: string): void {
+  if (!draftPath || !existsSync(draftPath)) return;
+  try { rmSync(draftPath, { force: true }); } catch (err) { void err; }
 }
 
 export function offloadMarkdownReport(
@@ -40,21 +71,24 @@ export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]):
   const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
   const prev = run.userBriefPath && existsSync(run.userBriefPath) ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
   const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
-  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_CHARS);
+  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_FILE_CHARS);
   if (off.offloadError) throw new Error(off.offloadError);
   run.userBriefPath = off.reportPath;
-  run.userBrief = off.reportPath
-    ? `${combined.slice(0, 600)}\n…(omitted ${combined.length - MAX_USER_BRIEF_CHARS} chars; read full verbatim file above)…\n${combined.slice(-600)}`
-    : combined;
+  run.userBrief = combined.length <= MAX_INLINE_BRIEF_STATE_CHARS ? combined : undefined;
 }
 
 export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
   const off = offloadMarkdownReport(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), text);
   step.reportPath = off.reportPath;
   step.reportToc = off.reportToc;
-  const summary = trimSummary(text);
-  if (off.reportPath) return { summary: `${summary}\n[完整报告: ${off.reportPath}]` };
-  return { summary, ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
+  const semantic = extractSemanticSummarySection(text, {
+    headingMaxChars: SEMANTIC_SUMMARY_MAX_CHARS,
+    inlineMaxChars: INLINE_SHORT_REPORT_CHARS,
+  });
+  const body = semantic.text
+    || (off.reportPath ? `已产出完整报告（${text.trim().length} 字符，按需 read 完整报告文件查阅）。` : trimSummary(text));
+  if (off.reportPath) return { summary: `${body}\n[完整报告: ${off.reportPath}]` };
+  return { summary: body, ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
 }
 
 export const briefVersion = (run: RunState): string => run.userBriefPath ?? shortHash(run.userBrief ?? "");

@@ -1,5 +1,6 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { tryConsumeInlineBudget, type InlineBudgetTracker } from "./context-economy.ts";
 import { collectAncestorDistances, isStepReady } from "./dag-graph.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
@@ -53,13 +54,27 @@ export function formatDecision(step: StepState): string {
   const { question, options } = step.decision!;
   return `步骤 ${step.id}「${step.title}」：${question}${options?.length ? `（选项：${options.join(" / ")}）` : ""}`;
 }
-export function formatUserBriefSection(userBrief?: string, userBriefPath?: string): string | null {
-  const body = userBrief?.trim();
-  if (!body && !userBriefPath) return null;
-  const pathHint = userBriefPath
-    ? `\nFull verbatim user prompt saved at ${userBriefPath} (use \`read\` before relying on exact details if truncated below).`
-    : "";
-  return `Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):${pathHint}\n~~~~\n${body ?? "(see full file above)"}\n~~~~`;
+function readLosslessText(filePath: string | undefined): string | undefined {
+  if (!filePath || !existsSync(filePath)) return undefined;
+  try {
+    const raw = readFileSync(filePath, "utf8").trim();
+    return raw || undefined;
+  } catch { return undefined; }
+}
+export function formatUserBriefSection(
+  userBrief?: string, userBriefPath?: string, budget?: InlineBudgetTracker,
+): string | null {
+  const fullBody = readLosslessText(userBriefPath) ?? userBrief?.trim();
+  if (!fullBody && !userBriefPath) return null;
+  const head = "Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):";
+  if (fullBody && (!userBriefPath || tryConsumeInlineBudget(budget, fullBody))) {
+    if (!userBriefPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - fullBody.length);
+    const refLine = userBriefPath ? `\nSaved verbatim at ${userBriefPath}.` : "";
+    return `${head}${refLine}\n~~~~\n${fullBody}\n~~~~`;
+  }
+  const sizeNote = fullBody ? ` (${fullBody.length} chars)` : "";
+  return `${head}\nFull verbatim user prompt${sizeNote} saved at ${userBriefPath}`
+    + " — exceeds single-prompt inline budget; use `read` to inspect the complete request before acting (do NOT guess omitted details).";
 }
 
 export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
@@ -74,8 +89,10 @@ export function extractMarkdownToc(text: string, maxEntries = 10): string[] {
     const title = m ? m[2]!.replace(/\s+/g, " ").trim().slice(0, 72) : "";
     if (m && title) raw.push({ line: i + 1, level: m[1]!.length, title });
   }
-  return raw.slice(0, maxEntries).map((cur, i) => {
-    const endLine = i + 1 < raw.length ? Math.max(cur.line, raw[i + 1]!.line - 1) : lines.length;
+  const selected = Number.isFinite(maxEntries) ? raw.slice(0, maxEntries) : raw;
+  return selected.map((cur, i) => {
+    const nextIdx = i + 1;
+    const endLine = nextIdx < raw.length ? Math.max(cur.line, raw[nextIdx]!.line - 1) : lines.length;
     return `L${cur.line}-L${endLine} ${"#".repeat(cur.level)} ${cur.title}`;
   });
 }

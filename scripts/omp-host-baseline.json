@@ -1,5 +1,5 @@
 {
-  "ompVersion": "omp/19.8.2",
+  "ompVersion": "omp/19.8.4",
   "apiTypes": {
     "pi.registerTool": "function",
     "pi.registerCommand": "function",
@@ -100,6 +100,7 @@
     "write": false
   },
   "criticalBlocks": [
+    "// - AVOID repo-root scans — narrow `path` first.\n// - Parse issues = query failure, not absence: fix pattern or tighten `path` before concluding \"no matches\".\n//",
     "Automated QA: any tool output inconsistent with the described behavior for its parameters → run `report_issue '<tool-name>: <concise description>'`. False positives fine; omit names, hosts, IDs, secrets.",
     "- NEVER yield while actionable work remains; a finished phase or todo is not a stop.\n- NEVER narrate or weigh session limits, token budgets, or effort estimates.\n- NEVER re-audit applied edits or run git to validate them.\n- NEVER run checks between edits, and NEVER yield a code change unverified: after the last edit, run the cheapest checks that cover it and each edge case the request names.\n- **Changed what a function returns or prints?** Tests of its callers assert on that output without naming it. Find the callers in the sources, run their test files and its own once, and update assertions on the old output.\n- **Every check and measurement runs in seconds, on the code in question alone:** its tests and its callers', a micro-benchmark, a scaled-down input. NEVER the whole suite, the full benchmark, or the full slow case when one of those answers the question. A reported slowness is the baseline, not something to reproduce."
   ],
@@ -110,7 +111,7 @@
     "# Escalation",
     "# Skills & Rules",
     "# Internal URLs",
-    "# Tool Inventory",
+    "## functions",
     "# General",
     "# Tool I/O",
     "# Specialized Tools",
@@ -123,5 +124,5 @@
     "- **Question or investigation:** read and answer; the output is the proof; execute nothing.",
     "- Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find."
   ],
-  "normalizedPromptHash": "6834ced5a625a13e"
+  "normalizedPromptHash": "4475b1f0a76417c8"
 }

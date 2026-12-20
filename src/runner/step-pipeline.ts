@@ -4,10 +4,15 @@ import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt } from "../core/receipts.ts";
+import {
+  CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
+  extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
+} from "../core/repair-policy.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
-import type { RailsSettings, RunState, StepState } from "../core/types.ts";
+import { redactReceiptText } from "../core/tool-observation.ts";
+import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
-import { briefVersion, changesSince, planContext, upstreamEvidence } from "./reports.ts";
+import { briefVersion, changesSince, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
 import { offloadStepSummary, requiresReconciliation } from "./run-store.ts";
 import { executeStepTurn, sanitizeReceiptText, type ExecuteStepTurnResult, type ExternalSideEffectEvent } from "./step-executor.ts";
 import {
@@ -67,7 +72,7 @@ function joinStructuredReceipt(tools: string[], summaries: string[]): string {
   const sTrim = summaries.map((l) => (l.length > 1_200 ? `${l.slice(0, 1_200)}…` : l));
   return [...tools, ...sTrim].join("\n").slice(0, 5_800);
 }
-const MAX_RECEIPT_LOG_BYTES = 256 * 1024;
+const MAX_RECEIPT_LOG_BYTES = 4 * 1024 * 1024;
 function appendStepReceiptLog(run: RunState, step: StepState, entry: string): void {
   if (!SAFE_RUN_ID_RE.test(run.runId)) return;
   const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.receipt.log`);
@@ -115,7 +120,7 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     } else ledger.succeededCalls++;
     step.lastExternalFailed = !!ev.isError;
     const rec = sanitizeReceiptText(ev.receipt || (ev.isError ? "failed" : "completed"), 600);
-    const full = ev.fullReceipt ? sanitizeReceiptText(ev.fullReceipt, 4_000) : rec;
+    const full = ev.fullReceipt ? redactReceiptText(ev.fullReceipt) : rec;
     const line = `[${ev.toolName}] ${ev.isError ? "ERROR: " : ""}${rec}`;
     const idx = tools.indexOf(pending);
     if (idx >= 0) tools[idx] = line; else tools.push(line);
@@ -167,13 +172,36 @@ function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | unde
   }
   return { passed: false, aborted: turn.outcome === "aborted", fatal: true, feedback: turn.error ?? `Step ended with ${turn.outcome}` };
 }
+function prepareNextRepairState(
+  run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
+  attempt: number, policy: RigorPolicy,
+): { settled: boolean; progress: RepairProgressDecision } {
+  const issues = extractFeedbackIssues(gate.feedback, gate.issues);
+  const history = recordRepairRound(step.repair?.history, issues);
+  const progress = evaluateRepairProgress({ attempt, policy, history });
+  if (!progress.shouldContinue) {
+    removeStepRepairDraft(step.repair?.draftPath);
+    step.repair = undefined;
+    step.status = "failed";
+    step.error = `${gate.feedback}${describeRepairStopReason(progress.reason, attempt)}`;
+    step.finishedAt = Date.now();
+    return { settled: true, progress };
+  }
+  const saved = step.mode !== "write" ? saveStepRepairDraft(run, step, assistantText) : {};
+  const draftFields = saved.draftPath
+    ? { draftPath: saved.draftPath, ...(saved.draftToc ? { draftToc: saved.draftToc } : {}) }
+    : (step.mode !== "write" && assistantText.trim() ? { draft: assistantText } : {});
+  step.repair = { feedback: gate.feedback, round: attempt, ...draftFields, history };
+  return { settled: false, progress };
+}
 function settleGateOutcome(
   run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
-  attempt: number, maxAttempts: number, signal: AbortSignal,
-): boolean {
+  attempt: number, policy: RigorPolicy, signal: AbortSignal,
+): { settled: boolean; progress?: RepairProgressDecision } {
   if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
+    removeStepRepairDraft(step.repair?.draftPath);
     if (step.status !== "skipped" && step.status !== "paused" && step.status !== "failed") { step.status = "cancelled"; step.finishedAt = Date.now(); }
-    return true;
+    return { settled: true };
   }
   step.pendingReview = gate.pendingReview;
   if (gate.pendingReview || gate.infraPaused) {
@@ -182,21 +210,19 @@ function settleGateOutcome(
     step.status = "waiting_decision"; step.decision = gate.needsDecision;
     step.summary = offloadStepSummary(run, step, assistantText || gate.needsDecision.question).summary;
   } else if (gate.passed) {
+    removeStepRepairDraft(step.repair?.draftPath);
     step.repair = undefined;
     const off = offloadStepSummary(run, step, assistantText || `${step.title} 已完成（改动 ${step.changedFiles.length} 个文件）。`);
     step.summary = off.summary;
     if (off.offloadError) { step.status = "failed"; step.error = `完整报告持久化失败，拒绝按截断摘要交付：${off.offloadError}`; }
     else { step.status = "passed"; step.priorReceipt = undefined; step.actionLedger = undefined; step.externalOutcomeUnconfirmed = undefined; step.lastExternalFailed = undefined; }
     step.finishedAt = Date.now();
-  } else if (gate.fatal || attempt >= maxAttempts) {
-    if (!gate.fatal) step.repair = undefined;
+  } else if (gate.fatal) {
     step.status = "failed"; step.error = gate.feedback; step.finishedAt = Date.now();
   } else {
-    const draft = step.mode === "read" || step.mode === "check" ? offloadStepSummary(run, step, assistantText).summary : undefined;
-    step.repair = { feedback: gate.feedback, round: attempt, draft };
-    return false;
+    return prepareNextRepairState(run, step, gate, assistantText, attempt, policy);
   }
-  return true;
+  return { settled: true };
 }
 
 export async function runStepPipeline(input: {
@@ -206,13 +232,13 @@ export async function runStepPipeline(input: {
   const { run, runtime, step, workDir, signal, lane, persist } = input;
   const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
-  const maxAttempts = policy.maxRepairRounds + 1;
+  const hardMaxAttempts = policy.maxRepairRounds + 1 + CONVERGENCE_GRACE_ROUNDS;
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
     step.baselineIgnoredFiles = workspace.listWorkspaceIgnoredFiles(run, workDir);
     step.omittedFiles ??= [];
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
-  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= hardMaxAttempts; attempt += 1) {
     let assistantText: string, gate: StepGateOutcome | undefined;
     const pending = step.pendingReview;
     const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
@@ -243,9 +269,11 @@ export async function runStepPipeline(input: {
     gate ??= step.mode === "write"
       ? await verifyAndReviewWriteStep(review, baselineIgnored, preConflictFps, persist)
       : await verifyAndReviewDeliverableStep(review, readOnlyRepair);
-    const settled = settleGateOutcome(run, step, gate, assistantText, attempt, maxAttempts, signal);
+    const outcome = settleGateOutcome(run, step, gate, assistantText, attempt, policy, signal);
     persist();
-    if (settled) return;
-    lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${policy.maxRepairRounds} 轮`);
+    if (outcome.settled) return;
+    const totalRepairs = Math.max(1, (outcome.progress?.maxAttempts ?? policy.maxRepairRounds + 1) - 1);
+    const suffix = outcome.progress?.converging ? "（收敛中）" : "";
+    lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${totalRepairs} 轮${suffix}`);
   }
 }

@@ -38,11 +38,15 @@ export interface RecentDeliveryAnchor {
   runId: string; goal: string; status: "completed" | "applied"; summary: string;
   appliedCount?: number; reportDir?: string; finishedAt: number;
 }
+export interface RepairRoundRecord { issueCount: number; issueKeys: string[]; }
+export interface StepRepairState {
+  feedback: string; round: number; draft?: string; draftPath?: string; draftToc?: string[]; history?: RepairRoundRecord[];
+}
 export interface StepState extends StepInput {
   dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number;
   basisBrief?: string;
   method?: { source?: string; output?: unknown; skills: Array<{ name: string; path: string }> };
-  repair?: { feedback: string; round: number; draft?: string };
+  repair?: StepRepairState;
   worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
   baselineIgnoredFiles?: string[]; omittedFiles?: string[];

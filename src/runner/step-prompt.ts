@@ -1,8 +1,10 @@
-import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { createInlineBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { normalizeModelSpec } from "../core/settings.ts";
-import type { RailsSettings, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
+import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
@@ -27,7 +29,7 @@ export interface PlanContext {
 export interface StepTurnRequest extends PlanContext {
   step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   upstreamSummaries: readonly UpstreamDeliverable[];
-  repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; signal?: AbortSignal;
+  repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
@@ -80,22 +82,58 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   if (agentSpec?.output !== undefined) blocks.push(`Return only JSON matching this OMP output schema (JTD or JSON Schema):\n${JSON.stringify(agentSpec.output)}`);
   return blocks.join("\n\n");
 }
-function formatReceiptPrompt(step: StepState): string | null {
-  if (!step.priorReceipt?.trim() && !step.receiptPath && !step.hadExternalSideEffect) return null;
+function readOptionalText(filePath?: string): string | undefined {
+  if (!filePath || !existsSync(filePath)) return undefined;
+  try {
+    const raw = readFileSync(filePath, "utf8").trim();
+    return raw || undefined;
+  } catch { return undefined; }
+}
+function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boolean {
+  if (!history || history.length < 2) return false;
+  const latest = history.at(-1)!, prev = new Set(history.at(-2)!.issueKeys);
+  return latest.issueKeys.some((key) => prev.has(key));
+}
+function formatReceiptPrompt(step: StepState, budget?: InlineBudgetTracker): string | null {
+  const diskLog = readOptionalText(step.receiptPath);
+  const inlineText = diskLog ?? step.priorReceipt?.trim();
+  if (!inlineText && !step.receiptPath && !step.hadExternalSideEffect) return null;
   const head = step.hadExternalSideEffect
     ? "Previous execution output / receipt (one-time external tools ALREADY happened; do NOT repeat external submissions, sends, or creates — revise the report, verify read-only, or call need_decision):"
     : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
-  const logHint = step.receiptPath ? `\nCaptured receipt log (redacted; entries/log may be truncated): ${step.receiptPath} (use \`read\` for earlier entries omitted below)` : "";
-  const body = step.priorReceipt?.trim() ? `~~~~\n${step.priorReceipt.trim().slice(0, 6_000)}\n~~~~` : "(no text receipt captured before the earlier attempt ended)";
-  return `${head}${logHint}\n${body}`;
+  const logHint = step.receiptPath ? `\nCaptured receipt log (redacted; may be capped on disk): ${step.receiptPath}` : "";
+  if (inlineText && (!step.receiptPath || tryConsumeInlineBudget(budget, inlineText))) {
+    if (!step.receiptPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - inlineText.length);
+    return `${head}${logHint}\n~~~~\n${inlineText}\n~~~~`;
+  }
+  if (step.receiptPath) {
+    return `${head}${logHint}\nReceipt log (${inlineText?.length ?? 0} chars) exceeds single-prompt inline budget; use \`read\` on ${step.receiptPath} to inspect complete entries.`;
+  }
+  return `${head}\n(no text receipt captured before the earlier attempt ended)`;
+}
+function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker): string | null {
+  const draftPath = step.repair?.draftPath;
+  const draftText = readOptionalText(draftPath) ?? step.repair?.draft?.trim();
+  if (!draftText && !draftPath) return null;
+  const head = "Previous draft (rejected — preserve all already-accurate sections intact and fix ONLY the rejected items after re-verifying original sources; do NOT rewrite unrelated verified sections from scratch):";
+  if (draftText && (!draftPath || tryConsumeInlineBudget(budget, draftText))) {
+    if (!draftPath && budget) budget.remainingChars = Math.max(0, budget.remainingChars - draftText.length);
+    const refLine = draftPath ? `\nSaved verbatim at ${draftPath}.` : "";
+    return `${head}${refLine}\n~~~~\n${draftText}\n~~~~`;
+  }
+  const toc = step.repair?.draftToc?.length ? step.repair.draftToc : (draftText ? extractMarkdownToc(draftText, Infinity) : []);
+  const tocLine = toc.length ? `\nOutline (TOC): ${toc.join(" | ")}` : "";
+  return `${head}\nFull previous draft (${draftText?.length ?? 0} chars) saved at ${draftPath}`
+    + ` — exceeds single-prompt inline budget; use \`read\` across the Outline line ranges to inspect and preserve accurate sections.${tocLine}`;
 }
 export function assignmentSections(
   input: PlanContext & { step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer"> },
   upstream?: readonly UpstreamDeliverable[],
+  budget?: InlineBudgetTracker,
 ): string[] {
   const { step, runGoal, runContext, runAcceptance, runVerify } = input;
   const parts = [`Task goal:\n${step.goal}`];
-  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath);
+  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath, budget);
   if (brief) parts.push(brief);
   if (input.reportPaths?.length) parts.push(`Cited reports (read-only evidence):\n${input.reportPaths.join("\n")}`);
   if (input.changes?.length) parts.push(`Recheck affected work against current inputs before relying on earlier evidence:\n- ${input.changes.join("\n- ")}`);
@@ -122,12 +160,15 @@ export function assignmentSections(
   }
   return parts;
 }
-export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair">): string {
+export function buildStepUserPrompt(
+  input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair" | "inlineBudget">,
+): string {
   const parts: string[] = [];
+  const budget = createInlineBudget(input.inlineBudget);
   if (input.readOnlyRepair) {
     parts.push("[READ-ONLY REPAIR MODE: One-time external tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
-  parts.push(...assignmentSections(input, input.upstreamSummaries));
+  parts.push(...assignmentSections(input, input.upstreamSummaries, budget));
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const commands = stepCommands(input.step);
   if (commands?.length) {
@@ -136,14 +177,18 @@ export function buildStepUserPrompt(input: PlanContext & Pick<StepTurnRequest, "
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
-  const rec = formatReceiptPrompt(input.step); if (rec) parts.push(rec);
   if (input.repairFeedback) {
-    if (input.step.repair?.draft) parts.push(`Previous draft (rejected, verify against original sources):\n${input.step.repair.draft}`);
+    const draftSection = formatRepairDraftSection(input.step, budget);
+    if (draftSection) parts.push(draftSection);
+    const repeated = !input.step.repair?.history?.length || hasRepeatedHistoryIssues(input.step.repair.history);
     const header = input.step.attempt >= 3
-      ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
+      ? (repeated
+          ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
+          : `Prior issues were resolved, but remaining items failed review (attempt ${input.step.attempt}) — preserve already-verified content and fix only the items listed below:`)
       : "Previous check failed — fix the root cause and re-verify:";
     parts.push(`${header}\n${input.repairFeedback}`);
   }
+  const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
   return parts.join("\n\n");
 }
 export function pickModelSpec(input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel" | "noContextFiles">, agentSpec: DiscoveredAgentSpec | null): string | undefined {
