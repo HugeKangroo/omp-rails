@@ -19,24 +19,22 @@ const CORE_MODEL = [
 ].join("\n");
 
 const ASSIST_MODE_GUIDE = [
-  "当前为伴随模式（分层执行，异常自动回退原生）：",
-  "- 主会话严控读取深度：仅做问答、目录/短索引定位或单点速查（1–2 次）；"
-    + "切勿为“先看懂再派活”通读多份文稿/PDF/长源码，默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]。",
-  "- 主仓 Git（commit/branch/tag/stash/uncommit，0 弹窗；push 经确认）用 dag_apply(action=\"git\")，勿切原生；"
-    + "仅用户明示不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\")；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写，须经 dag_run 预览确认。",
+  "当前为伴随模式（分层防错，异常自动回退原生）：",
+  "- 主会话保留读/宿主/技能/扩展工具与轻量 bash（目录短定位、环境查看、本地 Git commit/branch/stash 零弹窗，push 经确认）；",
+  "- 改写项目文件、通读多份文稿/长源码、跑完整测试或长脚本默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
+  "- 仅用户明示不用后台直改文件或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\")；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
 
 const STRICT_MODE_GUIDE = [
   "当前为严格总控模式：",
-  "- 主会话仅做沟通、浅定位与主仓 Git（dag_apply(action=\"git\")），不通读大量原文；所有重阅读/规划、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
+  "- 主会话仅做沟通、浅定位与调度，不通读大量原文；所有重阅读/规划、命令、write、check、action 一律交由 dag_run 隔离执行（先看差异传 applyMode=\"confirm\"）。",
 ].join("\n");
 
 const INTAKE_ALIGN_GUIDE = [
   "## 接单评估与先对齐",
-  "- 收到任务先轻量评估：排查逻辑问题、信息缺失、冲突、歧义、多方案分叉与风险"
-    + "（多份材料先派 dag_run(template=\"investigate\") 带回摘要与问题）。",
-  "- 口径无法唯一确定时先对齐再动手：复述理解的目标、拟定计划与验收标准（含事前验尸风险；未授权外发/扣款/删库只做准备），"
-    + "一次列清问题与推荐项（ask 选项写清含义、后果与推荐理由，不人为限制问题数），确认再干；无问题直接干。",
+  "- 收到任务先轻量评估：排查逻辑问题、信息缺失、冲突、歧义、多方案分叉与风险（多份材料先派 dag_run(template=\"investigate\") 带回摘要与问题）。",
+  "- 口径无法唯一确定时先对齐再动手：复述理解的目标、拟定计划与验收标准（含事前验尸风险；未授权外发/扣款/删库只做准备），确认再干；无问题直接干。",
+  "- 自明性拍板：调 ask 前先在正文用简明人话交代背景、现状与取舍（禁零铺垫甩表单）；选项白话写清含义、后果与唯一推荐理由，禁裸露内部编号/代号，不人为限题数，知会与拍板分开。",
 ].join("\n");
 
 const PLANNING_GUIDE = [
@@ -86,9 +84,9 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
     const intr = run.status === "paused" && run.interrupted ? "（上次运行因会话退出或中断暂停，可直接调用 dag_control(action=\"resume\") 继续）" : "";
     const nextHint = run.status === "failed"
-      ? "必须在回复首段用人话直接交代失败步骤、具体原因与已通过步骤的可用成果（绝不藏在底部注释），"
-        + "并立即调用原生 ask 让用户拍板：选项遵循自明性原则，用白话写清各选项含义、实际后果与推荐理由（不露内部编号或未解释术语，每项对应明确不同的结果）。"
-        + "已通过分支的隔离成果均已保留，用户选择重试时仅传 stepId 调用 dag_control(action=\"resume\")，勿整单取消重做。"
+      ? "若已有可用业务结论或已通过步骤成果，首段先用人话交付核心结论，再简明说明失败步骤、原因与未完成影响（勿藏在底部注释，也勿把内部盲审流程堆在结论前面）；"
+        + "仅在存在 2+ 真正互斥、结果不同的去向时才先铺背景再调原生 ask（选项自明带推荐理由，绝不硬凑“原样重跑”凑数项），单一明确补救直接给出建议即可。"
+        + "已通过分支的隔离成果均已保留，重试仅传 stepId 调用 dag_control(action=\"resume\")，勿整单重做。"
       : "已完成步骤与待复核断点均已保留，调用 dag_control(action=\"resume\", stepId=...) 或整单 resume 可直接从断点接续，无需重跑已完成步骤；写回中断须先核对磁盘或撤回，勿重复写回。";
     return `当前阶段规程（已暂停/失败）：如实说明未完成项、暂停/失败原因或磁盘影响，切勿汇报已完成。${intr}${nextHint}`;
   }

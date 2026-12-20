@@ -1229,7 +1229,8 @@ async function scenario8StrictCoordinator(): Promise<void> {
         await send({ type: "prompt", id, message: id });
         await ended;
         if (mode !== "assist") assert.equal(mainTools.includes("dag_run"), mode === "strict_coordinator", id);
-        for (const tool of ["write", "edit", "bash"]) assert.equal(mainTools.includes(tool), mode === "off", id + " " + tool);
+        for (const tool of ["write", "edit"]) assert.equal(mainTools.includes(tool), mode === "off", id + " " + tool);
+        assert.equal(mainTools.includes("bash"), mode !== "strict_coordinator", id + " bash");
         if (mode !== "off") assert.equal(mainTools.includes("wait"), mode === "assist", id + " wait");
       }
       await observe("off", "initial-off");
@@ -1823,7 +1824,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         return sseText("已转入后台流水线。");
       }
       if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
-        if (!toolNames.includes("write") && !toolNames.includes("bash") && toolNames.includes("dag_run")) initialLayeredHidWrite = true;
+        if (!toolNames.includes("write") && !toolNames.includes("edit") && toolNames.includes("bash") && toolNames.includes("dag_run")) initialLayeredHidWrite = true;
         stepN = 1;
         return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
       }
@@ -1839,7 +1840,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
         }, "protected AGENTS.md pivoted to dag_run ready_to_apply"),
       ]);
-      assert.equal(initialLayeredHidWrite, true, "layered assist must hide write/bash by default before direct unlock");
+      assert.equal(initialLayeredHidWrite, true, "Route A assist must hide write/edit while keeping bash & dag_run visible");
       assert.equal(directUnlockedWrite, true, "1-click dag_control(direct) must unlock native write in assist mode");
       assert.equal(protectedWriteBlocked, true, "direct mode must STILL hard-block protected-file write in assist mode");
       assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed after direct unlock");

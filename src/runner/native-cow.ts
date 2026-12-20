@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import {
   hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath,
-  pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic,
+  pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
 } from "../core/paths.ts";
 import {
   bridgeIgnoredEntries, captureCowManifest, collectIgnoredRootEntries, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
@@ -121,7 +121,7 @@ export function cowCaptureBaseline(
   });
   const cacheDir = path.join(support.cacheBase, runId);
   assertAllowedCowCacheDir(cacheDir);
-  if (existsSync(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
+  if (existsSync(cacheDir)) safeRemoveTree(cacheDir);
   const inputEdits = options?.edits?.filter(file => manifest.entries[file] || !safeLstat(path.join(targetRoot, file)));
   saveSnapshot(cacheDir, "cow-base", { ...manifest, inputEdits });
   writeJsonAtomic(metaPath(cacheDir), { targetRoot, ignoreGlobs, isCowVolume: support.isCowVolume } satisfies CowRunMeta);
@@ -198,7 +198,7 @@ export function cowCreateWorkspace(input: {
     : path.join(input.cacheDir, "_internal", `${input.kind}-${safeId}-${randomUUID().slice(0, 8)}`);
   const scopedStage = (input.kind === "clean" || input.kind === "verify") && Boolean(input.scopeRel) && !isProtectedRepoRelPath(input.scopeRel!);
   const worktreePath = scopedStage ? path.join(rawBase, input.scopeRel!) : rawBase;
-  if (input.kind === "step" && safeLstat(worktreePath)) { rmSync(worktreePath, { recursive: true, force: true }); rmSync(unmergedPath(worktreePath), { force: true }); }
+  if (input.kind === "step" && safeLstat(worktreePath)) { safeRemoveTree(worktreePath); rmSync(unmergedPath(worktreePath), { force: true }); }
   const meta = readRunMeta(input.cacheDir);
   const baseManifest = readCowSnapshotManifest(input.cacheDir, input.baseRef);
   if (scopedStage && input.repoRoot) {
@@ -357,12 +357,12 @@ export function cowApplyPrepared(targetRoot: string, prepared: CowPreparedApply,
 export function cowRemoveWorkspace(cacheDir: string, workDir?: string): void {
   if (!cacheDir || !workDir || !isAllowedCowCacheDir(cacheDir) || !safeLstat(workDir)) return;
   const realWork = safeRealpath(workDir);
-  if (realWork.startsWith(safeRealpath(cacheDir) + path.sep)) rmSync(realWork, { recursive: true, force: true });
+  if (realWork.startsWith(safeRealpath(cacheDir) + path.sep)) safeRemoveTree(realWork);
 }
 export function cowCleanupRun(cacheDir?: string): void {
   if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return;
   const parent = path.dirname(safeRealpath(cacheDir));
-  if (existsSync(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
+  safeRemoveTree(cacheDir);
   try {
     if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent);
   } catch (err) { void err; }

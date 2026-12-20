@@ -324,8 +324,8 @@ export function formatDeliveryOutcome(run: RunState): string {
       ? `（已通过分支 [${passedIds.join(", ")}] 的成果快照已完整保留，可仅传 stepId="${failedIds[0]}" 调用 dag_control(action="resume") 单独重试受阻步骤，勿整单取消重做）`
       : "";
     return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。`
-      + "请在回复首段用人话直接交代失败步骤、原因与已通过步骤的可用成果（勿藏到末尾注释），"
-      + "并用原生 ask 给出自明选项：用白话写清各选项含义、实际后果与推荐理由（不露内部编号或未解释术语，每项对应明确不同的结果）。"
+      + "若已有可用业务结论或已通过成果，首段先用人话给结论，再简明交代失败步骤、原因与影响（勿藏在底部注释）；"
+      + "仅在存在 2+ 真正互斥的去向时先铺背景再用原生 ask 给出自明选项与推荐理由（勿硬凑无意义选项）。"
       + `${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。${sealed}`;
   }
   if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";

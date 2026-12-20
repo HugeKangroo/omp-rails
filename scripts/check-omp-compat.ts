@@ -162,10 +162,12 @@ export default function(pi: any) {
 }
 `, "utf8");
 
+  const lockPath = path.join(tmpRoot, "omp-plugins.lock.json");
+  writeFileSync(lockPath, JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }), "utf8");
   try {
     const proc = spawn(binary, ["--mode", "rpc", "--cwd", tmpRoot, "--no-session", "-e", extPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, OMP_RAILS_MODE: "off" },
+      env: { ...process.env, OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
     });
     let stderr = "";
     let stdoutBuf = "";

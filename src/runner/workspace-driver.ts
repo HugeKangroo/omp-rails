@@ -186,10 +186,14 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   return exportPreviewFile(run.cwd, out, source);
 }
 export function removeWorkspaceHandle(run: RunState, workDir?: string, branchName?: string): void {
-  if (isCowRun(run)) snapshots.cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
-  else if (run.isGitRepo) worktrees.removeStepWorktree(run.cwd, workDir, branchName);
+  try {
+    if (isCowRun(run)) snapshots.cowRemoveWorkspace(run.workspaceCacheDir!, workDir);
+    else if (run.isGitRepo) worktrees.removeStepWorktree(run.cwd, workDir, branchName);
+  } catch (err) { void err; }
 }
 export function cleanupRunWorkspaces(run: RunState, branches: readonly string[]): void {
-  if (isCowRun(run)) snapshots.cowCleanupRun(run.workspaceCacheDir);
-  else if (run.isGitRepo) worktrees.cleanupRunWorktrees(run.cwd, run.runId, branches);
+  try {
+    if (isCowRun(run)) snapshots.cowCleanupRun(run.workspaceCacheDir);
+    else if (run.isGitRepo) worktrees.cleanupRunWorktrees(run.cwd, run.runId, branches);
+  } catch (err) { void err; }
 }

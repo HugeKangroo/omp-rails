@@ -305,14 +305,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(setCalls).toBe(callsAfterStrict);
 
-      // 2. Switch back to assist -> layered control plane keeps read/wait/learn + harness, hides edit/write/bash until /dag direct or off:
+      // 2. Switch back to assist -> Route A denylist keeps read/wait/learn/bash + harness, hides edit/write/eval/task until /dag direct or off:
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
         settings: { "omp-rails": { mode: "assist" } },
       }));
       await before({ systemPrompt: ["Native"] }, { cwd: dir, isProjectTrusted: true });
       expect(activeTools).not.toContain("edit");
       expect(activeTools).not.toContain("write");
-      expect(activeTools).not.toContain("bash");
+      expect(activeTools).toContain("bash");
       expect(activeTools).toContain("dag_run");
       // 1-click user confirm via dag_control(action="direct") unlocks full native tools immediately:
       const dagCtrlEarly = registeredTools.get("dag_control")!;
@@ -641,7 +641,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(activeTools).toContain("wait");
       expect(activeTools).toContain("learn");
       expect(activeTools).not.toContain("eval");
-      expect(activeTools).not.toContain("bash");
+      expect(activeTools).toContain("bash");
 
       await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, uiCtx);
       expect(activeTools).toContain("eval");
@@ -649,7 +649,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
       await tools.get("dag_control")!.execute("d2", { action: "layered" }, undefined, undefined, uiCtx);
       expect(activeTools).not.toContain("eval");
-      expect(activeTools).not.toContain("bash");
+      expect(activeTools).toContain("bash");
 
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }));
       await before({ systemPrompt: ["Native"] }, uiCtx);
@@ -1030,10 +1030,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Layered assist keeps web_search unblocked & nag-free while blocking unapproved direct bash:
+        // 1. Layered assist keeps web_search & read-only bash unblocked while deflecting workspace-mutating bash to dag_run:
         inputHook({ source: "user" }, ctx);
         for (let i = 1; i <= 8; i += 1) {
-          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)?.block).toBe(true);
+          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i} > out-${i}.txt` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
           expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
         }

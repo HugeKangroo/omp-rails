@@ -1646,4 +1646,68 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
       rmSync(temp, { recursive: true, force: true });
     }
   });
+
+  test("ENOTEMPTY / read-only cleanup inside clean review workspace never fails an already-passed step", async () => {
+    const temp = realpathSync(mkdtempSync(path.join(tmpdir(), "rails-cow-enotempty-")));
+    const cacheRoot = path.join(temp, "cache");
+    const work = path.join(temp, "proj");
+    const outsideVictim = path.join(temp, "outside-readonly");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
+    mkdirSync(work, { recursive: true });
+    mkdirSync(outsideVictim, { recursive: true });
+    writeFileSync(path.join(work, "a.txt"), "v1\n");
+    writeFileSync(path.join(outsideVictim, "keep.txt"), "intact\n");
+    try {
+      const snap = cowCaptureBaseline(work, "run-ro-clean");
+      const cleanWt = cowCreateWorkspace({ cacheDir: snap.cacheDir, baseRef: snap.baseCommit, kind: "clean", id: "s1" });
+      const roSub = path.join(cleanWt.worktreePath, "locked-sub");
+      mkdirSync(roSub, { recursive: true });
+      writeFileSync(path.join(roSub, "ro.txt"), "data");
+      symlinkSync(outsideVictim, path.join(cleanWt.worktreePath, "outside-link"));
+      if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+        chmodSync(path.join(roSub, "ro.txt"), 0o444);
+        chmodSync(roSub, 0o555);
+      }
+      expect(() => cowRemoveWorkspace(snap.cacheDir, cleanWt.worktreePath)).not.toThrow();
+      expect(existsSync(cleanWt.worktreePath)).toBe(false);
+      expect(readFileSync(path.join(outsideVictim, "keep.txt"), "utf8")).toBe("intact\n");
+
+      const scheduler = new DagScheduler();
+      const settings = { ...DEFAULT_SETTINGS, rigor: "strict" as const };
+      scheduler.startRun({
+        cwd: work,
+        goal: "update a.txt",
+        steps: [{ id: "edit", title: "Edit", goal: "update a.txt", mode: "write" }],
+        runtime: {
+          settings,
+          isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "a.txt"), "v2\n");
+            return { outcome: "done", assistantText: "updated", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+          reviewStep: async ({ workDir }) => {
+            const nested = path.join(workDir, "review-scratch");
+            mkdirSync(nested, { recursive: true });
+            writeFileSync(path.join(nested, "note.txt"), "lock");
+            if (process.platform !== "win32" && typeof process.getuid === "function" && process.getuid() !== 0) {
+              chmodSync(path.join(nested, "note.txt"), 0o444);
+              chmodSync(nested, 0o555);
+            }
+            return { result: { passed: true, verdict: "PASS", issues: [] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      expect(run.status).toBe("ready_to_apply");
+      expect(run.steps[0]!.status).toBe("passed");
+      expect(scheduler.applyChanges(true, approveCurrent(scheduler, true)).ok).toBe(true);
+      expect(readFileSync(path.join(work, "a.txt"), "utf8")).toBe("v2\n");
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
 });

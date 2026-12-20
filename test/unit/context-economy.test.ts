@@ -242,11 +242,12 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(report).not.toContain("汇报前请先读取");
   expect(report).toContain("仅缺细节时");
   const runningPlaybook = buildPlaybookBlock("assist", run, null, null)!;
-  expect(runningPlaybook).toContain("目录/短索引定位");
-  expect(runningPlaybook).toContain("切勿为“先看懂再派活”通读多份文稿");
+  expect(runningPlaybook).toContain("目录短定位");
+  expect(runningPlaybook).toContain("通读多份文稿/长源码");
   expect(runningPlaybook).toContain("接单评估与先对齐");
   expect(runningPlaybook).toContain("复述理解的目标、拟定计划与验收标准");
-  expect(runningPlaybook).toContain("不人为限制问题数");
+  expect(runningPlaybook).toContain("不人为限题数");
+  expect(runningPlaybook).toContain("调 ask 前先在正文用简明人话交代背景");
   expect(runningPlaybook).toContain("自明汇报");
   expect(runningPlaybook).toContain("绝不拿主会话粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
@@ -295,21 +296,21 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(activeTools).toContain("read");
   expect(activeTools).toContain("wait");
   expect(activeTools).toContain("learn");
+  expect(activeTools).toContain("bash");
   expect(activeTools).toContain("dag_run");
-  expect(activeTools).not.toContain("bash");
   expect(activeTools).not.toContain("edit");
 
   // Bad caller params must NOT trip automatic fallback or write fallback log:
   const badParam = await dagRun.execute("bad1", { goal: "" }, undefined, undefined, ctx);
   expect(badParam.content[0].text).not.toContain("已自动回退到原生执行模式");
-  expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("edit");
   expect(existsSync(logPath)).toBe(false);
 
   // Declined confirm keeps layered mode:
   confirmAnswer = false;
   const declined = await dagControl.execute("dir-no", { action: "direct", reason: "need direct" }, undefined, undefined, ctx);
   expect(declined.details?.blocked).toBe(true);
-  expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("edit");
 
   const pbLayered = await beforeStart({ reason: "prompt", prompt: "init", systemPrompt: "BASE" }, ctx);
   const pbNative = await (async () => {
@@ -318,7 +319,7 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
     expect(activeTools).toContain("bash");
     expect(activeTools).toContain("edit");
     expect(statusLine).toBe("已回退原生模式");
-    expect(toolCall({ toolName: "bash", input: { command: "echo ok" } }, ctx)).toBeUndefined();
+    expect(toolCall({ toolName: "bash", input: { command: "echo ok > note.txt" } }, ctx)).toBeUndefined();
     expect(toolCall({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
     return await beforeStart({ reason: "prompt", prompt: "continue", systemPrompt: "BASE" }, ctx);
   })();
@@ -333,21 +334,22 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
 
   // Natural-language restore via dag_control(action="layered") restores layered control plane immediately:
   await dagControl.execute("lay1", { action: "layered" }, undefined, undefined, ctx);
-  expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("edit");
+  expect(activeTools).toContain("bash");
   expect(statusLine).toBeUndefined();
 
   // Approved direct confirm unlocks, logs user_direct, and session_switch resets back to layered:
   confirmAnswer = true;
   const approved = await dagControl.execute("dir-yes", { action: "direct", reason: "用户要求不用后台" }, undefined, undefined, ctx);
   expect(approved.details?.directMode).toBe(true);
-  expect(activeTools).toContain("bash");
+  expect(activeTools).toContain("edit");
   expect(statusLine).toBe("原生直通中");
   const records2 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   expect(records2).toHaveLength(2);
   expect(records2[1].source).toBe("user_direct");
 
   await sessionSwitch({}, ctx);
-  expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("edit");
   expect(statusLine).toBeUndefined();
 
   // strict_coordinator rejects direct mode:

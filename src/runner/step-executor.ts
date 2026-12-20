@@ -4,12 +4,13 @@ import { resolveInlineCharBudget } from "../core/context-economy.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
+import { evaluateToolPolicy } from "../core/policy.ts";
 import {
   isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
   normalizeModelSpec, normalizeUsageSummary, resetModelAvailabilityCache, resolveModelSpec,
 } from "../core/settings.ts";
 import {
-  classifyToolCapability, createToolLifecycleTracker, extractDirectWritePaths, isToolAllowedInMode,
+  createToolLifecycleTracker, isToolAllowedInMode,
   isUnexecutedToolResult, queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker,
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
@@ -176,27 +177,13 @@ function buildChildModeGuardExtension(
   onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
 ) {
   return (childPi: any) => {
-    if (mode !== "read") {
-      childPi.on("tool_call", (ev: any) => {
-        const rawName = String(ev?.toolName ?? ""), cls = classifyToolCapability(pi, rawName);
-        if (cls === "control" || cls === "read_only") return;
-        if (cls === "local_file_mutate") {
-          if (mode === "action" || mode === "check") {
-            return { block: true, reason: `当前步骤为 mode="${mode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。` };
-          }
-          if (extractDirectWritePaths(ev).some(file => resolveSafeTargetRealpath(workDir, file).escapesWorkspace)) {
-            return { block: true, reason: "请使用当前副本内的文件路径，交付由主会话处理。" };
-          }
-        } else if (mode === "check" && cls === "external") {
-          return { block: true, reason: `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。` };
-        }
-        if (!readOnlyRepair || (mode === "write" && cls !== "external")) return;
-        return {
-          block: true,
-          reason: `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`,
-        };
+    childPi.on("tool_call", (ev: any) => {
+      const decision = evaluateToolPolicy({
+        actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: false,
+        mode: "assist", directActive: true, stepMode: mode, readOnlyRepair,
       });
-    }
+      return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
+    });
     childPi.on("tool_result", (ev: any) => {
       const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
       observeChildToolSideEffects(workDir, ev, details, onReadPath, tracker);

@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.16",
+  "version": "0.5.17",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -20,7 +20,7 @@
           "strict_coordinator"
         ],
         "default": "assist",
-        "description": "assist (default: layered control plane delegating execution to dag_run, auto-falling back to native OMP with trace log on harness failure), strict_coordinator (strict read-only coordinator), or off"
+        "description": "assist (default: Route A mistake-prevention policy keeping host tools & lightweight bash while routing file edits to dag_run, auto-falling back on harness failure), strict_coordinator (strict read-only coordinator), or off"
       },
       "rigor": {
         "type": "enum",

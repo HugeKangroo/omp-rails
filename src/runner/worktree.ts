@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { hasConflictMarkers, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
+import { hasConflictMarkers, SAFE_RUN_ID_RE, safeRealpath, safeRemoveTree } from "../core/paths.ts";
 import { bridgeIgnoredEntries, type CandidatePreview } from "./cow-manifest.ts";
 
 export type { CandidatePreview };
@@ -78,7 +78,7 @@ export function createStepWorktree(input: { repoRoot: string; runId: string; ste
   const safeStep = input.stepId.replace(/[^a-zA-Z0-9_-]/g, "-");
   const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, safeStep);
   const branchName = `omp-rails/${input.runId}/${safeStep}`;
-  if (existsSync(worktreePath)) { runGit(input.repoRoot, ["worktree", "remove", "--force", worktreePath]); rmSync(worktreePath, { recursive: true, force: true }); }
+  if (existsSync(worktreePath)) { runGit(input.repoRoot, ["worktree", "remove", "--force", worktreePath]); safeRemoveTree(worktreePath); }
   runGit(input.repoRoot, ["branch", "-D", branchName]);
   return addGitWorktree(input.repoRoot, branchName, worktreePath, input.baseCommit, `git worktree for step "${input.stepId}"`);
 }
@@ -249,7 +249,7 @@ export function removeStepWorktree(repoRoot: string, worktreePath?: string, bran
   const wtRoot = safeRealpath(path.resolve(repoRoot, ".omp-rails", "worktrees"));
   if (worktreePath && existsSync(worktreePath) && safeRealpath(worktreePath).startsWith(wtRoot + path.sep)) {
     runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
-    rmSync(worktreePath, { recursive: true, force: true });
+    safeRemoveTree(worktreePath);
   }
   if (branchName && branchName.startsWith("omp-rails/")) runGit(repoRoot, ["branch", "-D", branchName]);
 }
@@ -265,7 +265,7 @@ export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: r
         if (wtReal === runDirReal || wtReal.startsWith(runDirReal + path.sep)) runGit(repoRoot, ["worktree", "remove", "--force", rawWt]);
       }
     }
-    rmSync(runDir, { recursive: true, force: true });
+    safeRemoveTree(runDir);
   }
   runGit(repoRoot, ["worktree", "prune"]);
   const allBranches = new Set<string>(branches);

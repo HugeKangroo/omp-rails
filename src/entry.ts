@@ -2,10 +2,11 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { createContextEconomyTracker } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
-import { collectSensitiveGovernance, findProjectSpecPath, loadProjectDocSyncRules } from "./core/doc-governance.ts";
-import { normalizeRelPath, normalizeSessionId, resolveSafeTargetRealpath, safeRealpath } from "./core/paths.ts";
-import { isHostReadOnlyTool, isMainControlPlaneTool, loadRailsSettings } from "./core/settings.ts";
-import { extractAskHumanAnswers, extractDirectWritePaths, isHarnessToolCall } from "./core/tool-observation.ts";
+import { findProjectSpecPath } from "./core/doc-governance.ts";
+import { normalizeSessionId } from "./core/paths.ts";
+import { evaluateToolPolicy, isGitStageOrCommitCommand, isMainVisibleTool, type PolicyDecision } from "./core/policy.ts";
+import { loadRailsSettings } from "./core/settings.ts";
+import { extractAskHumanAnswers, isHarnessToolCall } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
 import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, HARNESS_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
@@ -13,7 +14,7 @@ import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncH
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler, runNeedsDeliveryTools } from "./runner/dag-scheduler.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
-import { inspectGitRepo } from "./runner/worktree.ts";
+import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
 
 const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 
@@ -30,24 +31,18 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   return setA.size === b.length && b.every((item) => setA.has(item));
 }
 
-function guardDirectWrite(ev: any, cwd: string, repoRoot: string, trusted: boolean): { block: true; reason: string } | undefined {
-  const paths = extractDirectWritePaths(ev);
-  if (!paths.length) return;
-  const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
-  const files = paths.map((file) => {
-    const abs = path.resolve(base, file.startsWith(prefix) ? path.relative(cwd, file) : file);
-    if (abs.startsWith(root + path.sep)) return normalizeRelPath(path.relative(root, abs));
-    const parent = resolveSafeTargetRealpath(root, path.dirname(abs));
-    return parent.escapesWorkspace ? "" : path.posix.join(parent.relPath, path.basename(abs));
-  }).filter(Boolean);
-  if (!files.length) return;
-  const rules = loadProjectDocSyncRules(cwd, trusted);
-  const { sensitive } = collectSensitiveGovernance(base, root, files, path.relative(root, base), rules);
-  if (!sensitive.size) return;
-  return {
-    block: true,
-    reason: `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须由主会话通过 dag_run 隔离修改，预览并经用户确认后写回，勿直接覆写。`,
-  };
+async function resolvePolicyConfirm(
+  ctx: any, decision: Extract<PolicyDecision, { action: "confirm" }>,
+): Promise<{ block: true; reason: string } | undefined> {
+  if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") {
+    return { block: true, reason: `${decision.title}已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。` };
+  }
+  try {
+    return (await ctx.ui.confirm(decision.title, decision.body)) === true ? undefined : { block: true, reason: decision.cancelReason };
+  } catch (err) {
+    void err;
+    return { block: true, reason: `${decision.title}已中止：宿主确认交互失败，未执行。` };
+  }
 }
 
 function createToolSurfaceManager(pi: any) {
@@ -61,7 +56,7 @@ function createToolSurfaceManager(pi: any) {
       const retained = prior && prior.cwd === cwd && sameToolSet(active, prior.applied) ? prior : undefined;
       if (layered && retained && retained.mode === mode) return;
       const baseline = retained?.baseline ?? active.filter(t => !HARNESS_TOOL_SET.has(t));
-      const visible = layered ? baseline.filter(t => isMainControlPlaneTool(pi, t, mode)) : baseline;
+      const visible = layered ? baseline.filter(t => isMainVisibleTool(pi, t, mode)) : baseline;
       const whenOff = keepDeliveryTools ? DELIVERY_ONLY_TOOL_NAMES : [];
       const next = [...new Set([...visible, ...(mode === "off" ? whenOff : HARNESS_TOOL_NAMES)])];
       if (!sameToolSet(active, next)) await pi.setActiveTools(next);
@@ -78,50 +73,6 @@ function resolveSessionId(ctx: any): string | undefined {
   if (typeof file !== "string" || !file.trim()) return undefined;
   const id = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
   return normalizeSessionId(typeof id === "string" ? id : undefined);
-}
-
-const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
-const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
-const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
-const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep"]);
-const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
-
-function collectRunIsolationRoots(run: RunState): string[] {
-  const roots = new Set<string>();
-  for (const dir of [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)]) {
-    if (typeof dir === "string" && dir.trim()) roots.add(dir.trim());
-  }
-  return [...roots];
-}
-
-function extractIsolationProbeText(pi: any, ev: any): string {
-  const name = String(ev?.toolName ?? ""), low = name.toLowerCase();
-  if (NON_FS_TOOLS.has(low)) return "";
-  const inp = ev?.input;
-  if ((PATH_INSPECT_TOOLS.has(low) || isHostReadOnlyTool(pi, name)) && inp && typeof inp === "object" && !Array.isArray(inp)) {
-    const fields = PATH_FIELD_KEYS.map((k) => (inp as Record<string, unknown>)[k]).filter((v) => v !== undefined);
-    return fields.length ? JSON.stringify(fields) : "";
-  }
-  return typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
-}
-
-function guardInternalIsolationAccess(pi: any, ev: any, run: RunState | null): { block: true; reason: string } | undefined {
-  if (!run || !runNeedsDeliveryTools(run)) return undefined;
-  const raw = extractIsolationProbeText(pi, ev);
-  if (!raw) return undefined;
-  if (INTERNAL_RUN_STATE_RE.test(raw)) {
-    return {
-      block: true,
-      reason: "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。",
-    };
-  }
-  const name = String(ev?.toolName ?? "");
-  if (name && isHostReadOnlyTool(pi, name)) return undefined;
-  if (!INTERNAL_WORKSPACE_RE.test(raw) && !collectRunIsolationRoots(run).some((dir) => raw.includes(dir))) return undefined;
-  return {
-    block: true,
-    reason: "本次操作已拦截，未执行。禁止主会话直接改写或通过命令复制隔离工作区文件；写回必须经 dag_apply 取得确认。",
-  };
 }
 
 async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
@@ -301,27 +252,15 @@ function registerMainToolHooks(
     }
     if (settings.mode === "off") return undefined;
     const scheduler = deps.getScheduler(cwd, ctx);
-    if (!harnessCall) {
-      const isoBlock = guardInternalIsolationAccess(pi, ev, scheduler.getRun());
-      if (isoBlock) return isoBlock;
-    }
-    const allowedControl = !name || harnessCall || isMainControlPlaneTool(pi, name, settings.mode);
-    if (!allowedControl) {
-      const blocked = guardDirectWrite(ev, cwd, repoRoot, trusted);
-      if (blocked) return blocked;
-      if (settings.mode === "strict_coordinator") {
-        return {
-          block: true,
-          reason: `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`,
-        };
-      }
-      if (!deps.isDirectActive()) {
-        return {
-          block: true,
-          reason: `本次 ${name} 已拦截，未执行。分层伴随模式下实际修改、脚本与核验请交由 dag_run 隔离执行；`
-            + "若用户明确要求不用后台直接做，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
-        };
-      }
+    const decision = evaluateToolPolicy({
+      actor: "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
+      directActive: deps.isDirectActive(), run: scheduler.getRun(),
+    });
+    if (decision.action === "block") return { block: true, reason: decision.reason };
+    if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
+    if (name === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
+      && existsSync(path.join(repoRoot, ".git")) && existsSync(path.join(repoRoot, ".omp-rails"))) {
+      ensureWorktreeExcluded(repoRoot);
     }
     return undefined;
   });
@@ -336,10 +275,11 @@ export default function railsExtension(pi: any): void {
     pi.on("tool_call", (ev: any, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd);
       const trusted = resolveProjectTrust(ctx, cwd);
-      if (loadSettings(ctx, cwd, trusted).mode === "off") return undefined;
-      const name = ev?.toolName;
-      if (!name || isHostReadOnlyTool(pi, name)) return undefined;
-      return guardDirectWrite(ev, cwd, repoRoot, trusted);
+      const mode = loadSettings(ctx, cwd, trusted).mode;
+      const decision = evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true });
+      if (decision.action === "block") return { block: true, reason: decision.reason };
+      if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
+      return undefined;
     });
     return;
   }

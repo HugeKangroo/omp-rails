@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import path from "node:path";
 
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
@@ -140,4 +140,25 @@ export function writeFileAtomic(dest: string, content: string): void {
 export function hasConflictMarkers(_rel: string, body: string, baseBody?: string, width = 7): boolean {
   const strictRe = new RegExp(`^(?:<{${width}}(?:\\s|$)|>{${width}}(?:\\s|$)|\\|{${width}}(?:\\s|$))`, "m");
   return strictRe.test(body) && (!baseBody || !strictRe.test(baseBody) || body !== baseBody);
+}
+function unlockTreePermissions(dir: string, depth = 0): void {
+  if (depth > 32) return;
+  const st = safeLstat(dir);
+  if (!st || st.isSymbolicLink()) return;
+  if (!st.isDirectory()) { try { chmodSync(dir, 0o600); } catch (err) { void err; } return; }
+  try { chmodSync(dir, 0o700); } catch (err) { void err; }
+  let entries: Dirent[];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch (err) { void err; return; }
+  for (const ent of entries) {
+    if (ent.isSymbolicLink()) continue;
+    const child = path.join(dir, ent.name);
+    if (ent.isDirectory()) unlockTreePermissions(child, depth + 1);
+    else { try { chmodSync(child, 0o600); } catch (err) { void err; } }
+  }
+}
+export function safeRemoveTree(targetDir: string): boolean {
+  if (!targetDir || !safeLstat(targetDir)) return true;
+  try { rmSync(targetDir, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }); return true; } catch (err) { void err; }
+  unlockTreePermissions(targetDir);
+  try { rmSync(targetDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 80 }); return true; } catch (err) { void err; return false; }
 }

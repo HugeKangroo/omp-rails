@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import railsExtension from "../../src/entry.ts";
 import { PLAYBOOK_OPEN_TAG, STATE_OPEN_TAG } from "../../src/host/playbook.ts";
 import { cowCaptureBaseline, cowCleanupRun } from "../../src/runner/native-cow.ts";
@@ -23,7 +24,7 @@ function runGit(cwd: string, args: string[]): string {
   }).trim();
 }
 
-function makeTempGitRepo(prefix = "omp-rails-git-"): string {
+function makeTempGitRepo(prefix = "omp-rails-policy-"): string {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
   runGit(dir, ["init", "-b", "main"]);
   runGit(dir, ["config", "user.name", "Test User"]);
@@ -49,13 +50,14 @@ function mountExtension(initialTools: string[], readOnlyTools: ReadonlySet<strin
   return { handlers, tools, getActiveTools: () => activeTools };
 }
 
-describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache split", () => {
-  test("D1 assist control plane keeps host session/memory/skill tools while still hiding workspace mutators", async () => {
+describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC", () => {
+  test("minimal producer denylist auto-exposes host/extension/MCP tools and bash while hiding file editors, task, and eval", async () => {
     const dir = makeTempGitRepo();
     try {
       const initial = [
-        "read", "grep", "ask", "todo", "wait", "learn", "manage_skill", "checkpoint", "rewind",
-        "context_notes", "new_context", "goal", "bash", "edit", "write", "ast_edit", "eval", "lsp", "task",
+        "read", "grep", "ask", "todo", "wait", "learn", "manage_skill", "update_notes", "report_issue",
+        "goal", "propose", "lsp", "bash", "mcp_notion_search", "custom_plugin_tool",
+        "edit", "write", "ast_edit", "patch", "task", "eval",
       ];
       const ro = new Set(["read", "grep", "ask", "todo", "wait"]);
       const { handlers, getActiveTools } = mountExtension(initial, ro);
@@ -63,168 +65,206 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx);
 
       const active = getActiveTools();
-      for (const keep of ["read", "wait", "learn", "manage_skill", "checkpoint", "rewind", "context_notes", "new_context", "goal", "dag_run", "dag_apply"]) {
+      for (const keep of [
+        "read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "propose",
+        "lsp", "bash", "mcp_notion_search", "custom_plugin_tool", "dag_run", "dag_apply",
+      ]) {
         expect(active).toContain(keep);
       }
-      for (const hide of ["bash", "edit", "write", "ast_edit", "eval", "lsp", "task"]) {
+      for (const hide of ["edit", "write", "ast_edit", "patch", "task", "eval"]) {
         expect(active).not.toContain(hide);
       }
+
       const toolCall = handlers.get("tool_call")!;
       expect(toolCall({ toolName: "manage_skill", input: { action: "delete", name: "old-skill" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "goal", input: { action: "status" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "bash", input: { command: "echo hi" } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "update_notes", input: { note: "ok" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "mcp_notion_search", input: { query: "spec" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "edit", input: { path: "README.md" } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "task", input: { agent: "scout" } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "eval", input: { code: "1+1" } }, ctx)?.block).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("D3 local reversible Git ops run with zero modals, exclude .omp-rails/, and guard active runs", async () => {
+  test("L0/L1/L2/L3 main-session bash rules: zero-modal local Git + .omp-rails exclude, push confirm, workspace write deflection, protected files, and catastrophic blocks", async () => {
     const dir = makeTempGitRepo();
     try {
-      const { tools } = mountExtension(["read"], new Set(["read"]));
-      const dagApply = tools.get("dag_apply")!;
-      let confirms = 0;
-      const ctx = {
-        cwd: dir, isProjectTrusted: true, hasUI: false,
-        ui: { confirm: async () => { confirms++; return true; }, setStatus: () => undefined, notify: () => undefined },
-      };
-
-      // .omp-rails/ internal files must never be committed
       mkdirSync(path.join(dir, ".omp-rails", "reports"), { recursive: true });
       writeFileSync(path.join(dir, ".omp-rails", "reports", "scratch.md"), "internal\n");
-      writeFileSync(path.join(dir, "a.txt"), "hello\n");
-      writeFileSync(path.join(dir, "b.txt"), "world\n");
-
-      // Explicit paths commit only stages/commits specified paths
-      const c1 = (await dagApply.execute("1", { action: "git", op: "commit", message: "add a", paths: ["a.txt"] }, undefined, undefined, ctx)).content[0].text;
-      expect(c1).toContain("已提交到本地仓库");
-      expect(c1).toContain("add a");
-      expect(confirms).toBe(0);
-      expect(runGit(dir, ["show", "--name-only", "--pretty=format:", "HEAD"])).toBe("a.txt");
-      expect(runGit(dir, ["status", "--porcelain"])).toContain("?? b.txt");
-
-      // Respect already-staged changes when paths/all omitted
-      writeFileSync(path.join(dir, "c.txt"), "unstaged\n");
-      runGit(dir, ["add", "b.txt"]);
-      const c2 = (await dagApply.execute("2", { action: "git", op: "commit", message: "add b staged only" }, undefined, undefined, ctx)).content[0].text;
-      expect(c2).toContain("add b staged only");
-      expect(runGit(dir, ["show", "--name-only", "--pretty=format:", "HEAD"])).toBe("b.txt");
-      expect(runGit(dir, ["status", "--porcelain"])).toContain("?? c.txt");
-
-      // Commit remaining untracked excluding .omp-rails/
-      const c3 = (await dagApply.execute("3", { action: "git", op: "commit", message: "add c" }, undefined, undefined, ctx)).content[0].text;
-      expect(c3).toContain("add c");
-      const filesInC3 = runGit(dir, ["show", "--name-only", "--pretty=format:", "HEAD"]);
-      expect(filesInC3).toBe("c.txt");
-      expect(filesInC3).not.toContain(".omp-rails");
-
-      // Reject path escape and .omp-rails explicit paths
-      const badPath = (await dagApply.execute("4", { action: "git", op: "commit", message: "bad", paths: ["../escape.txt"] }, undefined, undefined, ctx)).content[0].text;
-      expect(badPath).toContain("越界");
-      const badInternal = (await dagApply.execute("5", { action: "git", op: "commit", message: "bad", paths: [".omp-rails/reports/scratch.md"] }, undefined, undefined, ctx)).content[0].text;
-      expect(badInternal).toContain(".omp-rails");
-
-      // Branch creation preserves uncommitted changes; switching to existing branch blocked while dirty
-      writeFileSync(path.join(dir, "c.txt"), "dirty-change\n");
-      const b1 = (await dagApply.execute("6", { action: "git", op: "branch", name: "feat/track-a" }, undefined, undefined, ctx)).content[0].text;
-      expect(b1).toContain("feat/track-a");
-      expect(runGit(dir, ["symbolic-ref", "--short", "HEAD"])).toBe("feat/track-a");
-      expect(readFileSync(path.join(dir, "c.txt"), "utf8")).toBe("dirty-change\n");
-
-      const dirtySwitch = (await dagApply.execute("7", { action: "git", op: "branch", name: "main" }, undefined, undefined, ctx)).content[0].text;
-      expect(dirtySwitch).toContain("未提交改动");
-      expect(runGit(dir, ["symbolic-ref", "--short", "HEAD"])).toBe("feat/track-a");
-
-      // Stash push + clean switch + switch back + stash pop
-      const s1 = (await dagApply.execute("8", { action: "git", op: "stash", message: "wip c" }, undefined, undefined, ctx)).content[0].text;
-      expect(s1).toContain("暂存到 stash");
-      expect(existsSync(path.join(dir, ".omp-rails", "reports", "scratch.md"))).toBe(true);
-      const swMain = (await dagApply.execute("9", { action: "git", op: "branch", name: "main" }, undefined, undefined, ctx)).content[0].text;
-      expect(swMain).toContain("切换到本地分支");
-      await dagApply.execute("10", { action: "git", op: "branch", name: "feat/track-a" }, undefined, undefined, ctx);
-      const sPop = (await dagApply.execute("11", { action: "git", op: "stash", pop: true }, undefined, undefined, ctx)).content[0].text;
-      expect(sPop).toContain("弹出");
-      expect(readFileSync(path.join(dir, "c.txt"), "utf8")).toBe("dirty-change\n");
-
-      // Commit + tag + duplicate tag refusal + uncommit local commit
-      await dagApply.execute("12", { action: "git", op: "commit", message: "save dirty c" }, undefined, undefined, ctx);
-      const t1 = (await dagApply.execute("13", { action: "git", op: "tag", name: "v0.1.0", message: "first tag" }, undefined, undefined, ctx)).content[0].text;
-      expect(t1).toContain("v0.1.0");
-      const tDup = (await dagApply.execute("14", { action: "git", op: "tag", name: "v0.1.0" }, undefined, undefined, ctx)).content[0].text;
-      expect(tDup).toContain("已存在");
-
-      const u1 = (await dagApply.execute("15", { action: "git", op: "uncommit" }, undefined, undefined, ctx)).content[0].text;
-      expect(u1).toContain("已软撤回本地提交");
-      expect(runGit(dir, ["log", "-1", "--pretty=%s"])).toBe("add c");
-      expect(runGit(dir, ["diff", "--cached", "--name-only"])).toBe("c.txt");
-      expect(confirms).toBe(0);
-
-      // Active run drift guard blocks main-repo git ops while run is ready_to_apply/running
-      writeFileSync(runStateFilePath(dir), JSON.stringify({
-        schemaVersion: 4, runId: "run-active", cwd: dir, goal: "g", isGitRepo: true, status: "ready_to_apply",
-        steps: [], spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { docSyncRules: [{ when: ["src/**"], docs: ["custom-guard.md"], requireApproval: true }] } },
       }));
-      const blocked = (await dagApply.execute("16", { action: "git", op: "commit", message: "should block" }, undefined, undefined, ctx)).content[0].text;
-      expect(blocked).toContain("未收口的后台任务");
+      writeFileSync(path.join(dir, "AGENTS.md"), "# rules\n");
+      writeFileSync(path.join(dir, "real-spec.md"), "# spec\n");
+      symlinkSync("real-spec.md", path.join(dir, "SPEC.md"));
+
+      let confirmResult = false;
+      let confirmCount = 0;
+      const { handlers, tools } = mountExtension(["read", "bash", "edit", "write"], new Set(["read"]));
+      const toolCall = handlers.get("tool_call")!;
+      const ctx = {
+        cwd: dir, isProjectTrusted: true, hasUI: true,
+        ui: { confirm: async () => { confirmCount++; return confirmResult; }, setStatus: () => undefined, notify: () => undefined },
+      };
+
+      // L0: reads, env, quoted '>', /dev/null, /tmp/, local reversible git ops, reading/committing AGENTS.md
+      for (const okCmd of [
+        "git status",
+        "git log -5 --oneline",
+        "git commit -m 'fix: handle a > b cleanly'",
+        "git add -A && git commit -m \"feat: sync\"",
+        "git branch feat/test",
+        "git stash push -m 'wip'",
+        "git push --dry-run origin main",
+        "ls -la 2>&1 >/dev/null",
+        "echo debug > /tmp/omp-rails-debug-note.log",
+        "cat AGENTS.md",
+        "sed -n '1,10p' AGENTS.md",
+        "git diff AGENTS.md",
+        "git add AGENTS.md",
+        "git restore --staged .",
+        "echo hi | tee /dev/null",
+      ]) {
+        expect(toolCall({ toolName: "bash", input: { command: okCmd } }, ctx)).toBeUndefined();
+      }
+      expect(confirmCount).toBe(0);
+      expect(readFileSync(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain(".omp-rails/");
+
+      // L1: obvious workspace file mutations deflected to dag_run
+      for (const mutateCmd of [
+        "echo hi > src/a.ts",
+        "echo hi>src/a.ts",
+        "cat <<'EOF' > notes.md\nhello\nEOF",
+        "echo hi | tee notes.md",
+        "sed -i '' 's/a/b/' README.md",
+        "perl -pi -e 's/a/b/' README.md",
+        "mv README.md OLD.md",
+        "rm README.md",
+        "touch new-file.txt",
+      ]) {
+        const res = toolCall({ toolName: "bash", input: { command: mutateCmd } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("dag_run");
+      }
+
+      // L2: protected files via bash blocked even AFTER unlocking direct mode (including symlink target & custom requireApproval)
+      confirmResult = true;
+      await tools.get("dag_control")!.execute("dir-on", { action: "direct", reason: "test direct" }, undefined, undefined, ctx);
+      expect(toolCall({ toolName: "bash", input: { command: "echo hi > README.md" } }, ctx)).toBeUndefined();
+      for (const protCmd of [
+        "echo x >> AGENTS.md",
+        "echo x >\"AGENTS.md\"",
+        "sed -i '' 's/a/b/' real-spec.md",
+        "rm -f AGENTS.md",
+        "rm -rf .omp",
+        "echo hack > custom-guard.md",
+        "echo x | tee .omp/plugin-overrides.json",
+      ]) {
+        const res = toolCall({ toolName: "bash", input: { command: protCmd } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("受保护文件");
+      }
+
+      // L2: git push invokes async host confirm modal (no UI blocks, No blocks with rejected_by_user, Yes allows)
+      const noUiPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, { ...ctx, hasUI: false });
+      expect(noUiPush?.block).toBe(true);
+      expect(noUiPush?.reason).toContain("无 UI 模式");
+
+      confirmResult = false;
+      const declinedPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctx);
+      expect(declinedPush?.block).toBe(true);
+      expect(declinedPush?.reason).toContain("rejected_by_user");
+
+      confirmResult = true;
+      const approvedPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctx);
+      expect(approvedPush).toBeUndefined();
+
+      // L3: catastrophic commands blocked even in direct mode
+      for (const catCmd of [
+        "rm -rf /",
+        "rm -rf ~",
+        "rm -rf $HOME",
+        "rm -rf .",
+        "rm -rf ..",
+        "rm -rf *",
+        "rm -rf /etc",
+        "rm -rf /tmp",
+        `rm -rf "${dir}"`,
+        "git push --force origin main",
+        "git push -f",
+        "git push origin +main",
+        "git reset --hard HEAD~1",
+        "git clean -fd",
+        "git checkout -- .",
+        "git restore .",
+        "dd if=/dev/zero of=/dev/disk0",
+      ]) {
+        const res = toolCall({ toolName: "bash", input: { command: catCmd } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("L3 灾难防护");
+      }
+
+      // L2: active background run blocks main-repo baseline-drifting git writes while allowing git status/diff
+      const runFile = runStateFilePath(dir);
+      mkdirSync(path.dirname(runFile), { recursive: true });
+      writeFileSync(runFile, JSON.stringify({
+        schemaVersion: 4, runId: "run-drift1", cwd: dir, goal: "work", isGitRepo: true, status: "running",
+        steps: [{ id: "s1", title: "S1", goal: "g", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
+        spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
+      }));
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx);
+      expect(toolCall({ toolName: "bash", input: { command: "git status" } }, ctx)).toBeUndefined();
+      const driftCommit = toolCall({ toolName: "bash", input: { command: "git commit -m 'drift'" } }, ctx);
+      expect(driftCommit?.block).toBe(true);
+      expect(driftCommit?.reason).toContain("未收口的后台任务");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("D3 R2 push enforces host confirmation, blocks force/flag injection, and protects pushed history from uncommit", async () => {
-    const dir = makeTempGitRepo();
-    const remote = mkdtempSync(path.join(tmpdir(), "omp-rails-remote-"));
+  test("worker actor enforces L3 catastrophic parity & write/check git push block while allowing safe workDir/tmp cleanup", () => {
+    const dir = makeTempGitRepo("omp-rails-worker-pol-");
     try {
-      runGit(remote, ["init", "--bare", "-b", "main"]);
-      runGit(dir, ["remote", "add", "origin", remote]);
-      const { tools } = mountExtension(["read"], new Set(["read"]));
-      const dagApply = tools.get("dag_apply")!;
+      const evalWorker = (toolName: string, input: any, stepMode: "read" | "check" | "write" | "action" = "write") =>
+        evaluateToolPolicy({
+          actor: "worker",
+          pi: { pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") } },
+          ev: { toolName, input },
+          cwd: dir,
+          repoRoot: dir,
+          trusted: true,
+          mode: "assist",
+          directActive: true,
+          stepMode,
+        });
 
-      // Headless / non-UI blocks push
-      const noUi = (await dagApply.execute("1", { action: "git", op: "push" }, undefined, undefined, { cwd: dir, hasUI: false })).content[0].text;
-      expect(noUi).toContain("无 UI 模式");
+      // Allowed inside worker isolated workspace
+      expect(evalWorker("bash", { command: "rm -rf dist && mkdir -p dist" }).action).toBe("allow");
+      expect(evalWorker("bash", { command: "rm -rf /tmp/omp-worker-test-123" }).action).toBe("allow");
+      expect(evalWorker("bash", { command: "git add -A && git commit -m 'step'" }).action).toBe("allow");
+      expect(evalWorker("bash", { command: "git push origin main" }, "action").action).toBe("allow");
 
-      // User rejection stops push
-      let lastBody = "";
-      const declined = (await dagApply.execute("2", { action: "git", op: "push" }, undefined, undefined, {
-        cwd: dir, hasUI: true, ui: { confirm: async (_t: string, body: string) => { lastBody = body; return false; } },
-      })).content[0].text;
-      expect(declined).toContain("rejected_by_user");
-      expect(lastBody).toContain("initial commit");
-
-      // Option / force refspec injection rejected before confirm
-      const forceInject = (await dagApply.execute("3", { action: "git", op: "push", ref: "+main" }, undefined, undefined, {
-        cwd: dir, hasUI: true, ui: { confirm: async () => true },
-      })).content[0].text;
-      expect(forceInject).toContain("无效推送引用");
-
-      // Confirmed push succeeds
-      const okPush = (await dagApply.execute("4", { action: "git", op: "push" }, undefined, undefined, {
-        cwd: dir, hasUI: true, ui: { confirm: async () => true },
-      })).content[0].text;
-      expect(okPush).toContain("推送到 `origin`");
-      expect(runGit(remote, ["rev-parse", "refs/heads/main"])).toBe(runGit(dir, ["rev-parse", "HEAD"]));
-
-      // Set upstream tracking and add a second commit, push it, verify uncommit refuses pushed HEAD
-      runGit(dir, ["branch", "--set-upstream-to=origin/main", "main"]);
-      writeFileSync(path.join(dir, "d.txt"), "pushed\n");
-      await dagApply.execute("5", { action: "git", op: "commit", message: "second commit" }, undefined, undefined, { cwd: dir, hasUI: false });
-      await dagApply.execute("6", { action: "git", op: "push" }, undefined, undefined, {
-        cwd: dir, hasUI: true, ui: { confirm: async () => true },
-      });
-      const blockedUncommit = (await dagApply.execute("7", { action: "git", op: "uncommit" }, undefined, undefined, { cwd: dir, hasUI: false })).content[0].text;
-      expect(blockedUncommit).toContain("已推送至远端跟踪分支");
+      // Blocked in worker (L3 catastrophic + L2 git push in write/check)
+      expect(evalWorker("bash", { command: "rm -rf /" }).action).toBe("block");
+      expect(evalWorker("bash", { command: "rm -rf ~" }).action).toBe("block");
+      expect(evalWorker("bash", { command: "rm -rf ." }).action).toBe("block");
+      expect(evalWorker("bash", { command: "rm -rf .." }).action).toBe("block");
+      expect(evalWorker("bash", { command: "git push --force origin main" }, "action").action).toBe("block");
+      expect(evalWorker("bash", { command: "git reset --hard" }).action).toBe("block");
+      expect(evalWorker("bash", { command: "git clean -fd" }).action).toBe("block");
+      expect(evalWorker("bash", { command: "git push origin main" }, "write").action).toBe("block");
+      expect(evalWorker("bash", { command: "git push origin main" }, "check").action).toBe("block");
     } finally {
       rmSync(dir, { recursive: true, force: true });
-      rmSync(remote, { recursive: true, force: true });
     }
   });
 
   test("Prompt Cache stays byte-for-byte invariant in systemPrompt while context hook attaches dynamic state to user, toolResult, and custom wakeup tails", async () => {
     const dir = makeTempGitRepo();
     try {
-      const { handlers, tools } = mountExtension(["read", "bash"], new Set(["read"]));
+      const { handlers, tools } = mountExtension(["read", "bash", "edit"], new Set(["read"]));
       const before = handlers.get("before_agent_start")!;
       const onContext = handlers.get("context")!;
       const ctx = {
@@ -233,12 +273,10 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
         getContextUsage: () => ({ tokens: 42_000, contextWindow: 1_000_000, percent: 4.2 }),
       };
 
-      // 1. Idle state
       const idlePrompt = (await before({ reason: "prompt", prompt: "start", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(idlePrompt).toContain(PLAYBOOK_OPEN_TAG);
       expect(idlePrompt).not.toContain(STATE_OPEN_TAG);
 
-      // 2. Running state on disk -> systemPrompt MUST stay strictly identical; context tail carries <omp-rails-state>
       const runFile = runStateFilePath(dir);
       mkdirSync(path.dirname(runFile), { recursive: true });
       writeFileSync(runFile, JSON.stringify({
@@ -249,7 +287,6 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       const runningPrompt = (await before({ reason: "prompt", prompt: "status", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(runningPrompt).toBe(idlePrompt);
 
-      // 3. Transition to ready_to_apply -> systemPrompt STILL strictly identical
       writeFileSync(runFile, JSON.stringify({
         schemaVersion: 4, runId: "run-cache1", cwd: dir, goal: "cache test", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc123",
         steps: [{ id: "s1", title: "Step 1", goal: "g", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0 }],
@@ -258,7 +295,6 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       const readyPrompt = (await before({ reason: "prompt", prompt: "apply", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(readyPrompt).toBe(idlePrompt);
 
-      // Context hook attaches dynamic state onto custom async wakeup tail without touching history
       const histMsg = { role: "user", content: "earlier turn" };
       const wakeupMsg = { role: "custom", customType: "async-result", content: "<system-notice>done</system-notice>" };
       const ctxRes = onContext({ messages: [histMsg, wakeupMsg] }, ctx);
@@ -266,10 +302,8 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       expect(ctxRes.messages[1].content).toContain(STATE_OPEN_TAG);
       expect(ctxRes.messages[1].content).toContain("当前阶段规程（待确认写回）");
       expect(ctxRes.messages[1].content).toContain("[context: 42k / 1M]");
-      // Idempotent if called twice on same tail message
       expect(onContext({ messages: ctxRes.messages }, ctx)).toBeUndefined();
 
-      // 4. Deferred batch questions stay out of background wakeup tails while parallel work runs, but surface on natural user turns
       writeFileSync(runFile, JSON.stringify({
         schemaVersion: 4, ownerPid: process.ppid, runId: "run-cache1", cwd: dir, goal: "cache test", isGitRepo: true, status: "running",
         steps: [
@@ -285,7 +319,6 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       const naturalUser = onContext({ messages: [{ role: "user", content: "how is it going?" }] }, ctx);
       expect(naturalUser.messages[0].content).toContain("Deferred Q?");
 
-      // 5. Direct mode toggle -> systemPrompt STILL strictly identical, dynamic state carries direct notice
       await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "dev server" }, undefined, undefined, ctx);
       const directPrompt = (await before({ reason: "prompt", prompt: "run dev", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(directPrompt).toBe(idlePrompt);
@@ -302,7 +335,6 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      // 1. cowCleanupRun cleans empty parent <hash> dir when last run is removed, while keeping sibling runs intact
       const s1 = cowCaptureBaseline(dir, "run-cow1");
       const s2 = cowCaptureBaseline(dir, "run-cow2");
       const hashDir = path.dirname(s1.cacheDir);
@@ -316,7 +348,6 @@ describe("4-Domain x 3-Risk permissions, D3 main-repo Git, and Prompt Cache spli
       expect(existsSync(s2.cacheDir)).toBe(false);
       expect(existsSync(hashDir)).toBe(false);
 
-      // 2. Drifted dead-session ready_to_apply run + orphan worktree/branch are auto-pruned while current baseline ready run stays
       const oldInfo = inspectGitRepo(dir, true);
       const driftedWt = createStepWorktree({ repoRoot: dir, runId: "run-drifted1", stepId: "s1", baseCommit: oldInfo.headSha! });
       const orphanWt = createStepWorktree({ repoRoot: dir, runId: "run-orphan1", stepId: "s1", baseCommit: oldInfo.headSha! });

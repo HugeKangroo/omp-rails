@@ -408,14 +408,14 @@ test("failed-run wakeup requires first-paragraph disclosure and native ask optio
   };
 
   const failedPlaybook = buildPlaybookBlock("assist", failedRun)!;
-  expect(failedPlaybook).toContain("首段用人话直接交代失败步骤");
-  expect(failedPlaybook).toContain("绝不藏在底部注释");
+  expect(failedPlaybook).toContain("首段先用人话交付核心结论");
+  expect(failedPlaybook).toContain("勿藏在底部注释");
   expect(failedPlaybook).toContain("原生 ask");
-  expect(failedPlaybook).toContain("自明性原则");
+  expect(failedPlaybook).toContain("绝不硬凑“原样重跑”凑数项");
   expect(failedPlaybook).toContain("推荐理由");
 
   const outcome = formatDeliveryOutcome(failedRun);
-  expect(outcome).toContain("回复首段用人话直接交代失败步骤");
+  expect(outcome).toContain("首段先用人话给结论");
   expect(outcome).toContain("原生 ask");
   expect(outcome).toContain("自明选项");
 
