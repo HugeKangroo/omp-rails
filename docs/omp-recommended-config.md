@@ -28,8 +28,8 @@ mnemopi:
 
 # 2) 自动经验沉淀（仅主会话生效，omp-rails 子步骤已自动禁用）
 autolearn:
-  enabled: true
-  autoContinue: true
+  enabled: true                   # 保留 learn 与 manage_skill 工具；正常回合可配合 read 合并/更新/删除旧 skill
+  autoContinue: false             # 关闭回合结束后的隐藏自动捕获（该回合禁用 read，易盲目新建碎片 managed-skill 并多烧 token）
 
 # 3) 上下文与交互体验
 compaction:
