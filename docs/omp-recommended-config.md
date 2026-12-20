@@ -24,8 +24,7 @@ mnemopi:
   embeddingVariant: multilingual  # 中文/中英混合项目强烈建议开启（默认英文模型对中文召回弱）
   polyphonicRecall: true          # 多路融合召回
   proactiveLinking: true          # 关联情景记忆
-  recallRelevance: auto           # 自动过滤低相关记忆
-  injectionTokenLimit: 2500       # 控在 2.5k 以内，避免首轮前缀膨胀（默认 5k）
+  recallRelevance: auto           # 自动过滤低相关记忆（靠语义过滤防噪声，沿用默认 5000 token 上限避免挤掉高相关记忆）
 
 # 2) 自动经验沉淀（仅主会话生效，omp-rails 子步骤已自动禁用）
 autolearn:
@@ -88,7 +87,7 @@ memory:
 sharpshooter:
   minPromptLength: 4              # 关键：默认 16 字符会丢弃“选方案二”“先写测试”等中文短决策
   intervalMinutes: 5
-  injectionTokenLimit: 3500       # 关键：压低默认 15,000 上限，避免撑爆每轮输入前缀
+  injectionTokenLimit: 5000       # 压低默认 15,000 上限，避免三份文档全量注入撑爆前缀
 ```
 
 *(多人共享或多设备同步场景，可将 `memory.backend` 切为 `hindsight` 并启用 `globalScope: true`。)*
