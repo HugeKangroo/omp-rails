@@ -6,7 +6,7 @@ import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./native-cow.ts";
-import { inspectGitRepo } from "./worktree.ts";
+import { inspectGitRepo, pruneOrphanWorktrees } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
 const LOCK_WAIT_MS = 1_500, STALE_MALFORMED_LOCK_MS = 2_000;
@@ -167,6 +167,18 @@ export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
   }, sid);
 }
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
+const isDriftedReadyGitRun = (run: RunState, currentBaseline?: string): boolean =>
+  run.status === "ready_to_apply" && Boolean(run.isGitRepo && run.gitBaseline && currentBaseline && run.gitBaseline !== currentBaseline);
+
+function removeStaleSessionRecord(file: string, run: RunState, onRemove?: (run: RunState) => void): void {
+  try { onRemove?.(run); } catch (err) { void err; }
+  safeUnlink(file);
+}
+
+function readCurrentGitBaseline(repoRoot: string): string | undefined {
+  try { return inspectGitRepo(repoRoot, true).gitBaseline; } catch (err) { void err; return undefined; }
+}
+
 export function pruneStaleSessionRuns(
   repoRoot: string, currentSessionId?: string, onRemove?: (run: RunState) => void,
   opts?: { maxRetained?: number; ttlMs?: number; now?: number },
@@ -176,26 +188,30 @@ export function pruneStaleSessionRuns(
   const keepSid = normalizeSessionId(currentSessionId);
   const maxRetained = opts?.maxRetained ?? MAX_RETAINED_TERMINAL_SESSION_RUNS;
   const ttlMs = opts?.ttlMs ?? TERMINAL_SESSION_TTL_MS, now = opts?.now ?? Date.now();
-  const candidates: Array<{ sid: string; file: string; run: RunState; ts: number }> = [];
+  const currentGitBaseline = readCurrentGitBaseline(repoRoot);
+  const liveRunIds = new Set<string>();
+  const legacy = parseValidatedRun(runStateFilePath(repoRoot), repoRoot);
+  if (legacy && (isRunActive(legacy) || legacy.status === "ready_to_apply")) liveRunIds.add(legacy.runId);
+  const candidates: Array<{ file: string; run: RunState; ts: number }> = [];
   let entries: string[];
   try { entries = readdirSync(runsDir); } catch { return 0; }
+  let removed = 0;
   for (const name of entries) {
-    if (!name.endsWith(".json")) continue;
-    const sid = normalizeSessionId(name.slice(0, -5));
-    if (!sid || sid === keepSid) continue;
+    const sid = name.endsWith(".json") ? normalizeSessionId(name.slice(0, -5)) : undefined;
     const file = path.join(runsDir, name);
-    if (!safeLstat(file)?.isFile()) continue;
-    const run = parseValidatedRun(file, repoRoot, sid);
-    if (!run || !TERMINAL_GC_STATUSES.has(run.status) || run.candidateCommit || isRunOwnerAlive(run)) continue;
-    candidates.push({ sid, file, run, ts: run.updatedAt || run.createdAt || 0 });
+    const run = sid && safeLstat(file)?.isFile() ? parseValidatedRun(file, repoRoot, sid) : null;
+    if (!run) continue;
+    if (sid === keepSid || isRunOwnerAlive(run)) { liveRunIds.add(run.runId); continue; }
+    if (isDriftedReadyGitRun(run, currentGitBaseline)) { removeStaleSessionRecord(file, run, onRemove); removed += 1; continue; }
+    if (!TERMINAL_GC_STATUSES.has(run.status) || run.candidateCommit) { liveRunIds.add(run.runId); continue; }
+    candidates.push({ file, run, ts: run.updatedAt || run.createdAt || 0 });
   }
   candidates.sort((a, b) => b.ts - a.ts);
-  let removed = 0;
   candidates.forEach((item, index) => {
-    if (index < maxRetained && (now - item.ts) <= ttlMs) return;
-    try { onRemove?.(item.run); } catch (err) { void err; }
-    safeUnlink(item.file);
+    if (index < maxRetained && (now - item.ts) <= ttlMs) { liveRunIds.add(item.run.runId); return; }
+    removeStaleSessionRecord(item.file, item.run, onRemove);
     removed += 1;
   });
+  if (currentGitBaseline) pruneOrphanWorktrees(repoRoot, liveRunIds);
   return removed;
 }

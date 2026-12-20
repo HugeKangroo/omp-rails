@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.5.15",
+  "version": "0.5.16",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, unified Git/OS-native CoW isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -81,7 +81,7 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "bun test test/unit",
+    "test": "bun test --preload ./test/preload.ts test/unit",
     "check:loc": "bun run scripts/check-loc.ts",
     "check:quality": "bun run scripts/check-quality.ts",
     "check:omp": "bun run scripts/check-omp-compat.ts",

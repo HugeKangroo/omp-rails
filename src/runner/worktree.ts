@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
-import { hasConflictMarkers, safeRealpath } from "../core/paths.ts";
+import { hasConflictMarkers, SAFE_RUN_ID_RE, safeRealpath } from "../core/paths.ts";
 import { bridgeIgnoredEntries, type CandidatePreview } from "./cow-manifest.ts";
 
 export type { CandidatePreview };
@@ -272,4 +272,34 @@ export function cleanupRunWorktrees(repoRoot: string, runId: string, branches: r
   const listed = runGit(repoRoot, ["for-each-ref", "--format=%(refname:short)", `refs/heads/omp-rails/${runId}/_internal/`]);
   if (listed.ok) for (const line of listed.stdout.split(/\r?\n/)) if (line.trim()) allBranches.add(line.trim());
   for (const branch of allBranches) if (branch.startsWith(`omp-rails/${runId}/`)) runGit(repoRoot, ["branch", "-D", branch]);
+}
+
+export function pruneOrphanWorktrees(repoRoot: string, keepRunIds: ReadonlySet<string>): number {
+  const orphanBranches = new Map<string, string[]>();
+  const wtRoot = path.resolve(repoRoot, ".omp-rails", "worktrees"), wtRootReal = safeRealpath(wtRoot);
+  if (existsSync(wtRoot)) {
+    try {
+      for (const name of readdirSync(wtRoot)) {
+        if (SAFE_RUN_ID_RE.test(name) && !keepRunIds.has(name)) orphanBranches.set(name, []);
+      }
+    } catch (err) { void err; }
+  }
+  const list = runGit(repoRoot, ["worktree", "list", "--porcelain"]);
+  if (list.ok) {
+    let curRunId: string | undefined;
+    for (const line of list.stdout.split(/\r?\n/)) {
+      if (!line.trim()) { curRunId = undefined; continue; }
+      if (line.startsWith("worktree ")) {
+        const wtReal = safeRealpath(line.slice("worktree ".length).trim());
+        const rel = wtReal.startsWith(wtRootReal + path.sep) ? wtReal.slice(wtRootReal.length + 1).split(path.sep)[0] : undefined;
+        curRunId = rel && SAFE_RUN_ID_RE.test(rel) && !keepRunIds.has(rel) ? rel : undefined;
+        if (curRunId && !orphanBranches.has(curRunId)) orphanBranches.set(curRunId, []);
+      } else if (curRunId && line.startsWith("branch refs/heads/")) {
+        orphanBranches.get(curRunId)!.push(line.slice("branch refs/heads/".length).trim());
+      }
+    }
+  }
+  for (const [id, branches] of orphanBranches) cleanupRunWorktrees(repoRoot, id, branches);
+  if (orphanBranches.size > 0) runGit(repoRoot, ["worktree", "prune"]);
+  return orphanBranches.size;
 }

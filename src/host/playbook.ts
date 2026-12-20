@@ -72,7 +72,7 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
   if (run.status === "running" || run.status === "verifying") {
     const waitRule = mode === "strict_coordinator"
       ? "简报进展并结束本轮等待自动唤醒，勿用 dag_control(status) 轮询后台任务。"
-      : "可用原生 wait 等待全部步骤与独立复核完成；单次 wait 超时未完属正常长步骤校验/复核，继续 wait 或简报进展结束本轮等自动唤醒（勿用 proc://.../kill 中止运行中步骤）。";
+      : "单步短任务可用原生 wait 当轮交付；多步并行或单次 wait 超时未完，直接简报进展结束本轮等自动唤醒（勿连续 wait 轮询浪费长上下文缓存，勿用 proc://.../kill 中止运行中步骤）。";
     return `当前阶段规程（运行中）：${waitRule}后台未完成前切勿拿主会话粗读提前下最终结论，也勿按完成口径汇报。`
       + "上游步骤通过后如需补充下游工作，可用 dag_control(action=\"extend\") 追加下游步骤。";
   }

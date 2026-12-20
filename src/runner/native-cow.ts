@@ -360,5 +360,10 @@ export function cowRemoveWorkspace(cacheDir: string, workDir?: string): void {
   if (realWork.startsWith(safeRealpath(cacheDir) + path.sep)) rmSync(realWork, { recursive: true, force: true });
 }
 export function cowCleanupRun(cacheDir?: string): void {
-  if (cacheDir && existsSync(cacheDir) && isAllowedCowCacheDir(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
+  if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return;
+  const parent = path.dirname(safeRealpath(cacheDir));
+  if (existsSync(cacheDir)) rmSync(cacheDir, { recursive: true, force: true });
+  try {
+    if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent);
+  } catch (err) { void err; }
 }

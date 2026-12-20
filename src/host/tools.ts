@@ -195,7 +195,7 @@ function buildDagRunTool(
         brief?.consume(run.runId);
         const waitHint = settings.mode === "strict_coordinator"
           ? "请简报进度并结束本轮等待自动唤醒"
-          : "可调用 wait 等待完成并直接交付（wait 超时未完属正常长步骤核验，继续 wait 或简报进度结束本轮等自动唤醒）";
+          : "短任务可调用 wait 等待完成并直接交付；多步并行或单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）";
         return textResult(
           `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${waitHint}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
