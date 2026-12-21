@@ -1,12 +1,12 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { createContextEconomyTracker } from "./core/context-economy.ts";
+import { appendTailBlocksToMessages } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import {
   evaluateToolPolicy, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
-  isHarnessToolCall, isMainVisibleTool, type PolicyDecision,
+  isMainVisibleTool, type PolicyDecision,
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers } from "./core/tool-observation.ts";
@@ -88,7 +88,7 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
   };
 }
 
-function createTurnTracker(pi: any, onAgentEnd?: () => void) {
+function createTurnTracker(pi: any) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined, handoff: { cwd: string; runId: string; texts: string[] } | undefined;
   const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
@@ -104,7 +104,7 @@ function createTurnTracker(pi: any, onAgentEnd?: () => void) {
     sawInput = true; reply = undefined;
     if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else lastPromptAt = 0;
   });
-  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; onAgentEnd?.(); };
+  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; };
   pi.on("agent_end", endAgent);
   return {
     reset() { epoch++; endAgent(); prompt = undefined; handoff = undefined; },
@@ -206,22 +206,18 @@ function registerMainToolHooks(
     getScheduler: (cwd: string, ctx?: any) => DagScheduler;
     loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings;
     turns: ReturnType<typeof createTurnTracker>;
-    contextEconomy: ReturnType<typeof createContextEconomyTracker>;
     isDirectActive: () => boolean;
   },
 ): void {
   for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoRoot = deps.resolveRepoKey(cwd);
-    const trusted = resolveProjectTrust(ctx, cwd);
-    const settings = deps.loadSettings(ctx, cwd, trusted);
-    const name = ev?.toolName;
-    const harnessCall = Boolean(name && isHarnessToolCall(name, ev));
     if (event === "tool_result") {
-      if (settings.mode !== "off") deps.contextEconomy.onToolResult(ev, harnessCall);
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
       return;
     }
+    const trusted = resolveProjectTrust(ctx, cwd);
+    const settings = deps.loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     const isSubAgent = ctx?.agent?.kind === "sub";
     const scheduler = isSubAgent ? null : deps.getScheduler(cwd, ctx);
@@ -231,7 +227,7 @@ function registerMainToolHooks(
     });
     const gated = dispatchPolicyDecision(decision);
     if (gated) return gated;
-    if (!isSubAgent && name === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
+    if (!isSubAgent && ev?.toolName === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
       && existsSync(path.join(repoRoot, ".git")) && existsSync(path.join(repoRoot, ".omp-rails"))) {
       ensureWorktreeExcluded(repoRoot);
     }
@@ -255,13 +251,12 @@ export default function railsExtension(pi: any): void {
 
   ensureRailsModelTags(pi);
   const toolSurface = createToolSurfaceManager(pi);
-  const contextEconomy = createContextEconomyTracker();
-  const turns = createTurnTracker(pi, () => contextEconomy.onTurnEnd());
+  const turns = createTurnTracker(pi);
   let directMode!: ReturnType<typeof createDirectModeController>;
 
   const syncSessionSurface = async (ctx: any, resetTurn: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
-    if (resetTurn) { turns.reset(); contextEconomy.reset(); directMode.reset(); }
+    if (resetTurn) { turns.reset(); directMode.reset(); }
     const settings = loadSettings(ctx, cwd);
     if (settings.mode !== "assist" && directMode.isActive()) directMode.reset();
     const scheduler = getScheduler(cwd, ctx);
@@ -295,7 +290,7 @@ export default function railsExtension(pi: any): void {
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
     });
   }
-  registerMainToolHooks(pi, { resolveRepoKey, getScheduler, loadSettings, turns, contextEconomy, isDirectActive: () => directMode.isActive() });
+  registerMainToolHooks(pi, { resolveRepoKey, getScheduler, loadSettings, turns, isDirectActive: () => directMode.isActive() });
 
   pi.on("context", (ev: any, ctx: any) => {
     const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
@@ -304,7 +299,7 @@ export default function railsExtension(pi: any): void {
     const run = scheduler.getRun() ?? scheduler.hydrate(cwd);
     const direct = directMode.state();
     const state = buildDynamicRunStateBlock(mode, run, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
-    return contextEconomy.attachContextMeter(ev?.messages, ctx, state ? [state] : undefined);
+    return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
@@ -312,7 +307,6 @@ export default function railsExtension(pi: any): void {
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, run);
     if (isRetry) run = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
-    if (settings.mode !== "off") contextEconomy.onTurnStart(ctx);
     const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey));
     const nextPrompt = injectPlaybookOnce(ev?.systemPrompt, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;

@@ -72,11 +72,11 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         expect(readFileSync(path.join(dir, "src/nested/new.txt"), "utf8")).toBe("staged addition");
         expect(readFileSync(path.join(dir, "src/nested/helper.ts"), "utf8")).toContain("forced");
         expect(readFileSync(path.join(dir, "build/forced.ts"), "utf8")).toContain("42");
-        expect(existsSync(path.join(dir, "build/other.ts"))).toBeFalse();
+        expect(existsSync(path.join(dir, "build/other.ts"))).toBeTrue();
         expect(existsSync(path.join(dir, "private.txt"))).toBeFalse();
-        expect(existsSync(path.join(dir, ".git"))).toBeFalse();
+        expect(existsSync(path.join(dir, ".git"))).toBeTrue();
         expect(existsSync(path.join(dir, ".omp-rails"))).toBeFalse();
-        expect(existsSync(path.join(dir, "src/nested/local.env"))).toBeFalse();
+        expect(existsSync(path.join(dir, "src/nested/local.env"))).toBeTrue();
         expect(existsSync(path.join(dir, "README.md"))).toBeFalse();
       };
       scheduler.startRun({
@@ -534,7 +534,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sEmptyGit.waitForIdle();
-      expect(sEmptyGit.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sEmptyGit.getRun()!.workspaceDriver).toBe("git");
       expect(sEmptyGit.getRun()!.status).toBe("ready_to_apply");
       await sEmptyGit.discardRun();
 
@@ -1614,23 +1614,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sCrashSeed.waitForIdle();
       const seeded = JSON.parse(readFileSync(runStateFilePath(repo), "utf8"));
 
-      // S08: Simulate crash right before integrateSettledRun (final write passed, status="running", no candidateCommit, dead ownerPid):
-      const s08State = { ...seeded, ownerPid: 99999999, status: "running", candidateCommit: undefined, candidateBranch: undefined, candidateWorktree: undefined };
-      writeFileSync(runStateFilePath(repo), JSON.stringify(s08State, null, 2));
-      const s08 = new DagScheduler();
-      expect(s08.hydrate(repo)!.status).toBe("paused");
-      const s08Blocked = s08.applyChanges(undefined, approveCurrent(s08));
-      expect(s08Blocked.ok).toBe(false);
-      expect(s08Blocked.error).toContain("尚未达到可应用状态");
-      await s08.resumeRun({ isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } });
-      await s08.waitForIdle();
-      expect(s08.getRun()!.status).toBe("ready_to_apply");
-      expect(s08.getRun()!.candidateCommit).toBe(seeded.steps[0].commitSha);
-      expect(s08.applyChanges(undefined, approveCurrent(s08)).ok).toBe(true);
-      expect(readFileSync(path.join(repo, "draft.txt"), "utf8")).toBe("recovered-content\n");
-      expect(s08.undoLastApply(repo).ok).toBe(true);
-
-      // S07: Simulate crash after w1 passed while downstream r2 is still "pending":
+      // S07: Simulate crash after w1 passed while downstream r2 is still "pending" (before apply cleans up cache):
       let r2Ran = 0;
       const s07State = {
         ...seeded, ownerPid: 99999999, status: "running", candidateCommit: undefined,
@@ -1652,7 +1636,22 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await s07.waitForIdle();
       expect(r2Ran).toBe(1);
       expect(s07.getRun()!.status).toBe("ready_to_apply");
-      await s07.discardRun();
+
+      // S08: Simulate crash right before integrateSettledRun (final write passed, status="running", no candidateCommit, dead ownerPid):
+      const s08State = { ...seeded, ownerPid: 99999999, status: "running", candidateCommit: undefined, candidateBranch: undefined, candidateWorktree: undefined };
+      writeFileSync(runStateFilePath(repo), JSON.stringify(s08State, null, 2));
+      const s08 = new DagScheduler();
+      expect(s08.hydrate(repo)!.status).toBe("paused");
+      const s08Blocked = s08.applyChanges(undefined, approveCurrent(s08));
+      expect(s08Blocked.ok).toBe(false);
+      expect(s08Blocked.error).toContain("尚未达到可应用状态");
+      await s08.resumeRun({ isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } });
+      await s08.waitForIdle();
+      expect(s08.getRun()!.status).toBe("ready_to_apply");
+      expect(s08.getRun()!.candidateCommit).toBe(seeded.steps[0].commitSha);
+      expect(s08.applyChanges(undefined, approveCurrent(s08)).ok).toBe(true);
+      expect(readFileSync(path.join(repo, "draft.txt"), "utf8")).toBe("recovered-content\n");
+      expect(s08.undoLastApply(repo).ok).toBe(true);
 
       // V09: Sequential multi-round decisions preserve FULL Q&A history in both user prompt & blind review prompt:
       const sV09 = new DagScheduler();

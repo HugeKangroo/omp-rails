@@ -89,6 +89,7 @@ function runCommandAsync(
     const finish = (exitCode: number, errorMessage?: string) => {
       if (settled) return;
       settled = true; clearTimeout(timer); if (hardTimer) clearTimeout(hardTimer); signal?.removeEventListener("abort", onAbort);
+      if (child.pid && child.pid > 0) { try { process.kill(-child.pid, "SIGTERM"); } catch (err) { void err; } }
       appendText(outDec.decode()); appendText(errDec.decode());
       resolve({ exitCode, timedOut, aborted, outputTail: trimTail(out), ...(errorMessage ? { errorMessage } : {}) });
     };

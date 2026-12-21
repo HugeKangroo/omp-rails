@@ -6,7 +6,7 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy } from "../core/policy.ts";
 import {
-  addUsage, isModelCoolingDown, isModelInfraError, isTransientModelInfraError, markModelUnavailable, modelIdentity,
+  addUsage, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
   normalizeModelSpec, normalizeUsageSummary, RAILS_BRAIN_ROLE, resetModelAvailabilityCache, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
 } from "../core/settings.ts";
 import {
@@ -16,7 +16,7 @@ import {
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
 export { appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
@@ -59,11 +59,19 @@ export async function resolveNativeAgentSpec(input: {
     return match;
   } catch { return null; }
 }
-export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean): unknown {
+const FALLBACK_MEMORY_OFF: Record<string, unknown> = { "memory.backend": "off", "autolearn.enabled": false };
+export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false): unknown {
   const base = pi?.pi?.settings;
   if (!base || typeof base !== "object") return undefined;
+  const memOff = pi?.pi?.MEMORY_OFF_SETTINGS && typeof pi.pi.MEMORY_OFF_SETTINGS === "object"
+    ? pi.pi.MEMORY_OFF_SETTINGS as Record<string, unknown>
+    : FALLBACK_MEMORY_OFF;
+  const lspOff = typeof pi?.pi?.subagentLspWritethroughSettings === "function"
+    ? (pi.pi.subagentLspWritethroughSettings(base) as Record<string, unknown> | undefined) ?? {}
+    : {};
   const overrides = {
-    "memory.backend": "off", "autolearn.enabled": false, "advisor.enabled": false, "todo.reminders": false,
+    ...memOff, ...lspOff, "advisor.enabled": false, "todo.reminders": false,
+    ...(isolatedWorkspace ? { "workspace.additionalDirectories": [] } : {}),
     ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
     ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),
   };
@@ -71,13 +79,14 @@ export function buildIsolatedChildSettings(pi: any, servers?: string[], readSumm
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
 }
-function childCapabilities(pi: any, fullOmp: boolean, agent: DiscoveredAgentSpec | null) {
-  let servers = fullOmp ? agent?.mcp : [];
-  if (servers?.length) {
-    const mounted = new Set(pi.getAllTools?.().map((tool: { mcpServerName?: string }) => tool.mcpServerName));
-    servers = servers.filter(name => mounted.has(name));
+function childCapabilities(pi: any, fullOmp: boolean, agent: DiscoveredAgentSpec | null, scopeMode: StepMode, isolatedWorkspace: boolean) {
+  const allowMcp = fullOmp && (scopeMode !== "read" || Boolean(agent?.mcp?.length));
+  let servers: string[] | undefined = allowMcp ? agent?.mcp : [];
+  if (allowMcp && typeof pi?.getAllTools === "function") {
+    const mounted = new Set((pi.getAllTools() ?? []).map((tool: { mcpServerName?: string }) => tool?.mcpServerName).filter(Boolean));
+    servers = servers ? servers.filter(name => mounted.has(name)) : (mounted.size > 0 ? undefined : []);
   }
-  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize);
+  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize, isolatedWorkspace);
   const enableMCP = servers === undefined || (servers.length > 0 && Boolean(settings));
   const spawns = Array.isArray(agent?.spawns) ? agent.spawns.join(",") : agent?.spawns;
   return { settings, enableMCP, spawns: agent ? spawns ?? "" : undefined };
@@ -271,7 +280,9 @@ async function runSingleChildAttempt(
   let decision: StepDecisionRequest | undefined, childSession: any = null;
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
-  const enableLsp = fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp"));
+  const wantsLsp = scopeMode === "write" || scopeMode === "check"
+    || Boolean(agentSpec?.tools?.includes("lsp")) || Boolean(input.step.requiredTools?.includes("lsp"));
+  const enableLsp = wantsLsp && (fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp")));
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
@@ -286,13 +297,14 @@ async function runSingleChildAttempt(
     const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
     const method = prepareMethod(input, agentSpec);
     const stepPromptBlock = buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
+    const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
-      ...childCapabilities(input.pi, fullOmp, agentSpec),
+      ...childCapabilities(input.pi, fullOmp, agentSpec, scopeMode, isolatedWorkspace),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
-      enableLsp, skills: method.skills,
-      ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [], promptTemplates: [], slashCommands: [] }),
+      enableLsp, skills: method.skills, promptTemplates: [], slashCommands: [],
+      ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [] }),
       systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock), customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
@@ -302,11 +314,19 @@ async function runSingleChildAttempt(
     await method.load?.(childSession);
     if (input.signal?.aborted) return finish();
     const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, input.onActivity, input.onMessage);
+    if (input.noContextFiles !== true && input.onRegisterSteer) {
+      input.onRegisterSteer(async (text: string, mode: SteerDeliveryMode) => {
+        const fn = mode === "followUp" ? childSession?.followUp : childSession?.steer;
+        if (typeof fn === "function") await fn.call(childSession, text);
+        else if (typeof childSession?.steer === "function") await childSession.steer(text);
+        else throw new Error("当前子会话不支持实时纠偏。");
+      });
+    }
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
       const inlineBudget = effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx);
       await childSession.prompt(buildStepUserPrompt({ ...effectiveInput, inlineBudget }));
-    } finally { unsubscribe?.(); }
+    } finally { input.onRegisterSteer?.(null); unsubscribe?.(); }
     return finish();
   } catch (err) {
     return finish(err);
@@ -322,39 +342,19 @@ async function runSingleChildAttempt(
     });
   }
 }
-function transientRetryDelayMs(): number {
-  const raw = process.env.OMP_RAILS_TRANSIENT_RETRY_MS?.trim();
-  return raw && Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 1_500;
-}
-function waitAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) return Promise.resolve(false);
-  if (ms <= 0) return Promise.resolve(true);
-  return new Promise((resolve) => {
-    const onAbort = () => { clearTimeout(timer); resolve(false); };
-    const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(true); }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
 const formatFallbackNote = (from: string, to: string): string => `所配模型 (${from}) 不可用，已自动回退当前会话模型 (${to})`;
 async function recoverModelInfraError(
-  input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null,
-  primary: { model: unknown; thinkingLevel?: string }, primaryId: string,
+  input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, primaryId: string,
   host: { model: unknown; id: string; thinking?: string }, res: ExecuteStepTurnResult,
 ): Promise<ExecuteStepTurnResult> {
   if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error)) return res;
+  if (!host.model || !primaryId || !host.id || primaryId === host.id) return res;
   const safeToRetry = !res.hadExternalSideEffect || input.noContextFiles === true || input.step.mode !== "action" || isStepRetryable(input.step);
-  if (host.model && primaryId && host.id && primaryId !== host.id) {
-    markModelUnavailable(primaryId);
-    if (!safeToRetry || input.signal?.aborted) return res;
-    input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
-    const fallback = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
-    return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: formatFallbackNote(primaryId, host.id) };
-  }
-  if (!safeToRetry || input.signal?.aborted || !isTransientModelInfraError(res.error)) return res;
-  input.onActivity?.(`${input.step.title}: 模型服务瞬时波动，短退避后重试一次`);
-  if (!(await waitAbortable(transientRetryDelayMs(), input.signal))) return { outcome: "aborted", assistantText: "", usage: res.usage };
-  const retry = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
-  return { ...retry, usage: addUsage(res.usage, retry.usage) };
+  markModelUnavailable(primaryId);
+  if (!safeToRetry || input.signal?.aborted) return res;
+  input.onActivity?.(`${input.step.title}: 所配模型不可用，回退当前会话模型重试`);
+  const fallback = await runSingleChildAttempt(input, agentSpec, host.model, host.thinking);
+  return { ...fallback, usage: addUsage(res.usage, fallback.usage), modelFallbackNote: formatFallbackNote(primaryId, host.id) };
 }
 export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
@@ -375,5 +375,5 @@ export async function executeStepTurn(input: ExecuteStepTurnInput): Promise<Exec
     return { ...direct, modelFallbackNote: formatFallbackNote(primaryId, host.id) };
   }
   const res = await runSingleChildAttempt(input, agentSpec, primary.model, primary.thinkingLevel);
-  return recoverModelInfraError(input, agentSpec, primary, primaryId, host, res);
+  return recoverModelInfraError(input, agentSpec, primaryId, host, res);
 }

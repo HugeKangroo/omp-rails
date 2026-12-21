@@ -13,6 +13,8 @@ export interface DiscoveredAgentSpec {
   structured?: boolean; output?: unknown; readSummarize?: boolean;
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
 }
+export type SteerDeliveryMode = "steer" | "followUp";
+export type SteerHandler = (text: string, mode: SteerDeliveryMode) => Promise<void> | void;
 export interface ExternalSideEffectEvent {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean;
@@ -32,6 +34,7 @@ export interface StepTurnRequest extends PlanContext {
   upstreamSummaries: readonly UpstreamDeliverable[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+  onRegisterSteer?: (handler: SteerHandler | null) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
 export interface ExecuteStepTurnResult {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { readUndoRecordRaw } from "../../src/runner/fs-diff.ts";
-import { resolveCowProjectCacheBase } from "../../src/runner/native-cow.ts";
+import { resolveCowProjectCacheBase } from "../../src/runner/iso-clone.ts";
 import { tryAutoApplyCandidate } from "../../src/runner/run-delivery.ts";
 import { clearRunCandidate, loadActiveRun, saveActiveRun } from "../../src/runner/run-store.ts";
 

@@ -23,7 +23,6 @@ const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
 
 const MODE_SET = new Set<string>(RAILS_MODES), RIGOR_SET = new Set<string>(RIGOR_MODES);
-const MODEL_ROLE_SET = new Set(["default", "smol", "slow", "vision", "plan", "commit", "tiny", "memory", "task", "advisor", "widget", "image", "web", "judge", RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE]);
 const THINKING_SET = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
 
 function resolveDefaultPluginLockPath(explicitProfile?: string): string {
@@ -164,9 +163,7 @@ export function normalizeModelSpec(spec: string | undefined): string | undefined
   if (!trimmed || trimmed.toLowerCase() === "inherit") return undefined;
   const { base, thinking } = splitModelThinkingSuffix(trimmed);
   if (!base || base.toLowerCase() === "inherit") return undefined;
-  const lower = base.toLowerCase();
-  const normBase = base.startsWith("@") || !MODEL_ROLE_SET.has(lower) ? base : `@${lower}`;
-  return thinking ? `${normBase}:${thinking}` : normBase;
+  return thinking ? `${base}:${thinking}` : base;
 }
 
 export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?: string | string[] } | null): string | undefined {
@@ -234,6 +231,20 @@ export function listHostModels(hostCtx: any): any[] {
 
 const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
 
+function lookupRoleEntries(
+  base: string,
+  ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined,
+  seenRoles: ReadonlySet<string>,
+): { role: string; entries: string[] } | null {
+  if (typeof ompSettings?.getModelRole !== "function" || seenRoles.size >= 4) return null;
+  const role = (base.startsWith("@") ? base.slice(1) : base).toLowerCase();
+  if (!role || role.includes("/") || seenRoles.has(role)) return null;
+  const roleVal = ompSettings.getModelRole(role);
+  if (typeof roleVal !== "string" || !roleVal.trim()) return null;
+  const entries = roleVal.split(",").map((s) => s.trim()).filter(Boolean);
+  return entries.length ? { role, entries } : null;
+}
+
 function resolveSingleModelEntry(
   rawEntry: string, inheritedThinking: string | undefined, hostCtx: any, models: readonly any[],
   ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined, seenRoles: ReadonlySet<string>,
@@ -244,21 +255,21 @@ function resolveSingleModelEntry(
   if (exactFull) return { model: exactFull, ...(inheritedThinking ? { thinking: inheritedThinking } : {}) };
   const { base, thinking: localThinking } = splitModelThinkingSuffix(normalized);
   let thinking = inheritedThinking ?? localThinking;
-  if (base.startsWith("@") && typeof ompSettings?.getModelRole === "function" && seenRoles.size < 4) {
-    const role = base.slice(1).toLowerCase();
-    const roleVal = !seenRoles.has(role) ? ompSettings.getModelRole(role) : undefined;
-    if (typeof roleVal === "string" && roleVal.trim()) {
-      const entries = roleVal.split(",").map((s) => s.trim()).filter(Boolean);
-      if (!thinking && entries[0]) thinking = splitModelThinkingSuffix(entries[0]).thinking;
-      const nextSeen = new Set(seenRoles); nextSeen.add(role);
-      for (const item of entries) {
-        const hit = resolveSingleModelEntry(item, thinking, hostCtx, models, ompSettings, nextSeen);
-        if (hit) return hit;
-      }
+  const roleHit = lookupRoleEntries(base, ompSettings, seenRoles);
+  if (roleHit) {
+    if (!thinking) thinking = splitModelThinkingSuffix(roleHit.entries[0]!).thinking;
+    const nextSeen = new Set(seenRoles); nextSeen.add(roleHit.role);
+    for (const item of roleHit.entries) {
+      const hit = resolveSingleModelEntry(item, thinking, hostCtx, models, ompSettings, nextSeen);
+      if (hit) return hit;
     }
   }
-  const resolved = hostCtx?.models?.resolve?.(normalized) ?? hostCtx?.models?.resolve?.(base) ?? findModelBySpec(models, base);
-  return resolved !== undefined && resolved !== null ? { model: resolved, ...(thinking ? { thinking } : {}) } : null;
+  const hostResolve = hostCtx?.models?.resolve;
+  const resolved = hostResolve?.(normalized)
+    ?? hostResolve?.(base)
+    ?? (!base.startsWith("@") && !base.includes("/") ? hostResolve?.(`@${base.toLowerCase()}`) : undefined)
+    ?? findModelBySpec(models, base);
+  return resolved != null ? { model: resolved, ...(thinking ? { thinking } : {}) } : null;
 }
 
 export function resolveExplicitModelSpec(
@@ -309,24 +320,19 @@ export function modelIdentity(model: unknown): string {
   return provider ? `${provider}/${id}` : id;
 }
 
-const TRANSIENT_MODEL_INFRA_RE = new RegExp([
+const MODEL_INFRA_ERROR_RE = new RegExp([
   "rate[_\\s-]limit|too many requests|overloaded_error|server_error|internal server error",
   "service[_\\s-]unavailable|bad gateway|gateway timeout|temporarily unavailable",
   "econnreset|econnrefused|etimedout|enotfound|ehostunreach|enetunreach",
   "fetch failed|network error|socket hang up|connection reset|tls handshake",
-  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:408|429|500|502|503|504|529)\\b",
-].join("|"), "i");
-
-const PERMANENT_MODEL_INFRA_RE = new RegExp([
   "usage_limit_reached|usage limit has been reached|insufficient_quota|quota[_\\s-]exceeded",
   "exceeded your current quota|billing_hard_limit|credit balance is too low|insufficient balance",
   "authentication_error|invalid[_\\s-]api[_\\s-]key|api key not found|no api key",
   "model_not_found|model not found|does not exist or you do not have access",
-  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403)\\b",
+  "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403|408|429|500|502|503|504|529)\\b",
 ].join("|"), "i");
 
-export const isTransientModelInfraError = (raw?: string): boolean => Boolean(raw && TRANSIENT_MODEL_INFRA_RE.test(raw));
-export const isModelInfraError = (raw?: string): boolean => Boolean(raw && (TRANSIENT_MODEL_INFRA_RE.test(raw) || PERMANENT_MODEL_INFRA_RE.test(raw)));
+export const isModelInfraError = (raw?: string): boolean => Boolean(raw && MODEL_INFRA_ERROR_RE.test(raw));
 
 const MODEL_COOLDOWN_MS = 60_000;
 const unavailableModels = new Map<string, number>();

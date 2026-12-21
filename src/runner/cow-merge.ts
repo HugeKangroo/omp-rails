@@ -9,7 +9,8 @@ import {
   captureCowManifest, cowEntriesEqual, cowSnapshotTreePath, diffCowManifests, isBinaryFile,
   readCowSnapshotManifest, SMALL_EAGER_HASH_BYTES, unmergedPath, type CowManifest, type CowManifestEntry,
 } from "./cow-manifest.ts";
-import { assertAllowedCowCacheDir, copyEntryInto, cowSealStepChanges, readRunMeta } from "./native-cow.ts";
+import { assertAllowedCowCacheDir } from "./iso-clone.ts";
+import { copyEntryInto, cowSealStepChanges, readRunMeta } from "./native-cow.ts";
 import type { MergeResult } from "./worktree.ts";
 
 const CONFLICT_THEIRS_SUFFIX = ".omp-conflict-theirs";

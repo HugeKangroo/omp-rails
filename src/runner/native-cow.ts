@@ -1,74 +1,34 @@
 import { randomUUID } from "node:crypto";
 import {
   chmodSync, constants, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync,
-  readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, writeFileSync,
+  renameSync, rmdirSync, rmSync, symlinkSync,
 } from "node:fs";
-import { homedir } from "node:os";
 import path from "node:path";
 import {
   hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, parentEscapesWorkspace,
-  pruneEmptyParents, readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
+  pruneEmptyParents, readSortedDirEntries, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
 } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import {
-  bridgeIgnoredEntries, captureCowManifest, collectIgnoredRootEntries, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
+  captureCowManifest, COPY_MAX_BYTES, COPY_MAX_FILES, COW_MAX_FILES, cowCheckBaselineDrift,
   cowSnapshotExists, cowSnapshotManifestPath, cowSnapshotTreePath,
-  diffCowManifests, ensureManifestEntryHash, hashFileStreaming, isIgnoredCowPath, loadCowIgnoreGlobs,
+  diffCowManifests, ensureManifestEntryHash, hashFileStreaming,
   MAX_SCOPED_ANCESTOR_FILES, MAX_VERIFIED_HASH_BYTES, readCowSnapshotManifest, resolveCowTargetRoot, scopedAncestorFiles, SMALL_EAGER_HASH_BYTES,
   unmergedPath, type CowLimits, type CowManifest, type CowManifestDiff, type CowManifestEntry,
 } from "./cow-manifest.ts";
+import {
+  assertAllowedCowCacheDir, bridgeIgnoredEntries, cloneWorkspaceTreeCow, collectIgnoredRootEntries,
+  detectCowSupport, isAllowedCowCacheDir, isIgnoredCowPath, loadCowIgnoreGlobs, removeCacheRunDir, resolveCowProjectCacheBase,
+} from "./iso-clone.ts";
 import type { CommitStepResult, WorktreeHandle } from "./worktree.ts";
 
-export interface CowRunMeta { targetRoot: string; ignoreGlobs: string[]; isCowVolume: boolean; }
+export interface CowRunMeta { targetRoot: string; ignoreGlobs: string[]; isCowVolume: boolean; isProjectTrusted?: boolean; }
 export interface CowPreparedApply { cacheDir: string; candidateRef: string; diff: CowManifestDiff; }
 const metaPath = (cacheDir: string): string => path.join(cacheDir, "meta.json");
 const initStatsPath = (workDir: string): string => path.join(path.dirname(workDir), "init-stats.json");
 interface BigFileStat { ino: string; ctimeNs: string; mtimeMs: number; size: number; }
 interface StepInitStats { createdAt: number; baseRef: string; files: Record<string, BigFileStat>; }
-export function resolveCowProjectCacheBase(targetRoot: string): string {
-  const realTarget = safeRealpath(targetRoot);
-  const hash = new Bun.CryptoHasher("sha256").update(realTarget).digest("hex").slice(0, 12);
-  const override = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR?.trim();
-  if (override) return path.join(safeRealpath(path.resolve(override)), hash);
-  if (process.platform === "win32") {
-    const tRoot = path.parse(realTarget).root.toLowerCase();
-    if (tRoot && tRoot !== path.parse(homedir()).root.toLowerCase()) return path.join(path.parse(realTarget).root, ".omp-rails-cache", hash);
-  }
-  return path.join(safeRealpath(path.join(homedir(), ".omp", "rails-workspaces")), hash);
-}
-export function isAllowedCowCacheDir(cacheDir: string): boolean {
-  if (!cacheDir || !path.isAbsolute(cacheDir)) return false;
-  const roots = [safeRealpath(path.join(homedir(), ".omp", "rails-workspaces"))];
-  const override = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR?.trim();
-  if (override) roots.push(safeRealpath(path.resolve(override)));
-  for (const root of new Set(roots)) {
-    const safe = resolveSafeTargetRealpath(root, cacheDir, root);
-    if (safe.escapesWorkspace || !safe.relPath) continue;
-    const parts = safe.relPath.split("/").filter(Boolean);
-    if (parts.length === 2 && /^[a-f0-9]{12}$/.test(parts[0]!) && SAFE_RUN_ID_RE.test(parts[1]!)) return true;
-  }
-  const realDir = safeRealpath(cacheDir);
-  return process.platform === "win32" && /^[a-zA-Z]:\\\.omp-rails-cache\\[a-f0-9]{12}\\[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(realDir);
-}
-export function assertAllowedCowCacheDir(cacheDir: string): void {
-  if (!isAllowedCowCacheDir(cacheDir)) throw new Error(`拒绝访问越界隔离缓存目录：${cacheDir}`);
-}
-function detectCowSupport(targetRoot: string, cacheBase: string): { writable: boolean; isCowVolume: boolean } {
-  const probeA = path.join(cacheBase, `.cow-probe-${process.pid}-${Date.now()}-${randomUUID().slice(0, 4)}`);
-  const probeB = `${probeA}-b`;
-  try { mkdirSync(cacheBase, { recursive: true }); writeFileSync(probeA, "x", "utf8"); }
-  catch (err) { void err; return { writable: false, isCowVolume: false }; }
-  try {
-    if (process.env.OMP_RAILS_FORCE_NON_COW === "1") return { writable: true, isCowVolume: false };
-    const sameVol = process.platform === "win32"
-      ? path.parse(safeRealpath(targetRoot)).root.toLowerCase() === path.parse(safeRealpath(cacheBase)).root.toLowerCase()
-      : statSync(targetRoot).dev === statSync(cacheBase).dev;
-    if (!sameVol) return { writable: true, isCowVolume: false };
-    copyFileSync(probeA, probeB, constants.COPYFILE_FICLONE_FORCE);
-    return { writable: true, isCowVolume: true };
-  } catch (err) { void err; return { writable: true, isCowVolume: false }; }
-  finally { rmSync(probeA, { force: true }); rmSync(probeB, { force: true }); }
-}
+
 export function probeCowWorkspace(cwd: string, scopeDir?: string): {
   ok: true; root: string; scopeRel?: string; cacheBase: string; isCowVolume: boolean; limits: CowLimits;
 } | { ok: false; error: string } {
@@ -88,10 +48,7 @@ function saveSnapshot(cacheDir: string, ref: string, { directories, ...manifest 
     filter: (src, dst) => {
       if (src === manifest.root) return true;
       const rel = normalizeRelPath(path.relative(manifest.root, src)), entry = manifest.entries[rel];
-      if (entry?.kind === "symlink") {
-        symlinkSync(entry.symlinkTarget!, dst);
-        return false;
-      }
+      if (entry?.kind === "symlink") { symlinkSync(entry.symlinkTarget!, dst); return false; }
       const st = lstatSync(src);
       return st.isDirectory() ? directories.has(rel) : st.isFile() && entry?.kind === "file";
     },
@@ -101,12 +58,12 @@ function saveSnapshot(cacheDir: string, ref: string, { directories, ...manifest 
 export function readRunMeta(cacheDir: string): CowRunMeta {
   const rec = readJsonRecord(metaPath(cacheDir)) as Partial<CowRunMeta> | null;
   return rec && typeof rec.targetRoot === "string" && Array.isArray(rec.ignoreGlobs)
-    ? { targetRoot: rec.targetRoot, ignoreGlobs: rec.ignoreGlobs, isCowVolume: rec.isCowVolume === true }
-    : { targetRoot: "", ignoreGlobs: [], isCowVolume: false };
+    ? { targetRoot: rec.targetRoot, ignoreGlobs: rec.ignoreGlobs, isCowVolume: rec.isCowVolume === true, isProjectTrusted: rec.isProjectTrusted !== false }
+    : { targetRoot: "", ignoreGlobs: [], isCowVolume: false, isProjectTrusted: false };
 }
 const writeJsonAtomic = (dest: string, data: unknown): void => writeFileAtomic(dest, JSON.stringify(data));
 export function cowCaptureBaseline(
-  targetRoot: string, runId: string, options?: { limits?: CowLimits; gitFiles?: string[]; edits?: string[] },
+  targetRoot: string, runId: string, options?: { limits?: CowLimits; gitFiles?: string[]; edits?: string[]; isProjectTrusted?: boolean },
 ): { baseCommit: string; cacheDir: string; isCowVolume: boolean } {
   if (!SAFE_RUN_ID_RE.test(runId)) throw new Error(`非法的任务标识 "${runId}"，无法建立本地隔离快照。`);
   const support = probeCowWorkspace(targetRoot);
@@ -121,7 +78,9 @@ export function cowCaptureBaseline(
   if (existsSync(cacheDir)) safeRemoveTree(cacheDir);
   const inputEdits = options?.edits?.filter(file => manifest.entries[file] || !safeLstat(path.join(targetRoot, file)));
   saveSnapshot(cacheDir, "cow-base", { ...manifest, inputEdits });
-  writeJsonAtomic(metaPath(cacheDir), { targetRoot, ignoreGlobs, isCowVolume: support.isCowVolume } satisfies CowRunMeta);
+  writeJsonAtomic(metaPath(cacheDir), {
+    targetRoot, ignoreGlobs, isCowVolume: support.isCowVolume, isProjectTrusted: options?.isProjectTrusted !== false,
+  } satisfies CowRunMeta);
   return { baseCommit: "cow-base", cacheDir, isCowVolume: support.isCowVolume };
 }
 function statBigFile(absPath: string): BigFileStat | null {
@@ -179,6 +138,25 @@ function collectTrackedDirs(manifest: CowManifest): Set<string> {
   }
   return dirs;
 }
+function syncClonedManagedTree(workDir: string, srcTree: string, baseManifest: CowManifest, ignoreGlobs: readonly string[]): void {
+  const walk = (absDir: string, relDir: string): void => {
+    for (const ent of readSortedDirEntries(absDir)) {
+      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name), abs = path.join(absDir, ent.name);
+      const isDir = ent.isDirectory();
+      if (isIgnoredCowPath(rel, ent.name, isDir, ignoreGlobs)) continue;
+      if (isDir) {
+        walk(abs, rel);
+        if (!safeLstat(path.join(srcTree, rel))?.isDirectory()) {
+          try { if (safeLstat(abs)?.isDirectory() && readSortedDirEntries(abs).length === 0) rmdirSync(abs); } catch (err) { void err; }
+        }
+        continue;
+      }
+      if (!baseManifest.entries[rel]) rmSync(abs, { force: true });
+    }
+  };
+  walk(workDir, "");
+  for (const [rel, ent] of Object.entries(baseManifest.entries)) copyEntryInto(srcTree, workDir, rel, ent);
+}
 export function cowCreateWorkspace(input: {
   cacheDir: string; kind: "step" | "clean" | "verify" | "integrate"; id: string; baseRef: string;
   scopeRel?: string; repoRoot?: string;
@@ -193,17 +171,22 @@ export function cowCreateWorkspace(input: {
   const scopedStage = (input.kind === "clean" || input.kind === "verify") && Boolean(input.scopeRel) && !isProtectedRepoRelPath(input.scopeRel!);
   const worktreePath = scopedStage ? path.join(rawBase, input.scopeRel!) : rawBase;
   if (input.kind === "step" && safeLstat(worktreePath)) { safeRemoveTree(worktreePath); rmSync(unmergedPath(worktreePath), { force: true }); }
-  const meta = readRunMeta(input.cacheDir);
+  const meta = readRunMeta(input.cacheDir), stripSecrets = meta.isProjectTrusted === false;
   const baseManifest = readCowSnapshotManifest(input.cacheDir, input.baseRef);
   if (scopedStage && input.repoRoot) {
     const rootIgnore = loadCowIgnoreGlobs(input.repoRoot);
     stageAncestorRegularFiles(input.repoRoot, rawBase, input.scopeRel!, rootIgnore);
-    bridgeIgnoredEntries(input.repoRoot, rawBase, collectIgnoredRootEntries(input.repoRoot, rootIgnore));
+    bridgeIgnoredEntries(input.repoRoot, rawBase, collectIgnoredRootEntries(input.repoRoot, rootIgnore), { stripSecrets });
   }
-  cpSync(srcTree, worktreePath, CLONE_TREE);
-  if (meta.targetRoot && existsSync(meta.targetRoot) && input.kind !== "integrate") {
-    const ignoredRels = collectIgnoredRootEntries(meta.targetRoot, meta.ignoreGlobs, collectTrackedDirs(baseManifest));
-    bridgeIgnoredEntries(meta.targetRoot, worktreePath, ignoredRels);
+  const clonedFull = input.kind !== "integrate" && meta.isCowVolume && Boolean(meta.targetRoot) && existsSync(meta.targetRoot)
+    && cloneWorkspaceTreeCow(meta.targetRoot, worktreePath, { stripSecrets });
+  if (clonedFull) syncClonedManagedTree(worktreePath, srcTree, baseManifest, meta.ignoreGlobs);
+  else {
+    cpSync(srcTree, worktreePath, CLONE_TREE);
+    if (meta.targetRoot && existsSync(meta.targetRoot) && input.kind !== "integrate") {
+      const ignoredRels = collectIgnoredRootEntries(meta.targetRoot, meta.ignoreGlobs, collectTrackedDirs(baseManifest));
+      bridgeIgnoredEntries(meta.targetRoot, worktreePath, ignoredRels, { stripSecrets });
+    }
   }
   if (input.kind === "step") captureStepBigFileStats(worktreePath, input.baseRef, baseManifest);
   return {
@@ -337,11 +320,4 @@ export function cowRemoveWorkspace(cacheDir: string, workDir?: string): void {
   const realWork = safeRealpath(workDir);
   if (realWork.startsWith(safeRealpath(cacheDir) + path.sep)) safeRemoveTree(realWork);
 }
-export function cowCleanupRun(cacheDir?: string): void {
-  if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return;
-  const parent = path.dirname(safeRealpath(cacheDir));
-  safeRemoveTree(cacheDir);
-  try {
-    if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent);
-  } catch (err) { void err; }
-}
+export const cowCleanupRun = (cacheDir?: string): void => removeCacheRunDir(cacheDir);

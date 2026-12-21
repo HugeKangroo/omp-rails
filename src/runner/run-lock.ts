@@ -5,7 +5,7 @@ import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeSessionId, resolve
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
 import { isValidCowSnapRef } from "./cow-manifest.ts";
-import { isAllowedCowCacheDir } from "./native-cow.ts";
+import { isAllowedCowCacheDir } from "./iso-clone.ts";
 import { inspectGitRepo, pruneOrphanWorktrees } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
@@ -109,7 +109,8 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
     const prefix = safeRealpath(parsed.workspaceCacheDir) + path.sep;
     if (!checkPathIn(parsed.candidateWorktree, prefix) || parsed.steps.some((s) => !checkPathIn(s.worktreePath, prefix))) return false;
     const refs = [parsed.baseCommit, parsed.candidateCommit, ...parsed.steps.flatMap((s) => [s.baseCommit, s.commitSha])];
-    if (refs.some((r) => r !== undefined && !isValidCowSnapRef(r))) return false;
+    const validRef = parsed.workspaceDriver === "git" ? (r: string) => /^[a-f0-9]{40}$/.test(r) : isValidCowSnapRef;
+    if (refs.some((r) => r !== undefined && !validRef(r))) return false;
     return true;
   }
   if (parsed.workspaceDriver === "native_cow") return !(parsed.candidateWorktree || parsed.steps.some((s) => Boolean(s.worktreePath)));

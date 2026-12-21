@@ -220,6 +220,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       const idlePrompt = (await before({ reason: "prompt", prompt: "start", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(idlePrompt).toContain(PLAYBOOK_OPEN_TAG);
       expect(idlePrompt).not.toContain(STATE_OPEN_TAG);
+      expect(onContext({ messages: [{ role: "user", content: "idle chat" }] }, ctx)).toBeUndefined();
 
       const runFile = runStateFilePath(dir);
       mkdirSync(path.dirname(runFile), { recursive: true });
@@ -245,7 +246,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       expect(ctxRes.messages[0]).toBe(histMsg);
       expect(ctxRes.messages[1].content).toContain(STATE_OPEN_TAG);
       expect(ctxRes.messages[1].content).toContain("当前阶段规程（待确认写回）");
-      expect(ctxRes.messages[1].content).toContain("[context: 42k / 1M]");
+      expect(ctxRes.messages[1].content).not.toContain("[context:");
       expect(onContext({ messages: ctxRes.messages }, ctx)).toBeUndefined();
 
       writeFileSync(runFile, JSON.stringify({

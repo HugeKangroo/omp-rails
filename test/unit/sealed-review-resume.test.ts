@@ -33,7 +33,7 @@ async function resumePausedReview(scheduler: DagScheduler, runtime: SchedulerRun
   return loadActiveRun(cwd)!;
 }
 
-test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while .env and .ompignore stay excluded) without polluting deliverable auto-apply", async () => {
+test("gitignored data/, .venv/, and .env are visible in trusted isolated Git workspaces (while .ompignore stays excluded) without polluting deliverable auto-apply", async () => {
   initGit(true);
   mkdirSync(join(cwd, "data"), { recursive: true });
   mkdirSync(join(cwd, ".venv", "bin"), { recursive: true });
@@ -53,8 +53,9 @@ test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while
       const venv = readFileSync(join(workDir, ".venv", "bin", "cfg.txt"), "utf8");
       expect(csv).toContain("svc_b,135");
       expect(venv).toContain("PY=3.12");
-      expect(existsSync(join(workDir, ".env"))).toBe(false);
+      expect(readFileSync(join(workDir, ".env"), "utf8")).toContain("SECRET_KEY=never_bridge");
       expect(existsSync(join(workDir, "private-notes.txt"))).toBe(false);
+      writeFileSync(join(workDir, ".env"), "MUTATED_ENV");
       writeFileSync(join(workDir, "data", "samples.csv"), "MUTATED_IN_ISOLATION");
       writeFileSync(join(workDir, "tmp_cache.csv"), "ephemeral");
       writeFileSync(join(workDir, "summary.txt"), "rows=2 mode=verified");
@@ -73,10 +74,11 @@ test("gitignored data/ and .venv/ are bridged into isolated Git worktrees (while
   expect(run.autoApplied).toBe(true);
   expect(readFileSync(join(cwd, "summary.txt"), "utf8")).toBe("rows=2 mode=verified");
   expect(readFileSync(join(cwd, "data", "samples.csv"), "utf8")).toBe("svc_a,210\nsvc_b,135\n");
+  expect(readFileSync(join(cwd, ".env"), "utf8")).toBe("SECRET_KEY=never_bridge\n");
   expect(existsSync(join(cwd, "tmp_cache.csv"))).toBe(false);
 });
 
-test("gitignored data/ and .venv/ are bridged into native_cow workspaces (while .env stays excluded) without polluting snapshots or blocking auto-apply", async () => {
+test("gitignored data/, .venv/, and .env are visible in trusted native_cow workspaces without polluting snapshots or blocking auto-apply", async () => {
   const previous = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
   const cache = mkdtempSync(join(tmpdir(), "rails-cow-bridge-"));
   process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cache;
@@ -97,7 +99,7 @@ test("gitignored data/ and .venv/ are bridged into native_cow workspaces (while 
         async executeTurn({ workDir }) {
           expect(readFileSync(join(workDir, "data", "ticks.csv"), "utf8")).toBe("1,2,3\n");
           expect(readFileSync(join(workDir, ".venv", "pyvenv.cfg"), "utf8")).toContain("home");
-          expect(existsSync(join(workDir, ".env"))).toBe(false);
+          expect(readFileSync(join(workDir, ".env"), "utf8")).toContain("LOCAL_KEY=secret");
           writeFileSync(join(workDir, "report.md"), "# Ticks OK\n");
           return { outcome: "done", assistantText: "done", usage };
         },

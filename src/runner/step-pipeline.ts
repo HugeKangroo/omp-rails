@@ -14,10 +14,10 @@ import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/ty
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
 import { executeStepTurn } from "./step-executor.ts";
-import type { ExecuteStepTurnResult, ExternalSideEffectEvent } from "./step-prompt.ts";
+import type { ExecuteStepTurnResult, ExternalSideEffectEvent, SteerHandler } from "./step-prompt.ts";
 import {
   isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
-  type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome,
+  type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,
 } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 function assertActionPrerequisites(run: RunState, step: StepState): void {
@@ -29,11 +29,12 @@ function assertActionPrerequisites(run: RunState, step: StepState): void {
 export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
+  isProjectTrusted = true,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
   if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
-  workspace.ensureRunWorkspaceBaseline(run);
+  workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     return { ok: true, workDir: step.worktreePath };
@@ -140,6 +141,7 @@ async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   readOnlyRepair: boolean,
   escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
+  onRegisterSteer?: (handler: SteerHandler | null) => void,
 ): Promise<ExecuteStepTurnResult> {
   const onExternalSideEffect = step.mode === "action" || step.mode === "write"
     ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist)
@@ -150,7 +152,7 @@ async function invokeWorkerTurn(
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes,
     ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
-    onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onExternalSideEffect,
+    onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
   };
   return runtime.executeTurn
     ? runtime.executeTurn(shared)
@@ -236,50 +238,77 @@ function settleGateOutcome(
   return { settled: true };
 }
 
+function applyQueuedSteersToGate(gate: StepGateOutcome, queued: readonly string[]): { gate: StepGateOutcome; extraRound: boolean } {
+  if (!queued.length || gate.aborted || gate.needsDecision || gate.infraPaused || gate.fatal) return { gate, extraRound: false };
+  const note = queued.map((q) => `- ${q}`).join("\n");
+  return {
+    extraRound: true,
+    gate: {
+      passed: false, failureKind: "other",
+      feedback: gate.passed
+        ? `校验或复核期间收到新的运行中纠偏，请落实最新要求并重新核验：\n${note}`
+        : `${gate.feedback}\n\n同时请落实收到的新纠偏：\n${note}`,
+    },
+  };
+}
+
+async function runFreshWorkerAttempt(
+  run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
+  readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, persist: () => void,
+  lane: AgentLaneCallbacks | undefined, steerChannel: StepSteerChannel | undefined, preConflictFps: Map<string, FileFingerprint>,
+): Promise<{ assistantText: string; gate?: StepGateOutcome }> {
+  step.attempt += 1;
+  step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined; step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
+  if (step.mode === "write") {
+    step.verifiedCommitSha = undefined;
+    for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
+  }
+  persist();
+  const turn = await invokeWorkerTurn(
+    run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist, lane, steerChannel?.register,
+  );
+  step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
+  if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
+  if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
+  if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
+  return { assistantText: turn.assistantText, gate: workerInterruption(turn) };
+}
+
 export async function runStepPipeline(input: {
   run: RunState; runtime: SchedulerRuntime; step: StepState; workDir: string;
-  signal: AbortSignal; lane?: AgentLaneCallbacks; persist: () => void;
+  signal: AbortSignal; lane?: AgentLaneCallbacks; steerChannel?: StepSteerChannel; persist: () => void;
 }): Promise<void> {
-  const { run, runtime, step, workDir, signal, lane, persist } = input;
+  const { run, runtime, step, workDir, signal, lane, steerChannel, persist } = input;
   const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
   const policy = getRigorPolicy(run.rigor);
-  const hardMaxAttempts = policy.maxRepairRounds + 1 + CONVERGENCE_GRACE_ROUNDS;
+  let extraSteerRounds = 0;
+  const baseHardMax = policy.maxRepairRounds + 1 + CONVERGENCE_GRACE_ROUNDS;
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
     step.baselineIgnoredFiles = workspace.listWorkspaceIgnoredFiles(run, workDir);
     step.omittedFiles ??= [];
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
-  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= hardMaxAttempts; attempt += 1) {
-    let assistantText: string, gate: StepGateOutcome | undefined;
+  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= baseHardMax + extraSteerRounds; attempt += 1) {
     const pending = step.pendingReview;
     const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
     const preConflictFps = new Map<string, FileFingerprint>();
+    let assistantText: string, gate: StepGateOutcome | undefined;
     if (pending) {
       assistantText = pending.output; step.reviewResult = undefined; step.error = undefined;
     } else {
-      step.attempt += 1;
-      step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined; step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
-      if (step.mode === "write") {
-        step.verifiedCommitSha = undefined;
-        for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
-      }
-      persist();
-      const turn = await invokeWorkerTurn(
-        run, runtime, effectiveSettings, step, workDir,
-        readOnlyRepair, attempt > policy.escalateAfterFailures, signal, persist, lane,
-      );
-      step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
-      if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
-      if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
-      if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
-      gate = workerInterruption(turn);
-      assistantText = turn.assistantText;
+      ({ assistantText, gate } = await runFreshWorkerAttempt(
+        run, runtime, effectiveSettings, step, workDir, readOnlyRepair, attempt > policy.escalateAfterFailures,
+        signal, persist, lane, steerChannel, preConflictFps,
+      ));
     }
     if (!gate && isStepAbortedOrStopped(step, signal)) gate = { passed: false, aborted: true, feedback: "" };
     const review = { ...input, effectiveSettings, workerOutput: assistantText, pending };
     gate ??= step.mode === "write"
       ? await verifyAndReviewWriteStep(review, baselineIgnored, preConflictFps, persist)
       : await verifyAndReviewDeliverableStep(review, readOnlyRepair);
+    const steered = applyQueuedSteersToGate(gate, steerChannel?.drainQueued() ?? []);
+    gate = steered.gate;
+    if (steered.extraRound && extraSteerRounds < 2) extraSteerRounds += 1;
     const outcome = settleGateOutcome(run, step, gate, assistantText, attempt, policy, signal);
     persist();
     if (outcome.settled) return;

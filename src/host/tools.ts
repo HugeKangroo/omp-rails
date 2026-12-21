@@ -3,7 +3,7 @@ import {
   cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
-import { buildDagSteps, cleanStringList } from "../core/dag-graph.ts";
+import { buildDagSteps, cleanStringList, isLinearPlan } from "../core/dag-graph.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
@@ -14,8 +14,8 @@ import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
 import { formatAuditOutput, formatCompactStatus, formatStepDetail, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
-import { createSubagentBridge } from "./subagent-bridge.ts";
-import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
+import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
+import { buildDagApplyTool, buildStepSchema, makeSchemaKit, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
   runId: string; questions: Set<string>; answering?: boolean;
@@ -38,49 +38,6 @@ const DAG_RUN_DESCRIPTION =
   + "`read` (static analysis), `action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
   + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` for quick single steps, "
   + "or brief the user and end your turn for automatic wakeup (never emit premature final conclusions from shallow main-session reads while running, never kill running steps via `proc://.../kill`).";
-function makeSchemaKit(tb: any) {
-  const T = tb?.Type;
-  const options = (description?: string) => description ? { description } : undefined;
-  const scalar = (name: "String" | "Number" | "Boolean") => (description?: string) =>
-    T ? T[name](options(description)) : { type: name.toLowerCase(), ...options(description) };
-  return {
-    str: scalar("String"), num: scalar("Number"), bool: scalar("Boolean"),
-    arr: (items: unknown, description?: string) =>
-      T ? T.Array(items, options(description)) : { type: "array", items, ...options(description) },
-    en: (vals: readonly string[], description?: string) =>
-      T ? T.Union(vals.map((v) => T.Literal(v)), options(description)) : { type: "string", enum: [...vals], ...options(description) },
-    obj: (props: Record<string, any>, required: string[]) => {
-      if (!T) return { type: "object", properties: props, ...(required.length ? { required } : {}) };
-      const req = new Set(required), shaped: Record<string, any> = {};
-      for (const [k, v] of Object.entries(props)) shaped[k] = req.has(k) ? v : T.Optional(v);
-      return T.Object(shaped);
-    },
-  };
-}
-function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
-  return kit.obj({
-    id: kit.str("Short step id (alphanumeric, '-', '_')."),
-    title: kit.str("Short plain-language title."),
-    goal: kit.str("Concrete goal for this step."),
-    mode: kit.en(["read", "check", "action", "write"],
-      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), 'read' (static read-only, no verify), or 'action' (browser/MCP/external ops)."),
-    dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
-    acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
-    verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
-    review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
-    retryable: kit.bool("Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation (payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent operations. Ignored on write steps."),
-    join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
-    agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
-    instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
-    useSkills: kit.arr(kit.str(), "Advanced: preload selected visible OMP skill names (fixed on retry)."),
-    requiredTools: kit.arr(kit.str(), "Advanced: required OMP tool names only (put shell binaries like bun in verify)."),
-    model: kit.str("Advanced: optional model override (e.g. '@slow', '@smol')."),
-    handoff: kit.obj({
-      acceptance: kit.arr(kit.str(), "Advanced: handoff-only requirements (e.g. temporary draft), not required on final product."),
-      verify: kit.arr(kit.str(), "Advanced: handoff-only checks (check/action/write; <=5 commands total per step)."),
-    }, []),
-  }, ["id", "title", "goal", "mode"]);
-}
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
@@ -102,7 +59,7 @@ export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
 function parseEnumParam<T extends string>(raw: unknown, allowed: readonly T[], label: string): T | undefined {
   if (raw == null || (typeof raw === "string" && !raw.trim())) return;
   const value = typeof raw === "string" ? raw.trim().replace(/^"([^"]*)"$/, "$1").trim().toLowerCase() : null;
-  const match = allowed.find(item => item === value);
+  const match = allowed.find(item => item.toLowerCase() === value);
   if (!match) throw new Error(`未知${label} "${raw}"，可选值：${allowed.join(", ")}。`);
   return match;
 }
@@ -126,18 +83,23 @@ function parseDagRunOptions(params: Record<string, unknown>) {
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
 }
-function runningWaitGuidance(mode: RailsSettings["mode"] | undefined, forLaunch = false): string {
+function runningWaitGuidance(mode: RailsSettings["mode"] | undefined, forLaunch = false, parallel = false): string {
   if (mode === "strict_coordinator") {
     return forLaunch ? "请简报进度并结束本轮等待自动唤醒" : "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。";
   }
+  if (parallel) {
+    return forLaunch
+      ? "多步并行已启动，无需调用 wait，请直接简报分工并结束本轮等待自动唤醒（勿轮询 status）"
+      : "多步并行运行中，请直接简报进度并结束本轮等待自动唤醒（勿调 wait 或 status 轮询，完成前勿拿粗读提前下最终结论）。";
+  }
   return forLaunch
-    ? "短任务可调用 wait 等待完成并直接交付；多步并行或单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）"
+    ? "短任务可调用 wait 等待完成并直接交付；单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）"
     : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等自动唤醒（wait 超时未完时直接简报进度结束本轮，勿拿粗读提前下最终结论）。";
 }
 function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   const { due } = runProgress(run);
   if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
-  return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(mode) : "";
+  return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(mode, false, !isLinearPlan(run.steps)) : "";
 }
 function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unknown>, cwd: string, settings: RailsSettings, ctx: any) {
   const opt = parseDagRunOptions(params);
@@ -190,7 +152,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         });
         brief?.consume(run.runId);
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true)}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
@@ -292,8 +254,8 @@ async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params,
     heading = "已从保留现场恢复。";
   } else {
     const steps = parseStepsParam(params.steps);
-    if (params.applyMode !== undefined && params.applyMode !== "confirm") return textResult("追加时只允许收紧为 confirm。");
-    run = scheduler.extendRun(steps, runtime, params.applyMode, brief?.humanPrompts);
+    if (params.applyMode != null && params.applyMode !== "confirm") return textResult("追加时只允许收紧为 confirm。");
+    run = scheduler.extendRun(steps, runtime, params.applyMode === "confirm" ? "confirm" : undefined, brief?.humanPrompts);
     heading = `已追加 ${steps.length} 个下游步骤。`;
   }
   brief?.consume(run.runId);
@@ -308,14 +270,16 @@ async function handleModeSwitchAction(deps: ToolBindingDeps, ctx: any, action: "
 }
 function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   return {
-    name: "dag_control", label: "Control Background Plan",
+    name: "dag_control", label: "Control Background Plan", loadMode: "essential" as const,
     approval: (args: Record<string, unknown>) => (args?.action === "status" ? "read" as const : "write" as const),
     formatApprovalDetails: (args: Record<string, unknown>) =>
-      [args?.action && `action=${args.action}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason).slice(0, 100)].filter(Boolean).join(" · "),
-    description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend, answer, cancel, or switch to 'direct' (native OMP with user confirmation) / 'layered' (restore isolated mode) in assist mode.",
+      [args?.action && `action=${args.action}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason || args?.message).slice(0, 100)].filter(Boolean).join(" · "),
+    description: "Control the current session's dag_run (no runId arg): status, steer (mid-run guidance/queue to running step), pause/resume, extend, answer, cancel, or switch to 'direct' / 'layered' in assist mode.",
     parameters: kit.obj({
-      action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
-      stepId: kit.str("Target step id for 'status', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan operation."),
+      action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
+      stepId: kit.str("Target step id for 'status', 'steer', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan or all-running-steps operation."),
+      message: kit.str("Mid-run guidance/correction for action='steer' (delivered live to the active worker session or queued before pass, and synced into blind review criteria)."),
+      deliverAs: kit.en(["steer", "followUp"], "For action='steer': 'steer' (default, interrupt at next turn boundary) or 'followUp' (queue after current completion)."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
       reason: kit.str("Optional reason for action='direct' (assist mode only: asks user confirmation for native direct execution; NOT needed for local git add/commit/branch/stash — run those directly via bash)."),
       briefTurns: kit.num(BRIEF_TURNS),
@@ -332,8 +296,13 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       const stepId = typeof params.stepId === "string" ? params.stepId.trim() : undefined;
       const scope = deps.currentReply?.();
       try {
-        if (params.stepId !== undefined && !stepId) throw new Error("无效 stepId，未执行操作。");
+        if (params.stepId != null && !stepId) throw new Error("无效 stepId，未执行操作。");
         if (action === "status") return controlStatus(scheduler.getRun(), stepId, settings.mode);
+        if (action === "steer") {
+          const deliverAs = parseEnumParam(params.deliverAs, ["steer", "followUp"] as const, " deliverAs");
+          const res = await scheduler.steerStep(stepId, trimStr(params.message), { deliverAs });
+          return controlResult(ctx, settings, res.run, formatSteerHeading(res, deliverAs), scope);
+        }
         if (action === "pause" || action === "cancel") {
           const pending = deps.currentPrompts?.(cwd);
           const run = action === "pause" ? scheduler.pauseRun(stepId) : await scheduler.cancelRun(stepId);

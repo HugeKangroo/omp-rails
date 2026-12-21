@@ -11,9 +11,10 @@ import {
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
 import { isRunActive, loadActiveRun, withRunLock } from "./run-lock.ts";
 import {
-  computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
-  isAlreadyFullyVerifiedSingleStep, passedWriteSteps,
+  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
+  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
 } from "./run-verify.ts";
+import type { SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
 export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
@@ -32,7 +33,7 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
   };
 }
 const cowUndoCapForRun = (run: RunState): number =>
-  workspace.isCowRun(run) ? (run.isCowVolume ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
+  (workspace.isCowRun(run) || !workspace.hasHostGitBaseCommit(run)) ? (run.isCowVolume ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
   if (!run.candidateCommit) return inspect();
   if (workspace.isCowRun(run)) return inspect(cowSnapshotTreePath(run.workspaceCacheDir!, run.candidateCommit));
@@ -137,7 +138,7 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
     const projectRelFiles = preview ? workspace.toProjectRelPaths(run, preview.changedFiles) : [];
     const governance = inspectRunGovernance(run, isProjectTrusted, projectRelFiles, candidateDir);
     const unrestorableFiles = preview?.changedFiles.length
-      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, run.isGitRepo ? run.baseCommit : undefined, { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
+      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, workspace.hasHostGitBaseCommit(run) ? run.baseCommit : undefined, { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
       : [];
     const displayPreview = preview && run.scopeDir
       ? { ...preview, changedFiles: projectRelFiles, inputEdits: workspace.toProjectRelPaths(run, preview.inputEdits ?? []) } : preview;
@@ -159,7 +160,7 @@ function sameFiles(left: readonly string[], right: readonly string[]): boolean {
   return exp.length === act.length && exp.every((f, i) => f === act[i]);
 }
 function prepareUndo(run: RunState, targetRoot: string, files: readonly string[], approved: ApprovedApplyTarget) {
-  const baseCommit = run.isGitRepo ? run.baseCommit : undefined, cowUndoCapBytes = cowUndoCapForRun(run);
+  const baseCommit = workspace.hasHostGitBaseCommit(run) ? run.baseCommit : undefined, cowUndoCapBytes = cowUndoCapForRun(run);
   const { limited, expected } = inspectCandidate(run, (candidateDir) => ({
     limited: listUnrestorableUndoFiles(targetRoot, files, baseCommit, { cowUndoCapBytes, candidateDir }),
     expected: new Map(files.map((rel) => [rel, captureWorkspaceFingerprint(candidateDir!, rel)])),
@@ -309,6 +310,33 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     else if (run.status === "ready_to_apply") hold(res.error ?? "自动写回未能执行");
     else onPersist();
   });
+}
+export async function finalizeSettledCandidate(
+  run: RunState,
+  deps: {
+    isTrusted: boolean;
+    runtime: SchedulerRuntime | null;
+    isCurrent: () => boolean;
+    persist: () => boolean;
+    setVerifyAbort: (ctrl: AbortController | null) => void;
+  },
+): Promise<void> {
+  await Promise.resolve();
+  integrateSettledRun(run, deps.isTrusted);
+  if (!deps.persist() || !deps.isCurrent()) return;
+  if (run.status === "verifying" && run.candidateCommit && deps.runtime) {
+    const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
+    deps.setVerifyAbort(ctrl);
+    try {
+      const check = await verifyIntegratedCandidate(run, { ...deps.runtime, signal: ctrl.signal });
+      if (ctrl.signal.aborted || !deps.isCurrent() || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
+      applyIntegratedVerifyOutcome(run, expectedCandidate, check, deps.isTrusted);
+      if (!deps.persist() || !deps.isCurrent()) return;
+    } finally { deps.setVerifyAbort(null); }
+  }
+  if (run.status === "ready_to_apply" && run.applyMode === "auto") {
+    tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run));
+  }
 }
 export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoResult {
   if (isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };

@@ -788,10 +788,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       }
       expect(toolCallHook({ toolName: "bash", input: { command: `cd ${nonGit} && dag_run --help` } }, ctx)).toBeUndefined();
 
-      // Core launch & delivery tools promote via loadMode="essential" in OMP >=19.7; mid-run control & audit stay discoverable on demand:
+      // Core launch, mid-run control & delivery tools promote via loadMode="essential" in OMP >=19.7; audit stays discoverable on demand:
       expect(tools.get("dag_run")?.loadMode).toBe("essential");
+      expect(tools.get("dag_control")?.loadMode).toBe("essential");
       expect(tools.get("dag_apply")?.loadMode).toBe("essential");
-      expect(tools.get("dag_control")?.loadMode).toBeUndefined();
       expect(tools.get("project_audit")?.loadMode).toBeUndefined();
       const project = { ...ctx, startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }) };
       const res = await tools.get("dag_run")!.execute("d1", { goal: "Update local notes safely in non-Git dir" }, undefined, undefined, project);

@@ -1,0 +1,294 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { compactMessageForHub, createSubagentBridge } from "../../src/host/subagent-bridge.ts";
+import { registerHarnessTools } from "../../src/host/tools.ts";
+import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
+import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { formatStepLaneDelivery } from "../../src/runner/run-store.ts";
+import { buildIsolatedChildSettings, executeStepTurn } from "../../src/runner/step-executor.ts";
+import type { LaneIncomingMessage, SchedulerRuntime } from "../../src/runner/step-verify.ts";
+
+const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+const roots: string[] = [];
+const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+
+function makeProject(): string {
+  const root = mkdtempSync(path.join(tmpdir(), "rails-steer-res-"));
+  roots.push(root);
+  process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(root, "cache");
+  const cwd = path.join(root, "proj");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(path.join(cwd, "a.ts"), "export const a = 1;\n");
+  writeFileSync(path.join(cwd, "b.ts"), "export const b = 1;\n");
+  writeFileSync(path.join(cwd, "c.ts"), "export const c = 1;\n");
+  writeFileSync(path.join(cwd, "d.ts"), "export const d = 1;\n");
+  return cwd;
+}
+
+afterEach(() => {
+  if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+  else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+
+describe("live steer/followUp, parallel memory controls & balanced multi-write review deferral", () => {
+  test("startAgent.onMessage and dag_control(action='steer') deliver live steer/followUp to worker sessions, update blind review brief, and reject non-running targets", async () => {
+    const cwd = makeProject();
+    const scheduler = new DagScheduler();
+    const steeredCalls: Array<{ mode: string; text: string }> = [];
+    const seenReviewBriefs: string[] = [];
+    const registeredOnMessages: Array<(msg: LaneIncomingMessage) => Promise<void> | void> = [];
+    const startedWorker = Promise.withResolvers<void>();
+    const releaseWorker = Promise.withResolvers<void>();
+
+    const hostCtx = {
+      cwd, hasUI: true,
+      startAgent: async (spec: any, runFn: any) => {
+        if (spec.onMessage) registeredOnMessages.push(spec.onMessage);
+        const ctrl = new AbortController();
+        const done = Promise.resolve(runFn({ id: "agent-s1", signal: ctrl.signal, setActivity: () => undefined, append: () => undefined })).then(() => undefined);
+        return { id: "agent-s1", done, close: async () => ctrl.abort() };
+      },
+    };
+    const fakePi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              steer: async (text: string) => {
+                if (isReview) throw new Error("blind review must never be steered");
+                steeredCalls.push({ mode: "steer", text });
+              },
+              followUp: async (text: string) => {
+                if (isReview) throw new Error("blind review must never be steered");
+                steeredCalls.push({ mode: "followUp", text });
+              },
+              prompt: async (promptText: string) => {
+                if (isReview) {
+                  seenReviewBriefs.push(promptText);
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nVerified updated constraint." }], usage });
+                  return;
+                }
+                startedWorker.resolve();
+                await releaseWorker.promise;
+                messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Summary\nApplied live steer." }], usage });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+
+    const tools = new Map<string, any>();
+    registerHarnessTools({
+      pi: { ...fakePi, registerTool: (t: any) => tools.set(t.name, t) },
+      getScheduler: () => scheduler,
+      resolveRepoRoot: () => cwd,
+      resolveTrust: () => true,
+      loadSettings: () => ({ ...DEFAULT_SETTINGS, rigor: "balanced" }),
+    });
+
+    scheduler.startRun({
+      cwd, goal: "Inspect code",
+      steps: [{ id: "s1", title: "Inspect", goal: "inspect", mode: "read" }],
+      runtime: { pi: fakePi, hostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, launcher: createSubagentBridge(hostCtx) },
+    });
+    await startedWorker.promise;
+
+    expect(registeredOnMessages).toHaveLength(1);
+    await registeredOnMessages[0]!({ from: "user", text: "also check error codes", operator: true });
+
+    const controlRes = await tools.get("dag_control")!.execute(
+      "st1", { action: "steer", stepId: "s1", message: "focus on edge cases", deliverAs: "followUp" }, undefined, undefined, hostCtx,
+    );
+    expect(controlRes.content[0].text).toContain("已排队投递至运行中子会话（s1）");
+    const nullParamRes = await tools.get("dag_control")!.execute(
+      "st2", { action: "steer", stepId: null, deliverAs: null, message: "keep assertions clear" }, undefined, undefined, hostCtx,
+    );
+    expect(nullParamRes.content[0].text).toContain("已实时投递至运行中子会话（s1）");
+    expect(steeredCalls).toHaveLength(3);
+    expect(steeredCalls[0]!.mode).toBe("steer");
+    expect(steeredCalls[0]!.text).toContain("also check error codes");
+    expect(steeredCalls[1]!.mode).toBe("followUp");
+    expect(steeredCalls[1]!.text).toContain("focus on edge cases");
+    expect(steeredCalls[2]!.mode).toBe("steer");
+    expect(steeredCalls[2]!.text).toContain("keep assertions clear");
+
+    releaseWorker.resolve();
+    await scheduler.waitForIdle();
+
+    expect(scheduler.getRun()!.status).toBe("completed");
+    expect(seenReviewBriefs).toHaveLength(1);
+    expect(seenReviewBriefs[0]).toContain("also check error codes");
+    expect(seenReviewBriefs[0]).toContain("focus on edge cases");
+
+    // Broadcast on completed lane is ignored cleanly; direct steer after completion is rejected:
+    await expect(registeredOnMessages[0]!({ from: "main", text: "ping", broadcast: true })).resolves.toBeUndefined();
+    const late = await tools.get("dag_control")!.execute("st2", { action: "steer", stepId: "s1", message: "too late" }, undefined, undefined, hostCtx);
+    expect(late.content[0].text).toContain("操作失败");
+  });
+
+  test("steer arriving during blind review queues safely without steering the reviewer and forces a follow-up repair turn", async () => {
+    const cwd = makeProject();
+    const scheduler = new DagScheduler();
+    const inReview = Promise.withResolvers<void>();
+    const releaseReview = Promise.withResolvers<void>();
+    let workerTurns = 0;
+    const repairFeedbacks: string[] = [];
+
+    const runtime: SchedulerRuntime = {
+      settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+      isProjectTrusted: true,
+      executeTurn: async ({ repairFeedback }) => {
+        workerTurns += 1;
+        if (repairFeedback) repairFeedbacks.push(repairFeedback);
+        return { outcome: "done", assistantText: `## Summary\nTurn ${workerTurns}`, usage };
+      },
+      reviewStep: async () => {
+        if (workerTurns === 1) {
+          inReview.resolve();
+          await releaseReview.promise;
+        }
+        return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+      },
+    };
+
+    scheduler.startRun({
+      cwd, goal: "Review-window steer",
+      steps: [{ id: "s1", title: "Analyze", goal: "analyze", mode: "read", review: true }],
+      runtime,
+    });
+    await inReview.promise;
+    const queued = await scheduler.steerStep("s1", "include latency breakdown");
+    expect(queued.live).toEqual([]);
+    expect(queued.queued).toEqual(["s1"]);
+    releaseReview.resolve();
+    await scheduler.waitForIdle();
+
+    expect(scheduler.getRun()!.status).toBe("completed");
+    expect(workerTurns).toBe(2);
+    expect(repairFeedbacks[0]).toContain("include latency breakdown");
+  });
+
+  test("child sessions respect subagentLspWritethroughSettings, gate LSP/MCP by mode & mounted servers, skip templates/commands, and cap Hub mirror toolResults", async () => {
+    const cwd = makeProject();
+    let capturedOverrides: Record<string, unknown> | undefined;
+    buildIsolatedChildSettings({
+      pi: {
+        settings: { kind: "base" },
+        MEMORY_OFF_SETTINGS: { "memory.backend": "off", "autolearn.enabled": false },
+        subagentLspWritethroughSettings: () => ({ "lsp.formatOnWrite": false, "lsp.diagnosticsOnWrite": false, "lsp.diagnosticsOnEdit": false }),
+        createSubagentSettings: (_b: unknown, ov: Record<string, unknown>) => { capturedOverrides = ov; return ov; },
+      },
+    }, undefined, undefined, true);
+    expect(capturedOverrides).toEqual({
+      "memory.backend": "off",
+      "autolearn.enabled": false,
+      "lsp.formatOnWrite": false,
+      "lsp.diagnosticsOnWrite": false,
+      "lsp.diagnosticsOnEdit": false,
+      "advisor.enabled": false,
+      "todo.reminders": false,
+      "workspace.additionalDirectories": [],
+    });
+
+    const seenOpts: any[] = [];
+    const makePi = (allTools: any[]) => ({
+      getAllTools: () => allTools,
+      pi: {
+        createAgentSession: async (opts: any) => {
+          seenOpts.push(opts);
+          return { session: { prompt: async () => undefined, messages: [{ role: "assistant", content: "ok", usage }], dispose: async () => undefined } };
+        },
+      },
+    });
+    const baseInput = { hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: cwd, repoRoot: cwd, isProjectTrusted: true, upstreamSummaries: [] };
+
+    // mode=read skips both LSP and MCP even when host has MCP servers mounted:
+    await executeStepTurn({
+      ...baseInput, pi: makePi([{ name: "mcp_demo", mcpServerName: "demo" }]),
+      step: buildDagSteps([{ id: "r", title: "R", goal: "read", mode: "read" }])[0]!,
+    });
+    expect(seenOpts.at(-1).enableLsp).toBe(false);
+    expect(seenOpts.at(-1).enableMCP).toBe(false);
+    expect(seenOpts.at(-1).promptTemplates).toEqual([]);
+    expect(seenOpts.at(-1).slashCommands).toEqual([]);
+
+    // mode=write with 0 mounted MCP servers skips MCP discovery while keeping on-demand LSP:
+    await executeStepTurn({
+      ...baseInput, pi: makePi([{ name: "read" }, { name: "write" }]),
+      step: buildDagSteps([{ id: "w", title: "W", goal: "write", mode: "write" }])[0]!,
+    });
+    expect(seenOpts.at(-1).enableLsp).toBe(true);
+    expect(seenOpts.at(-1).enableMCP).toBe(false);
+
+    // mode=action without lsp skips LSP and inherits MCP when host has mounted MCP servers:
+    await executeStepTurn({
+      ...baseInput, pi: makePi([{ name: "mcp_demo", mcpServerName: "demo" }]),
+      step: buildDagSteps([{ id: "a", title: "A", goal: "act", mode: "action" }])[0]!,
+    });
+    expect(seenOpts.at(-1).enableLsp).toBe(false);
+    expect(seenOpts.at(-1).enableMCP).toBe(true);
+
+    // compactMessageForHub trims oversized toolResult text without mutating original message:
+    const huge = { role: "toolResult", toolName: "read", content: [{ type: "text", text: "A".repeat(20_000) }] };
+    const compacted = compactMessageForHub(huge) as any;
+    expect(huge.content[0]!.text.length).toBe(20_000);
+    expect(compacted.content[0].text.length).toBeLessThanOrEqual(12_050);
+    expect(compacted.content[0].text).toContain("已截断");
+  });
+
+  test("balanced multi-write steps with acceptance defer per-step blind review to one integrated review while preserving handoff, protected, strict, and parallel guidance", async () => {
+    const cwd = makeProject();
+    const wStep = buildDagSteps([{ id: "w1", title: "W1", goal: "g", mode: "write", acceptance: ["a.ts fixed"] }])[0]!;
+    const handoffStep = buildDagSteps([{ id: "w2", title: "W2", goal: "g", mode: "write", handoff: { acceptance: ["draft ready"] } }])[0]!;
+
+    expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: wStep, changedFiles: ["a.ts", "b.ts", "c.ts"], deferToIntegratedReview: true })).toBe(false);
+    expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: wStep, changedFiles: ["AGENTS.md"], deferToIntegratedReview: true })).toBe(true);
+    expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, step: handoffStep, changedFiles: ["a.ts"], deferToIntegratedReview: true })).toBe(true);
+    expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, step: wStep, changedFiles: ["a.ts"], deferToIntegratedReview: true })).toBe(true);
+    expect(shouldTriggerBlindReview({ settings: { ...DEFAULT_SETTINGS, rigor: "strict" }, step: wStep, changedFiles: ["a.ts"], deferToIntegratedReview: true })).toBe(true);
+
+    // Full 4-way parallel write run in balanced mode executes ONLY 1 integrated blind review carrying all 4 acceptance criteria:
+    const reviewedSteps: Array<{ id: string; acceptance?: string[] }> = [];
+    const scheduler = new DagScheduler();
+    scheduler.startRun({
+      cwd, goal: "4-way parallel",
+      steps: ["a", "b", "c", "d"].map((k) => ({ id: `fix-${k}`, title: `Fix ${k}`, goal: `fix ${k}`, mode: "write", acceptance: [`${k}.ts updated`] })),
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+        isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          const k = step.id.slice(-1);
+          writeFileSync(path.join(workDir, `${k}.ts`), `export const ${k} = 2;\n`);
+          return { outcome: "done", assistantText: `updated ${k}`, usage };
+        },
+        reviewStep: async ({ step }) => {
+          reviewedSteps.push({ id: step.id, acceptance: step.acceptance });
+          return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+        },
+      },
+    });
+    await scheduler.waitForIdle();
+    expect(scheduler.getRun()!.status).toBe("ready_to_apply");
+    expect(reviewedSteps).toHaveLength(1);
+    expect(reviewedSteps[0]!.id).toBe("_integrate");
+    expect(reviewedSteps[0]!.acceptance).toEqual(["a.ts updated", "b.ts updated", "c.ts updated", "d.ts updated"]);
+
+    const midRun = {
+      ...scheduler.getRun()!, status: "running" as const,
+      steps: scheduler.getRun()!.steps.map((s, i) => ({ ...s, status: i === 0 ? "passed" as const : "running" as const })),
+    };
+    const laneMsg = formatStepLaneDelivery(midRun, midRun.steps[0]!);
+    expect(laneMsg).toContain("无需调用 dag_control(status) 或 wait");
+  });
+});

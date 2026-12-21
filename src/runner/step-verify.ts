@@ -9,18 +9,83 @@ import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindRevi
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { externalIssue } from "../core/receipts.ts";
-import { changesSince, offloadStepSummary } from "./reports.ts";
-import type { ExecuteStepTurnResult, StepTurnRequest } from "./step-prompt.ts";
+import { applyUserBrief, changesSince, offloadStepSummary } from "./reports.ts";
+import type { ExecuteStepTurnResult, SteerDeliveryMode, SteerHandler, StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
   const isTerminalStep = !run.steps.some(other => other.dependsOn.includes(step.id));
   const deferToIntegratedReview = step.mode === "write" && run.steps.filter(s => s.mode === "write").length >= 2;
   return { isTerminalStep, deferToIntegratedReview };
 }
+export interface LaneIncomingMessage { from: string; text: string; operator?: boolean; broadcast?: boolean; }
+export interface SteerStepOptions { deliverAs?: SteerDeliveryMode; from?: string; operator?: boolean; }
+export interface SteerStepResult { run: RunState; live: string[]; queued: string[]; }
+export interface StepSteerChannel { register: (handler: SteerHandler | null) => void; drainQueued: () => string[]; }
+export class StepSteerRegistry {
+  private readonly handlers = new Map<string, SteerHandler>();
+  private readonly queued = new Map<string, string[]>();
+  private readonly activities = new Map<string, (label: string) => void>();
+  forStep(stepId: string, setActivity?: (label: string) => void): StepSteerChannel {
+    if (setActivity) this.activities.set(stepId, setActivity);
+    return {
+      register: (h) => { if (h) this.handlers.set(stepId, h); else this.handlers.delete(stepId); },
+      drainQueued: () => { const list = this.queued.get(stepId) ?? []; this.queued.delete(stepId); return list; },
+    };
+  }
+  clear(stepId?: string): void {
+    if (!stepId) { this.handlers.clear(); this.queued.clear(); this.activities.clear(); return; }
+    this.handlers.delete(stepId); this.queued.delete(stepId); this.activities.delete(stepId);
+  }
+  bindLaneMessage(
+    isCurrentRun: () => boolean, resolveRunningId: () => string | undefined,
+    deliver: (stepId: string, text: string, opts: SteerStepOptions) => Promise<unknown>,
+  ) {
+    return async (msg: LaneIncomingMessage): Promise<void> => {
+      if (!isCurrentRun()) { if (msg.broadcast) return; throw new Error("当前后台计划已切换或结束。"); }
+      const targetId = resolveRunningId();
+      if (!targetId) { if (msg.broadcast) return; throw new Error("该步骤当前未在运行中，无法接收运行中消息。"); }
+      await deliver(targetId, msg.text, { deliverAs: "steer", from: msg.from, operator: msg.operator });
+    };
+  }
+  async deliver(run: RunState, stepId: string | undefined, rawText: string, options: SteerStepOptions | undefined, persist: () => void): Promise<SteerStepResult> {
+    const text = rawText.trim();
+    if (!text) throw new Error("纠偏内容 message 不能为空。");
+    const targets = stepId ? run.steps.filter((s) => s.id === stepId) : run.steps.filter((s) => s.status === "running");
+    if (stepId && targets.length === 0) throw new Error(`未找到步骤 "${stepId}"。`);
+    if (targets.length === 0) throw new Error("当前没有正在运行中的步骤可接收纠偏。");
+    const nonRunning = targets.filter((s) => s.status !== "running");
+    if (nonRunning.length > 0) {
+      const desc = nonRunning.map((s) => `${s.id}(${s.status})`).join(", ");
+      throw new Error(`目标步骤当前未在运行中（${desc}），无法发送运行中纠偏；待拍板请用 answer，已完成请用 extend。`);
+    }
+    const mode: SteerDeliveryMode = options?.deliverAs === "followUp" ? "followUp" : "steer";
+    const who = options?.operator ? "用户" : (options?.from?.trim() || "主会话");
+    applyUserBrief(run, [`[运行中纠偏 · ${who} → ${targets.map((s) => s.id).join(", ")}] ${text}`]);
+    persist();
+    const promptMsg = `[Mid-run guidance from ${options?.operator ? "user" : "coordinator"} (${mode})]\n${text}\nApply this updated requirement to the current step while preserving verified work.`;
+    const live: string[] = [], queued: string[] = [];
+    for (const step of targets) {
+      const handler = this.handlers.get(step.id);
+      if (handler) {
+        try {
+          await handler(promptMsg, mode);
+          this.activities.get(step.id)?.(`${step.title}: 已接收${mode === "followUp" ? "排队" : "实时"}纠偏`);
+          live.push(step.id);
+          continue;
+        } catch (err) { void err; }
+      }
+      const list = this.queued.get(step.id) ?? [];
+      list.push(text);
+      this.queued.set(step.id, list);
+      queued.push(step.id);
+    }
+    return { run, live, queued };
+  }
+}
 export interface AgentLaneCallbacks { setActivity: (label: string) => void; appendMessage: (msg: unknown) => void; signal: AbortSignal; agentHubId?: string; }
 export interface AgentLaneLauncher {
   launch(
-    opts: { agent: string; assignment: string; label: string },
+    opts: { agent: string; assignment: string; label: string; onMessage?: (msg: LaneIncomingMessage) => Promise<void> | void },
     work: (lane: AgentLaneCallbacks) => Promise<string>,
   ): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
 }

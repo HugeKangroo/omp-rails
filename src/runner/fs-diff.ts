@@ -8,7 +8,7 @@ import {
   parentEscapesWorkspace, pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
 } from "../core/paths.ts";
 import { hashFileStreaming, MAX_VERIFIED_HASH_BYTES } from "./cow-manifest.ts";
-import { resolveCowProjectCacheBase } from "./native-cow.ts";
+import { resolveCowProjectCacheBase } from "./iso-clone.ts";
 import { gitPathAbsentAtCommit, readGitBlobAtCommit } from "./worktree.ts";
 const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;

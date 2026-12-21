@@ -228,64 +228,57 @@ test("ordinary decisions accept compound answers ending with a question while pu
   expect(interpretDecision(held, "已人工核实完成，顺便问下能重试吗？")).toBeUndefined();
 });
 
-test("single-model transient 429 retries once with short backoff while permanent quota error pauses immediately", async () => {
-  const prevDelay = process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
-  process.env.OMP_RAILS_TRANSIENT_RETRY_MS = "1";
-  try {
-    const cwd = project();
-    const makePi = (errors: string[]) => {
-      let calls = 0;
-      return {
-        getCalls: () => calls,
-        pi: {
-          createAgentSession: async () => {
-            calls += 1;
-            const err = errors[calls - 1];
-            const messages: any[] = [];
-            return {
-              session: {
-                messages,
-                getActiveToolNames: () => ["read"],
-                getAllToolNames: () => ["read"],
-                setActiveToolsByName: async () => undefined,
-                prompt: async () => {
-                  messages.push(err
-                    ? { role: "assistant", stopReason: "error", errorMessage: err, content: [], usage: { inputTokens: 5, outputTokens: 0, costUsd: 0 } }
-                    : { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Recovered OK" }], usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } });
-                },
-                dispose: async () => undefined,
+test("single-model infra errors delegate retries to OMP native AgentSession.retry and pause cleanly without duplicate plugin retries", async () => {
+  const cwd = project();
+  const makePi = (errors: string[]) => {
+    let calls = 0;
+    return {
+      getCalls: () => calls,
+      pi: {
+        createAgentSession: async () => {
+          calls += 1;
+          const err = errors[calls - 1];
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                messages.push(err
+                  ? { role: "assistant", stopReason: "error", errorMessage: err, content: [], usage: { inputTokens: 5, outputTokens: 0, costUsd: 0 } }
+                  : { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Recovered OK" }], usage: { inputTokens: 10, outputTokens: 5, costUsd: 0 } });
               },
-            };
-          },
+              dispose: async () => undefined,
+            },
+          };
         },
-      };
+      },
     };
-    const hostCtx = { model: { provider: "main", id: "flash-default", input: ["text"] } };
-    const transientPi = makePi(["HTTP 429 Too Many Requests"]);
-    const s1 = new DagScheduler();
-    s1.startRun({
-      cwd, goal: "transient recovery",
-      steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
-      runtime: { pi: transientPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
-    });
-    await s1.waitForIdle();
-    expect(s1.getRun()!.status).toBe("completed");
-    expect(transientPi.getCalls()).toBe(2);
+  };
+  const hostCtx = { model: { provider: "main", id: "flash-default", input: ["text"] } };
+  const transientPi = makePi(["HTTP 429 Too Many Requests"]);
+  const s1 = new DagScheduler();
+  s1.startRun({
+    cwd, goal: "transient infra pause",
+    steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
+    runtime: { pi: transientPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
+  });
+  await s1.waitForIdle();
+  expect(s1.getRun()!.status).toBe("paused");
+  expect(transientPi.getCalls()).toBe(1);
 
-    const quotaPi = makePi(["The usage limit has been reached (code=usage_limit_reached)"]);
-    const s2 = new DagScheduler();
-    s2.startRun({
-      cwd: project(), goal: "permanent quota pause",
-      steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
-      runtime: { pi: quotaPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
-    });
-    await s2.waitForIdle();
-    expect(s2.getRun()!.status).toBe("paused");
-    expect(quotaPi.getCalls()).toBe(1);
-  } finally {
-    if (prevDelay === undefined) delete process.env.OMP_RAILS_TRANSIENT_RETRY_MS;
-    else process.env.OMP_RAILS_TRANSIENT_RETRY_MS = prevDelay;
-  }
+  const quotaPi = makePi(["The usage limit has been reached (code=usage_limit_reached)"]);
+  const s2 = new DagScheduler();
+  s2.startRun({
+    cwd: project(), goal: "permanent quota pause",
+    steps: [{ id: "r", title: "r", goal: "read", mode: "read", review: false }],
+    runtime: { pi: quotaPi, hostCtx, isProjectTrusted: true, settings: { ...settings, rigor: "fast" } },
+  });
+  await s2.waitForIdle();
+  expect(s2.getRun()!.status).toBe("paused");
+  expect(quotaPi.getCalls()).toBe(1);
 });
 
 test("integrated review rejection guides caller to extend and repair without rerunning passed branches", async () => {

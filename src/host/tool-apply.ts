@@ -15,6 +15,49 @@ export interface ApplySchemaKit {
   en: (vals: readonly string[], d?: string) => any;
   obj: (props: Record<string, any>, required: string[]) => any;
 }
+export function makeSchemaKit(tb: any) {
+  const T = tb?.Type;
+  const options = (description?: string) => description ? { description } : undefined;
+  const scalar = (name: "String" | "Number" | "Boolean") => (description?: string) =>
+    T ? T[name](options(description)) : { type: name.toLowerCase(), ...options(description) };
+  return {
+    str: scalar("String"), num: scalar("Number"), bool: scalar("Boolean"),
+    arr: (items: unknown, description?: string) =>
+      T ? T.Array(items, options(description)) : { type: "array", items, ...options(description) },
+    en: (vals: readonly string[], description?: string) =>
+      T ? T.Union(vals.map((v) => T.Literal(v)), options(description)) : { type: "string", enum: [...vals], ...options(description) },
+    obj: (props: Record<string, any>, required: string[]) => {
+      if (!T) return { type: "object", properties: props, ...(required.length ? { required } : {}) };
+      const req = new Set(required), shaped: Record<string, any> = {};
+      for (const [k, v] of Object.entries(props)) shaped[k] = req.has(k) ? v : T.Optional(v);
+      return T.Object(shaped);
+    },
+  };
+}
+export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
+  return kit.obj({
+    id: kit.str("Short step id (alphanumeric, '-', '_')."),
+    title: kit.str("Short plain-language title."),
+    goal: kit.str("Concrete goal for this step."),
+    mode: kit.en(["read", "check", "action", "write"],
+      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), 'read' (static read-only, no verify), or 'action' (browser/MCP/external ops)."),
+    dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
+    acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
+    verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
+    review: kit.bool("Optional: false skips fast or intermediate balanced review (protected files, deliverables & strict steps still require review)."),
+    retryable: kit.bool("Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation (payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent operations. Ignored on write steps."),
+    join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
+    agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
+    instructions: kit.str("Advanced: explicit method/order/fallback for this step (never include secrets)."),
+    useSkills: kit.arr(kit.str(), "Advanced: preload selected visible OMP skill names (fixed on retry)."),
+    requiredTools: kit.arr(kit.str(), "Advanced: required OMP tool names only (put shell binaries like bun in verify)."),
+    model: kit.str("Advanced: optional model override (e.g. '@slow', '@smol')."),
+    handoff: kit.obj({
+      acceptance: kit.arr(kit.str(), "Advanced: handoff-only requirements (e.g. temporary draft), not required on final product."),
+      verify: kit.arr(kit.str(), "Advanced: handoff-only checks (check/action/write; <=5 commands total per step)."),
+    }, []),
+  }, ["id", "title", "goal", "mode"]);
+}
 export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   resolveSessionId?: (ctx: any) => string | undefined;

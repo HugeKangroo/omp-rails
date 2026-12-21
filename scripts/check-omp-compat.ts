@@ -42,6 +42,8 @@ const API_CONTRACT: readonly ApiSpec[] = [
   { path: "pi.arktype.withJsonSchema", expected: "function", required: false, usedBy: "src/host/tools.ts" },
   { path: "pi.pi.createAgentSession", expected: "function", required: true, usedBy: "src/runner/step-executor.ts" },
   { path: "pi.pi.createSubagentSettings", expected: "function", required: true, usedBy: "src/runner/step-executor.ts" },
+  { path: "pi.pi.MEMORY_OFF_SETTINGS", expected: "object", required: false, usedBy: "src/runner/step-executor.ts" },
+  { path: "pi.pi.subagentLspWritethroughSettings", expected: "function", required: false, usedBy: "src/runner/step-executor.ts" },
   { path: "pi.pi.discoverAgents", expected: "function", required: true, usedBy: "src/runner/step-executor.ts" },
   { path: "pi.pi.isReadOnlyAgent", expected: "function", required: true, usedBy: "src/core/settings.ts" },
   { path: "pi.pi.finalizeSubprocessOutput", expected: "function", required: true, usedBy: "src/runner/agent-method.ts" },
@@ -57,7 +59,6 @@ const API_CONTRACT: readonly ApiSpec[] = [
   { path: "ctx.ui.setStatus", expected: "function", required: true, usedBy: "src/host/status-ui.ts" },
   { path: "ctx.sessionManager.getSessionFile", expected: "function", required: true, usedBy: "src/entry.ts" },
   { path: "ctx.sessionManager.getSessionId", expected: "function", required: true, usedBy: "src/entry.ts" },
-  { path: "ctx.sessionManager.getCompactionCount", expected: "function", required: false, usedBy: "src/core/context-economy.ts" },
   { path: "ctx.getContextUsage", expected: "function", required: false, usedBy: "src/core/context-economy.ts" },
   { path: "ctx.modelRegistry", expected: "object", required: false, usedBy: "src/core/settings.ts, src/runner/step-executor.ts" },
 ];

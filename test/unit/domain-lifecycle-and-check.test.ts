@@ -928,7 +928,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await sCow.waitForIdle();
       expect(sawSpec).toBe(true);
       expect(sawOverrides).toBe(true);
-      expect(sCow.getRun()?.workspaceDriver).toBe("native_cow");
+      expect(sCow.getRun()?.workspaceDriver).toBe("git");
       expect(sCow.getRun()?.status).toBe("applied");
       expect(readFileSync(path.join(repo, "src", "app.txt"), "utf8")).toBe("built\n");
       expect(readFileSync(path.join(repo, "SPEC.md"), "utf8")).toBe("# Spec v1\n");

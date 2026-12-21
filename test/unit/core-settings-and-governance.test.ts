@@ -600,4 +600,53 @@ describe("core/settings, governance & knowledge-audit", () => {
       rmSync(tempAgent, { recursive: true, force: true });
     }
   });
+
+  test("resolves arbitrary custom OMP modelTags dynamically and aligns buildIsolatedChildSettings with MEMORY_OFF_SETTINGS & isolated workspace directories", async () => {
+    const { resolveModelSpec } = await import("../../src/core/settings.ts");
+    const { buildIsolatedChildSettings } = await import("../../src/runner/step-executor.ts");
+    const sessionModel = { provider: "openai", id: "gpt-5.4" };
+    const customModel = { provider: "anthropic", id: "claude-sonnet-4-6" };
+    const hostCtx = { model: sessionModel, modelRegistry: { getAvailable: () => [sessionModel, customModel] } };
+    const ompSettings = {
+      getModelRole: (role: string) => (role === "my-team-tag" ? "anthropic/claude-sonnet-4-6:medium" : undefined),
+    };
+
+    expect(resolveModelSpec("my-team-tag", hostCtx, ompSettings)).toEqual({ model: customModel, thinking: "medium" });
+    expect(resolveModelSpec("@my-team-tag:high", hostCtx, ompSettings)).toEqual({ model: customModel, thinking: "high" });
+    expect(resolveModelSpec("my-team-tag:low", hostCtx, ompSettings)).toEqual({ model: customModel, thinking: "low" });
+    expect(resolveModelSpec("gpt-5.4", hostCtx, ompSettings)).toEqual({ model: sessionModel });
+
+    let capturedNonIsolated: Record<string, unknown> | undefined;
+    buildIsolatedChildSettings({
+      pi: {
+        settings: {},
+        MEMORY_OFF_SETTINGS: { "memory.backend": "off", "autolearn.enabled": false, "memory.futureFlag": false },
+        createSubagentSettings: (_b: unknown, ov: Record<string, unknown>) => { capturedNonIsolated = ov; return ov; },
+      },
+    }, undefined, undefined, false);
+    expect(capturedNonIsolated).toEqual({
+      "memory.backend": "off",
+      "autolearn.enabled": false,
+      "memory.futureFlag": false,
+      "advisor.enabled": false,
+      "todo.reminders": false,
+    });
+
+    let capturedIsolated: Record<string, unknown> | undefined;
+    buildIsolatedChildSettings({
+      pi: {
+        settings: {},
+        MEMORY_OFF_SETTINGS: { "memory.backend": "off", "autolearn.enabled": false },
+        createSubagentSettings: (_b: unknown, ov: Record<string, unknown>) => { capturedIsolated = ov; return ov; },
+      },
+    }, undefined, false, true);
+    expect(capturedIsolated).toEqual({
+      "memory.backend": "off",
+      "autolearn.enabled": false,
+      "advisor.enabled": false,
+      "todo.reminders": false,
+      "workspace.additionalDirectories": [],
+      "read.summarize.enabled": false,
+    });
+  });
 });

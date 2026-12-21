@@ -20,7 +20,7 @@ const CORE_MODEL = [
 
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（默认走 dag_run 隔离交付，异常自动回退原生）：",
-  "- 深读、多文件分析、改写文件、跑测试/脚本、排查与外部操作等实际工作，规划拆解后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
+  "- 深读、多文件分析、改写文件、跑测试/脚本、排查与外部操作等实际工作，规划拆解后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"）；",
   "- 主会话遵循 OMP 原生权限与设置，专注沟通、规划协调、目录短定位、宿主工具及本地 Git/轻命令（直用原生 bash，勿切 direct）；",
   "- 仅在确有充分理由不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
@@ -72,7 +72,7 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
       ? "简报进展并结束本轮等待自动唤醒，勿用 dag_control(status) 轮询后台任务。"
       : "单步短任务可用原生 wait 当轮交付；多步并行或单次 wait 超时未完，直接简报进展结束本轮等自动唤醒（勿连续 wait 轮询浪费长上下文缓存，勿用 proc://.../kill 中止运行中步骤）。";
     return `当前阶段规程（运行中）：${waitRule}后台未完成前切勿拿主会话粗读提前下最终结论，也勿按完成口径汇报。`
-      + "上游步骤通过后如需补充下游工作，可用 dag_control(action=\"extend\") 追加下游步骤。";
+      + "运行中需补充约束或纠偏可用 dag_control(action=\"steer\", message=...) 直接传给在跑步骤；上游通过后需补充下游工作可用 dag_control(action=\"extend\") 追加。";
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调用 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"

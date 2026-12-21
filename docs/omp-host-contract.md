@@ -16,9 +16,9 @@
 | --- | --- | --- |
 | **通用工具权限与审批 UI** | `ExtensionToolWrapper.execute` + 工具声明 `approval(args)`（`read` / `write` / `exec` + `allow` / `deny` / `prompt`）+ `formatApprovalDetails(args)` + `tools.approvalMode` + `tools.approval.<tool>` + `tools.restrictedFolders` + 原生停靠审批栏（支持拒绝并附纠偏说明） | 禁止在插件层重建通用权限模型或通用确认框架；插件注册的 4 个工具必须声明准确的 `approval` 级别与详情摘要，顺从用户既有的 OMP 权限设置；通用安全规则沉淀在 [OMP 推荐配置](omp-recommended-config.md) 并由 `/audit` 做只读基线检查。 |
 | **Shell 命令准入与危险命令拦截** | Rust 内置 `crates/shell` + `bash.patterns`（逐段匹配，`deny` 在 `yolo` 下仍强制生效，支持 `prompt` / 路径作用域）+ 内置 critical pattern 检测 + `bash.gitGuard` + `bashInterceptor.patterns`（`cat`/`grep`/`find`/`sed -i`/`echo >` 路由至专用工具）+ `toolInterceptor.rules`（防 `eval` 绕过） | **禁止在插件中维护手写 JS Shell 词法解析器、通用命令白名单、灾难命令正则表或 `git push` 自定义弹窗**。主会话与子会话共同继承 `pi.pi.settings` 中的 OMP 原生权限与拦截规则。 |
-| **模型角色选择与思考上限** | `/model` 原生选择器（`modelTags` + `modelRoles`，终端与 Tern 统一支持项目/全局作用域）+ `task.capEffortAtParent` | 插件仅幂等补全 `rails-brain` / `rails-worker` 标签并读取 `getModelRole`，不再在 `package.json` 维护模型枚举下拉项或私有选择命令。 |
-| **子代理身份、监控与路由钩子** | `ctx.agent`（`{ kind: "main" \| "sub", id, name, depth, parentId? }`，覆盖 `task`、`eval agent()`、`/tan` 与 `advisor`）、`ctx.startAgent`（Agent Hub `Alt+A`）、`before_subagent_spawn` | 身份判定优先使用 `ctx.agent.kind`；监控、日志与取消 100% 复用原生 Agent Hub，不重造 TUI。 |
-| **长期记忆、压缩与技能管理** | `mnemopi` / `sharpshooter` / `autolearn` / `compaction` / `manage_skill` | 后台子会话统一关闭 `memory` / `autolearn` / `advisor` / `todo.reminders`，保持主会话为唯一沉淀出口。 |
+| **模型角色选择、重试与思考上限** | `/model` 原生选择器（`modelTags` + `modelRoles`，终端与 Tern 统一支持项目/全局作用域）+ `AgentSession.retry`（指数退避处理 `429`/`5xx`/瞬时断网）+ `task.capEffortAtParent` | 插件仅幂等补全 `rails-brain` / `rails-worker` 标签并动态查询 `getModelRole`（不硬编码角色白名单，不再在 `package.json` 维护模型下拉项）；单模型瞬时波动交给 OMP 原生 `retry`，插件仅保留跨角色模型回退与全模型不可用时的非破坏性断点暂停。 |
+| **子代理身份、监控、资源与实时通信** | `ctx.agent`（`{ kind: "main" \| "sub", id, name, depth, parentId? }`）、`ctx.startAgent`（Agent Hub `Alt+A` + `onMessage` 实时纠偏通道）、`pi.pi.subagentLspWritethroughSettings`（遵循 `task.enableLsp`）、`before_subagent_spawn` | 身份判定优先使用 `ctx.agent.kind`；监控、日志、取消与中途 `steer` 100% 复用原生 `ctx.startAgent`（含 `onMessage` → `childSession.steer`/`followUp`）；并行子会话遵循 `subagentLspWritethroughSettings` 并按模式/挂载收口 LSP 与 MCP，不重造 TUI。 |
+| **长期记忆、上下文计量、压缩与技能管理** | `mnemopi` / `sharpshooter` / `autolearn` / `MEMORY_OFF_SETTINGS` / `statusLine.contextLine` / `compaction.supersedeReads` / `read.summarize` / `manage_skill` | 后台子会话复用 `pi.pi.MEMORY_OFF_SETTINGS` 关闭记忆与自动学习（隔离副本同时清空 `workspace.additionalDirectories`），保持主会话为唯一沉淀出口；插件不再在主会话维护自建 `[context: ...]` 计数器，空闲回合对 OMP 消息流零侵入。 |
 
 ---
 
@@ -26,7 +26,7 @@
 
 | 能力域 | `omp/19.8.6` 现状与实测缺口 | `omp-rails` 当前策略 |
 | --- | --- | --- |
-| **底层工作区隔离（`crates/iso` + `task.isolation`）** | `crates/iso` 已提供 APFS / Btrfs / ZFS / OverlayFS / Reflink / ProjFS / `Rcopy`，但：① `task/isolation-runner.ts` 强依赖 Git 仓库（非 Git 目录直接抛错）；② `crates/iso` 尚未通过 `pi.pi` 暴露为稳定扩展 API；③ `task.isolation.apply` 默认关闭且无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | **冻结 `native_cow` / `worktree` 双栈功能扩张**（仅修已复现的真实数据安全缺陷），持续跟踪 OMP 上游扩展 API 化进展，作为后续进一步瘦身的演进方向。 |
+| **底层工作区隔离（`crates/iso` + `task.isolation`）** | `crates/iso` 已提供 APFS / Btrfs / ZFS / OverlayFS / Reflink / ProjFS / `Rcopy`，但：① `task/isolation-runner.ts` 强依赖 Git 仓库（非 Git 目录直接抛错）；② `crates/iso` 尚未通过 `pi.pi` 暴露为稳定扩展 API；③ `task.isolation.apply` 无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | 整仓 Git（干净/脏/初始仓）已对齐 OMP 思路切至「外部 Run 私有裸仓 + OS 整树 CoW 克隆」（完整保留 `.env`/忽略数据、零主仓分支污染）；冻结 `native_cow` 扩张，持续跟踪 OMP 暴露 `crates/iso` 扩展 API 以便后续进一步瘦身。 |
 | **原生子代理并发（`task` / `eval`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环。 | 阶段 1 保持 `assist` 分层隐藏直接写工具与原始 `task`/`eval` 以守住默认隔离交付；后续视实盘体验再评估放开只读探索通道。 |
 
 ---

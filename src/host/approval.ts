@@ -215,7 +215,7 @@ function appendFallbackLog(input: FallbackLogInput): string | undefined {
 async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
   const detail = reason.trim() ? `\n原因：${reason.trim().slice(0, 200)}` : "";
   const body = `确认将当前会话切回原生执行模式吗？${detail}\n`
-    + "切回后普通文件与命令将直接执行（无隔离与一键撤回），受保护规范与配置文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写。\n"
+    + "切回后普通文件修改、原生 task 与 eval 将直接执行（无隔离与一键撤回），受保护规范与配置文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写。\n"
     + "随时在对话中说“恢复隔离”或新开会话即可恢复。";
   return promptHostConfirm(ctx, {
     title: "确认切回原生执行模式", body,

@@ -33,7 +33,9 @@ export function shouldTriggerBlindReview(input: {
     } else if (changedFiles.some(isGovernanceSensitivePath)) return true;
   }
   if (step.review === false && !balancedDelivery) return false;
-  if (step.acceptance?.length || step.handoff?.acceptance?.length) return true;
+  if (step.handoff?.acceptance?.length) return true;
+  if (input.deferToIntegratedReview && settings.rigor === "balanced") return false;
+  if (step.acceptance?.length) return true;
   return settings.rigor === "balanced" && step.mode === "write" && changedFiles.length >= 3;
 }
 function stripMarkdownDecorators(line: string): string {

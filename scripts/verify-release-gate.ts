@@ -117,6 +117,7 @@ async function runOmpScenario(input: {
   withUI?: boolean;
   initGit?: boolean;
   existingCwd?: string;
+  workspaceCacheDir?: string;
   setupProject?: (cwd: string) => void;
   onUiRequest?: (ev: any) => { confirmed?: boolean; value?: string; cancelled?: boolean } | null;
   onRequest: (body: { messages?: ChatMsg[]; tools?: any[] }) => Response | Promise<Response>;
@@ -166,6 +167,7 @@ async function runOmpScenario(input: {
       TMPDIR: home,
       PATH: process.env.PATH,
       OMP_RAILS_FALLBACK_LOG_PATH: path.join(home, "rails-fallback.jsonl"),
+      ...(input.workspaceCacheDir ? { OMP_RAILS_WORKSPACE_CACHE_DIR: input.workspaceCacheDir } : {}),
     };
 
     let cmd: string[];
@@ -678,7 +680,7 @@ async function checkDirtyGitDelivery() {
       await ask("start");
       await waitForState(() => readRun(cwd).status === "ready_to_apply", "dirty candidate awaiting consent");
       const run = readRun(cwd);
-      assert.equal(run.workspaceDriver, "native_cow");
+      assert.equal(run.workspaceDriver, "git");
       assert.equal(run.applyMode, "confirm");
       assert.equal(run.steps[0].reviewResult?.passed, true);
       assert.equal(reviews, 1);
@@ -1616,6 +1618,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
   });
 
   const sharedDir = mkdtempSync(path.join(tmpdir(), "omp-v2-gate-s10-crash-"));
+  const sharedCache = mkdtempSync(path.join(tmpdir(), "omp-v2-gate-s10-cache-"));
   try {
     initGitProject(sharedDir);
     await runOmpScenario({
@@ -1623,6 +1626,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
       mode: "assist",
       rigor: "fast",
       existingCwd: sharedDir,
+      workspaceCacheDir: sharedCache,
       initGit: false,
       onRequest(body) {
         const msgs = body.messages ?? [];
@@ -1681,6 +1685,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
       mode: "assist",
       rigor: "fast",
       existingCwd: sharedDir,
+      workspaceCacheDir: sharedCache,
       initGit: false,
       onRequest(body) {
         const msgs = body.messages ?? [];
@@ -1722,6 +1727,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
       mode: "assist",
       rigor: "fast",
       existingCwd: sharedDir,
+      workspaceCacheDir: sharedCache,
       initGit: false,
       withUI: true,
       onUiRequest: () => ({ confirmed: true }),
@@ -1769,6 +1775,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
     });
   } finally {
     rmSync(sharedDir, { recursive: true, force: true });
+    rmSync(sharedCache, { recursive: true, force: true });
   }
   console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
 }
@@ -2427,11 +2434,11 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           const toolCount = msgs.filter((m) => m.role === "tool").length;
           if (toolCount === 0) {
             return sseToolCall("s16-inv-b1", "bash", {
-              command: "test ! -e .env && test ! -e private_service_keys.txt && printf SECRETS_HIDDEN_OK && sh .venv/bin/metric_calc.sh data/sample_metrics.csv",
+              command: "test -s .env && test ! -e private_service_keys.txt && printf ENV_AND_OMPIGNORE_OK && sh .venv/bin/metric_calc.sh data/sample_metrics.csv",
             });
           }
           const out = msgText(last ?? {});
-          if (out.includes("SECRETS_HIDDEN_OK")) invWorkerConfirmedSecretsHidden = true;
+          if (out.includes("ENV_AND_OMPIGNORE_OK")) invWorkerConfirmedSecretsHidden = true;
           if (out.includes("3")) invWorkerSawCsvAndVenv = true;
           return sseText("Dataset contains 3 service records (svc_a, svc_b, svc_c); .venv metric_calc verified.");
         }
@@ -2555,7 +2562,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
       }
       assert.equal(readRun(cwd).steps[0]?.mode, "check", "investigate in isolatable repo must run in mode=check");
       assert.equal(invWorkerSawCsvAndVenv, true, "mode=check worker must read gitignored data/sample_metrics.csv and run .venv script");
-      assert.equal(invWorkerConfirmedSecretsHidden, true, ".env and .ompignore files must NOT be bridged into worker workspace");
+      assert.equal(invWorkerConfirmedSecretsHidden, true, "trusted workspace must expose .env while excluding .ompignore files");
       assert.equal(invReviewerProbedCsv, true, "strict blind reviewer on mode=check must probe bridged dataset");
 
       // Stage 2: Parallel write branches + strict blind-review falsification FAIL -> repair -> check step -> _integrate review -> auto-apply -> 1-click undo

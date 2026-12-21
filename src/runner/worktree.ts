@@ -1,9 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { hasConflictMarkers, SAFE_RUN_ID_RE, safeRealpath, safeRemoveTree } from "../core/paths.ts";
-import { bridgeIgnoredEntries, type CandidatePreview } from "./cow-manifest.ts";
+import type { CandidatePreview } from "./cow-manifest.ts";
+import { bridgeIgnoredEntries, pruneOrphanCacheDirs } from "./iso-clone.ts";
 
 export type { CandidatePreview };
 
@@ -13,12 +13,12 @@ const GIT_ENV = {
   GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "omp-rails", GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "omp-rails@local",
 };
 
-function runGit(cwd: string, args: readonly string[]) {
+export function runGit(cwd: string, args: readonly string[]) {
   const res = runGitBuffer(cwd, args);
   return { ...res, stdout: res.stdout.toString("utf8") };
 }
 
-function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { ok: boolean; stdout: Buffer; stderr: string; code: number } {
+export function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { ok: boolean; stdout: Buffer; stderr: string; code: number } {
   const res = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, input, maxBuffer: 32 * 1024 * 1024, env: GIT_ENV });
   return {
     ok: res.status === 0 && !res.error,
@@ -57,39 +57,24 @@ export function ensureWorktreeExcluded(repoRoot: string): void {
 
 export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; stageRoot?: string; }
 
-function listGitIgnoredRoots(repoRoot: string): string[] {
+export function listGitIgnoredRoots(repoRoot: string): string[] {
   const res = runGitBuffer(repoRoot, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
   return res.ok ? res.stdout.toString("utf8").split("\0").filter(Boolean) : [];
 }
 
-function addGitWorktree(repoRoot: string, branchName: string, worktreePath: string, baseCommit: string, label: string): WorktreeHandle {
-  ensureWorktreeExcluded(repoRoot);
-  mkdirSync(path.dirname(worktreePath), { recursive: true });
-  runGit(repoRoot, ["worktree", "prune"]);
-  const add = runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, baseCommit]);
-  if (!add.ok) throw new Error(`Failed to create ${label}: ${add.stderr.trim()}`);
-  bridgeIgnoredEntries(repoRoot, worktreePath, listGitIgnoredRoots(repoRoot));
-  return { worktreePath, branchName, baseCommit };
-}
-
-export function createStepWorktree(input: { repoRoot: string; runId: string; stepId: string; baseCommit: string }): WorktreeHandle {
+export function createStepWorktree(input: { repoRoot: string; runId: string; stepId: string; baseCommit: string; stripSecrets?: boolean }): WorktreeHandle {
   const safeStep = input.stepId.replace(/[^a-zA-Z0-9_-]/g, "-");
   const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, safeStep);
   const branchName = `omp-rails/${input.runId}/${safeStep}`;
   if (existsSync(worktreePath)) { runGit(input.repoRoot, ["worktree", "remove", "--force", worktreePath]); safeRemoveTree(worktreePath); }
   runGit(input.repoRoot, ["branch", "-D", branchName]);
-  return addGitWorktree(input.repoRoot, branchName, worktreePath, input.baseCommit, `git worktree for step "${input.stepId}"`);
-}
-
-export function createInternalWorktree(input: {
-  repoRoot: string; runId: string; kind: "clean" | "verify" | "integrate"; tag?: string; baseCommit: string;
-}): WorktreeHandle {
-  const safeTag = input.tag ? `-${input.tag.replace(/[^a-zA-Z0-9_-]/g, "-").slice(0, 32)}` : "";
-  const leaf = `${input.kind}${safeTag}-${randomUUID().slice(0, 8)}`;
-  const worktreePath = path.join(input.repoRoot, ".omp-rails", "worktrees", input.runId, "_internal", leaf);
-  const branchName = `omp-rails/${input.runId}/_internal/${leaf}`;
-  if (existsSync(worktreePath)) throw new Error(`Internal worktree path collision at "${worktreePath}"; refusing to overwrite existing directory.`);
-  return addGitWorktree(input.repoRoot, branchName, worktreePath, input.baseCommit, `internal ${input.kind} worktree`);
+  ensureWorktreeExcluded(input.repoRoot);
+  mkdirSync(path.dirname(worktreePath), { recursive: true });
+  runGit(input.repoRoot, ["worktree", "prune"]);
+  const add = runGit(input.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, input.baseCommit]);
+  if (!add.ok) throw new Error(`Failed to create git worktree for step "${input.stepId}": ${add.stderr.trim()}`);
+  bridgeIgnoredEntries(input.repoRoot, worktreePath, listGitIgnoredRoots(input.repoRoot), { stripSecrets: input.stripSecrets });
+  return { worktreePath, branchName, baseCommit: input.baseCommit };
 }
 
 export interface MergeResult { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string; }
@@ -113,13 +98,13 @@ function listGitPaths(cwd: string, command: "diff" | "ls-files" | "status", ...a
   return result.stdout.toString("utf8").split("\0").filter(Boolean).sort();
 }
 
-export function readGitBlobAtCommit(repoRoot: string, commitSha: string, relPath: string): Buffer | null {
+export function readGitBlobAtCommit(repoOrGitDir: string, commitSha: string, relPath: string): Buffer | null {
   if (!commitSha || !relPath) return null;
-  const res = runGitBuffer(repoRoot, ["cat-file", "blob", `${commitSha}:${relPath}`]);
+  const res = runGitBuffer(repoOrGitDir, ["cat-file", "blob", `${commitSha}:${relPath}`]);
   return res.ok ? res.stdout : null;
 }
-export function gitPathAbsentAtCommit(root: string, ref: string, rel: string): boolean {
-  const tree = runGitBuffer(root, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", rel]);
+export function gitPathAbsentAtCommit(repoOrGitDir: string, ref: string, rel: string): boolean {
+  const tree = runGitBuffer(repoOrGitDir, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", rel]);
   return tree.ok && tree.stdout.length === 0;
 }
 
@@ -180,26 +165,28 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
 const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
 
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
-  return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard")
-    .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p.slice(0, -1) || f.startsWith(p)));
+  return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
+    .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p || f === p.slice(0, -1) || f.startsWith(p)));
 }
 
-export function commitExists(repoRoot: string, sha: string): boolean {
-  return Boolean(sha) && runGit(repoRoot, ["rev-parse", "-q", "--verify", `${sha}^{commit}`]).ok;
+export function commitExists(repoOrGitDir: string, sha: string): boolean {
+  return Boolean(sha) && runGit(repoOrGitDir, ["rev-parse", "-q", "--verify", `${sha}^{commit}`]).ok;
 }
 
-export const listChangedFilesBetween = (cwd: string, baseCommit: string, headCommit: string): string[] =>
-  listGitPaths(cwd, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
+export const listChangedFilesBetween = (repoOrGitDir: string, baseCommit: string, headCommit: string): string[] =>
+  listGitPaths(repoOrGitDir, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
 
-export function buildCandidatePreview(repoRoot: string, baseCommit: string, candidateCommit: string): CandidatePreview {
-  const changedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
-  const stat = runGit(repoRoot, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
-  const patchRes = runGit(repoRoot, ["diff", baseCommit, candidateCommit]);
-  const diffPatch = patchRes.stdout;
-  return { changedFiles, diffStat: stat, diffPatch, truncated: !patchRes.ok };
+export function buildCandidatePreview(repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[]): CandidatePreview {
+  const changedFiles = listChangedFilesBetween(repoOrGitDir, baseCommit, candidateCommit);
+  const editSet = new Set(inputEdits ?? []);
+  const overlapped = changedFiles.filter((file) => editSet.has(file));
+  const rawStat = runGit(repoOrGitDir, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
+  const stat = overlapped.length ? [`叠加到未提交的文件，需确认：${overlapped.join(", ")}`, rawStat].filter(Boolean).join("\n") : rawStat;
+  const patchRes = runGit(repoOrGitDir, ["diff", baseCommit, candidateCommit]);
+  return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat: stat, diffPatch: patchRes.stdout, truncated: !patchRes.ok };
 }
 
-function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {
+export function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {
   const entries = listGitPaths(repoRoot, "status", "--porcelain=v1", "--no-renames", trackedOnly ? "-uno" : "-uall", "--", ".");
   return new Set(entries.map(entry => entry.slice(3)));
 }
@@ -214,22 +201,35 @@ export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeR
   return { gitFiles, edits: [...edits, ...others] };
 }
 
-interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
+export interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
 
-export function prepareApplyCandidate(repoRoot: string, baseCommit: string, candidateCommit: string): PreparedApplyCandidate {
-  const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
-  const currentHead = headRes.ok ? headRes.stdout.trim() : "";
-  if (!currentHead || currentHead !== baseCommit) {
-    return { ok: false, appliedFiles: [], error: `当前仓库基线已变更（任务基线 ${baseCommit.slice(0, 8)}，当前 HEAD ${currentHead ? currentHead.slice(0, 8) : "未知"}），候选改动仅在旧基线上校验过，已阻止直接写回。请基于最新代码重新验证或先放弃。` };
+export function prepareApplyCandidate(
+  repoRoot: string, baseCommit: string, candidateCommit: string,
+  options?: { gitStoreDir?: string; hostBaseCommit?: string; driftedFiles?: readonly string[] },
+): PreparedApplyCandidate {
+  const store = options?.gitStoreDir ?? repoRoot;
+  const hasDirtyBase = Boolean(options?.gitStoreDir && !options.hostBaseCommit);
+  if (!hasDirtyBase) {
+    const headRes = runGit(repoRoot, ["rev-parse", "HEAD"]);
+    const currentHead = headRes.ok ? headRes.stdout.trim() : "";
+    const expectedHead = options?.hostBaseCommit ?? baseCommit;
+    if (!currentHead || currentHead !== expectedHead) {
+      return { ok: false, appliedFiles: [], error: `当前仓库基线已变更（任务基线 ${expectedHead.slice(0, 8)}，当前 HEAD ${currentHead ? currentHead.slice(0, 8) : "未知"}），候选改动仅在旧基线上校验过，已阻止直接写回。请基于最新代码重新验证或先放弃。` };
+    }
   }
-  const appliedFiles = listChangedFilesBetween(repoRoot, baseCommit, candidateCommit);
+  const appliedFiles = listChangedFilesBetween(store, baseCommit, candidateCommit);
   if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], patch: Buffer.alloc(0) };
-  const dirtyPaths = listDirtyWorkspacePaths(repoRoot);
-  const overlapping = appliedFiles.filter((f) => dirtyPaths.has(f));
-  if (overlapping.length > 0) {
-    return { ok: false, appliedFiles: [], error: `当前工作区存在未提交改动并与候选结果重叠（${overlapping.join(", ")}），请先处理后再应用。` };
+  if (options?.driftedFiles?.length) {
+    return { ok: false, appliedFiles: [], error: `任务输入或原件已变化（${options.driftedFiles.join(", ")}），已阻止直接写回。请核对或基于最新文件重跑。` };
   }
-  const patch = runGitBuffer(repoRoot, ["diff", "--binary", baseCommit, candidateCommit]);
+  if (!hasDirtyBase) {
+    const dirtyPaths = listDirtyWorkspacePaths(repoRoot);
+    const overlapping = appliedFiles.filter((f) => dirtyPaths.has(f));
+    if (overlapping.length > 0) {
+      return { ok: false, appliedFiles: [], error: `当前工作区存在未提交改动并与候选结果重叠（${overlapping.join(", ")}），请先处理后再应用。` };
+    }
+  }
+  const patch = runGitBuffer(store, ["diff", "--binary", baseCommit, candidateCommit]);
   if (!patch.ok) return { ok: false, appliedFiles: [], error: patch.stderr.trim() || "Failed to generate candidate patch." };
   const check = runGitBuffer(repoRoot, ["apply", "--check", "--whitespace=nowarn"], patch.stdout);
   if (!check.ok) return { ok: false, appliedFiles: [], error: `候选改动无法干净应用到当前工作区（可能基线已漂移）：${check.stderr.trim()}` };
@@ -296,5 +296,5 @@ export function pruneOrphanWorktrees(repoRoot: string, keepRunIds: ReadonlySet<s
   }
   for (const [id, branches] of orphanBranches) cleanupRunWorktrees(repoRoot, id, branches);
   if (orphanBranches.size > 0) runGit(repoRoot, ["worktree", "prune"]);
-  return orphanBranches.size;
+  return orphanBranches.size + pruneOrphanCacheDirs(repoRoot, keepRunIds);
 }

@@ -7,8 +7,7 @@ import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 import { runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
 import { capturePreApplyBackups, listUnrestorableUndoFiles } from "../../src/runner/fs-diff.ts";
-import { resolveSealedArtifactDetail } from "../../src/runner/workspace-driver.ts";
-import { prepareApplyCandidate } from "../../src/runner/worktree.ts";
+import { prepareWorkspaceApply, resolveSealedArtifactDetail } from "../../src/runner/workspace-driver.ts";
 
 const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 let cwd: string;
@@ -65,7 +64,7 @@ test("Git preview re-exports sealed bytes and still refuses to overwrite overlap
   rmSync(preview);
   symlinkSync(original, preview);
   expect(readFileSync(image(), "utf8")).toBe("sealed");
-  expect(prepareApplyCandidate(cwd, base, run.candidateCommit!).ok).toBe(false);
+  expect(prepareWorkspaceApply(run, base, run.candidateCommit!).ok).toBe(false);
   expect(readFileSync(original).length).toBe(3 * 1024 ** 2);
 });
 

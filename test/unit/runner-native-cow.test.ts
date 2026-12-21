@@ -11,10 +11,8 @@ import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-sch
 import { cowBuildPreview, cowSnapshotTreePath, captureCowManifest, COW_MAX_FILES, cowCheckBaselineDrift, cowFindUnresolvedConflicts, cowSnapshotExists, isValidCowSnapRef, loadCowIgnoreGlobs, resolveCowTargetRoot } from "../../src/runner/cow-manifest.ts";
 import { cowListPendingConflictMarkers, cowMergeSnapshots } from "../../src/runner/cow-merge.ts";
 import { capturePreApplyBackups, readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
-import {
-  cowCaptureBaseline, cowCreateWorkspace, cowPrepareApply, cowRemoveWorkspace, cowSealStepChanges,
-  isAllowedCowCacheDir, resolveCowProjectCacheBase,
-} from "../../src/runner/native-cow.ts";
+import { isAllowedCowCacheDir, resolveCowProjectCacheBase } from "../../src/runner/iso-clone.ts";
+import { cowCaptureBaseline, cowCreateWorkspace, cowPrepareApply, cowRemoveWorkspace, cowSealStepChanges } from "../../src/runner/native-cow.ts";
 import { buildRunApplyPreview, executeRunApply } from "../../src/runner/run-delivery.ts";
 import { loadActiveRun, RUN_SCHEMA_VERSION, runStateFilePath } from "../../src/runner/run-lock.ts";
 import { resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
@@ -314,7 +312,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
     const { execFileSync } = await import("node:child_process");
     const { chmodSync, symlinkSync } = await import("node:fs");
     const { restoreLastApplyUndo } = await import("../../src/runner/fs-diff.ts");
-    const { cowCleanupRun, resolveCowProjectCacheBase } = await import("../../src/runner/native-cow.ts");
+    const { cowCleanupRun } = await import("../../src/runner/native-cow.ts");
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-cow-adv-"));
     const victim = mkdtempSync(path.join(tmpdir(), "rails-v2-cow-victim-"));
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-cow-adv-cache-"));
@@ -842,7 +840,7 @@ describe("runner/native-cow & WorkspaceDriver (Git-free CoW isolation)", () => {
         mkdirSync(path.join(unbornDir, "nested"), { recursive: true });
         expect(probeWorkspace(path.join(unbornDir, "nested"), ".git").canWrite).toBe(false);
         const pUnborn = probeWorkspace(path.join(unbornDir, "nested"));
-        expect(pUnborn.driver).toBe("native_cow");
+        expect(pUnborn.driver).toBe("git");
         expect(pUnborn.root).toBe(probeWorkspace(unbornDir).root);
       } finally { rmSync(unbornDir, { recursive: true, force: true }); }
 

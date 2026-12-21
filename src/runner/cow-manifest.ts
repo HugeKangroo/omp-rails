@@ -1,14 +1,14 @@
 import { spawnSync } from "node:child_process";
-import {
-  closeSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, openSync,
-  readFileSync, readlinkSync, readSync, symlinkSync,
-} from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, readlinkSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import {
-  everyDescendant, findBlockingNonDirAncestor, hasConflictMarkers, hasSymlinkAncestor, matchesGlobList,
-  normalizeRelPath, readOptionalText, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat, safeRealpath, withTempEmptyFile,
+  everyDescendant, findBlockingNonDirAncestor, hasConflictMarkers, hasSymlinkAncestor,
+  normalizeRelPath, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat, safeRealpath, withTempEmptyFile,
 } from "../core/paths.ts";
+import { isIgnoredCowPath, loadCowIgnoreGlobs, normalizeInRootSymlink } from "./iso-clone.ts";
+
+export { loadCowIgnoreGlobs };
 
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 
@@ -17,10 +17,6 @@ export const MAX_VERIFIED_HASH_BYTES = 2 * 1024 * 1024 * 1024, SMALL_EAGER_HASH_
 const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024, MAX_SINGLE_COW_DIFF_BYTES = 2 * 1024 * 1024;
 const VALID_COW_SNAP_RE = /^cow-[a-f0-9]{8}$/;
 export const isValidCowSnapRef = (ref?: string): boolean => Boolean(ref && (ref === "cow-base" || VALID_COW_SNAP_RE.test(ref)));
-const DEFAULT_COW_IGNORED_DIRS = new Set([
-  ".git", ".omp-rails", "node_modules", "__pycache__", ".pytest_cache", ".venv", ".cache",
-  "Library", "Intermediate", "Saved", "DerivedData", "target", "dist", "build",
-]);
 const BINARY_EXT_SET = new Set((
   "pdf png jpg jpeg webp gif bmp ico tif tiff avif heic mp4 mov mkv avi webm mp3 wav flac aac ogg "
   + "zip tar gz bz2 xz 7z rar blend fbx glb gltf obj stl usd usdz psd ai sketch fig doc docx xls xlsx "
@@ -47,98 +43,6 @@ export function resolveCowTargetRoot(cwd: string, scopeDir?: string): { ok: true
   if (realTarget === realHome || realHome.startsWith(realTarget + path.sep)) return { ok: false, error: `为防止误克隆整个用户家目录 (${realTarget})，禁止直接在家目录或其上级启用本地隔离写；请切入具体任务子目录或传入 scopeDir。` };
   return { ok: true, root: realTarget, ...(scopeRel ? { scopeRel } : {}) };
 }
-export function loadCowIgnoreGlobs(rootDir: string, files = [".ompignore", ".gitignore"]): string[] {
-  const globs: string[] = [];
-  for (const name of files) {
-    const raw = readOptionalText(path.join(rootDir, name));
-    if (!raw) continue;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
-      const anchored = trimmed.startsWith("/"), clean = trimmed.replace(/^\/+/, ""), core = clean.replace(/\/+$/, "");
-      if (!core) continue;
-      globs.push(clean);
-      if (!anchored && !core.includes("/")) globs.push(`**/${clean}`);
-    }
-  }
-  return [...new Set(globs)];
-}
-export function isIgnoredCowPath(relPath: string, name: string, isDir: boolean, ignoreGlobs: readonly string[], gitSelected = false): boolean {
-  const low = name.toLowerCase();
-  if (low === ".git" || low === ".omp-rails" || (isDir && !gitSelected && DEFAULT_COW_IGNORED_DIRS.has(name))) return true;
-  if (!ignoreGlobs.length) return false;
-  return matchesGlobList(relPath, ignoreGlobs) || (isDir && matchesGlobList(`${relPath}/`, ignoreGlobs));
-}
-const SKIP_BRIDGE_NAMES = new Set([
-  ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
-  ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage",
-]);
-const NON_COW_SMALL_FILE_BYTES = 16 * 1024 * 1024, MAX_BRIDGE_ENTRIES = 128;
-const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;
-
-function tryClonePathCow(srcAbs: string, dstAbs: string): boolean {
-  if (process.env.OMP_RAILS_FORCE_NON_COW === "1") return false;
-  const args = process.platform === "darwin" ? ["-cRP", srcAbs, dstAbs] : (process.platform === "linux" ? ["-a", "--reflink=always", srcAbs, dstAbs] : null);
-  if (!args) return false;
-  const res = spawnSync("cp", args);
-  return res.status === 0 && !res.error;
-}
-
-export function bridgeIgnoredEntries(srcRoot: string, dstRoot: string, rawRels: Iterable<string>): void {
-  const ompGlobs = loadCowIgnoreGlobs(srcRoot, [".ompignore"]);
-  let count = 0;
-  for (const raw of rawRels) {
-    if (count >= MAX_BRIDGE_ENTRIES) break;
-    const rel = normalizeRelPath(raw.replace(/\/+$/, ""));
-    if (!rel || rel.split("/").some((p) => SKIP_BRIDGE_NAMES.has(p)) || SECRET_BRIDGE_RE.test(rel)) continue;
-    if (ompGlobs.length && (matchesGlobList(rel, ompGlobs) || matchesGlobList(`${rel}/`, ompGlobs))) continue;
-    if (hasSymlinkAncestor(srcRoot, rel) || hasSymlinkAncestor(dstRoot, rel)) continue;
-    const srcAbs = path.join(srcRoot, rel), dstAbs = path.join(dstRoot, rel);
-    const st = safeLstat(srcAbs);
-    if (!st || safeLstat(dstAbs)) continue;
-    count += 1;
-    try {
-      mkdirSync(path.dirname(dstAbs), { recursive: true });
-      if (tryClonePathCow(srcAbs, dstAbs)) continue;
-      if (st.isSymbolicLink()) {
-        symlinkSync(normalizeInRootSymlink(srcRoot, rel, readlinkSync(srcAbs)), dstAbs);
-      } else if (st.isFile()) {
-        if (st.size <= NON_COW_SMALL_FILE_BYTES) copyFileSync(srcAbs, dstAbs, constants.COPYFILE_FICLONE);
-        else symlinkSync(srcAbs, dstAbs);
-      } else if (st.isDirectory()) {
-        mkdirSync(dstAbs, { recursive: true });
-        for (const child of readSortedDirEntries(srcAbs).slice(0, 512)) {
-          if (SKIP_BRIDGE_NAMES.has(child.name)) continue;
-          const childDst = path.join(dstAbs, child.name);
-          if (!safeLstat(childDst)) symlinkSync(path.join(srcAbs, child.name), childDst);
-        }
-      }
-    } catch (err) { void err; }
-  }
-}
-
-export function collectIgnoredRootEntries(
-  rootDir: string, ignoreGlobs: readonly string[], trackedDirs?: ReadonlySet<string>, maxEntries = MAX_BRIDGE_ENTRIES,
-): string[] {
-  const out: string[] = [];
-  const walk = (absDir: string, relDir: string, depth: number): void => {
-    if (out.length >= maxEntries || depth > 4) return;
-    for (const ent of readSortedDirEntries(absDir)) {
-      if (out.length >= maxEntries) break;
-      if (SKIP_BRIDGE_NAMES.has(ent.name)) continue;
-      const rel = normalizeRelPath(relDir ? `${relDir}/${ent.name}` : ent.name);
-      const isDir = ent.isDirectory();
-      if (isIgnoredCowPath(rel, ent.name, isDir, ignoreGlobs)) {
-        if (!(isDir && trackedDirs?.has(rel))) out.push(isDir ? `${rel}/` : rel);
-      } else if (isDir) {
-        walk(path.join(absDir, ent.name), rel, depth + 1);
-      }
-    }
-  };
-  if (existsSync(rootDir)) walk(rootDir, "", 0);
-  return out;
-}
-
 export function* scopedAncestorFiles(repoRoot: string, scopeRel: string, ignoreGlobs: readonly string[]): Generator<string> {
   const parts = normalizeRelPath(scopeRel).split("/").filter(Boolean);
   do {
@@ -191,13 +95,6 @@ export function isBinaryFile(absPath: string): boolean {
     const n = readSync(fd, buf, 0, buf.length, 0);
     return buf.subarray(0, n).includes(0);
   }) ?? false;
-}
-function normalizeInRootSymlink(rootDir: string, rel: string, rawTarget: string): string {
-  if (!path.isAbsolute(rawTarget)) return rawTarget;
-  const realRoot = safeRealpath(rootDir);
-  const safe = resolveSafeTargetRealpath(realRoot, rawTarget, realRoot);
-  if (safe.escapesWorkspace) return rawTarget;
-  return normalizeRelPath(path.relative(path.dirname(path.join(realRoot, rel)), safe.resolvedPath)) || ".";
 }
 export function captureCowManifest(
   rootDir: string, options: { limits?: CowLimits; ignoreGlobs?: readonly string[]; gitFiles?: string[]; base?: CowManifest } = {},

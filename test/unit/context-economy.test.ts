@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  createContextEconomyTracker,
+  appendTailBlocksToMessages,
   extractControlPlaneSummary,
   filterApprovalDiffPatch,
 } from "../../src/core/context-economy.ts";
@@ -39,19 +39,16 @@ afterEach(() => {
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
 });
 
-test("threshold-free context meter tracks usage, inline burn, delegation reset, compaction reset & keeps KV cache stable", async () => {
+test("idle context hook is zero-mutation while appendTailBlocksToMessages attaches transient state without mutating inputs or duplicating tags", async () => {
   const cwd = makeProject();
   const handlers = new Map<string, any>();
   const tools = new Map<string, any>();
   let activeTools = ["read", "grep", "bash", "edit", "task"];
-  let compactions = 0;
-  let hostUsage = { tokens: 18_000, contextWindow: 128_000, percent: 14.06 };
   const ctx = {
     cwd,
     hasUI: true,
     isProjectTrusted: () => true,
-    getContextUsage: () => ({ ...hostUsage }),
-    sessionManager: { getCompactionCount: () => compactions },
+    getContextUsage: () => ({ tokens: 18_000, contextWindow: 128_000, percent: 14.06 }),
     ui: { setStatus: () => undefined, notify: () => undefined },
   };
   railsExtension({
@@ -66,53 +63,29 @@ test("threshold-free context meter tracks usage, inline burn, delegation reset, 
   const beforeStart = handlers.get("before_agent_start")!;
   const toolResult = handlers.get("tool_result")!;
   const contextHook = handlers.get("context")!;
-  const agentEnd = handlers.get("agent_end")!;
 
   const p1 = await beforeStart({ reason: "prompt", prompt: "Inspect modules", systemPrompt: "BASE" }, ctx);
   const originalMsgs = [{ role: "user", content: [{ type: "text", text: "Inspect modules" }] }];
-  const c0 = contextHook({ messages: originalMsgs }, ctx);
-  expect(c0.messages[0].content.map((b: any) => b.text).join("")).toContain("[context: 18k / 128k]");
+  expect(contextHook({ messages: originalMsgs }, ctx)).toBeUndefined();
   expect(originalMsgs[0]!.content).toHaveLength(1);
 
   expect(toolResult({ toolName: "read", content: [{ type: "text", text: "x".repeat(14_000) }] }, ctx)).toBeUndefined();
-  expect(toolResult({ toolName: "bash", content: [{ type: "text", text: "y".repeat(7_000) }] }, ctx)).toBeUndefined();
   const toolMsgs = [
     ...originalMsgs,
     { role: "assistant", content: [{ type: "toolCall", name: "bash" }] },
     { role: "toolResult", content: [{ type: "text", text: "raw output" }] },
   ];
-  const c1 = contextHook({ messages: toolMsgs }, ctx);
-  const tailText = c1.messages[2].content.map((b: any) => b.text).join("");
-  expect(tailText).toContain("[context: 18k / 128k · turn +6.0k (2 inline)]");
-  expect(tailText).toContain("本轮主会话内联读取偏多");
-  expect(toolMsgs[2]!.content).toHaveLength(1);
-  expect(contextHook({ messages: c1.messages }, ctx)).toBeUndefined();
-
-  toolResult({ toolName: "dag_run", content: [{ type: "text", text: "started" }] }, ctx);
-  const c2 = contextHook({ messages: toolMsgs }, ctx);
-  expect(c2.messages[2].content.map((b: any) => b.text).join("")).toBe("raw output\n[context: 18k / 128k · session +6.0k (2 inline)]");
-  expect(c2.messages[2].content.map((b: any) => b.text).join("")).not.toContain("本轮主会话内联读取偏多");
+  expect(contextHook({ messages: toolMsgs }, ctx)).toBeUndefined();
 
   const p2 = await beforeStart({ reason: "prompt", prompt: "Follow-up", systemPrompt: "BASE" }, ctx);
   expect(p2.systemPrompt).toBe(p1.systemPrompt);
 
-  hostUsage = { tokens: 272_000, contextWindow: 1_000_000, percent: 27.2 };
-  await beforeStart({ reason: "prompt", prompt: "Large-window turn", systemPrompt: "BASE" }, ctx);
-  expect(toolResult({ toolName: "read", content: [{ type: "text", text: "z".repeat(7_000) }] }, ctx)).toBeUndefined();
-  const cLarge = contextHook({ messages: toolMsgs }, ctx);
-  const largeText = cLarge.messages[2].content.map((b: any) => b.text).join("");
-  expect(largeText).toContain("[context: 272k / 1M · turn +2.0k (1 inline) · session +8.0k (3 inline)]");
-  expect(largeText).not.toContain("27%");
-
-  compactions = 1;
-  hostUsage = { tokens: 5_000, contextWindow: 128_000, percent: 3.9 };
-  const c3 = contextHook({ messages: originalMsgs }, ctx);
-  expect(c3.messages[0].content.map((b: any) => b.text).join("")).toBe("Inspect modules\n[context: 5.0k / 128k]");
-
-  agentEnd();
-  const tracker = createContextEconomyTracker();
-  tracker.onToolResult({ toolName: "read", details: { executed: false }, content: "x".repeat(9000) }, false);
-  expect(tracker.formatMeterLine({})).toBeNull();
+  const attached = appendTailBlocksToMessages(toolMsgs, ["<omp-rails-state>\nactive\n</omp-rails-state>"]);
+  expect(attached?.messages[2]).toBeDefined();
+  expect((attached!.messages[2] as any).content.map((b: any) => b.text).join("")).toContain("<omp-rails-state>");
+  expect(toolMsgs[2]!.content).toHaveLength(1);
+  expect(appendTailBlocksToMessages(attached!.messages, ["<omp-rails-state>\nactive\n</omp-rails-state>"])).toBeUndefined();
+  expect(appendTailBlocksToMessages([{ role: "assistant", content: "hi" }], ["<omp-rails-state>\nx\n</omp-rails-state>"])).toBeUndefined();
 });
 
 test("filterApprovalDiffPatch and dag_apply preview inline only protected/inputEdits diffs and offload full patch", async () => {

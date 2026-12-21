@@ -148,9 +148,11 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   for (const s of run.steps) if (s.status === "running" && (!scope || scope.has(s.id))) { s.status = "failed"; s.error = message; s.finishedAt = Date.now(); }
   if (!scope) run.error = message;
 }
-export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry): void {
+export function appendExtendedSteps(
+  run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry, isProjectTrusted = true,
+): void {
   const steps = planExtendedSteps(run, additions, retry);
-  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run);
+  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted);
   const writes = additions.filter(s => s.mode === "write");
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
@@ -360,7 +362,7 @@ export function formatDeliveryReport(run: RunState): string {
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const { summary, running, due } = runProgress(run);
   if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
-  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status) 或提前通读中间报告，直接等待整单完成。`;
+  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status) 或 wait，直接一行简报并结束本轮等待收口。`;
   if (step.status === "paused" || run.status === "paused") {
     const why = run.error ?? step.error;
     return `任务已暂停（${summary}${why ? `：${why}` : ""}），已完成成果与断点已封存保留，可从保留的现场继续。`;

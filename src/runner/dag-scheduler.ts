@@ -7,9 +7,9 @@ import { applyUserBrief } from "./reports.ts";
 import * as delivery from "./run-delivery.ts";
 import * as lock from "./run-lock.ts";
 import * as store from "./run-store.ts";
-import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, verifyIntegratedCandidate } from "./run-verify.ts";
+import { computeRunVerifyConfigHash } from "./run-verify.ts";
 import { prepareStepWorkDir, runStepPipeline } from "./step-pipeline.ts";
-import type { AgentLaneCallbacks, SchedulerRuntime } from "./step-verify.ts";
+import { StepSteerRegistry, type AgentLaneCallbacks, type LaneIncomingMessage, type SchedulerRuntime, type SteerStepOptions, type SteerStepResult } from "./step-verify.ts";
 import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApprovedApplyTarget } from "./run-delivery.ts";
@@ -25,6 +25,7 @@ export class DagScheduler {
   private readonly controllers = new Map<string, AbortController>();
   private readonly laneCancels = new Map<string, () => Promise<void> | void>();
   private readonly activeTasks = new Map<Promise<void>, { runningId?: string; laneKeys: readonly string[] }>();
+  private readonly steers = new StepSteerRegistry();
   private runtime: SchedulerRuntime | null = null;
   private scheduling = false;
   private finalizing: Promise<void> | null = null;
@@ -76,6 +77,7 @@ export class DagScheduler {
     this.run = null;
     for (const controller of this.controllers.values()) controller.abort();
     this.abortTargets([], true);
+    this.steers.clear();
     if (stale) lock.LIVE_RUN_OWNERS.delete(stale.runId);
   }
 
@@ -93,7 +95,7 @@ export class DagScheduler {
         ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
         scopeDir: probe.scopeRel, settings: input.runtime.settings, priorRun: prior,
       });
-      Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace));
+      Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace, input.runtime.isProjectTrusted));
       try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
@@ -105,13 +107,18 @@ export class DagScheduler {
 
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
     const run = this.prepareMutableRun("追加步骤", false);
-    store.appendExtendedSteps(run, additions, extraHumanPrompts, (runtime ?? this.runtime)?.settings.actionRetry);
+    const eff = runtime ?? this.runtime;
+    store.appendExtendedSteps(run, additions, extraHumanPrompts, eff?.settings.actionRetry, eff?.isProjectTrusted ?? false);
     if (runtime) this.runtime = runtime;
     if (restrictMode === "confirm") run.applyMode = "confirm";
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
   }
 
+  async steerStep(stepId: string | undefined, message: string, options?: SteerStepOptions): Promise<SteerStepResult> {
+    const run = this.prepareMutableRun("发送纠偏");
+    return this.steers.deliver(run, stepId, message, options, () => { this.persist({ background: true }); });
+  }
   async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: store.DecisionAnswerOptions): Promise<RunState> {
     this.refreshIdleRun();
     const runRef = store.assertRunMutable(this.run, "回答拍板");
@@ -289,11 +296,19 @@ export class DagScheduler {
       return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
     const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
-    this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, linear ? run.runId : first.id, laneWork, linear ? run.steps.map(s => s.id) : [first.id]);
+    const laneKeys = linear ? run.steps.map(s => s.id) : [first.id];
+    const onMessage = this.steers.bindLaneMessage(
+      () => this.run === run,
+      () => [...this.activeTasks.values()].find((v) => v.laneKeys === laneKeys)?.runningId
+        ?? laneKeys.find((id) => run.steps.some((s) => s.id === id && s.status === "running")),
+      (targetId, text, opts) => this.steerStep(targetId, text, opts),
+    );
+    this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, linear ? run.runId : first.id, laneWork, laneKeys, onMessage);
   }
 
   private trackLaneTask(
-    agent: string, assignment: string, label: string, work: (lane?: AgentLaneCallbacks) => Promise<string>, laneKeys: readonly string[],
+    agent: string, assignment: string, label: string, work: (lane?: AgentLaneCallbacks) => Promise<string>,
+    laneKeys: readonly string[], onMessage?: (msg: LaneIncomingMessage) => Promise<void>,
   ): void {
     const launcher = this.runtime?.launcher, run = this.run;
     let task!: Promise<void>;
@@ -301,7 +316,7 @@ export class DagScheduler {
       let cancelFn: (() => Promise<void> | void) | undefined;
       try {
         if (launcher) {
-          const started = await launcher.launch({ agent, assignment, label }, work);
+          const started = await launcher.launch({ agent, assignment, label, onMessage }, work);
           if (started.id && run && this.run === run) for (const st of run.steps) if (laneKeys.includes(st.id) && !st.agentHubId) st.agentHubId = started.id;
           cancelFn = started.cancel;
           if (cancelFn) for (const k of laneKeys) this.laneCancels.set(k, cancelFn);
@@ -329,14 +344,15 @@ export class DagScheduler {
     if (lane?.agentHubId) step.agentHubId = lane.agentHubId;
     try {
       if (!this.persist({ background: true })) return;
-      const prep = prepareStepWorkDir(run, step);
+      const prep = prepareStepWorkDir(run, step, runtime.isProjectTrusted);
       if (!prep.ok) { step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now(); this.persist({ background: true }); return; }
-      await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal, lane, persist: () => { this.persist({ background: true }); } });
+      await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal, lane, steerChannel: this.steers.forStep(step.id, lane?.setActivity), persist: () => { this.persist({ background: true }); } });
     } catch (err) {
       if (err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return; }
       const st = step.status as StepState["status"];
       if (st !== "paused" && st !== "cancelled" && st !== "skipped") { step.status = "failed"; step.error = errText(err); step.finishedAt = Date.now(); this.persist({ background: true }); }
     } finally {
+      this.steers.clear(step.id);
       if (this.controllers.get(step.id) === ctrl) this.controllers.delete(step.id);
       for (const info of this.activeTasks.values()) if (info.runningId === step.id) info.runningId = undefined;
     }
@@ -353,27 +369,11 @@ export class DagScheduler {
       return;
     }
     if (run.status === "ready_to_apply" && store.isCandidateVerified(run, computeRunVerifyConfigHash(run, this.isTrusted()))) return;
-    const task = this.runIntegrateAndVerify(run);
+    const task = delivery.finalizeSettledCandidate(run, {
+      isTrusted: this.isTrusted(), runtime: this.runtime, isCurrent: () => this.run === run,
+      persist: () => this.persist({ background: true }), setVerifyAbort: (ctrl) => { this.verifyAbort = ctrl; },
+    });
     this.finalizing = task; this.activeTasks.set(task, { laneKeys: [] }); this.syncLiveOwner();
     try { await task; } finally { this.activeTasks.delete(task); if (this.finalizing === task) this.finalizing = null; this.syncLiveOwner(); }
-  }
-
-  private async runIntegrateAndVerify(run: RunState): Promise<void> {
-    await Promise.resolve(); const isTrusted = this.isTrusted();
-    delivery.integrateSettledRun(run, isTrusted);
-    if (!this.persist({ background: true }) || this.run !== run) return;
-    if (run.status === "verifying" && run.candidateCommit && this.runtime) {
-      const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
-      this.verifyAbort = ctrl;
-      try {
-        const check = await verifyIntegratedCandidate(run, { ...this.runtime, signal: ctrl.signal });
-        if (ctrl.signal.aborted || this.run !== run || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-        applyIntegratedVerifyOutcome(run, expectedCandidate, check, isTrusted);
-        if (!this.persist({ background: true }) || this.run !== run) return;
-      } finally { if (this.verifyAbort === ctrl) this.verifyAbort = null; }
-    }
-    if (run.status === "ready_to_apply" && run.applyMode === "auto") {
-      delivery.tryAutoApplyCandidate(run, isTrusted, () => { this.persist({ background: true }); }, () => this.run === run && !!this.runtime?.canAutoApply?.(run));
-    }
   }
 }
