@@ -34,6 +34,8 @@ const DAG_RUN_DESCRIPTION =
   + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups, local git commands or native OMP bash (governed directly by OMP permissions without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Decompose to fit the task: pass `goal` for a single focused objective, or custom `steps` (`dependsOn`) to structure exploration, parallel modules, and downstream checks in ONE call.\n"
+  + "- Keep dispatch contracts concise: state goal, boundaries, acceptance criteria, and verify commands — let isolated workers read source/SPEC directly to design code & test details "
+  + "(avoid multi-KB inline pseudocode in `instructions`, and omit `review`/`applyMode` by default).\n"
   + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
   + "`read` (static analysis), `action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
   + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` for quick single steps, "
@@ -127,7 +129,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template). Omit or share dependsOn to run steps in parallel with auto-merge."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
-      applyMode: option(["auto", "confirm"], "Optional: 'auto' (default, applies verified ordinary files) or 'confirm' (preview first)."),
+      applyMode: option(["auto", "confirm"],
+        "Optional: omit/'auto' (default, auto-applies verified ordinary files with 1-click undo; protected files & uncommitted overlays auto-enforce confirm) or 'confirm' ONLY when user asks to preview first."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),

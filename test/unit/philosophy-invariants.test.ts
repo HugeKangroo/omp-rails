@@ -290,6 +290,8 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     expect(assistStatic).not.toContain("仅按需再读本次相关的 docs/spec/*.md");
     expect(assistStatic).toContain("原生 bash");
     expect(assistStatic).toContain("retryable=false");
+    expect(assistStatic).toContain("勿写超长伪代码");
+    expect(assistStatic).toContain("普通改动默认自动写回");
     expect(assistStatic.length).toBeLessThanOrEqual(2_200);
     expect(strictStatic.length).toBeLessThanOrEqual(2_200);
 
@@ -297,6 +299,7 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     const dagRunDesc = String(tools.get("dag_run")?.description ?? "");
     expect(dagRunDesc).toContain("planning, decomposition, and coordination");
     expect(dagRunDesc).toContain("local git commands");
+    expect(dagRunDesc).toContain("Keep dispatch contracts concise");
     expect(dagRunDesc.length).toBeLessThanOrEqual(2_200);
 
     const readyBlock = buildPlaybookBlock("assist", {
