@@ -5,6 +5,7 @@
 | 要解决的问题 | 去哪里看 |
 | --- | --- |
 | 用户怎么安装、配置和用自然语言驱动任务 | [使用说明](README.md) · [OMP 推荐配置](docs/omp-recommended-config.md) |
+| OMP 原生能力与 `omp-rails` 极薄边界真源（改前必读） | [OMP 宿主能力边界](docs/omp-host-contract.md) |
 | v2 3 层架构、DAG 调度、worktree 隔离、Agent Hub 桥接与边界 | [运行架构](docs/architecture.md) |
 | 模型无关 Harness 哲学、知识沉淀阶梯与 OMP 治理边界 | [知识与执行治理](docs/knowledge-and-execution-governance.md) |
 
@@ -13,8 +14,8 @@
 ## 1. 产品原则与不可逾越的红线
 
 1. **自然对话优先，拒绝黑话自造词。** 用户只需在 OMP 主会话说自然语言，不强迫背 `/命令`；前台总 Agent 对用户禁吐 DAG / worktree / commit hash / rigor 等内部术语。
-2. **在 OMP 上做极薄加法，绝不重造宿主。** 节点监控、日志与单点取消 100% 复用 `omp`（`>= 19.4.9`）原生 `ctx.startAgent`（Agent Hub `Alt+A`）与 `pi.pi.discoverAgents`（`.omp/agents/*.md`）；不重造全屏 TUI、不建跨窗 SQLite Outbox、不恢复私有 `roles/*.yaml` 与 `.omp/enhance.yaml`。
-3. **由代码保证默认走 DAG、隔离、审核和交付。** `assist` 逻辑上默认一切实际工作（改文件、跑测试、跑脚本、深读排查与外部操作）均交由 `dag_run` 隔离执行以守住主会话上下文质量与盲审闭环；主会话仅放行只读/宿主控制面与无法隔离的本地 Git/极轻环境查看，绕过 DAG 须由 Agent 给出明确理由并经用户确认（或命中隔离故障自动回退）。计划只允许追加步骤。主会话纯读可直接答复，插件不自动补派或覆写回复。具体策略见[运行架构](docs/architecture.md)。
+2. **在交互式 OMP 上做极薄衍生与加强，绝不重造宿主。** 用户已在按 OMP 自身的权限、配置、模型与工具运行；节点监控与取消 100% 复用 `omp`（`>= 19.4.9`）原生 `ctx.startAgent`（Agent Hub `Alt+A`）、`pi.pi.discoverAgents`（`.omp/agents/*.md`）、`ctx.agent` 与工具 `approval(args)`；通用工具权限、危险命令拦截与审批 UI 归属 OMP 原生（`tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor`），**禁止**在插件中维护手写通用 Shell 解析器、通用权限引擎或重复 TUI，详见[OMP 宿主能力边界](docs/omp-host-contract.md)。
+3. **专注 4 项极薄核心：隔离交付、独立盲审、受保护文件与防重放。** `assist` 默认隐藏直接文件编辑工具（`write`/`edit`/`ast_edit`/`patch`/`task`/`eval`），将文件修改、深读分析、多步核验与外部操作引导至 `dag_run` 隔离执行；主会话保留全部只读、宿主控制面与受 OMP 原生权限管控的 `bash`，解锁直接写工具须经用户确认（或命中隔离故障自动回退）。计划只允许追加步骤。主会话纯读可直接答复，插件不自动补派或覆写回复。具体策略见[运行架构](docs/architecture.md)。
    - **隔离**。有提交且工作区无未提交改动（含未跟踪非忽略新文件）的整仓 Git 任务用 `git worktree`，其余用 CoW 或受控复制；两者均自动桥接 `.gitignore` 本地数据、环境变量与虚拟环境/依赖且不污染交付差异。无法隔离时立即拒绝新建或追加的 `write`、`action`、`check`（`investigate` 自动退化为纯静态 `read`）。文本三路合并，二进制冲突须拦截。工作区隔离不提供系统级沙箱。
    - **盲审**。后台 `balanced` 必审最终交付（含只读、本地核验、外部操作与写入，多步写入合并单次复核），`strict` 每步必审（线性串行已逐段通过时不重复集成重审）。内建及可信项目自定义保护文件始终必审。`review: false` 不能跳过必审项。
    - **写回**。可信交互会话中的普通文件默认自动写回，须交付完整、校验和独立盲审通过、基线未变且已完整备份（存在未核验/待目检备注时仍自动写回并在汇报与通知中如实提示，凭备份一键撤回）。叠加到启动前未提交改动时须预览并确认。基线变化须重新验证。无 UI 不写回。撤回前后核对文件指纹。

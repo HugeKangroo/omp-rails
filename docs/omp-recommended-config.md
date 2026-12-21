@@ -6,7 +6,7 @@
 > **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默覆盖全局配置。
 
 > [!NOTE]
-> `omp-rails` 只管理执行隔离、校验、独立盲审与交付写回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩或模型路由**。主会话的长期记忆与知识沉淀完全交由 OMP 原生系统处理；后台子步骤由插件自动关闭 `memory`、`autolearn`、`advisor` 与 `todo.reminders`，保持主会话为唯一沉淀出口。
+> `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor` 与 `todo.reminders`，保持主会话为唯一沉淀出口。
 
 ---
 
@@ -62,7 +62,38 @@ statusLine:
     - cost
     - context_pct
     - time
+
+# 5) 工具权限与命令安全防错基线（由 OMP 原生接管，主会话与后台子步骤统一生效）
+tools:
+  approvalMode: yolo              # 日常无打扰；下方显式 deny / prompt 在 yolo 下依然强制生效
+  approval: {}                    # 按需单独管控高危工具，例如 mcp__prod_db_drop: deny
+
+bash:
+  patterns:
+    # 灾难命令底线（按 && / ; / | 逐段检查，yolo 下绝对阻断）
+    - match: "rm -rf /*"
+      approval: deny
+    - match: "rm -rf ~*"
+      approval: deny
+    - match: "git push --force*"
+      approval: deny
+    - match: "git push -f*"
+      approval: deny
+    - match: "git reset --hard*"
+      approval: deny
+    - match: "git clean -f*"
+      approval: deny
+    # 远端推送确认（唤起 OMP 原生停靠审批栏，支持“拒绝并顺手发送纠偏消息”）
+    - match: "git push *"
+      approval: prompt
+
+bashInterceptor:
+  enabled: true                   # 原生引导 cat/rg/find/sed -i/echo > 走专用读写工具
+toolInterceptor:
+  enabled: true                   # 原生语义拦截 eval 绕过专用读写与 bash 工具
 ```
+
+*(运行 `/audit` 可只读核对上述 OMP 原生权限基线是否已配置，插件绝不静默改写 `~/.omp/agent/config.yml` 中的安全规则。)*
 
 ### 模型角色分工建议（`/model` 原生角色）
 

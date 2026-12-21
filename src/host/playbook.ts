@@ -21,7 +21,7 @@ const CORE_MODEL = [
 const ASSIST_MODE_GUIDE = [
   "当前为伴随模式（默认走 dag_run 隔离交付，异常自动回退原生）：",
   "- 深读、多文件分析、改写文件、跑测试/脚本、排查与外部操作等实际工作，规划拆解后默认交由 dag_run 执行（先看差异传 applyMode=\"confirm\"），留意尾部 [context]；",
-  "- 主会话专注沟通、规划协调、目录短定位、宿主工具与无法隔离的本地 Git/极轻环境查看（git add/commit/branch/stash 直用原生 bash 零弹窗，勿切 direct；push 经确认）；",
+  "- 主会话遵循 OMP 原生权限与设置，专注沟通、规划协调、目录短定位、宿主工具及本地 Git/轻命令（直用原生 bash，勿切 direct）；",
   "- 仅在确有充分理由不用后台或直用原生 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
 

@@ -4,12 +4,14 @@ import { createContextEconomyTracker } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
-import { evaluateToolPolicy, isMainVisibleTool, type PolicyDecision } from "./core/policy.ts";
+import {
+  evaluateToolPolicy, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
+  isHarnessToolCall, isMainVisibleTool, type PolicyDecision,
+} from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
-import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand, isHarnessToolCall } from "./core/shell-policy.ts";
 import { extractAskHumanAnswers } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
-import { createDirectModeController, promptHostConfirm } from "./host/approval.ts";
+import { createDirectModeController } from "./host/approval.ts";
 import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
@@ -31,21 +33,8 @@ function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   return setA.size === b.length && b.every((item) => setA.has(item));
 }
 
-async function resolvePolicyConfirm(
-  ctx: any, decision: Extract<PolicyDecision, { action: "confirm" }>,
-): Promise<{ block: true; reason: string } | undefined> {
-  const res = await promptHostConfirm(ctx, {
-    title: decision.title, body: decision.body, cancelReason: decision.cancelReason,
-    noUiReason: `${decision.title}已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。`,
-    errorReason: `${decision.title}已中止：宿主确认交互失败，未执行。`,
-  });
-  return res.approved ? undefined : { block: true, reason: res.reason! };
-}
-
-function dispatchPolicyDecision(ctx: any, decision: PolicyDecision): { block: true; reason: string } | Promise<{ block: true; reason: string } | undefined> | undefined {
-  if (decision.action === "block") return { block: true, reason: decision.reason };
-  if (decision.action === "confirm") return resolvePolicyConfirm(ctx, decision);
-  return undefined;
+function dispatchPolicyDecision(decision: PolicyDecision): { block: true; reason: string } | undefined {
+  return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
 }
 
 function createToolSurfaceManager(pi: any) {
@@ -234,14 +223,15 @@ function registerMainToolHooks(
       return;
     }
     if (settings.mode === "off") return undefined;
-    const scheduler = deps.getScheduler(cwd, ctx);
+    const isSubAgent = ctx?.agent?.kind === "sub";
+    const scheduler = isSubAgent ? null : deps.getScheduler(cwd, ctx);
     const decision = evaluateToolPolicy({
-      actor: "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
-      directActive: deps.isDirectActive(), run: scheduler.getRun(),
+      actor: isSubAgent ? "recursive" : "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
+      directActive: isSubAgent || deps.isDirectActive(), run: scheduler?.getRun(),
     });
-    const gated = dispatchPolicyDecision(ctx, decision);
+    const gated = dispatchPolicyDecision(decision);
     if (gated) return gated;
-    if (name === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
+    if (!isSubAgent && name === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
       && existsSync(path.join(repoRoot, ".git")) && existsSync(path.join(repoRoot, ".omp-rails"))) {
       ensureWorktreeExcluded(repoRoot);
     }
@@ -258,7 +248,7 @@ export default function railsExtension(pi: any): void {
     pi.on("tool_call", (ev: any, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
       const mode = loadSettings(ctx, cwd, trusted).mode;
-      return dispatchPolicyDecision(ctx, evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true }));
+      return dispatchPolicyDecision(evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true }));
     });
     return;
   }

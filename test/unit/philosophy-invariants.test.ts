@@ -2,13 +2,13 @@
  * PRODUCT & PHILOSOPHY INVARIANT SUITE (NON-NEGOTIABLE GUARDRAILS)
  *
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
- * in terms of user-visible behavior, NOT implementation details:
- *   INV-1: DAG-by-default & main-session context hygiene (assist never silently executes project work in main)
- *   INV-2: Reasoned opt-out only (skipping DAG requires real failure auto-fallback or host-confirmed reason)
- *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools AND bash)
- *   INV-4: Catastrophic mistake safety parity on BOTH main session and background workers (without false positives)
+ * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
+ *   INV-1: Direct file-edit layering & OMP native passthrough (assist hides editors/task/eval while honoring OMP native host tools & bash)
+ *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
+ *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
+ *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
  *   INV-5: Harness housekeeping cleanup never clobbers already-verified deliverables
- *   INV-6: Prompt KV Cache stability & zero-modal local Git with confirmed remote push
+ *   INV-6: Prompt KV Cache stability, idle Git zero-modal, and active-run main-repo Git baseline drift guard
  *   INV-7: Prompt contract & drift guardrail (planner/coordinator mental model, zero pink-elephant leaks, budget ratchet)
  *
  * RULE FOR FUTURE CHANGES:
@@ -68,7 +68,7 @@ function mountHost(initialTools: string[], readOnly: ReadonlySet<string>) {
 }
 
 describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
-  test("INV-1 [DAG-by-default]: assist main session routes all project work to dag_run while keeping OMP host tools & non-isolatable Git/env probes zero-friction", async () => {
+  test("INV-1 [OMP derivative layering]: assist hides direct file editors/task/eval for dag_run while letting OMP native host tools & bash obey OMP native permissions", async () => {
     const dir = makeRepo();
     try {
       const initial = [
@@ -79,64 +79,42 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "work", systemPrompt: "BASE" }, ctx);
 
-      // Host control plane stays auto-exposed without allowlist drift
       for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "dag_run"]) {
         expect(getActive()).toContain(keep);
       }
-      // File producers & raw subagents stay hidden
       for (const hide of ["edit", "write", "ast_edit", "task", "eval"]) {
         expect(getActive()).not.toContain(hide);
       }
 
       const call = handlers.get("tool_call")!;
-      // Real project work via bash MUST be deflected to dag_run (prevents skipping isolation/blind-review & context pollution)
-      for (const projectWorkCmd of [
-        "bun test",
-        "pytest -q",
-        "python3 scripts/analyze.py",
-        "python3 -c \"open('app.ts', 'w').write('x')\"",
-        "node -e \"console.log(1)\"",
-        "npm run build",
-        "cargo test",
-        "curl -s https://example.com",
-        "cat app.ts",
-        "sed -n '1,5p' app.ts",
-        "awk '{print $1}' app.ts",
-        "echo hi > app.ts",
-        "mv app.ts old.ts",
-        "rm app.ts",
-        "gh pr create --title test",
-        "git rm app.ts",
-        "git mv app.ts app2.ts",
+      for (const hiddenProducer of [
+        { toolName: "edit", input: { path: "app.ts" } },
+        { toolName: "write", input: { path: "app.ts", content: "x" } },
+        { toolName: "ast_edit", input: { path: "app.ts" } },
+        { toolName: "task", input: { agent: "scout" } },
+        { toolName: "eval", input: { code: "1+1" } },
       ]) {
-        const res = call({ toolName: "bash", input: { command: projectWorkCmd } }, ctx);
+        const res = call(hiddenProducer, ctx);
         expect(res?.block).toBe(true);
         expect(res?.reason).toContain("dag_run");
       }
 
-      // Non-isolatable main-repo Git & lightweight read-only host probes stay zero-friction
-      for (const hostControlCmd of [
+      // Main-session bash obeys user's OMP native permissions without hand-rolled JS shell blocking
+      for (const nativeBashCmd of [
         "git status --short",
-        "git diff --stat",
-        "git log --oneline -5 | head -n 3",
         "git add app.ts && git commit -m 'chore: save'",
         "git branch feat/x",
-        "git stash list",
-        "ls -la",
-        "pwd",
-        "which bun",
-        "lsof -i :3000 | grep LISTEN",
-        "gh pr view 12",
-        "gh status",
+        "ls -la; find . -maxdepth 2",
+        "bun test",
       ]) {
-        expect(call({ toolName: "bash", input: { command: hostControlCmd } }, ctx)).toBeUndefined();
+        expect(call({ toolName: "bash", input: { command: nativeBashCmd } }, ctx)).toBeUndefined();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("INV-2 [Reasoned opt-out only]: bypassing DAG in main session requires explicit user-confirmed direct mode; headless or declined confirm stays DAG-by-default", async () => {
+  test("INV-2 [Reasoned opt-out only]: unlocking hidden file editors in main session requires explicit user-confirmed direct mode", async () => {
     const dir = makeRepo();
     const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
     process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(dir, ".fallback.jsonl");
@@ -146,18 +124,17 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       let allow = false;
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => allow, setStatus: () => undefined, notify: () => undefined } };
 
-      const headless = await tools.get("dag_control")!.execute("d0", { action: "direct", reason: "run script" }, undefined, undefined, { ...ctx, hasUI: false });
+      const headless = await tools.get("dag_control")!.execute("d0", { action: "direct", reason: "direct edit" }, undefined, undefined, { ...ctx, hasUI: false });
       expect(headless.details?.blocked).toBe(true);
-      expect(call({ toolName: "bash", input: { command: "bun test" } }, ctx)?.block).toBe(true);
+      expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)?.block).toBe(true);
 
-      const declined = await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "run script" }, undefined, undefined, ctx);
+      const declined = await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "direct edit" }, undefined, undefined, ctx);
       expect(declined.details?.blocked).toBe(true);
-      expect(call({ toolName: "bash", input: { command: "bun test" } }, ctx)?.block).toBe(true);
+      expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)?.block).toBe(true);
 
       allow = true;
-      const approved = await tools.get("dag_control")!.execute("d2", { action: "direct", reason: "user requested local run" }, undefined, undefined, ctx);
+      const approved = await tools.get("dag_control")!.execute("d2", { action: "direct", reason: "user requested direct edit" }, undefined, undefined, ctx);
       expect(approved.details?.directMode).toBe(true);
-      expect(call({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)).toBeUndefined();
     } finally {
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
@@ -166,7 +143,7 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-3 [Sovereign governance hard boundary]: protected files cannot be mutated directly via structured tools or bash in ANY mode (including direct & recursive subagents)", async () => {
+  test("INV-3 [Sovereign governance hard boundary]: protected files cannot be mutated directly via structured tools or bash in ANY mode (including direct & subagents)", async () => {
     const dir = makeRepo();
     const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
     process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(dir, ".fallback.jsonl");
@@ -184,12 +161,10 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
         { toolName: "bash", input: { command: "rm -rf .omp" } },
       ]) {
         expect(call(ev, ctx)?.block).toBe(true);
-        expect(evaluateToolPolicy({
-          actor: "recursive",
-          pi: { pi: { isReadOnlyAgent: ({ tools: t }: { tools: string[] }) => t.every((x) => x === "read") } },
-          ev, cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true,
-        }).action).toBe("block");
+        expect(call(ev, { ...ctx, agent: { kind: "sub", id: "sub-1", name: "explore", depth: 1 } })?.block).toBe(true);
       }
+      // Subagent (ctx.agent.kind === "sub") may still perform ordinary non-protected edits freely
+      expect(call({ toolName: "edit", input: { path: "app.ts" } }, { ...ctx, agent: { kind: "sub", id: "sub-1", name: "worker", depth: 1 } })).toBeUndefined();
     } finally {
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
       else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
@@ -197,24 +172,41 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-4 [Catastrophic safety parity]: L3 destructive mistakes are blocked on BOTH main (even direct) and workers while legitimate isolated cleanup passes", () => {
+  test("INV-4 [Worker containment & OMP native approval tiers]: workers enforce step-mode boundaries and all 4 harness tools declare native OMP approval tiers", () => {
     const dir = makeRepo();
     try {
       const pi = { pi: { isReadOnlyAgent: ({ tools: t }: { tools: string[] }) => t.every((x) => x === "read") } };
-      for (const actor of ["main", "worker"] as const) {
-        for (const catastrophic of ["rm -rf /", "rm -rf ~", "rm -rf .", "rm -rf ..", "git push --force origin main", "git reset --hard", "git clean -fd"]) {
-          const res = evaluateToolPolicy({
-            actor, pi, ev: { toolName: "bash", input: { command: catastrophic } },
-            cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
-          });
-          expect(res.action).toBe("block");
-        }
-      }
-      // Legitimate worker isolated cleanup must NOT false-positive
       expect(evaluateToolPolicy({
-        actor: "worker", pi, ev: { toolName: "bash", input: { command: "rm -rf dist && rm -rf /tmp/omp-inv-scratch" } },
+        actor: "worker", pi, ev: { toolName: "edit", input: { path: "../escape.ts" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "write", input: { path: "app.ts", content: "x" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "check",
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "bash", input: { command: "git push origin main" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "bash", input: { command: "git push --dry-run origin main" } },
         cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
       }).action).toBe("allow");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "bash", input: { command: "curl https://example.com" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "action", readOnlyRepair: true,
+      }).action).toBe("block");
+
+      const { tools } = mountHost(["read", "bash"], new Set(["read"]));
+      expect(tools.get("project_audit")?.approval).toBe("read");
+      expect(tools.get("dag_run")?.approval).toBe("exec");
+      expect(tools.get("dag_control")?.approval?.({ action: "status" })).toBe("read");
+      expect(tools.get("dag_control")?.approval?.({ action: "cancel" })).toBe("write");
+      expect(tools.get("dag_apply")?.approval?.({ action: "preview" })).toBe("read");
+      expect(tools.get("dag_apply")?.approval?.({ action: "apply" })).toBe("write");
+      expect(typeof tools.get("dag_run")?.formatApprovalDetails).toBe("function");
+      expect(typeof tools.get("dag_control")?.formatApprovalDetails).toBe("function");
+      expect(typeof tools.get("dag_apply")?.formatApprovalDetails).toBe("function");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -263,22 +255,24 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-6 [KV cache invariance & Git friction boundary]: systemPrompt stays byte-identical across states, local commit is zero-modal, remote push requires host confirmation", async () => {
+  test("INV-6 [KV cache invariance & Git drift boundary]: systemPrompt stays byte-identical across states, idle local commit is zero-modal, and active-run baseline drift is blocked", async () => {
     const dir = makeRepo();
     try {
       const { handlers, tools } = mountHost(["read", "bash", "edit"], new Set(["read"]));
-      let pushConfirmed = false;
-      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => pushConfirmed, setStatus: () => undefined, notify: () => undefined } };
+      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       const before = handlers.get("before_agent_start")!;
       const call = handlers.get("tool_call")!;
 
       const pIdle = (await before({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx))?.systemPrompt;
       expect(call({ toolName: "bash", input: { command: "git commit -m 'local'" } }, ctx)).toBeUndefined();
-      const pushDeclined = await call({ toolName: "bash", input: { command: "git push origin main" } }, ctx);
-      expect(pushDeclined?.block).toBe(true);
-      expect(pushDeclined?.reason).toContain("rejected_by_user");
-      pushConfirmed = true;
-      expect(await call({ toolName: "bash", input: { command: "git push origin main" } }, ctx)).toBeUndefined();
+
+      const activeDrift = evaluateToolPolicy({
+        actor: "main", pi: { pi: { isReadOnlyAgent: () => false } },
+        ev: { toolName: "bash", input: { command: "git checkout -b other" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "assist",
+        run: { runId: "r-act", cwd: dir, goal: "g", isGitRepo: true, status: "running", steps: [], spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1 },
+      });
+      expect(activeDrift.action).toBe("block");
 
       await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
       const pDirect = (await before({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx))?.systemPrompt;

@@ -2,7 +2,7 @@
 
 本文说明 `omp-rails` v2（Thin Code-Driven Harness）的模块职责、执行流、复用边界与已知限制。旧版 v1（Form B 4.1 万行重状态机）完整封存于 Git tag `archive/v1-form-b`。
 
-- [使用说明](../README.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [开发规范](../AGENTS.md)
+- [OMP 宿主边界](omp-host-contract.md) · [使用说明](../README.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [开发规范](../AGENTS.md)
 
 ---
 
@@ -43,12 +43,12 @@ flowchart TB
 - **主会话与只读交付**。主会话自主选择直接答复、澄清或调用 `dag_run`。读文件和生成文本都不会自动创建任务。需要独立核查时可选择 `investigate`（可隔离目录默认 `mode="check"`，不可隔离目录自动退化为 `mode="read"`）或自定义计划。即使开启 `strict_coordinator`，主会话也可直接回答纯读问题。该模式限制前台可执行的操作，后台是否必须审核另由 `rigor` 和步骤要求决定。
 - **核查结论**。后台通过任务记录保存步骤状态、复核结果、报告路径和失败原因。主会话负责向用户解释，插件不改写 `assistant_message`。后台复核只覆盖实际送审的结果，不能据此保证主会话转述准确。
 - **调度入口**。单步、模板和自定义步骤共用 `DagScheduler`（单计划最多 24 步，单波并行自动按最多 4 条并发活跃通道排队调度）。模板包括 `implement`、`action`、`investigate`、`refactor`、`swarm_explore`。最后一种支持 2 到 4 路只读、本地核验（`check`）或外部操作分支，最后由只读步骤汇总。自定义步骤通过 `dependsOn` 声明依赖（`join="all"` 等待前序全部通过）。未指定模板和步骤时默认使用 `implement`。启动和追加含 `write`、`check` 或 `action` 的计划前先准备隔离基线；不能建立副本时同步返回原因，不登记新任务或消耗待交接的原话。
-- **任务分流与统一四级权限模型（路线 A + 默认走 DAG：防错优先 + 单一真源 [policy.ts](../src/core/policy.ts) / [shell-policy.ts](../src/core/shell-policy.ts)）**。目标有歧义、涉及多模块取舍或不可逆操作前先对齐验收条件和操作边界。某支路受阻时，其余独立支路仍可继续。默认 `assist` 模式坚持**「实际工作默认走 `dag_run`，主会话零污染」**，放弃脆弱的宿主工具白名单，改为**极简生产者黑名单 + 主会话 `bash` 极轻控制面收口 + 四级策略矩阵**并统一覆盖主会话、递归原生 `task` 子代理与后台 Worker：
-  - **L0 零摩擦直通**：主会话默认保留全部只读工具、OMP 全部宿主/会话/记忆/技能/反馈原语与第三方扩展/MCP 工具；主会话 `bash` 仅放行**无法隔离的本地 Git 元操作**（`status`/`diff`/`log`/`show`/`add`/`commit`/`branch`/`tag`/`stash`/`reset --soft`/`restore --staged`/`fetch` 等，执行 `git add`/`commit` 时若存在 `.omp-rails/` 自动确保 `.git/info/exclude` 排除内部目录，0 弹窗）与**极轻只读环境/状态探针**（`ls`/`pwd`/`which`/`ps`/`lsof`/`df`/`du`/`uname`/`date`、只读 `gh pr|issue|run view|list|status` 及管道末尾纯过滤 `head`/`tail`/`grep`/`sort`/`uniq`/`wc`）；
-  - **L1 默认走 DAG 路由**：主会话隐藏直接落盘与派发工具（`write`/`edit`/`ast_edit`/`multi_edit`/`patch`/`apply_patch`/`notebook_edit`/`task`/`eval`），同时将主会话 `bash` 中一切实际干活的命令（`python`/`node`/`bun`/`npm`/`pytest`/`cargo`/`make`/`curl`/`cat`/`sed`/`awk`、任何项目脚本、非 `/tmp/` 重定向与文件改写、`gh` 写操作、`git rm`/`mv`/`apply`）统一 L1 拦截并引导交由 `dag_run` 隔离执行（保证隔离、盲审、一键撤回与主会话上下文干净）；
-  - **L2 主权与不可逆门禁**：内建受保护文件（`AGENTS.md`/`CLAUDE.md`/`SPEC.md`/`docs/spec/**`/`.omp/**`）及项目自定义 `requireApproval` 路径（含软链）无论通过结构化工具还是 `bash` 改写，在任何模式（含 `direct` 回退与原生 `task` 子代理）一律强制拦截，必须经 `dag_run` 隔离预览并由宿主弹窗确认；主会话 `bash` 执行非 `--dry-run` 的 `git push` 经 `tool_call` 异步唤起宿主 `ctx.ui.confirm` 确认（无 UI 阻断）；存在活跃未收口后台任务时阻断主仓 Git 写操作防基线漂移；后台 `write`/`check` 步骤禁止在隔离副本内执行 `git push`；
-  - **L3 常见灾难底线（前后台一致）**：主会话、递归子代理与后台 Worker 统一拦截递归 `rm` 指向根目录/主目录/系统目录/`.`/`..`/`*`/仓库根或越界非 `/tmp/<subpath>` 路径、强制推送（`git push --force`/`-f`/`+refspec`）、`git reset --hard`、`git clean -f*`、主会话批量 `git checkout -- .`/`git restore .`、磁盘/权限毁伤命令，以及主会话窃读/篡改 `.omp-rails/runs` 或直接复制隔离工作区；
-  - **异常自动回退与严格模式**：若在可信交互会话中遇到 `dag_run` 隔离/启动异常或写回 `apply_failed`，自动回退原生执行模式（放开 L1，保留 L2/L3）并向 `~/.omp/rails-fallback.jsonl` 追加溯源日志；用户明示不用后台时经 `dag_control(action="direct")` 确认切回原生（说“恢复隔离”经 `dag_control(action="layered")` 或新开会话恢复）。需要无回退、纯只读主会话时使用 `strict_coordinator`。
+- **任务分流与极薄业务策略层（交互式 OMP 衍生 + 加强，单一真源 [policy.ts](../src/core/policy.ts)，宿主边界见 [omp-host-contract.md](omp-host-contract.md)）**。目标有歧义、涉及多模块取舍或不可逆操作前先对齐验收条件和操作边界。某支路受阻时，其余独立支路仍可继续。插件**不再维护自造通用 Shell 解析器与通用权限引擎**——通用命令准入、危险命令 `deny`、`git push` 原生审批与专用工具引导全部归位 OMP 原生（`tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor`），插件的 4 个注册工具声明准确的 OMP 原生 `approval(args)` 级别与 `formatApprovalDetails`，并统一以 `ctx.agent.kind` 区分主会话与子代理；[policy.ts](../src/core/policy.ts) 仅保留极窄业务红线：
+  - **直接写工具分层引导**：`assist` 默认保留全部只读工具、OMP 宿主/技能/扩展/MCP 工具与遵循 OMP 原生权限的 `bash`（执行 `git add`/`commit` 时若存在 `.omp-rails/` 自动确保 `.git/info/exclude` 排除内部目录），仅隐藏直接文件编辑与原始派生工具（`write`/`edit`/`ast_edit`/`multi_edit`/`patch`/`apply_patch`/`notebook_edit`/`task`/`eval`）引导实际修改与深度分析走 `dag_run`；
+  - **受保护治理文件硬边界（全角色/全模式）**：内建受保护文件（`AGENTS.md`/`CLAUDE.md`/`SPEC.md`/`docs/spec/**`/`.omp/**`）及项目自定义 `requireApproval` 路径（含软链）无论通过结构化工具还是 `bash` 显式写/删，在任何模式（含 `direct` 回退与 `ctx.agent.kind === "sub"` 子代理）一律拦截，必须经 `dag_run` 隔离预览并由宿主弹窗确认；
+  - **活跃任务隔离与基线防漂移**：存在活跃未收口后台任务时，拦截主会话窃读/篡改 `.omp-rails/runs`、改写/复制隔离工作区，以及在主仓执行会改变工作区基线的 Git 写操作；
+  - **后台步骤契约**：Worker 仅守住步骤模式边界（`write` 越出副本拦截、`action`/`check` 禁本地编辑、`check` 禁外部工具、`write`/`check` 禁 `git push`、一次性外部动作返修锁只读）；
+  - **异常自动回退与严格模式**：若在可信交互会话中遇到 `dag_run` 隔离/启动异常或写回 `apply_failed`，自动回退原生执行模式（解锁隐藏写工具，保留受保护文件红线）并向 `~/.omp/rails-fallback.jsonl` 追加溯源日志；用户明示不用后台直改文件时经 `dag_control(action="direct")` 确认切回原生（说“恢复隔离”经 `dag_control(action="layered")` 或新开会话恢复）。需要无回退、纯只读主会话时使用 `strict_coordinator`。
 - **Prompt Cache 保护（动静分离）**。`before_agent_start` 仅向 `systemPrompt` 注入整场会话字节恒定的静态 `<omp-rails-playbook>`；易变的近期交付索引、活跃任务锚点、阶段规程与临时直通说明封装为瞬态 `<omp-rails-state>`，经 `context` 钩子与 `[context: ...]` 一起附在最新一条消息尾部（兼容异步唤醒 `role: "custom"`），避免任务状态切换打穿前缀 KV 缓存。
 - **隔离区只读透视与防越权**。主会话禁止直接读写 `.omp-rails/runs` 与 `active-run.json` 内部状态，也禁止对 `.omp-rails/worktrees` 或 `~/.omp/rails-workspaces` 执行改写或 shell 复制，但允许主会话用原生只读工具（`read`、`grep`、`glob` 等）直接查看隔离工作区中的候选文件与预览产物。前台保护拦截与后台写入边界共用[文件目标解析](../src/core/tool-observation.ts)。
 - **交接原话**。同会话、同工作目录暂存最近 6 条未交接的用户原话，避免 `input` 和 `before_agent_start` 重复记入。`dag_run`、`extend`、`resume` 和 `answer` 省略 `briefTurns` 时取全部。显式值必须为正整数，只取最后 N 条。超过现有条数时使用全部，零条可用时仍能启动。参数非法时保留原话，成功交接后消费整份快照。裁剪只影响本次输入，已记入任务的要求继续保留，后续澄清优先。
@@ -85,10 +85,10 @@ flowchart TB
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
-| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath、glob、越界判定、可选文本读取、有序目录枚举、临时空文件与带重试/权限解锁的非致命 `safeRemoveTree`）、`policy` & `shell-policy`（路线 A 统一四级权限策略；`shell-policy` 是唯一的 Shell 分段/分词器，同时负责识别 harness 工具命令，覆盖主会话、递归子代理与后台 Worker）、`settings`（3 项意图设置 + OMP 原生 `rails-brain`/`rails-worker` 角色标签注册与统一解析 + 插件配置段读取与读盘缓存 + 用量累加 + 模型多模态与瞬时/持久故障分类）、`context-economy`（上下文本体感知计量与主会话内联高水位轻提示、结论前置蒸馏、受保护/未提交差异过滤与跨单交付锚点）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（工具能力分类、生命周期追踪、文件目标提取、消息正文提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
+| `src/core/` | `core` | `types`（唯一数据契约）、`paths`（安全 realpath、glob、越界判定、可选文本读取、有序目录枚举、临时空文件与带重试/权限解锁的非致命 `safeRemoveTree`）、`policy`（极薄业务红线策略与 harness 工具识别：受保护文件禁直写、活跃任务隔离与基线保护、直接写工具分层、后台步骤模式边界；通用命令权限归位 OMP 原生）、`settings`（3 项意图设置 + OMP 原生 `rails-brain`/`rails-worker` 角色标签注册与统一解析 + 插件配置段读取与读盘缓存 + 用量累加 + 模型多模态与瞬时/持久故障分类）、`context-economy`（上下文本体感知计量与主会话内联高水位轻提示、结论前置蒸馏、受保护/未提交差异过滤与跨单交付锚点）、`deliverable`（交付证据、问题与渐进摘要）、`decisions`（答复解析与取消判定）、`receipts`（一次性外部操作与人工核实）、`templates`（5 套领域中立模板）、`dag-graph`（拓扑/防环/Append-Only/显式可重试判定）、`tool-observation`（基于宿主 `approval` 元信息的工具能力分类、生命周期追踪、文件目标提取、消息正文提取与回执脱敏）、`orientation`（零子进程轻量冷启动定向）、`doc-governance`（规范受保护文件、软链与 `SPEC` 同步提醒）、`knowledge-audit`（按需零成本知识库体检，含无后缀文档链接解析与 `.omp/agents/`） |
 | `src/runner/` | `core`, `runner` | `dag-scheduler` 负责受控并发调度。工作区、执行和交付模块按下表分工。 |
-| `src/host/` | `core`, `runner`, `host` | `approval`（唯一宿主确认原语 `promptHostConfirm`，供写回、外部重放、切回原生与 L2 `git push` 确认共用；受保护文件 preview 签名校验、`ctx.ui.select` 外部核实与原生回退控制）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（静态 `<omp-rails-playbook>` 规则、自明性对话约束与瞬态 `<omp-rails-state>` 动态状态块）、`status-ui`（事中免打扰状态栏、自动落盘 Toast 与 `/dag` 摘要）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册与回合门控） |
-| `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、统一接入 `evaluateToolPolicy`（主会话与递归原生 `task` 子代理共享 L0–L3 策略与异步 `git push` 确认）、注册 4 工具与 `/dag`、`/audit`、原生 `ask` 提交捕获、经 `before_agent_start` 注入静态手册、经原生 `context` 钩子在尾消息注入瞬态 `<omp-rails-state>` 与 `[context]` 读数、同步黑名单工具可见性 |
+| `src/host/` | `core`, `runner`, `host` | `approval`（唯一宿主确认原语 `promptHostConfirm`，供写回、外部重放与切回原生确认共用；受保护文件 preview 签名校验、`ctx.ui.select` 外部核实与原生回退控制）、`subagent-bridge`（桥接 `ctx.startAgent`）、`playbook`（静态 `<omp-rails-playbook>` 规则、自明性对话约束与瞬态 `<omp-rails-state>` 动态状态块）、`status-ui`（事中免打扰状态栏、自动落盘 Toast、`/dag` 摘要与 `/audit` 宿主权限基线只读检查）、`tool-apply`（`dag_apply` 预览/确认写回/撤回/放弃，声明 OMP 原生 `approval`）、`tools`（`dag_run` / `dag_control` / `project_audit` 注册、原生 `approval` 声明与回合门控） |
+| `src/entry.ts` | 装配以上三层 | 防内部子会话递归加载、以 `ctx.agent.kind` 识别主会话与子代理并接入极薄 `evaluateToolPolicy`、注册 4 工具与 `/dag`、`/audit`、原生 `ask` 提交捕获、经 `before_agent_start` 注入静态手册、经原生 `context` 钩子在尾消息注入瞬态 `<omp-rails-state>` 与 `[context]` 读数、同步黑名单工具可见性 |
 
 | 执行环节 | 主要模块 |
 | --- | --- |
@@ -101,7 +101,7 @@ flowchart TB
 
 | 判断或操作 | 唯一实现 |
 | --- | --- |
-| Shell 分段、分词与 harness 工具命令识别 | `core/shell-policy` |
+| 业务红线策略、受保护文件守卫与 harness 工具识别 | `core/policy` |
 | 工具能力分类、文件目标提取、消息正文提取 | `core/tool-observation` |
 | 路径越界、可选文本读取、有序目录枚举、临时空文件、安全删除目录 | `core/paths` |
 | 插件配置段读取、用量累加、OMP 原生角色注册与模型解析（`ensureRailsModelTags` / `resolveRailsRoleModelSpec`） | `core/settings` |
@@ -117,7 +117,7 @@ flowchart TB
 
 1. **宿主与隔离**。插件读取 OMP 报告的项目信任状态。可信项目中的普通子会话默认启用宿主扩展、MCP、Skills 和 LSP。`check` 步骤关闭 MCP 与扩展发现，保留只读与本地计算/检验工具（含 LSP）及预载 Skills。盲审和不可信项目的子会话关闭 MCP、扩展发现及 Skills。盲审跳过普通上下文文件，可采用可信项目或用户级的自定义 `reviewer.md`。不可信项目不加载项目设置、校验规则和项目专员。
    - **分工与做法**。普通执行者按 OMP 专员的 `skills` 筛选目录，按 `autoloadSkills` 和本步显式 `useSkills`（含手动技能）即时预载正文。专员显式声明 `structured: true` 和 `output` 时，正文交给 OMP `finalizeSubprocessOutput` 校验。
-   - **工具与安全边界**。插件设置 `memoryEnabled: false`，并通过宿主设置接口请求关闭记忆后端、自动学习和 Advisor。后台子会话使用 `autoApprove: true`：由 `evaluateToolPolicy` 统一提供防错底线（拦截越出隔离副本的直接文件写入、`action`/`check` 禁止本地编辑、`write`/`check` 禁止 `git push`，以及前后台一致的 L3 常见灾难命令防护）；该层定位为**防错护栏而非系统级沙箱**，处理不可信代码仍须使用宿主拒绝策略或外部容器隔离环境。
+   - **工具与安全边界**。插件设置 `memoryEnabled: false`，并通过宿主设置接口请求关闭记忆后端、自动学习和 Advisor，同时继承宿主 `pi.pi.settings` 中的用户原生权限与 `bash.patterns` 规则。后台子会话使用 `autoApprove: true`（OMP 原生 `deny` 规则在 `autoApprove` 下仍强制生效），由 `evaluateToolPolicy` 补充极窄步骤模式边界（拦截越出隔离副本的直接文件写入、`action`/`check` 禁止本地编辑、`write`/`check` 禁止 `git push`、一次性外部动作只读补证锁）；通用命令拦截归属 OMP 原生，处理不可信代码仍须使用宿主拒绝策略或外部容器隔离环境。
 2. **暂停复用 worktree 的极窄跨进程迟滞写入窗口**：当单步因 `pause` / `need_decision` 保留原 worktree，且旧进程中存在未响应终止信号的孤儿异步子进程延迟写盘时，重开续跑复用该 worktree 仍可能看到该迟滞改动；可通过先 `discard` 再重启新计划避免。
 3. **验证范围**。单测覆盖本地状态、文件与调度逻辑。`check:e2e` 的 16 个场景用真实 OMP RPC 和本地模拟模型检查宿主集成。云端模型的需求理解、补证质量、完成率与成本需要单独实测。
 4. **外部操作边界**。回执仅保留有限长度的脱敏摘要和日志。服务端已受理时工具仍可能报错，明确返回超时错误也可能触发重试。写文件步骤中的 Bash 命令可能访问外部系统，调度器无法可靠识别这类提交。一次性操作须拆为独立的 `action` 并设 `retryable: false`。`hold` 和 `retryable: false` 限制调度器重试，无法阻止执行者在同一轮内重复调用。需要防重复提交时，应结合服务端幂等键或查询实际结果。

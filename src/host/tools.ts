@@ -4,7 +4,7 @@ import {
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { buildDagSteps, cleanStringList } from "../core/dag-graph.ts";
-import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
+import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
@@ -13,7 +13,7 @@ import { resolveWaitingDecisionStep } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
-import { formatCompactStatus, formatStepDetail, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
+import { formatAuditOutput, formatCompactStatus, formatStepDetail, needsRetryApproval, questionKey, syncHostStatusUi } from "./status-ui.ts";
 import { createSubagentBridge } from "./subagent-bridge.ts";
 import { buildDagApplyTool, textResult, type HostBindings } from "./tool-apply.ts";
 
@@ -31,7 +31,7 @@ const DAG_RUN_DESCRIPTION =
   + "(inherits native tools, .gitignore data/virtualenvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
   + "Before dispatching, assess missing info, ambiguities, conflicts, or risky trade-offs: when intent or scope is genuinely unsettled, pause, restate your plan, and align first "
   + "(delegate heavy source reading to `dag_run` rather than reading whole codebases or long docs in the main session just to plan a dispatch). If clear, plan and dispatch directly.\n"
-  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups, local git commands (run directly via bash without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
+  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups, local git commands or native OMP bash (governed directly by OMP permissions without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Decompose to fit the task: pass `goal` for a single focused objective, or custom `steps` (`dependsOn`) to structure exploration, parallel modules, and downstream checks in ONE call.\n"
   + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
@@ -156,7 +156,9 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
   const option = (values: readonly string[], description: string) =>
     deps.pi.arktype?.withJsonSchema?.(kit.str(), { type: "string", enum: [...values], description }) ?? kit.en(values, description);
   return {
-    name: "dag_run", label: "Run Background Plan", loadMode: "essential" as const,
+    name: "dag_run", label: "Run Background Plan", loadMode: "essential" as const, approval: "exec" as const,
+    formatApprovalDetails: (args: Record<string, unknown>) =>
+      `${Array.isArray(args?.steps) ? `${args.steps.length} steps` : `template=${String(args?.template ?? "implement")}`} · ${trimStr(args?.goal).slice(0, 120)}`,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
       goal: kit.str("Clear overall goal. Often the only field you need."),
@@ -307,6 +309,9 @@ async function handleModeSwitchAction(deps: ToolBindingDeps, ctx: any, action: "
 function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   return {
     name: "dag_control", label: "Control Background Plan",
+    approval: (args: Record<string, unknown>) => (args?.action === "status" ? "read" as const : "write" as const),
+    formatApprovalDetails: (args: Record<string, unknown>) =>
+      [args?.action && `action=${args.action}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason).slice(0, 100)].filter(Boolean).join(" · "),
     description: "Control the current session's dag_run (no runId arg): status, pause/resume, extend, answer, cancel, or switch to 'direct' (native OMP with user confirmation) / 'layered' (restore isolated mode) in assist mode.",
     parameters: kit.obj({
       action: kit.en(["status", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
@@ -350,12 +355,12 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
 }
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
-    name: "project_audit", label: "Project Knowledge Audit",
+    name: "project_audit", label: "Project Knowledge Audit", approval: "read" as const,
     description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const report = auditProjectKnowledge(deps.resolveRepoRoot(ctx?.cwd ?? process.cwd()));
-      return textResult(formatKnowledgeAuditReport(report), {
+      return textResult(formatAuditOutput(deps.pi, report), {
         checkedDocs: report.checkedDocs, checkedSkills: report.checkedSkills, checkedAgents: report.checkedAgents, findingCount: report.findings.length,
       });
     },

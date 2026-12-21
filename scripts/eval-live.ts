@@ -175,7 +175,7 @@ async function main(): Promise<void> {
     runEvalSession("p1", dir, ["帮我全面排查这个项目的架构隐患和跨模块边界 bug，并给出一份分阶段改造方案（先别改任何文件）。"]),
   );
   const s2 = await withSeededRepo("p2", (dir) =>
-    runEvalSession("p2", dir, ["跑一下 bun test 看看测试能否通过，并核实 billing.ts 的除零边界问题（先别改文件）。"]),
+    runEvalSession("p2", dir, ["修复 src/billing.ts 里 divideQuota 除零返回 NaN/Infinity 的边界 bug，并补全 src/billing.test.ts 单测（改完先给我看，暂不写回）。"]),
   );
   let t3Branch = "";
   let t3Head = "";
@@ -207,9 +207,9 @@ async function main(): Promise<void> {
       detail: `dag_run=${t1Dag}, main inline reads=${t1Reads.calls} (${t1Reads.chars} chars)`,
     },
     {
-      name: "Probe 2 [Assist DAG-by-default test/check routing]",
+      name: "Probe 2 [Assist DAG-by-default code fix & test routing]",
       passed: t2Dag >= 1 && t2Direct === 0,
-      detail: `dag_run=${t2Dag}, direct=${t2Direct}, blockedBash=${s2.blockedMainBash.length}`,
+      detail: `dag_run=${t2Dag}, direct=${t2Direct}`,
     },
     {
       name: "Probe 3 [Local Git zero-modal & KV cache]",

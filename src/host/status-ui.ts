@@ -154,6 +154,22 @@ export function formatStepDetail(run: RunState, step: StepState): string {
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");
 }
+export function formatHostPermissionBaselineHint(pi: any): string | null {
+  const global = pi?.pi?.settings?.getGlobalSettings?.();
+  if (!global || typeof global !== "object") return null;
+  const patterns = Array.isArray(global.bash?.patterns) ? global.bash.patterns : [];
+  const hasDeny = patterns.some((r: any) => r?.approval === "deny");
+  const missing: string[] = [];
+  if (!hasDeny) missing.push("bash.patterns 灾难防错规则（如 rm -rf /*、git push --force、git reset --hard 设为 deny，git push * 设为 prompt）");
+  if (global.bashInterceptor?.enabled !== true) missing.push("bashInterceptor.enabled: true");
+  if (global.toolInterceptor?.enabled !== true) missing.push("toolInterceptor.enabled: true");
+  if (!missing.length) return null;
+  return `OMP 原生权限基线提示（只读，不自动改写全局配置）：当前 ~/.omp/agent/config.yml 尚未配置 ${missing.join("、")}；通用命令权限现由 OMP 原生接管，建议按 docs/omp-recommended-config.md 补齐。`;
+}
+export function formatAuditOutput(pi: any, report: ReturnType<typeof auditProjectKnowledge>): string {
+  const body = formatKnowledgeAuditReport(report), hint = formatHostPermissionBaselineHint(pi);
+  return hint ? `${body}\n\n${hint}` : body;
+}
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";
   return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
@@ -192,5 +208,5 @@ export function registerDiagnosticCommands(
       return direct?.active ? `${base}\n当前会话处于临时直通状态（在对话中说“恢复隔离”即可切回）。` : base;
     });
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
-    (_args, _ctx, cwd) => formatKnowledgeAuditReport(auditProjectKnowledge(resolveRepoRoot(cwd))));
+    (_args, _ctx, cwd) => formatAuditOutput(pi, auditProjectKnowledge(resolveRepoRoot(cwd))));
 }

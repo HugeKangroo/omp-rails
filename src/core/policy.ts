@@ -2,20 +2,29 @@ import path from "node:path";
 import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
-import {
-  collectBashWriteTargets, detectCatastrophicShellReason, hasShortFlag, isAllowedMainHostBashSegment,
-  isHarnessToolCall, parseGitCommand, parseShellCommandSegments,
-} from "./shell-policy.ts";
 import { classifyToolCapability, extractDirectWritePaths, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
 import type { RailsMode, RunState, StepMode } from "./types.ts";
 
+export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
+export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
+
 const MAIN_HIDDEN_PRODUCER_TOOLS = new Set<string>([...LOCAL_FILE_MUTATE_TOOLS, "task", "eval"]);
+const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
+const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
+const GIT_STAGE_OR_COMMIT_RE = new RegExp(`${GIT_CMD_PREFIX}(?:add|commit)\\b`);
+const GIT_DRIFT_CMD_RE = new RegExp(`${GIT_CMD_PREFIX}(commit|checkout|switch|merge|rebase|cherry-pick|stash(?!\\s+(?:list|show)\\b)|reset|revert|pull|am)\\b`);
+const LIVE_GIT_PUSH_RE = new RegExp(`${GIT_CMD_PREFIX}push\\b(?![^\\n;&|]*(?:\\s--dry-run\\b|\\s-[a-zA-Z]*n\\b))`);
+const BASH_FS_MUTATORS = new Set(["mv", "cp", "rm", "tee", "truncate", "ln", "install", "touch"]);
+const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
+const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
+const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
+const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep"]);
+const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
+const ACTIVE_DRIFT_STATUSES = new Set(["running", "verifying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
+const DELIVERY_RUN_STATUSES = new Set([...ACTIVE_DRIFT_STATUSES, "failed"]);
 
 type PolicyActor = "main" | "recursive" | "worker";
-export type PolicyDecision =
-  | { action: "allow" }
-  | { action: "block"; level: "L1" | "L2" | "L3"; reason: string }
-  | { action: "confirm"; level: "L2" | "L3"; title: string; body: string; cancelReason: string };
+export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1" | "L2" | "L3"; reason: string };
 
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
@@ -26,8 +35,22 @@ const ALLOW: PolicyDecision = { action: "allow" };
 const block = (level: "L1" | "L2" | "L3", reason: string): PolicyDecision => ({ action: "block", level, reason });
 const strictBlock = (name: string): PolicyDecision =>
   block("L1", `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`);
-const isLiveGitPush = (git: ReturnType<typeof parseGitCommand>): boolean =>
-  git?.subcmd === "push" && !hasShortFlag(git.subArgs, "n", "--dry-run");
+
+export function isHarnessToolCall(toolName: string, ev: any): boolean {
+  if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
+  const raw: string = typeof ev?.input?.command === "string" ? ev.input.command.trim() : "";
+  if (!raw) return false;
+  const lines = raw.split(/\r?\n/);
+  const m = lines.length >= 2 ? /^(.*?)<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*$/.exec(lines[0]!) : null;
+  const end = m ? lines.findIndex((l, i) => i > 0 && l.trim() === (m[2] ?? m[3])) : -1;
+  const header = m && end > 0 && lines.slice(end + 1).every((l) => !l.trim()) ? m[1]!.trim() : (lines.length === 1 ? raw : "");
+  const clean = header.replace(/\s+2>(?:&1|\/dev\/null)\b/g, "");
+  return Boolean(clean && HARNESS_BASH_CMD_RE.test(clean) && !/[;&<>`$]|\|\|/.test(clean));
+}
+
+export function isGitStageOrCommitCommand(command: unknown): boolean {
+  return typeof command === "string" && GIT_STAGE_OR_COMMIT_RE.test(command);
+}
 
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
@@ -35,14 +58,53 @@ export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): b
   return !MAIN_HIDDEN_PRODUCER_TOOLS.has(toolName.toLowerCase());
 }
 
-const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
-const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
-const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
-const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_file", "list_dir", "lsp", "ast_grep"]);
-const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
-const ACTIVE_DRIFT_STATUSES = new Set(["running", "verifying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
-const DELIVERY_RUN_STATUSES = new Set([...ACTIVE_DRIFT_STATUSES, "failed"]);
-const GIT_DRIFT_SUBCMDS = new Set(["commit", "checkout", "switch", "merge", "rebase", "cherry-pick", "stash", "reset", "revert", "pull", "am"]);
+function unquoteToken(raw: string): string {
+  const s = raw.trim();
+  return (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) ? s.slice(1, -1) : s;
+}
+
+function stripGitHeredocLines(command: string): string {
+  const lines = command.split(/\r?\n/), kept: string[] = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!, m = /^\s*git\b.*<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")/.exec(line);
+    if (m) {
+      const delim = m[1] ?? m[2]!;
+      const end = lines.findIndex((l, j) => j > i && l.trim() === delim);
+      if (end > i) { kept.push(line); i = end; continue; }
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
+
+function collectSegmentProtectedTargets(trimmed: string, targets: string[]): void {
+  const parts = trimmed.match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
+  let idx = 0;
+  while (idx < parts.length && (/^[A-Za-z_]\w*=/.test(parts[idx]!) || parts[idx] === "env" || parts[idx] === "command")) idx += 1;
+  const cmd = path.posix.basename(unquoteToken(parts[idx] ?? "")).toLowerCase();
+  for (let i = idx; i < parts.length; i += 1) {
+    const m = /^(?:\d?|&)>>?(.*)$/.exec(parts[i]!);
+    if (!m) continue;
+    const rawTarget = unquoteToken(m[1] || parts[i + 1] || "");
+    if (!m[1] && rawTarget) i += 1;
+    if (rawTarget && !rawTarget.startsWith("&") && !/^\/dev\/(?:null|stdout|stderr)$/.test(rawTarget)) targets.push(rawTarget);
+  }
+  const isInPlace = (cmd === "sed" || cmd === "perl") && parts.slice(idx + 1).some((a) => a === "--in-place" || /^-[a-zA-Z]*i/.test(a));
+  if (BASH_FS_MUTATORS.has(cmd) || isInPlace) {
+    for (const a of parts.slice(idx + 1)) {
+      if (!a.startsWith("-") && !a.includes(">")) { const clean = unquoteToken(a); if (clean) targets.push(clean); }
+    }
+  }
+}
+
+function extractBashProtectedTargets(command: string): string[] {
+  const targets: string[] = [];
+  for (const seg of stripGitHeredocLines(command).split(/(?:\n|&&|\|\||[;|])+/)) {
+    const trimmed = seg.trim();
+    if (trimmed) collectSegmentProtectedTargets(trimmed, targets);
+  }
+  return targets;
+}
 
 function normalizeRepoTargets(rawPaths: readonly string[], cwd: string, repoRoot: string): string[] {
   const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
@@ -63,10 +125,7 @@ function checkProtectedPaths(rawPaths: readonly string[], cwd: string, repoRoot:
   const rules = loadProjectDocSyncRules(cwd, trusted);
   const { sensitive } = collectSensitiveGovernance(base, root, expanded, path.relative(root, base), rules);
   if (!sensitive.size) return null;
-  return block(
-    "L2",
-    `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须由主会话通过 dag_run 隔离修改，预览并经用户确认后写回，勿直接覆写。`,
-  );
+  return block("L2", `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须由主会话通过 dag_run 隔离修改，预览并经用户确认后写回，勿直接覆写。`);
 }
 
 function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | undefined): PolicyDecision | null {
@@ -94,50 +153,23 @@ function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | u
 function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   const command = typeof input.ev?.input?.command === "string" ? input.ev.input.command : "";
   if (!command.trim()) return ALLOW;
-  let pushConfirm: PolicyDecision | null = null;
-  let dagDeflect: PolicyDecision | null = null;
-  for (const seg of parseShellCommandSegments(command)) {
-    const l3 = detectCatastrophicShellReason(seg, false, input.cwd, input.repoRoot);
-    if (l3) return block("L3", l3);
-    const writeInfo = collectBashWriteTargets(seg);
-    if (writeInfo.mutating) {
-      const prot = checkProtectedPaths(writeInfo.targets, input.cwd, input.repoRoot, input.trusted);
-      if (prot) return prot;
-    }
-    if (seg.cmd === "git") {
-      const git = parseGitCommand(seg.args);
-      if (git && GIT_DRIFT_SUBCMDS.has(git.subcmd) && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
-        return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${git.subcmd}，避免工作区基线漂移。`);
-      }
-      if (isLiveGitPush(git)) {
-        pushConfirm ??= {
-          action: "confirm", level: "L2", title: "确认推送到 Git 远端",
-          body: `仓库：${input.repoRoot}\n命令：${seg.raw.slice(0, 240)}\n\n确认执行 git push 推送到远端吗？（推送离开本机后不可自动撤回）`,
-          cancelReason: "远端推送已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中取消了 git push；请立即停轮告知用户，严禁重试。",
-        };
-      }
-    }
-    if (!input.directActive && !isAllowedMainHostBashSegment(seg, input.cwd, input.repoRoot)) {
-      dagDeflect ??= block(
-        "L1",
-        "本次命令已拦截，未执行。伴随模式默认由 dag_run 隔离执行实际工作（改文件、跑测试、跑脚本、深读排查与外部操作），"
-          + "主会话 bash 仅放行无法隔离的本地 Git 与极轻环境查看；若确有充分理由不走后台，请先调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
-      );
+  const prot = checkProtectedPaths(extractBashProtectedTargets(command), input.cwd, input.repoRoot, input.trusted);
+  if (prot) return prot;
+  if (input.actor === "main" && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
+    const drift = GIT_DRIFT_CMD_RE.exec(command);
+    if (drift) {
+      return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${drift[1]}，避免工作区基线漂移。`);
     }
   }
-  return dagDeflect ?? pushConfirm ?? ALLOW;
+  return ALLOW;
 }
 
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), cls = classifyToolCapability(input.pi, rawName);
   const stepMode = input.stepMode ?? "write";
   if (rawName.toLowerCase() === "bash" && typeof input.ev?.input?.command === "string") {
-    for (const seg of parseShellCommandSegments(input.ev.input.command)) {
-      const l3 = detectCatastrophicShellReason(seg, true, input.cwd, input.repoRoot);
-      if (l3) return block("L3", l3);
-      if (seg.cmd === "git" && (stepMode === "write" || stepMode === "check") && isLiveGitPush(parseGitCommand(seg.args))) {
-        return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
-      }
+    if ((stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
+      return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
     }
   }
   if (stepMode === "read" || cls === "control" || cls === "read_only") return ALLOW;
@@ -179,8 +211,8 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (!input.directActive) {
     return block(
       "L1",
-      `本次 ${name} 已拦截，未执行。分层伴随模式下实际修改、脚本与核验请交由 dag_run 隔离执行；`
-        + "若用户明确要求不用后台直接做，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
+      `本次 ${name} 已拦截，未执行。伴随模式下文件修改与深度任务请交由 dag_run 隔离执行；`
+        + "若用户明确要求不用后台直改文件，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
     );
   }
   return ALLOW;

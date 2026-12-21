@@ -12,7 +12,7 @@ type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_fi
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
 const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
 
-interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; }
+interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; approval?: string | { tier?: string }; }
 
 function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | undefined {
   const all = pi?.getAllTools?.();
@@ -28,7 +28,8 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (low === "need_decision") return "control";
   const desc = findHostToolDescriptor(pi, rawName);
   if (desc?.mcpServerName || low.startsWith("mcp_")) return "external";
-  if (isHostReadOnlyTool(pi, rawName)) return "read_only";
+  const declaredTier = typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
+  if (declaredTier === "read" || isHostReadOnlyTool(pi, rawName)) return "read_only";
   if (LOCAL_FILE_MUTATE_TOOLS.has(low)) return "local_file_mutate";
   const source = desc?.sourceInfo?.source;
   if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";

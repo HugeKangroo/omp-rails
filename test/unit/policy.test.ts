@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
+import { classifyToolCapability } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
 import { PLAYBOOK_OPEN_TAG, STATE_OPEN_TAG } from "../../src/host/playbook.ts";
+import { formatHostPermissionBaselineHint } from "../../src/host/status-ui.ts";
 import { cowCaptureBaseline, cowCleanupRun } from "../../src/runner/native-cow.ts";
 import { cleanupPriorRunArtifacts, pruneStaleSessionRuns, runStateFilePath } from "../../src/runner/run-store.ts";
 import { createStepWorktree, inspectGitRepo } from "../../src/runner/worktree.ts";
@@ -87,7 +89,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
     }
   });
 
-  test("L0/L1/L2/L3 main-session bash rules: zero-modal local Git + .omp-rails exclude, push confirm, workspace write deflection, protected files, and catastrophic blocks", async () => {
+  test("main-session bash delegates general permissions to OMP native while enforcing protected governance files, .omp-rails exclude, and active-run Git drift guard", async () => {
     const dir = makeTempGitRepo();
     try {
       mkdirSync(path.join(dir, ".omp-rails", "reports"), { recursive: true });
@@ -100,74 +102,32 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       writeFileSync(path.join(dir, "real-spec.md"), "# spec\n");
       symlinkSync("real-spec.md", path.join(dir, "SPEC.md"));
 
-      let confirmResult = false;
       let confirmCount = 0;
-      const { handlers, tools } = mountExtension(["read", "bash", "edit", "write"], new Set(["read"]));
+      const { handlers } = mountExtension(["read", "bash", "edit", "write"], new Set(["read"]));
       const toolCall = handlers.get("tool_call")!;
       const ctx = {
         cwd: dir, isProjectTrusted: true, hasUI: true,
-        ui: { confirm: async () => { confirmCount++; return confirmResult; }, setStatus: () => undefined, notify: () => undefined },
+        ui: { confirm: async () => { confirmCount++; return true; }, setStatus: () => undefined, notify: () => undefined },
       };
 
-      // L0: non-isolatable main-repo Git ops & lightweight host probes (quoted '>', /dev/null, /tmp/, piped filters, reading/committing AGENTS.md via git)
       for (const okCmd of [
         "git status",
-        "git log -5 --oneline",
         "git log -20 --oneline | head -n 5",
         "git commit -m 'fix: handle a > b cleanly'",
         "git add -A && git commit -m \"feat: sync\"",
         "git branch feat/test",
-        "git stash push -m 'wip'",
-        "git push --dry-run origin main",
-        "ls -la 2>&1 >/dev/null",
+        "git stash list",
+        "ls -la; find . -maxdepth 2",
+        "bun test",
         "echo debug > /tmp/omp-rails-debug-note.log",
-        "git diff AGENTS.md",
-        "git add AGENTS.md",
-        "git restore --staged .",
-        "pwd && which git",
-        "lsof -i :3000 | grep LISTEN",
-        "gh pr view 42",
-        "gh auth status",
+        "cat AGENTS.md",
+        "sed -n '1,10p' AGENTS.md",
       ]) {
         expect(toolCall({ toolName: "bash", input: { command: okCmd } }, ctx)).toBeUndefined();
       }
       expect(confirmCount).toBe(0);
       expect(readFileSync(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain(".omp-rails/");
 
-      // L1: ALL project execution (scripts, tests, builds, file reads/writes, gh writes, git rm) deflected to dag_run
-      for (const workCmd of [
-        "bun test",
-        "pytest -q",
-        "python3 analyze.py",
-        "node -e 'console.log(1)'",
-        "npm run build",
-        "curl -s https://example.com",
-        "cat README.md",
-        "sed -n '1,10p' AGENTS.md",
-        "echo hi > src/a.ts",
-        "echo hi>src/a.ts",
-        "cat <<'EOF' > notes.md\nhello\nEOF",
-        "echo hi | tee notes.md",
-        "sed -i '' 's/a/b/' README.md",
-        "perl -pi -e 's/a/b/' README.md",
-        "mv README.md OLD.md",
-        "rm README.md",
-        "touch new-file.txt",
-        "gh pr create --title x",
-        "git rm README.md",
-      ]) {
-        const res = toolCall({ toolName: "bash", input: { command: workCmd } }, ctx);
-        expect(res?.block).toBe(true);
-        expect(res?.reason).toContain("dag_run");
-      }
-
-      // L2: protected files via bash blocked even AFTER unlocking direct mode (while reading AGENTS.md & ordinary scripts/edits pass in direct)
-      confirmResult = true;
-      await tools.get("dag_control")!.execute("dir-on", { action: "direct", reason: "test direct" }, undefined, undefined, ctx);
-      expect(toolCall({ toolName: "bash", input: { command: "echo hi > README.md" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "bash", input: { command: "cat AGENTS.md" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "bash", input: { command: "sed -n '1,10p' AGENTS.md" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
       for (const protCmd of [
         "echo x >> AGENTS.md",
         "echo x >\"AGENTS.md\"",
@@ -182,46 +142,6 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         expect(res?.reason).toContain("受保护文件");
       }
 
-      // L2: git push invokes async host confirm modal (no UI blocks, No blocks with rejected_by_user, Yes allows)
-      const noUiPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, { ...ctx, hasUI: false });
-      expect(noUiPush?.block).toBe(true);
-      expect(noUiPush?.reason).toContain("无 UI 模式");
-
-      confirmResult = false;
-      const declinedPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctx);
-      expect(declinedPush?.block).toBe(true);
-      expect(declinedPush?.reason).toContain("rejected_by_user");
-
-      confirmResult = true;
-      const approvedPush = await toolCall({ toolName: "bash", input: { command: "git push origin main" } }, ctx);
-      expect(approvedPush).toBeUndefined();
-
-      // L3: catastrophic commands blocked even in direct mode
-      for (const catCmd of [
-        "rm -rf /",
-        "rm -rf ~",
-        "rm -rf $HOME",
-        "rm -rf .",
-        "rm -rf ..",
-        "rm -rf *",
-        "rm -rf /etc",
-        "rm -rf /tmp",
-        `rm -rf "${dir}"`,
-        "git push --force origin main",
-        "git push -f",
-        "git push origin +main",
-        "git reset --hard HEAD~1",
-        "git clean -fd",
-        "git checkout -- .",
-        "git restore .",
-        "dd if=/dev/zero of=/dev/disk0",
-      ]) {
-        const res = toolCall({ toolName: "bash", input: { command: catCmd } }, ctx);
-        expect(res?.block).toBe(true);
-        expect(res?.reason).toContain("L3 灾难防护");
-      }
-
-      // L2: active background run blocks main-repo baseline-drifting git writes while allowing git status/diff
       const runFile = runStateFilePath(dir);
       mkdirSync(path.dirname(runFile), { recursive: true });
       writeFileSync(runFile, JSON.stringify({
@@ -231,46 +151,55 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       }));
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx);
       expect(toolCall({ toolName: "bash", input: { command: "git status" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "bash", input: { command: "git stash list" } }, ctx)).toBeUndefined();
       const driftCommit = toolCall({ toolName: "bash", input: { command: "git commit -m 'drift'" } }, ctx);
       expect(driftCommit?.block).toBe(true);
       expect(driftCommit?.reason).toContain("未收口的后台任务");
+      expect(toolCall({ toolName: "read", input: { path: ".omp-rails/runs/active.json" } }, ctx)?.block).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("worker actor enforces L3 catastrophic parity & write/check git push block while allowing safe workDir/tmp cleanup", () => {
+  test("worker actor enforces step-mode boundaries, tool classification honors OMP approval metadata, and /audit reports missing host permission baseline", () => {
     const dir = makeTempGitRepo("omp-rails-worker-pol-");
     try {
-      const evalWorker = (toolName: string, input: any, stepMode: "read" | "check" | "write" | "action" = "write") =>
+      const pi = {
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
+        getAllTools: () => [
+          { name: "custom_readonly_ext", approval: "read" },
+          { name: "custom_tier_obj_ext", approval: { tier: "read" } },
+          { name: "mcp_custom_read", mcpServerName: "srv", approval: "read" },
+        ],
+      };
+      const evalWorker = (toolName: string, input: any, stepMode: "read" | "check" | "write" | "action" = "write", readOnlyRepair = false) =>
         evaluateToolPolicy({
-          actor: "worker",
-          pi: { pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") } },
-          ev: { toolName, input },
-          cwd: dir,
-          repoRoot: dir,
-          trusted: true,
-          mode: "assist",
-          directActive: true,
-          stepMode,
+          actor: "worker", pi, ev: { toolName, input }, cwd: dir, repoRoot: dir,
+          trusted: true, mode: "assist", directActive: true, stepMode, readOnlyRepair,
         });
 
-      // Allowed inside worker isolated workspace
       expect(evalWorker("bash", { command: "rm -rf dist && mkdir -p dist" }).action).toBe("allow");
-      expect(evalWorker("bash", { command: "rm -rf /tmp/omp-worker-test-123" }).action).toBe("allow");
       expect(evalWorker("bash", { command: "git add -A && git commit -m 'step'" }).action).toBe("allow");
+      expect(evalWorker("bash", { command: "git push --dry-run origin main" }, "write").action).toBe("allow");
       expect(evalWorker("bash", { command: "git push origin main" }, "action").action).toBe("allow");
-
-      // Blocked in worker (L3 catastrophic + L2 git push in write/check)
-      expect(evalWorker("bash", { command: "rm -rf /" }).action).toBe("block");
-      expect(evalWorker("bash", { command: "rm -rf ~" }).action).toBe("block");
-      expect(evalWorker("bash", { command: "rm -rf ." }).action).toBe("block");
-      expect(evalWorker("bash", { command: "rm -rf .." }).action).toBe("block");
-      expect(evalWorker("bash", { command: "git push --force origin main" }, "action").action).toBe("block");
-      expect(evalWorker("bash", { command: "git reset --hard" }).action).toBe("block");
-      expect(evalWorker("bash", { command: "git clean -fd" }).action).toBe("block");
       expect(evalWorker("bash", { command: "git push origin main" }, "write").action).toBe("block");
       expect(evalWorker("bash", { command: "git push origin main" }, "check").action).toBe("block");
+      expect(evalWorker("edit", { path: "../outside.ts" }, "write").action).toBe("block");
+      expect(evalWorker("write", { path: "README.md", content: "x" }, "check").action).toBe("block");
+      expect(evalWorker("bash", { command: "curl https://example.com" }, "action", true).action).toBe("block");
+
+      expect(classifyToolCapability(pi, "custom_readonly_ext")).toBe("read_only");
+      expect(classifyToolCapability(pi, "custom_tier_obj_ext")).toBe("read_only");
+      expect(classifyToolCapability(pi, "mcp_custom_read")).toBe("external");
+
+      expect(formatHostPermissionBaselineHint({})).toBeNull();
+      const missingHint = formatHostPermissionBaselineHint({ pi: { settings: { getGlobalSettings: () => ({ bash: { patterns: [] } }) } } });
+      expect(missingHint).toContain("bash.patterns");
+      expect(missingHint).toContain("bashInterceptor.enabled: true");
+      expect(missingHint).toContain("toolInterceptor.enabled: true");
+      expect(formatHostPermissionBaselineHint({
+        pi: { settings: { getGlobalSettings: () => ({ bash: { patterns: [{ match: "rm -rf /*", approval: "deny" }] }, bashInterceptor: { enabled: true }, toolInterceptor: { enabled: true } }) } },
+      })).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -405,30 +334,17 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
     }
   });
 
-  test("allows quoted heredoc git commit directly in assist mode while keeping non-git/unquoted/chained heredocs guarded", () => {
+  test("allows quoted heredoc git commit without false-blocking on protected file names inside commit body", () => {
     const dir = makeTempGitRepo();
     try {
       const { handlers } = mountExtension(["read", "bash"], new Set(["read"]));
       const call = handlers.get("tool_call")!;
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
 
-      expect(call({ toolName: "bash", input: { command: "git commit -F - <<'EOF'\nchore: baseline\n\ndetails\nEOF" } }, ctx)).toBeUndefined();
+      expect(call({ toolName: "bash", input: { command: "git commit -F - <<'EOF'\nchore: baseline\n\necho hack >> AGENTS.md\nrm -rf .omp\nEOF" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "bash", input: { command: "git add -A\ngit commit -F - <<'EOF'\nchore: baseline\nEOF\ngit status" } }, ctx)).toBeUndefined();
-
-      for (const bad of [
-        "cat <<'EOF' > AGENTS.md\nhack\nEOF",
-        "git commit -F - <<'EOF' > AGENTS.md\nmsg\nEOF",
-        "git commit -F - <<EOF\n$(rm -rf /)\nEOF",
-        "git commit -F - <<'EOF' && rm -rf /\nmsg\nEOF",
-        "sh <<'EOF'\nrm -rf /\nEOF",
-      ]) {
-        expect(call({ toolName: "bash", input: { command: bad } }, ctx)?.block).toBe(true);
-      }
-      expect(evaluateToolPolicy({
-        actor: "worker", pi: { pi: { isReadOnlyAgent: () => false } },
-        ev: { toolName: "bash", input: { command: "sh <<'EOF'\nrm -rf /\nEOF" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", stepMode: "write",
-      }).action).toBe("block");
+      expect(call({ toolName: "bash", input: { command: "cat <<'EOF' > AGENTS.md\nhack\nEOF" } }, ctx)?.block).toBe(true);
+      expect(call({ toolName: "bash", input: { command: "git commit -F - <<'EOF' > AGENTS.md\nmsg\nEOF" } }, ctx)?.block).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

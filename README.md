@@ -2,7 +2,7 @@
 
 `omp-rails` 是 Oh My Pi（`omp >= 19.4.9`）的执行与复核插件。你在主会话用自然语言说明目标，复杂任务可以在后台分步执行。后台文件改动先放在独立工作区，通过校验和独立复核后再按写回规则交付。按 `Alt+A` 可以在 OMP 原生 Agent Hub 查看进度、日志或取消执行。
 
-[运行架构](docs/architecture.md) · [OMP 推荐配置](docs/omp-recommended-config.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发规范](AGENTS.md)
+[OMP 宿主边界](docs/omp-host-contract.md) · [运行架构](docs/architecture.md) · [OMP 推荐配置](docs/omp-recommended-config.md) · [知识与执行治理](docs/knowledge-and-execution-governance.md) · [开发规范](AGENTS.md)
 
 ---
 
@@ -23,9 +23,9 @@ omp
 
 默认使用 **`assist` 模式**。
 
-- `assist` 逻辑上**默认一切实际工作走 `dag_run`**（文件编辑工具 `write`/`edit`/`ast_edit`/`patch`、`task`、`eval` 自动隐藏，主会话 `bash` 跑测试/脚本/构建/读长文件与改文件一律路由到 `dag_run`，确保隔离、独立盲审、备份一键撤回与主会话上下文干净）；主会话保留全部只读、OMP 宿主/技能/扩展/MCP 工具，以及无法隔离的本地 Git（`commit`/`branch`/`stash` 零弹窗，`git push` 弹确认）与极轻环境查看；灾难命令前后台统一拦截。
+- `assist` 作为交互式 OMP 的衍生与加强，**尊重并直接运行在你的 OMP 原生权限与配置之上**（通用命令准入、危险命令拦截与 `git push` 审批均统一由 OMP 原生 `tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor` 接管）；插件仅隐藏直接落盘写工具（`write`/`edit`/`ast_edit`/`patch`、`task`、`eval`）引导改写与深度工作走 `dag_run` 拿隔离、独立盲审与备份一键撤回，同时在全模式守住受保护治理文件、活跃任务基线漂移与一次性外部防重放四条核心红线。
 - Git 存在未提交改动（含未跟踪的非忽略新文件）、尚无首次提交或指定了子目录时，后台按选定范围复制磁盘上的当前内容，包含 Git 未忽略的新文件和强制跟踪的文件。同时，隔离工作区（含 `git worktree` 与 `native_cow`）会自动以 CoW / 软链方式桥接 `.gitignore` 中的本地数据目录、`.env` 与 `.venv`/`node_modules` 运行环境，执行脚本无需手动拷入，且这些忽略项不会混入候选交付差异。若候选继续修改了已有未提交编辑，先预览并确认。任务开始后这些输入再有变化，写回会停止。撤回恢复写回前的文件，暂存区保持原样。
-- 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及原生 `task` 子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）与 L3 灾难命令均强制受守卫保护，受保护文件必须经 `dag_run` 隔离修改、预览并由宿主弹窗确认。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
+- 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均强制受守卫保护，必须经 `dag_run` 隔离修改、预览并由宿主弹窗确认。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
 - 希望从第一次修改就使用后台隔离，可以在 `/settings → Plugins → omp-rails` 选择 `strict_coordinator`。工具列表在下一轮对话时同步。若同步失败，主会话会提示并在下一轮重试。即使写入工具仍暂时可见，严格模式也会在调用时拦截。选择 `off` 会关闭新任务入口和手册注入，仍需收尾的已有任务会保留控制和交付工具。
 - 主会话读完资料可以直接回答，也可以先向你澄清。两种启用模式都不会因为读过文件就自动开一个后台任务。需要独立复核时可以直说“请交给后台核查并独立复核”。后台完成后由主会话汇报，插件保留原始回复和故障说明。审核结果以后台记录为准。
 - `strict_coordinator` 管主会话权限，`rigor=strict` 管后台审核。两者同时开启也允许主会话直接回答纯读问题。直接回答、主会话改写和多步汇总不能仅凭设置视为已审。
@@ -114,7 +114,7 @@ omp
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `mode` | `"assist"` | 默认分层伴随模式（路线 A：主会话保留全部读/宿主/技能/扩展工具与轻量 `bash` 本地 Git，文件改动自动交 `dag_run` 隔离盲审与备份撤回，前后台共享 L2/L3 防错底线；遇隔离或写回异常自动回退原生并记录 `~/.omp/rails-fallback.jsonl`）。`strict_coordinator` 无回退锁只读调度，`off` 停止接管新任务。 |
+| `mode` | `"assist"` | 默认分层伴随模式（遵循 OMP 原生权限与设置，隐藏直接文件编辑工具引导改写与深度任务走 `dag_run` 隔离盲审与备份撤回，守住受保护文件与活跃基线；遇隔离或写回异常自动回退原生并记录 `~/.omp/rails-fallback.jsonl`）。`strict_coordinator` 无回退锁只读调度，`off` 停止接管新任务。 |
 | `rigor` | `"balanced"` | `fast`、`balanced`、`strict` 分别最多自动返修 1、2、3 轮。`balanced` 强制复核最终交付，中间步骤可按需跳过。`strict` 强制逐步复核。受保护文件始终要审。 |
 | `actionRetry` | `"auto"` | 外部步骤仅收到匹配的失败回执时允许重试。`hold` 遇错暂停。显式的步骤设置优先，修改偏好不会改变已创建的步骤。 |
 
@@ -130,7 +130,7 @@ omp
 ## 5. 安全边界与不可信仓库说明
 
 - **面向受信任项目设计**：`omp-rails` 用独立工作区（Git worktree / OS 原生 CoW 副本，自动桥接 `.gitignore` 数据与运行环境）防止模型误改主工作区，但它**不是操作系统级安全沙箱**。
-- 统一策略层（`src/core/policy.ts`）在前后台提供常见灾难命令与受保护路径防错护栏，但它定位为**防错而非操作系统级安全沙箱**；运行时程序间接拼出的路径与外部请求仍依赖宿主权限或系统级容器隔离。
+- 通用命令权限与危险命令拦截统一交由 OMP 原生 `tools.approval`、`bash.patterns`、`bashInterceptor` 与 `toolInterceptor` 管控（参见 [OMP 推荐配置](docs/omp-recommended-config.md) 与 [OMP 宿主边界](docs/omp-host-contract.md)）；`omp-rails` 的 [policy.ts](src/core/policy.ts) 仅保留极窄的业务红线（受保护文件禁直写、活跃任务隔离与基线保护、后台步骤模式边界），定位为**业务防错护栏而非操作系统级安全沙箱**。
 - **宿主信任**。插件按 OMP 返回的项目受信任状态决定是否加载项目规则。早期在 OMP `19.4.9` 和 `19.5.0` 的测试中，宿主报告了信任，未弹出项目确认。因此请先检查陌生仓库内的自动校验命令及项目专员。后台会话使用 `autoApprove: true`，文件写回确认不会阻止已发出的外部请求。
 - **不可信仓库使用建议**：如果要在**来源不明的陌生仓库**里执行代码修改或自动化验证，请放入 **Docker / 容器 / 虚拟机** 等外部隔离环境，或通过 OMP 的 `tools.approval.*` 显式拒绝规则约束命令权限；若仅在宿主机上临时看陌生代码，建议只做只读问答或先将 `mode` 设为 `off`。
 

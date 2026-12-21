@@ -148,6 +148,8 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();
   return {
     name: "dag_apply", label: "Apply Background Changes", loadMode: "essential" as const,
+    approval: (args: Record<string, unknown>) => (args?.action === "preview" ? "read" as const : "write" as const),
+    formatApprovalDetails: (args: Record<string, unknown>) => `action=${String(args?.action ?? "")}`,
     description: "Preview, confirm-apply, undo, or discard isolated dag_run workspace changes.",
     parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {

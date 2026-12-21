@@ -1033,11 +1033,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Layered assist keeps web_search & read-only bash unblocked while deflecting workspace-mutating bash to dag_run:
+        // 1. Layered assist keeps web_search & native bash unblocked while blocking hidden direct file writes:
         inputHook({ source: "user" }, ctx);
         for (let i = 1; i <= 8; i += 1) {
           expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
-          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i} > out-${i}.txt` } }, ctx)?.block).toBe(true);
+          expect(toolCallHook({ toolName: "write", input: { path: `out-${i}.txt`, content: `${i}` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
           expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
         }
