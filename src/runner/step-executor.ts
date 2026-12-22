@@ -15,7 +15,7 @@ import {
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
-  appendStepSystemPrompt, buildChildAgentIdentity, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
@@ -124,26 +124,6 @@ export async function applyChildToolScope(
   }
   return scoped;
 }
-function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
-  return {
-    name: "need_decision", label: "Need Decision",
-    description: "Pause only this step and report an unresolved decision to the main session. Never contact the user directly.",
-    parameters: {
-      type: "object", required: ["question"],
-      properties: {
-        question: { type: "string", description: "What is missing, what you checked and what depends on the answer." },
-        timing: { type: "string", enum: ["now", "batch"], description: "now for a required human checkpoint, critical blocker or costly rework. Otherwise batch." },
-        options: { type: "array", items: { type: "string" }, description: "Optional short choices." },
-      },
-    },
-    execute: async (_id: string, params: Record<string, unknown>) => {
-      const q = typeof params?.question === "string" ? params.question.trim() : "";
-      const options = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
-      onDecision({ question: q || "需要你确认下一步做法。", options, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
-      return { content: [{ type: "text", text: "Paused for user decision." }] };
-    },
-  };
-}
 const normalizeCallId = (raw: unknown): string | undefined =>
   typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 function observeChildToolSideEffects(
@@ -245,10 +225,11 @@ function resolveRepairLock(input: ExecuteStepTurnInput) {
   return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode };
 }
 function subscribeChildSession(
-  childSession: any, stepTitle: string, tracker: ToolLifecycleTracker,
-  onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void,
+  childSession: any, stepTitle: string, tracker: ToolLifecycleTracker, initialPrompt: string,
+  onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void, onDirectUserSteer?: (text: string) => void,
 ): (() => void) | undefined {
   if (typeof childSession?.subscribe !== "function") return undefined;
+  let initialPromptSeen = false;
   return childSession.subscribe((ev: any) => {
     if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
       onActivity?.(`${stepTitle}: ${ev.toolName}`);
@@ -258,7 +239,24 @@ function subscribeChildSession(
     } else if (ev?.type === "message_end" && ev.message) {
       const role = ev.message.role;
       if (role === "user" || role === "assistant" || role === "toolResult") onMessage?.(ev.message);
+      if (onDirectUserSteer) {
+        const direct = classifyDirectUserSteer(ev.message, initialPrompt, initialPromptSeen);
+        if (direct.matchedInitial) initialPromptSeen = true;
+        else if (direct.text) onDirectUserSteer(direct.text);
+      }
     }
+  });
+}
+function waitForChildIdle(childSession: any, signal?: AbortSignal): Promise<void> {
+  if (typeof childSession?.waitForIdle !== "function" || signal?.aborted) return Promise.resolve();
+  if (!signal) return Promise.resolve(childSession.waitForIdle()).then(() => undefined);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    Promise.resolve(childSession.waitForIdle()).then(
+      () => { signal.removeEventListener("abort", onAbort); resolve(); },
+      (err) => { signal.removeEventListener("abort", onAbort); if (signal.aborted) resolve(); else reject(err); },
+    );
   });
 }
 function resolveHostThinkingLevel(pi: any): string | undefined {
@@ -313,7 +311,12 @@ async function runSingleChildAttempt(
     await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock);
     await method.load?.(childSession);
     if (input.signal?.aborted) return finish();
-    const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, input.onActivity, input.onMessage);
+    const inlineBudget = effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx);
+    const initialPrompt = buildStepUserPrompt({ ...effectiveInput, inlineBudget });
+    const onDirectSteer = input.noContextFiles === true ? undefined : input.onDirectUserSteer;
+    const unsubscribe = subscribeChildSession(
+      childSession, input.step.title, tracker, initialPrompt.trim(), input.onActivity, input.onMessage, onDirectSteer,
+    );
     if (input.noContextFiles !== true && input.onRegisterSteer) {
       input.onRegisterSteer(async (text: string, mode: SteerDeliveryMode) => {
         const fn = mode === "followUp" ? childSession?.followUp : childSession?.steer;
@@ -324,8 +327,8 @@ async function runSingleChildAttempt(
     }
     try {
       input.onActivity?.(`${input.step.title}: 运行中`);
-      const inlineBudget = effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx);
-      await childSession.prompt(buildStepUserPrompt({ ...effectiveInput, inlineBudget }));
+      await childSession.prompt(initialPrompt);
+      if (!decision && !input.signal?.aborted) await waitForChildIdle(childSession, input.signal);
     } finally { input.onRegisterSteer?.(null); unsubscribe?.(); }
     return finish();
   } catch (err) {

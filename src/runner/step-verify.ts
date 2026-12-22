@@ -10,7 +10,7 @@ import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, typ
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { externalIssue } from "../core/receipts.ts";
 import { applyUserBrief, changesSince, offloadStepSummary } from "./reports.ts";
-import type { ExecuteStepTurnResult, SteerDeliveryMode, SteerHandler, StepTurnRequest } from "./step-prompt.ts";
+import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
   const isTerminalStep = !run.steps.some(other => other.dependsOn.includes(step.id));
@@ -21,6 +21,17 @@ export interface LaneIncomingMessage { from: string; text: string; operator?: bo
 export interface SteerStepOptions { deliverAs?: SteerDeliveryMode; from?: string; operator?: boolean; }
 export interface SteerStepResult { run: RunState; live: string[]; queued: string[]; }
 export interface StepSteerChannel { register: (handler: SteerHandler | null) => void; drainQueued: () => string[]; }
+export function recordStepSteerBrief(
+  run: RunState, stepIds: readonly string[], rawText: string,
+  options: Pick<SteerStepOptions, "from" | "operator"> | undefined, persist: () => void,
+): string {
+  const text = rawText.trim();
+  if (!text) return "";
+  const who = options?.operator ? "用户" : (options?.from?.trim() || "主会话");
+  applyUserBrief(run, [`[运行中纠偏 · ${who} → ${stepIds.join(", ")}] ${text}`]);
+  persist();
+  return text;
+}
 export class StepSteerRegistry {
   private readonly handlers = new Map<string, SteerHandler>();
   private readonly queued = new Map<string, string[]>();
@@ -59,10 +70,8 @@ export class StepSteerRegistry {
       throw new Error(`目标步骤当前未在运行中（${desc}），无法发送运行中纠偏；待拍板请用 answer，已完成请用 extend。`);
     }
     const mode: SteerDeliveryMode = options?.deliverAs === "followUp" ? "followUp" : "steer";
-    const who = options?.operator ? "用户" : (options?.from?.trim() || "主会话");
-    applyUserBrief(run, [`[运行中纠偏 · ${who} → ${targets.map((s) => s.id).join(", ")}] ${text}`]);
-    persist();
-    const promptMsg = `[Mid-run guidance from ${options?.operator ? "user" : "coordinator"} (${mode})]\n${text}\nApply this updated requirement to the current step while preserving verified work.`;
+    recordStepSteerBrief(run, targets.map((s) => s.id), text, options, persist);
+    const promptMsg = formatMidRunGuidancePrompt(text, mode, options?.operator);
     const live: string[] = [], queued: string[] = [];
     for (const step of targets) {
       const handler = this.handlers.get(step.id);

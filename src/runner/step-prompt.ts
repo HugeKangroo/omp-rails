@@ -5,6 +5,7 @@ import { stepCommands } from "../core/dag-graph.ts";
 import { readOptionalText } from "../core/paths.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
 import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveRailsRoleModelSpec } from "../core/settings.ts";
+import { extractContentText } from "../core/tool-observation.ts";
 import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
@@ -15,6 +16,45 @@ export interface DiscoveredAgentSpec {
 }
 export type SteerDeliveryMode = "steer" | "followUp";
 export type SteerHandler = (text: string, mode: SteerDeliveryMode) => Promise<void> | void;
+export const MID_RUN_GUIDANCE_PREFIX = "[Mid-run guidance from ";
+export function formatMidRunGuidancePrompt(text: string, mode: SteerDeliveryMode, operator?: boolean): string {
+  const who = operator ? "user" : "coordinator";
+  return `${MID_RUN_GUIDANCE_PREFIX}${who} (${mode})]\n${text}\nApply this updated requirement to the current step while preserving verified work.`;
+}
+export function classifyDirectUserSteer(
+  msg: unknown, initialPrompt: string, initialPromptSeen: boolean,
+): { text?: string; matchedInitial: boolean } {
+  if (!msg || typeof msg !== "object") return { matchedInitial: false };
+  const rec = msg as { role?: unknown; synthetic?: unknown; attribution?: unknown; content?: unknown };
+  if (rec.role !== "user" || rec.synthetic === true || rec.attribution === "agent") return { matchedInitial: false };
+  const text = extractContentText(rec.content).trim();
+  if (!text) return { matchedInitial: false };
+  if (!initialPromptSeen && (text === initialPrompt || text.startsWith("Task goal:\n") || text.startsWith("[READ-ONLY REPAIR MODE:"))) {
+    return { matchedInitial: true };
+  }
+  if (text.startsWith(MID_RUN_GUIDANCE_PREFIX)) return { matchedInitial: false };
+  return { text, matchedInitial: false };
+}
+export function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
+  return {
+    name: "need_decision", label: "Need Decision",
+    description: "Pause only this step and report an unresolved decision to the main session. Never contact the user directly.",
+    parameters: {
+      type: "object", required: ["question"],
+      properties: {
+        question: { type: "string", description: "What is missing, what you checked and what depends on the answer." },
+        timing: { type: "string", enum: ["now", "batch"], description: "now for a required human checkpoint, critical blocker or costly rework. Otherwise batch." },
+        options: { type: "array", items: { type: "string" }, description: "Optional short choices." },
+      },
+    },
+    execute: async (_id: string, params: Record<string, unknown>) => {
+      const q = typeof params?.question === "string" ? params.question.trim() : "";
+      const options = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
+      onDecision({ question: q || "需要你确认下一步做法。", options, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
+      return { content: [{ type: "text", text: "Paused for user decision." }] };
+    },
+  };
+}
 export interface ExternalSideEffectEvent {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean;
@@ -36,6 +76,7 @@ export interface StepTurnRequest extends PlanContext {
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onRegisterSteer?: (handler: SteerHandler | null) => void;
+  onDirectUserSteer?: (text: string) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
 export interface ExecuteStepTurnResult {

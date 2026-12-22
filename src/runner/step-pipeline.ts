@@ -16,7 +16,7 @@ import { briefVersion, changesSince, offloadStepSummary, planContext, removeStep
 import { executeStepTurn } from "./step-executor.ts";
 import type { ExecuteStepTurnResult, ExternalSideEffectEvent, SteerHandler } from "./step-prompt.ts";
 import {
-  isStepAbortedOrStopped, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
+  isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,
 } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -155,6 +155,13 @@ async function invokeWorkerTurn(
     ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
+    onDirectUserSteer: (text: string) => {
+      try {
+        if (recordStepSteerBrief(run, [step.id], text, { operator: true }, persist)) {
+          lane?.setActivity(`${step.title}: 已同步聚焦会话人工纠偏`);
+        }
+      } catch (err) { void err; }
+    },
   };
   return runtime.executeTurn
     ? runtime.executeTurn(shared)

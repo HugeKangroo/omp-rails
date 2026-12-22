@@ -1,5 +1,5 @@
 {
-  "ompVersion": "omp/19.8.6",
+  "ompVersion": "omp/19.8.9",
   "apiTypes": {
     "pi.registerTool": "function",
     "pi.registerCommand": "function",

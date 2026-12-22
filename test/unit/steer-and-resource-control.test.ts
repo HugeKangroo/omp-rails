@@ -373,4 +373,155 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     expect(seenCreates[0]?.parentAgentId).toBe("hub-retry");
     expect(seenCreates[0]?.rootSessionId).toBe("root-sess-abc");
   });
+
+  test("focused child worker waits for waitForIdle() before dispose (surviving interrupt-and-send) and syncs direct human steers into blind review without duplicating managed/synthetic prompts", async () => {
+    const cwd = makeProject();
+    const scheduler = new DagScheduler();
+    const events: string[] = [];
+    const seenReviewBriefs: string[] = [];
+    const idleGate = Promise.withResolvers<void>();
+    let emitWorkerEvent: ((ev: any) => void) | undefined;
+    let workerMessages: any[] = [];
+    let workerPromptText = "";
+    let disposed = false;
+
+    const fakePi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          const messages: any[] = [];
+          const listeners: Array<(ev: any) => void> = [];
+          const emit = (ev: any) => { for (const fn of listeners) fn(ev); };
+          if (!isReview) {
+            workerMessages = messages;
+            emitWorkerEvent = emit;
+          }
+          return {
+            session: {
+              messages,
+              subscribe: (fn: (ev: any) => void) => {
+                listeners.push(fn);
+                return () => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); };
+              },
+              prompt: async (promptText: string) => {
+                if (isReview) {
+                  seenReviewBriefs.push(promptText);
+                  emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "accidental reviewer user msg" }] } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nChecked direct steer." }], usage });
+                  return;
+                }
+                workerPromptText = promptText;
+                events.push("prompt_start");
+                emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: promptText }] } });
+                emit({ type: "message_end", message: { role: "user", synthetic: true, content: [{ type: "text", text: "synthetic continuation" }] } });
+                emit({ type: "message_end", message: { role: "user", attribution: "agent", content: [{ type: "text", text: "agent reminder" }] } });
+                emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "[Mid-run guidance from user (steer)]\nalready recorded\nApply this updated requirement to the current step while preserving verified work." }] } });
+                // Simulate interrupt-and-send: initial prompt unwinds aborted while queued steer drains during waitForIdle().
+                messages.push({ role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "partial before interrupt" }], usage });
+                events.push("prompt_end");
+              },
+              waitForIdle: async () => {
+                if (isReview) return;
+                events.push("waitForIdle_start");
+                await idleGate.promise;
+                events.push("waitForIdle_end");
+              },
+              dispose: async () => {
+                if (!isReview) {
+                  disposed = true;
+                  events.push("dispose");
+                }
+              },
+            },
+          };
+        },
+      },
+    };
+
+    const hostCtx = { cwd, hasUI: true };
+    scheduler.startRun({
+      cwd, goal: "Direct Agent Hub steer",
+      steps: [{ id: "s1", title: "Inspect", goal: "inspect module", mode: "read" }],
+      runtime: { pi: fakePi, hostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
+    });
+
+    while (!events.includes("waitForIdle_start")) await Bun.sleep(5);
+    expect(disposed).toBe(false);
+    expect(workerPromptText).toContain("inspect module");
+
+    emitWorkerEvent?.({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "keep public exports untouched" }] } });
+    workerMessages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "## Summary\nKept public exports untouched." }], usage });
+    idleGate.resolve();
+
+    await scheduler.waitForIdle();
+    const run = scheduler.getRun()!;
+    expect(run.status).toBe("completed");
+    expect(events).toEqual(["prompt_start", "prompt_end", "waitForIdle_start", "waitForIdle_end", "dispose"]);
+    expect(run.userBrief).toContain("[运行中纠偏 · 用户 → s1] keep public exports untouched");
+    expect(run.userBrief).not.toContain("synthetic continuation");
+    expect(run.userBrief).not.toContain("agent reminder");
+    expect(run.userBrief).not.toContain("already recorded");
+    expect(run.userBrief).not.toContain("accidental reviewer user msg");
+    expect(run.userBrief).not.toContain("Task goal:");
+    expect(seenReviewBriefs).toHaveLength(1);
+    expect(seenReviewBriefs[0]).toContain("keep public exports untouched");
+  });
+
+  test("executeStepTurn aborts waitForIdle promptly on external cancel and skips waitForIdle after need_decision", async () => {
+    const cwd = makeProject();
+    const ctrl = new AbortController();
+    let waitStarted = false;
+    let waitCalledAfterDecision = false;
+    const step = buildDagSteps([{ id: "s-abort", title: "Abortable", goal: "work", mode: "read" }])[0]!;
+
+    const abortPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async () => ({
+          session: {
+            messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "mid" }], usage }],
+            prompt: async () => undefined,
+            waitForIdle: () => {
+              waitStarted = true;
+              return new Promise<void>(() => undefined);
+            },
+            abort: async () => undefined,
+            dispose: async () => undefined,
+          },
+        }),
+      },
+    };
+    const abortTurn = executeStepTurn({
+      pi: abortPi, hostCtx: {}, settings: DEFAULT_SETTINGS, step, workDir: cwd, repoRoot: cwd,
+      isProjectTrusted: true, upstreamSummaries: [], signal: ctrl.signal,
+    });
+    while (!waitStarted) await Bun.sleep(5);
+    ctrl.abort();
+    expect((await abortTurn).outcome).toBe("aborted");
+
+    const decisionPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => ({
+          session: {
+            messages: [{ role: "assistant", stopReason: "aborted", content: [{ type: "text", text: "asking" }], usage }],
+            prompt: async () => {
+              const needDecision = opts.customTools.find((t: any) => t.name === "need_decision");
+              await needDecision.execute("c1", { question: "Pick A or B", timing: "now" });
+            },
+            waitForIdle: async () => { waitCalledAfterDecision = true; },
+            abort: async () => undefined,
+            dispose: async () => undefined,
+          },
+        }),
+      },
+    };
+    const decRes = await executeStepTurn({
+      pi: decisionPi, hostCtx: {}, settings: DEFAULT_SETTINGS, step, workDir: cwd, repoRoot: cwd,
+      isProjectTrusted: true, upstreamSummaries: [],
+    });
+    expect(decRes.outcome).toBe("needs_decision");
+    expect(waitCalledAfterDecision).toBe(false);
+  });
 });
