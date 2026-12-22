@@ -1,16 +1,16 @@
 import path from "node:path";
 import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
-import { isHostReadOnlyTool } from "./settings.ts";
-import { classifyToolCapability, extractDirectWritePaths, LOCAL_FILE_MUTATE_TOOLS } from "./tool-observation.ts";
+import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
+import { classifyToolCapability, extractDirectWritePaths } from "./tool-observation.ts";
 import type { RailsMode, RunState, StepMode } from "./types.ts";
 
 export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
 export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 
-const MAIN_HIDDEN_PRODUCER_TOOLS = new Set<string>([...LOCAL_FILE_MUTATE_TOOLS, "task", "eval"]);
 const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
 const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
+const PURE_LOCAL_GIT_SEG_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|-\S+))*\s+[a-z][a-z0-9-]*(?:$|\s)/;
 const GIT_STAGE_OR_COMMIT_RE = new RegExp(`${GIT_CMD_PREFIX}(?:add|commit)\\b`);
 const GIT_DRIFT_CMD_RE = new RegExp(`${GIT_CMD_PREFIX}(commit|checkout|switch|merge|rebase|cherry-pick|stash(?!\\s+(?:list|show)\\b)|reset|revert|pull|am)\\b`);
 const LIVE_GIT_PUSH_RE = new RegExp(`${GIT_CMD_PREFIX}push\\b(?![^\\n;&|]*(?:\\s--dry-run\\b|\\s-[a-zA-Z]*n\\b))`);
@@ -22,13 +22,18 @@ const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_
 const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
 const ACTIVE_DRIFT_STATUSES = new Set(["running", "verifying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
 const DELIVERY_RUN_STATUSES = new Set([...ACTIVE_DRIFT_STATUSES, "failed"]);
+const MAIN_READ_BUDGET_TOOLS = new Set(["read", "grep", "ast_grep"]);
+const MAIN_READ_EXEMPT_FILES = new Set(["agents.md", "claude.md", "readme.md", "spec.md", "docs/spec.md", "package.json", "pyproject.toml", "cargo.toml", "go.mod"]);
+export const MAIN_READ_MAX_CALLS = 4;
+export const MAIN_READ_MAX_CHARS = 16_000;
 
+export interface MainReadBudget { calls: number; chars: number; }
 type PolicyActor = "main" | "recursive" | "worker";
 export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1" | "L2" | "L3"; reason: string };
 
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
-  directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean;
+  directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean; readBudget?: MainReadBudget;
 }
 
 const ALLOW: PolicyDecision = { action: "allow" };
@@ -55,7 +60,33 @@ export function isGitStageOrCommitCommand(command: unknown): boolean {
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
   if (mode === "strict_coordinator") return toolName !== "wait" && isHostReadOnlyTool(pi, toolName);
-  return !MAIN_HIDDEN_PRODUCER_TOOLS.has(toolName.toLowerCase());
+  if (toolName.toLowerCase() === "bash") return true;
+  if (isHostReadOnlyTool(pi, toolName) || isHostSessionMetaTool(pi, toolName)) return true;
+  return classifyToolCapability(pi, toolName) === "read_only";
+}
+
+export function isPureLocalGitCommand(command: string): boolean {
+  const stripped = stripGitHeredocLines(command).trim();
+  if (!stripped || /\$\(|`/.test(stripped.replace(/'[^']*'/g, "''"))) return false;
+  const unquoted = stripped
+    .replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, "\"\"")
+    .split(/\r?\n/)
+    .map((line) => (/^\s*(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git\b/.test(line) ? line.replace(/<<-?\s*(?:""|[A-Za-z_]\w*)\s*$/, "") : line))
+    .join("\n");
+  if (/[<>|]|\|\|/.test(unquoted)) return false;
+  const segments = unquoted.split(/(?:\n|&&|;)+/).map((seg) => seg.trim()).filter(Boolean);
+  return segments.length > 0 && segments.every((seg) => PURE_LOCAL_GIT_SEG_RE.test(seg));
+}
+
+export function isMainReadBudgetExempt(toolName: string, ev: any, cwd: string, repoRoot: string): boolean {
+  if (!MAIN_READ_BUDGET_TOOLS.has(toolName.toLowerCase())) return true;
+  const inp = ev?.input && typeof ev.input === "object" && !Array.isArray(ev.input) ? ev.input as Record<string, unknown> : null;
+  const raw = typeof inp?.path === "string" ? inp.path : (typeof inp?.file_path === "string" ? inp.file_path : (typeof inp?.dir === "string" ? inp.dir : ""));
+  const clean = raw.trim().replace(/:\d+(?:-\d+)?(?:\?.*)?$/, "").replace(/\?.*$/, "");
+  if (!clean) return false;
+  if (/^(?:agent|local|proc|memory):\/\//i.test(clean)) return true;
+  const rel = normalizeRepoTargets([clean], cwd, repoRoot)[0]?.toLowerCase() ?? "";
+  return Boolean(rel && (rel === ".omp-rails/reports" || rel.startsWith(".omp-rails/reports/") || MAIN_READ_EXEMPT_FILES.has(rel)));
 }
 
 function unquoteToken(raw: string): string {
@@ -155,6 +186,13 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   if (!command.trim()) return ALLOW;
   const prot = checkProtectedPaths(extractBashProtectedTargets(command), input.cwd, input.repoRoot, input.trusted);
   if (prot) return prot;
+  if (input.actor === "main" && input.mode === "assist" && !input.directActive && !isPureLocalGitCommand(command)) {
+    return block(
+      "L1",
+      "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行；"
+        + "若用户明确要求主会话直跑 Shell，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
+    );
+  }
   if (input.actor === "main" && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
     const drift = GIT_DRIFT_CMD_RE.exec(command);
     if (drift) {
@@ -206,13 +244,22 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
     const prot = checkProtectedPaths(extractDirectWritePaths(input.ev), input.cwd, input.repoRoot, input.trusted);
     if (prot) return prot;
   }
+  if (input.actor === "main" && !input.directActive && input.readBudget && !isMainReadBudgetExempt(name, input.ev, input.cwd, input.repoRoot)) {
+    if (input.readBudget.calls >= MAIN_READ_MAX_CALLS || input.readBudget.chars >= MAIN_READ_MAX_CHARS) {
+      return block(
+        "L1",
+        `主会话本轮内联源码读取已达轻量定位上限（${MAIN_READ_MAX_CALLS} 次 / ${Math.round(MAIN_READ_MAX_CHARS / 1000)}KB），已拦截本次批量读取。`
+          + "请停止在主会话继续批量深读，将多文件源码分析或调研交由 dag_run(mode=\"read\") 隔离执行并带回精炼摘要（读取 .omp-rails/reports/ 报告与项目入口文档不受限制）。",
+      );
+    }
+  }
   if (input.actor === "recursive" || isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
   if (input.mode === "strict_coordinator") return strictBlock(name);
   if (!input.directActive) {
     return block(
       "L1",
-      `本次 ${name} 已拦截，未执行。伴随模式下文件修改与深度任务请交由 dag_run 隔离执行；`
-        + "若用户明确要求不用后台直改文件，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
+      `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行；`
+        + "若用户明确要求不用后台直连工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
     );
   }
   return ALLOW;

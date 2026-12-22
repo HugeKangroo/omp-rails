@@ -27,7 +27,7 @@
 | 能力域 | `omp/19.8.6` 现状与实测缺口 | `omp-rails` 当前策略 |
 | --- | --- | --- |
 | **底层工作区隔离（`crates/iso` + `task.isolation`）** | `crates/iso` 已提供 APFS / Btrfs / ZFS / OverlayFS / Reflink / ProjFS / `Rcopy`，但：① `task/isolation-runner.ts` 强依赖 Git 仓库（非 Git 目录直接抛错）；② `crates/iso` 尚未通过 `pi.pi` 暴露为稳定扩展 API；③ `task.isolation.apply` 无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | 整仓 Git（干净/脏/初始仓）已对齐 OMP 思路切至「外部 Run 私有裸仓 + OS 整树 CoW 克隆」（完整保留 `.env`/忽略数据、零主仓分支污染）；冻结 `native_cow` 扩张，持续跟踪 OMP 暴露 `crates/iso` 扩展 API 以便后续进一步瘦身。 |
-| **原生子代理并发（`task` / `eval`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环。 | 阶段 1 保持 `assist` 分层隐藏直接写工具与原始 `task`/`eval` 以守住默认隔离交付；后续视实盘体验再评估放开只读探索通道。 |
+| **原生子代理并发与主会话工具分层（`task` / `eval` / `isReadOnlyAgent`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环；`pi.pi.isReadOnlyAgent` / `SPECIAL_TOOL_NAMES` / `HIDDEN_TOOLS` 与 `pi.getAllTools()` 已原生提供工具能力分类真源。 | `assist` 直接复用 OMP 原生分类按主会话协调职责收口可见工具面（仅默认留只读、宿主元工具、`dag_*` 与纯本地 Git 窄口 `bash`，外加单回合源码读预算 `4 次 / 16KB`，豁免报告与入口地图）；改文件、`task`/`eval`/`lsp`/`debug`、浏览器、MCP 与非 Git Shell 统一路由 `dag_run`，零手写通用 Shell 解析器。 |
 
 ---
 

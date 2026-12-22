@@ -31,7 +31,7 @@ const DAG_RUN_DESCRIPTION =
   + "(inherits native tools, .gitignore data/virtualenvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
   + "Before dispatching, assess missing info, ambiguities, conflicts, or risky trade-offs: when intent or scope is genuinely unsettled, pause, restate your plan, and align first "
   + "(delegate heavy source reading to `dag_run` rather than reading whole codebases or long docs in the main session just to plan a dispatch). If clear, plan and dispatch directly.\n"
-  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups, local git commands or native OMP bash (governed directly by OMP permissions without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
+  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups (within the main-session read budget), local git commands via `bash` (governed by OMP permissions without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
   + "- Decompose to fit the task: pass `goal` for a single focused objective, or custom `steps` (`dependsOn`) to structure exploration, parallel modules, and downstream checks in ONE call.\n"
   + "- Keep dispatch contracts concise: state goal, boundaries, acceptance criteria, and verify commands — let isolated workers read source/SPEC directly to design code & test details "

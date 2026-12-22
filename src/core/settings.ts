@@ -351,8 +351,23 @@ export function markModelUnavailable(id: string): void {
 }
 
 const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
+const SESSION_META_TOOLS = new Set([
+  "learn", "manage_skill", "context_notes", "new_context", "update_notes",
+  "resolve", "reject", "propose", "report_issue", "goal", "think", "video_read",
+]);
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
   return QUERY_TOOLS.has(toolName);
+}
+function hasNativeToolEntry(raw: unknown, name: string): boolean {
+  if (!raw || typeof raw !== "object") return false;
+  if (raw instanceof Set) return raw.has(name);
+  if (Array.isArray(raw)) return raw.includes(name);
+  return Object.hasOwn(raw, name);
+}
+export function isHostSessionMetaTool(pi: any, toolName: string): boolean {
+  if (!toolName) return false;
+  if (hasNativeToolEntry(pi?.pi?.SPECIAL_TOOL_NAMES, toolName) || hasNativeToolEntry(pi?.pi?.HIDDEN_TOOLS, toolName)) return true;
+  return SESSION_META_TOOLS.has(toolName.toLowerCase());
 }

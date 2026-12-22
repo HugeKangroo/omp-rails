@@ -6,10 +6,10 @@ import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import {
   evaluateToolPolicy, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
-  isMainVisibleTool, type PolicyDecision,
+  isMainReadBudgetExempt, isMainVisibleTool, type MainReadBudget, type PolicyDecision,
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
-import { extractAskHumanAnswers } from "./core/tool-observation.ts";
+import { extractAskHumanAnswers, extractContentText, isUnexecutedToolResult } from "./core/tool-observation.ts";
 import type { RailsSettings, RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
 import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, injectPlaybookOnce, isWakeupTailMessage } from "./host/playbook.ts";
@@ -91,9 +91,11 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
 function createTurnTracker(pi: any) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined, handoff: { cwd: string; runId: string; texts: string[] } | undefined;
+  let readBudget: MainReadBudget = { calls: 0, chars: 0 };
+  const resetReadBudget = () => { readBudget = { calls: 0, chars: 0 }; };
   const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
     if (advanceTurn) turn++;
-    lastPromptAt = 0; handoff = undefined;
+    lastPromptAt = 0; handoff = undefined; resetReadBudget();
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
     lastPromptAt = Date.now();
@@ -104,7 +106,7 @@ function createTurnTracker(pi: any) {
     sawInput = true; reply = undefined;
     if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else lastPromptAt = 0;
   });
-  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; };
+  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; resetReadBudget(); };
   pi.on("agent_end", endAgent);
   return {
     reset() { epoch++; endAgent(); prompt = undefined; handoff = undefined; },
@@ -121,6 +123,9 @@ function createTurnTracker(pi: any) {
       markHumanTurn(cleaned.join("\n"), cwd, false);
       reply = buildReplyScope(run, true, reply);
     },
+    getReadBudget: () => readBudget,
+    recordMainReadCall: () => { readBudget.calls += 1; },
+    recordMainReadChars: (chars: number) => { if (chars > 0) readBudget.chars += chars; },
     currentReply: () => reply,
     isRetryContinuation: (ev: any) => !sawInput && ev?.reason === undefined && ev?.prompt === "",
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
@@ -214,6 +219,10 @@ function registerMainToolHooks(
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
+      if (ctx?.agent?.kind !== "sub" && !deps.isDirectActive() && !isUnexecutedToolResult(ev?.details)
+        && !isMainReadBudgetExempt(String(ev?.toolName ?? ""), ev, cwd, repoRoot)) {
+        deps.turns.recordMainReadChars(extractContentText(ev?.content).length);
+      }
       return;
     }
     const trusted = resolveProjectTrust(ctx, cwd);
@@ -221,12 +230,14 @@ function registerMainToolHooks(
     if (settings.mode === "off") return undefined;
     const isSubAgent = ctx?.agent?.kind === "sub";
     const scheduler = isSubAgent ? null : deps.getScheduler(cwd, ctx);
+    const directActive = isSubAgent || deps.isDirectActive();
     const decision = evaluateToolPolicy({
       actor: isSubAgent ? "recursive" : "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
-      directActive: isSubAgent || deps.isDirectActive(), run: scheduler?.getRun(),
+      directActive, run: scheduler?.getRun(), readBudget: !directActive ? deps.turns.getReadBudget() : undefined,
     });
     const gated = dispatchPolicyDecision(decision);
     if (gated) return gated;
+    if (!directActive && !isMainReadBudgetExempt(String(ev?.toolName ?? ""), ev, cwd, repoRoot)) deps.turns.recordMainReadCall();
     if (!isSubAgent && ev?.toolName === "bash" && isGitStageOrCommitCommand(ev?.input?.command)
       && existsSync(path.join(repoRoot, ".git")) && existsSync(path.join(repoRoot, ".omp-rails"))) {
       ensureWorktreeExcluded(repoRoot);

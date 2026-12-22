@@ -3,7 +3,7 @@
  *
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
  * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
- *   INV-1: Direct file-edit layering & OMP native passthrough (assist hides editors/task/eval while honoring OMP native host tools & bash)
+ *   INV-1: OMP-native coordinator role whitelist (assist exposes read-only/meta/dag_* + local-Git-only bash + per-turn read budget, hiding/routing editors/task/eval/lsp/debug/MCP/non-Git bash to dag_run)
  *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
  *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
  *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
@@ -68,12 +68,13 @@ function mountHost(initialTools: string[], readOnly: ReadonlySet<string>) {
 }
 
 describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
-  test("INV-1 [OMP derivative layering]: assist hides direct file editors/task/eval for dag_run while letting OMP native host tools & bash obey OMP native permissions", async () => {
+  test("INV-1 [OMP-native coordinator role whitelist]: assist routes editors/task/eval/lsp/debug/MCP/non-Git bash & bulk reads to dag_run while preserving read-only, host meta tools, and zero-modal local Git", async () => {
     const dir = makeRepo();
     try {
       const initial = [
         "read", "grep", "glob", "ask", "todo", "wait", "learn", "manage_skill",
         "update_notes", "report_issue", "goal", "bash", "edit", "write", "ast_edit", "task", "eval",
+        "lsp", "debug", "mcp_notion_search", "custom_plugin_exec",
       ];
       const { handlers, getActive } = mountHost(initial, new Set(["read", "grep", "glob", "ask", "todo", "wait"]));
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
@@ -82,7 +83,7 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "dag_run"]) {
         expect(getActive()).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "task", "eval"]) {
+      for (const hide of ["edit", "write", "ast_edit", "task", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
         expect(getActive()).not.toContain(hide);
       }
 
@@ -93,22 +94,42 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
         { toolName: "ast_edit", input: { path: "app.ts" } },
         { toolName: "task", input: { agent: "scout" } },
         { toolName: "eval", input: { code: "1+1" } },
+        { toolName: "lsp", input: { action: "rename" } },
+        { toolName: "debug", input: { action: "launch" } },
+        { toolName: "mcp_notion_search", input: { query: "spec" } },
+        { toolName: "custom_plugin_exec", input: { run: true } },
       ]) {
         const res = call(hiddenProducer, ctx);
         expect(res?.block).toBe(true);
         expect(res?.reason).toContain("dag_run");
       }
 
-      // Main-session bash obeys user's OMP native permissions without hand-rolled JS shell blocking
-      for (const nativeBashCmd of [
+      for (const localGitCmd of [
         "git status --short",
         "git add app.ts && git commit -m 'chore: save'",
         "git branch feat/x",
+      ]) {
+        expect(call({ toolName: "bash", input: { command: localGitCmd } }, ctx)).toBeUndefined();
+      }
+      for (const bypassBashCmd of [
         "ls -la; find . -maxdepth 2",
         "bun test",
+        "python3 -c 'print(1)'",
+        "git status && bun test",
       ]) {
-        expect(call({ toolName: "bash", input: { command: nativeBashCmd } }, ctx)).toBeUndefined();
+        const res = call({ toolName: "bash", input: { command: bypassBashCmd } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("dag_run");
       }
+
+      for (let i = 0; i < 4; i++) {
+        expect(call({ toolName: "read", input: { path: `src/mod${i}.ts` } }, ctx)).toBeUndefined();
+      }
+      const bulkRead = call({ toolName: "read", input: { path: "src/mod4.ts" } }, ctx);
+      expect(bulkRead?.block).toBe(true);
+      expect(bulkRead?.reason).toContain('dag_run(mode="read")');
+      expect(call({ toolName: "read", input: { path: "AGENTS.md" } }, ctx)).toBeUndefined();
+      expect(call({ toolName: "read", input: { path: ".omp-rails/reports/run-1/step.md" } }, ctx)).toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -763,12 +763,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const toolResultHook = handlers.get("tool_result")!;
       const ctx = { cwd: nonGit, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
 
-      // Layered assist keeps read-only tools unblocked, blocks direct mutating calls until direct mode is explicitly unlocked, and ALWAYS blocks protected files:
+      // Layered assist allows lightweight source reads (<=4/turn), caps bulk reads to dag_run(mode="read"), blocks direct mutating calls until direct mode is unlocked, and ALWAYS blocks protected files:
       inputHook({ source: "user" }, ctx);
-      for (let i = 0; i < 10; i += 1) {
+      for (let i = 0; i < 4; i += 1) {
         expect(toolCallHook({ toolName: "read", input: { path: `f${i}.md` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "read", input: { path: `f${i}.md` }, content: "ok" }, ctx)).toBeUndefined();
       }
+      expect(toolCallHook({ toolName: "read", input: { path: "f4.md" } }, ctx)?.block).toBe(true);
+      expect(toolCallHook({ toolName: "read", input: { path: "README.md" } }, ctx)).toBeUndefined();
       const layeredEditBlock = toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx);
       expect(layeredEditBlock?.block).toBe(true);
       expect(layeredEditBlock?.reason).toContain('dag_control(action="direct"');
@@ -1033,10 +1035,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Layered assist keeps web_search & native bash unblocked while blocking hidden direct file writes:
+        // 1. Layered assist keeps web_search & pure local git bash unblocked while blocking non-Git bash and hidden direct file writes:
         inputHook({ source: "user" }, ctx);
         for (let i = 1; i <= 8; i += 1) {
-          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "bash", input: { command: "git status" } }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "write", input: { path: `out-${i}.txt`, content: `${i}` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
           expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
@@ -1176,10 +1179,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           try {
             const roCtx = { cwd: freshDir, isProjectTrusted: true };
             inputHook({ source: "user" }, roCtx);
-            for (let i = 1; i <= 10; i += 1) {
+            for (let i = 1; i <= 4; i += 1) {
               expect(toolCallHook({ toolName: "read", input: { path: `f${i}.txt` } }, roCtx)).toBeUndefined();
               expect(toolResultHook({ toolName: "read", input: { path: `f${i}.txt` }, content: [{ type: "text", text: "ok" }] }, roCtx)).toBeUndefined();
             }
+            expect(toolCallHook({ toolName: "read", input: { path: "f5.txt" } }, roCtx)?.block).toBe(true);
             expect(readdirSync(isolatedCache).length).toBe(0);
             expect(extractDirectWritePaths({ toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } })).toEqual(["safe.ts", "AGENTS.md"]);
             expect(extractDirectWritePaths({ toolName: "patch", input: { path: "safe.ts", input: "*** Add File: other.ts\n" } })).toEqual(["safe.ts", "other.ts"]);

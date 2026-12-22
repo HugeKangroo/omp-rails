@@ -53,43 +53,68 @@ function mountExtension(initialTools: string[], readOnlyTools: ReadonlySet<strin
 }
 
 describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC", () => {
-  test("minimal producer denylist auto-exposes host/extension/MCP tools and bash while hiding file editors, task, and eval", async () => {
+  test("OMP-native coordinator role whitelist keeps read-only/meta/read-extensions/bash while hiding & blocking editors, task, eval, lsp, debug, MCP, and non-read plugins", async () => {
     const dir = makeTempGitRepo();
     try {
       const initial = [
         "read", "grep", "ask", "todo", "wait", "learn", "manage_skill", "update_notes", "report_issue",
-        "goal", "propose", "lsp", "bash", "mcp_notion_search", "custom_plugin_tool",
+        "goal", "propose", "lsp", "debug", "bash", "mcp_notion_search", "custom_plugin_tool", "custom_readonly_ext",
         "edit", "write", "ast_edit", "patch", "task", "eval",
       ];
       const ro = new Set(["read", "grep", "ask", "todo", "wait"]);
-      const { handlers, getActiveTools } = mountExtension(initial, ro);
+      const handlers = new Map<string, (...args: any[]) => any>();
+      const tools = new Map<string, any>();
+      let activeTools = [...initial];
+      railsExtension({
+        pi: {
+          isReadOnlyAgent: ({ tools: list }: { tools: string[] }) => list.every((t) => ro.has(t)),
+          SPECIAL_TOOL_NAMES: new Set(["resolve", "reject", "propose", "report_issue"]),
+          HIDDEN_TOOLS: { goal: {}, think: {} },
+        },
+        getAllTools: () => [
+          { name: "custom_readonly_ext", approval: "read" },
+          { name: "custom_plugin_tool", approval: "exec" },
+          { name: "mcp_notion_search", mcpServerName: "notion", approval: "read" },
+        ],
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => activeTools,
+        setActiveTools: async (next: string[]) => { activeTools = next; },
+      });
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx);
 
-      const active = getActiveTools();
       for (const keep of [
         "read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "propose",
-        "lsp", "bash", "mcp_notion_search", "custom_plugin_tool", "dag_run", "dag_apply",
+        "custom_readonly_ext", "bash", "dag_run", "dag_apply",
       ]) {
-        expect(active).toContain(keep);
+        expect(activeTools).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "patch", "task", "eval"]) {
-        expect(active).not.toContain(hide);
+      for (const hide of ["edit", "write", "ast_edit", "patch", "task", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
+        expect(activeTools).not.toContain(hide);
       }
 
       const toolCall = handlers.get("tool_call")!;
       expect(toolCall({ toolName: "manage_skill", input: { action: "delete", name: "old-skill" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "update_notes", input: { note: "ok" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "custom_readonly_ext", input: { q: "info" } }, ctx)).toBeUndefined();
+      for (const blockedName of ["mcp_notion_search", "custom_plugin_tool", "lsp", "debug", "edit", "task", "eval"]) {
+        const res = toolCall({ toolName: blockedName, input: { path: "README.md" } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("dag_run");
+      }
+
+      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "need native tools" }, undefined, undefined, ctx);
+      expect(activeTools).toContain("mcp_notion_search");
+      expect(activeTools).toContain("lsp");
       expect(toolCall({ toolName: "mcp_notion_search", input: { query: "spec" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "edit", input: { path: "README.md" } }, ctx)?.block).toBe(true);
-      expect(toolCall({ toolName: "task", input: { agent: "scout" } }, ctx)?.block).toBe(true);
-      expect(toolCall({ toolName: "eval", input: { code: "1+1" } }, ctx)?.block).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("main-session bash delegates general permissions to OMP native while enforcing protected governance files, .omp-rails exclude, and active-run Git drift guard", async () => {
+  test("main-session bash allows pure local Git zero-modal, blocks non-Git bypasses to dag_run, enforces protected files & active-run drift, and per-turn read budget caps bulk source reads", async () => {
     const dir = makeTempGitRepo();
     try {
       mkdirSync(path.join(dir, ".omp-rails", "reports"), { recursive: true });
@@ -103,8 +128,9 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       symlinkSync("real-spec.md", path.join(dir, "SPEC.md"));
 
       let confirmCount = 0;
-      const { handlers } = mountExtension(["read", "bash", "edit", "write"], new Set(["read"]));
+      const { handlers, tools } = mountExtension(["read", "grep", "glob", "bash", "edit", "write"], new Set(["read", "grep", "glob"]));
       const toolCall = handlers.get("tool_call")!;
+      const toolResult = handlers.get("tool_result")!;
       const ctx = {
         cwd: dir, isProjectTrusted: true, hasUI: true,
         ui: { confirm: async () => { confirmCount++; return true; }, setStatus: () => undefined, notify: () => undefined },
@@ -112,21 +138,33 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
 
       for (const okCmd of [
         "git status",
-        "git log -20 --oneline | head -n 5",
+        "git log -20 --oneline",
         "git commit -m 'fix: handle a > b cleanly'",
         "git add -A && git commit -m \"feat: sync\"",
         "git branch feat/test",
         "git stash list",
-        "ls -la; find . -maxdepth 2",
-        "bun test",
-        "echo debug > /tmp/omp-rails-debug-note.log",
-        "cat AGENTS.md",
-        "sed -n '1,10p' AGENTS.md",
       ]) {
         expect(toolCall({ toolName: "bash", input: { command: okCmd } }, ctx)).toBeUndefined();
       }
       expect(confirmCount).toBe(0);
       expect(readFileSync(path.join(dir, ".git", "info", "exclude"), "utf8")).toContain(".omp-rails/");
+
+      for (const bypassCmd of [
+        "ls -la; find . -maxdepth 2",
+        "bun test",
+        "python3 -c 'import os'",
+        "echo debug > /tmp/omp-rails-debug-note.log",
+        "cat AGENTS.md",
+        "sed -n '1,10p' AGENTS.md",
+        "git status && bun test",
+        "git log -n 5 | tee out.txt",
+        "git commit -m \"$(touch evil)\"",
+        "git commit -m 'ok' > leak.txt",
+      ]) {
+        const res = toolCall({ toolName: "bash", input: { command: bypassCmd } }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("dag_run");
+      }
 
       for (const protCmd of [
         "echo x >> AGENTS.md",
@@ -141,6 +179,32 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         expect(res?.block).toBe(true);
         expect(res?.reason).toContain("受保护文件");
       }
+
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "audit", systemPrompt: "BASE" }, ctx);
+      for (const exemptPath of ["AGENTS.md", "README.md", "SPEC.md:1-80", ".omp-rails/reports/scratch.md", "agent://step1", "local://1.log"]) {
+        expect(toolCall({ toolName: "read", input: { path: exemptPath } }, ctx)).toBeUndefined();
+      }
+      for (let i = 0; i < 4; i++) {
+        expect(toolCall({ toolName: "read", input: { path: `src/f${i}.ts` } }, ctx)).toBeUndefined();
+      }
+      const fifth = toolCall({ toolName: "read", input: { path: "src/f4.ts" } }, ctx);
+      expect(fifth?.block).toBe(true);
+      expect(fifth?.reason).toContain('dag_run(mode="read")');
+      expect(toolCall({ toolName: "glob", input: { pattern: "src/*.ts" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "read", input: { path: ".omp-rails/reports/scratch.md" } }, ctx)).toBeUndefined();
+
+      handlers.get("agent_end")!({}, ctx);
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "large file", systemPrompt: "BASE" }, ctx);
+      expect(toolCall({ toolName: "read", input: { path: "src/big.ts" } }, ctx)).toBeUndefined();
+      toolResult({ toolName: "read", input: { path: "src/big.ts" }, content: [{ type: "text", text: "x".repeat(17_000) }] }, ctx);
+      const afterBig = toolCall({ toolName: "read", input: { path: "src/next.ts" } }, ctx);
+      expect(afterBig?.block).toBe(true);
+      expect(afterBig?.reason).toContain("16KB");
+
+      await tools.get("dag_control")!.execute("d-direct", { action: "direct", reason: "run tests directly" }, undefined, undefined, ctx);
+      expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "read", input: { path: "src/next.ts" } }, ctx)).toBeUndefined();
+      await tools.get("dag_control")!.execute("d-layer", { action: "layered" }, undefined, undefined, ctx);
 
       const runFile = runStateFilePath(dir);
       mkdirSync(path.dirname(runFile), { recursive: true });
