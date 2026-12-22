@@ -3,9 +3,8 @@ import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
-import { COPY_MAX_BYTES, cowSnapshotTreePath, MAX_VERIFIED_HASH_BYTES } from "./cow-manifest.ts";
 import {
-  capturePreApplyBackups, captureWorkspaceFingerprint, fingerprintsEqual, listUnrestorableUndoFiles, readUndoRecordRaw,
+  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
@@ -33,13 +32,12 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
   };
 }
 const cowUndoCapForRun = (run: RunState): number =>
-  (workspace.isCowRun(run) || !workspace.hasHostGitBaseCommit(run)) ? (run.isCowVolume ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
+  !workspace.hasHostGitBaseCommit(run) ? (workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
   if (!run.candidateCommit) return inspect();
-  if (workspace.isCowRun(run)) return inspect(cowSnapshotTreePath(run.workspaceCacheDir!, run.candidateCommit));
   const copy = workspace.createInternalWorkspace(run, "clean", run.candidateCommit, "preview");
   try { return inspect(copy.worktreePath); }
-  finally { workspace.removeWorkspaceHandle(run, copy.worktreePath, copy.branchName); }
+  finally { workspace.removeWorkspaceHandle(run, copy.stageRoot ?? copy.worktreePath, copy.branchName); }
 }
 function enterZeroDiffPlanVerify(run: RunState): void {
   workspace.releaseInternalCandidateWorkspace(run);
@@ -138,7 +136,7 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): 
     const projectRelFiles = preview ? workspace.toProjectRelPaths(run, preview.changedFiles) : [];
     const governance = inspectRunGovernance(run, isProjectTrusted, projectRelFiles, candidateDir);
     const unrestorableFiles = preview?.changedFiles.length
-      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, workspace.hasHostGitBaseCommit(run) ? run.baseCommit : undefined, { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
+      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, workspace.hostGitBaseCommit(run), { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
       : [];
     const displayPreview = preview && run.scopeDir
       ? { ...preview, changedFiles: projectRelFiles, inputEdits: workspace.toProjectRelPaths(run, preview.inputEdits ?? []) } : preview;
@@ -160,7 +158,7 @@ function sameFiles(left: readonly string[], right: readonly string[]): boolean {
   return exp.length === act.length && exp.every((f, i) => f === act[i]);
 }
 function prepareUndo(run: RunState, targetRoot: string, files: readonly string[], approved: ApprovedApplyTarget) {
-  const baseCommit = workspace.hasHostGitBaseCommit(run) ? run.baseCommit : undefined, cowUndoCapBytes = cowUndoCapForRun(run);
+  const baseCommit = workspace.hostGitBaseCommit(run), cowUndoCapBytes = cowUndoCapForRun(run);
   const { limited, expected } = inspectCandidate(run, (candidateDir) => ({
     limited: listUnrestorableUndoFiles(targetRoot, files, baseCommit, { cowUndoCapBytes, candidateDir }),
     expected: new Map(files.map((rel) => [rel, captureWorkspaceFingerprint(candidateDir!, rel)])),
@@ -177,7 +175,7 @@ function prepareUndo(run: RunState, targetRoot: string, files: readonly string[]
     if (allowPrunedDir && original.kind === "dir" && !current.exists) return;
     if (!fingerprintsEqual(original, current)) throw new Error(`备份后原件已变更，已停止写回：${rel}`);
   }
-  const meta = { runId: run.runId, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit, targetRoot };
+  const meta = { runId: run.runId, baseCommit: baseCommit ?? run.baseCommit, candidateCommit: run.candidateCommit, targetRoot };
   saveApplyUndoRecord(run.cwd, meta, preBackups, false);
   return { prevUndoRaw, preBackups, meta, unrestorableFiles, expected, checkOriginal };
 }

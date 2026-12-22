@@ -1,18 +1,36 @@
 import {
-  chmodSync, constants, copyFileSync, existsSync, mkdirSync, readFileSync,
-  readlinkSync, rmSync, symlinkSync, writeFileSync,
+  chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
+  readlinkSync, readSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import {
   cleanDiskRelPath, everyDescendant, hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath,
   parentEscapesWorkspace, pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
 } from "../core/paths.ts";
-import { hashFileStreaming, MAX_VERIFIED_HASH_BYTES } from "./cow-manifest.ts";
 import { resolveCowProjectCacheBase } from "./iso-clone.ts";
 import { gitPathAbsentAtCommit, readGitBlobAtCommit } from "./worktree.ts";
+export const COPY_MAX_BYTES = 512 * 1024 * 1024;
+export const MAX_VERIFIED_HASH_BYTES = 2 * 1024 * 1024 * 1024;
+const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
 const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;
 const UNDO_FILE_REL = ".omp-rails/last-apply-undo.json";
+export function hashFileStreaming(absPath: string, maxBytes = MAX_STREAM_HASH_BYTES): string | undefined {
+  const st = safeLstat(absPath);
+  if (!st || !st.isFile() || st.size > maxBytes) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = openSync(absPath, "r");
+    const hasher = new Bun.CryptoHasher("sha256"), buf = Buffer.allocUnsafe(262_144);
+    for (;;) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hasher.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+    return hasher.digest("hex");
+  } catch { return undefined; }
+  finally { if (fd !== undefined) { try { closeSync(fd); } catch (err) { void err; } } }
+}
 export interface FileFingerprint { exists: boolean; kind?: "file" | "symlink" | "dir" | "too_large" | "other"; sha256?: string; size?: number; mode?: number; symlinkTarget?: string; }
 interface UndoFileBackup {
   relPath: string; existed: boolean; isDir?: boolean; isSymlink?: boolean; symlinkTarget?: string;

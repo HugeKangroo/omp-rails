@@ -10,7 +10,7 @@ import { approvePreview } from "../../src/runner/run-delivery.ts";
 const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
 const roots: string[] = [];
 const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
-const prevNonCow = process.env.OMP_RAILS_FORCE_NON_COW;
+const prevDisableOvnfs = process.env.OMP_RAILS_DISABLE_OVNFS;
 const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
 function makeTempRoot(): string {
@@ -51,8 +51,8 @@ function approve(scheduler: DagScheduler, trusted: boolean): ApprovedApplyTarget
 afterEach(() => {
   if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
   else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
-  if (prevNonCow === undefined) delete process.env.OMP_RAILS_FORCE_NON_COW;
-  else process.env.OMP_RAILS_FORCE_NON_COW = prevNonCow;
+  if (prevDisableOvnfs === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+  else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisableOvnfs;
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
 });
 
@@ -103,7 +103,7 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
     await scheduler.waitForIdle();
     const run = scheduler.getRun()!;
     expect(run.status).toBe("ready_to_apply");
-    expect(run.workspaceDriver).toBe("git");
+    expect(run.workspaceDriver).toBe("ovnfs");
     for (const id of ["p1", "p2"]) {
       expect(seenByStep.get(id)).toEqual({
         env: true, envLocal: true, mixed: true, deep: true, log159: true, ompHidden: true, dirHidden: true, gitOk: true,
@@ -152,14 +152,14 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
     expect(untrustedKeyHidden).toBe(true);
     await sUntrusted.cancelRun();
 
-    process.env.OMP_RAILS_FORCE_NON_COW = "1";
+    process.env.OMP_RAILS_DISABLE_OVNFS = "1";
     const sNonCow = new DagScheduler();
     let nonCowSawEnv = false;
     let nonCowSaw159 = false;
     let nonCowSawMixed = false;
     sNonCow.startRun({
       cwd: repo,
-      goal: "Non-CoW fallback bridge check",
+      goal: "Git fallback bridge check without ovnfs",
       steps: [{ id: "nc", title: "NC", goal: "Edit mod1", mode: "write", review: false }],
       runtime: {
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
@@ -174,6 +174,7 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
       },
     });
     await sNonCow.waitForIdle();
+    expect(sNonCow.getRun()!.workspaceDriver).toBe("git");
     expect(sNonCow.getRun()!.status).toBe("ready_to_apply");
     expect(nonCowSawEnv).toBe(true);
     expect(nonCowSaw159).toBe(true);
@@ -216,7 +217,7 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
       },
     });
     await sNg.waitForIdle();
-    expect(sNg.getRun()!.workspaceDriver).toBe("native_cow");
+    expect(sNg.getRun()!.workspaceDriver).toBe("ovnfs");
     expect(sNg.getRun()!.status).toBe("ready_to_apply");
     expect(sawAll).toBe(true);
     expect(sNg.applyChanges(true, approve(sNg, true)).ok).toBe(true);

@@ -512,7 +512,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sWriteNg.waitForIdle();
-      expect(sWriteNg.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sWriteNg.getRun()!.workspaceDriver).toBe("ovnfs");
       expect(sWriteNg.getRun()!.status).toBe("ready_to_apply");
       expect(existsSync(path.join(dir, ".git"))).toBe(false);
       expect(readFileSync(path.join(dir, "notes.md"), "utf8")).toBe("initial\n");
@@ -534,7 +534,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sEmptyGit.waitForIdle();
-      expect(sEmptyGit.getRun()!.workspaceDriver).toBe("git");
+      expect(sEmptyGit.getRun()!.workspaceDriver).toBe("ovnfs");
       expect(sEmptyGit.getRun()!.status).toBe("ready_to_apply");
       await sEmptyGit.discardRun();
 
@@ -555,7 +555,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sReadNg.waitForIdle();
-      expect(sReadNg.getRun()!.workspaceDriver).toBe("native_cow");
+      expect(sReadNg.getRun()!.workspaceDriver).toBe("ovnfs");
       expect(sReadNg.getRun()!.status).toBe("ready_to_apply");
       await sReadNg.discardRun();
 

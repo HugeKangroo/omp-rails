@@ -574,7 +574,7 @@ test("unavailable isolation rejects actions at launch and extension without cons
     expect(state().steps).toHaveLength(1);
     delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     expect(await call("dag_control", extend)).toContain("已追加");
-    expect(state().workspaceDriver).toBe("native_cow");
+    expect(state().workspaceDriver).toBe("ovnfs");
   } finally {
     if (cache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cache;

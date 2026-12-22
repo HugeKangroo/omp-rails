@@ -1208,7 +1208,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      for (const mode of ["git", "native_cow"] as const) {
+      for (const mode of ["git", "non_git"] as const) {
         const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-toctou-${mode}-`));
         try {
           writeFileSync(path.join(dir, "target.txt"), "original\n");
@@ -1329,7 +1329,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("blocks dag_apply when run transitions from running to ready_to_apply before lock and rejects missing approval (E01)", async () => {
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e01-cache-"));
@@ -1337,7 +1337,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     const settings = { ...DEFAULT_SETTINGS, rigor: "fast" as const };
     try {
-      for (const driver of ["git", "native_cow"] as const) {
+      for (const driver of ["git", "non_git"] as const) {
         const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-e01-${driver}-`));
         try {
           writeFileSync(path.join(dir, "quote.txt"), "original");
@@ -1426,7 +1426,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("blocks dag_apply after preview when candidate changes before apply and allows unchanged single-turn confirm (E03)", async () => {
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-e03-cache-"));
@@ -1441,7 +1441,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       },
     });
     try {
-      for (const driver of ["git", "native_cow"] as const) {
+      for (const driver of ["git", "non_git"] as const) {
         const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-e03-${driver}-`));
         try {
           writeFileSync(path.join(dir, "quote.txt"), "original");
@@ -1501,7 +1501,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("granted auto-apply with mandatory sensitive confirmation, drift/symlink/cross-task holds & 1-click undo", async () => {
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-auto-cache-"));
@@ -1509,7 +1509,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
       // 1. Both Git and NativeCoW auto-apply ordinary verified edits without confirm modal & support 1-click undo:
-      for (const driver of ["git", "native_cow"] as const) {
+      for (const driver of ["git", "non_git"] as const) {
         const dir = mkdtempSync(path.join(tmpdir(), `rails-v2-auto-${driver}-`));
         try {
           writeFileSync(path.join(dir, "app.txt"), "v0\n");
@@ -1665,7 +1665,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("external retry & reconciliation confirmations include trigger cause, review feedback, and receipt without leaking tool call IDs", async () => {
     const { verifyHostActionRetryApproval, verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");

@@ -107,7 +107,7 @@ function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unkno
   const opt = parseDagRunOptions(params);
   if (settings.mode === "off") return { blockedResult: textResult("后台模式已关闭，无法启动新任务。", { blocked: true }) };
   const template = opt.template ?? "implement";
-  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir).canWrite;
+  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
   const steps = opt.customSteps
     ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
     : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
@@ -154,8 +154,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
           applyMode: autoApplySession ? "auto" : "confirm", autoApplySession,
         });
         brief?.consume(run.runId);
+        if (run.workspaceFallbackNote) ctx?.ui?.notify?.(`⚠️ ${run.workspaceFallbackNote}`, "warning");
+        const fallbackLine = run.workspaceFallbackNote ? `\n⚠️ 隔离降级提示：${run.workspaceFallbackNote}` : "";
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。${fallbackLine}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {

@@ -122,11 +122,6 @@ function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string
   const unresolved = workspace.findWorkspaceConflicts(run, workDir, step.conflictFiles ?? [], step.baseCommit);
   if (unresolved.length > 0) return `冲突文件仍包含未解决的冲突标记（${unresolved.join(", ")}），请彻底清理冲突标记并保留正确合并内容后再完成。`;
   const unmerged = workspace.listWorkspaceUnmergedPaths(run, workDir);
-  if (workspace.isCowRun(run)) {
-    return unmerged.length > 0
-      ? `冲突文件仍存在未处理的冲突副本标记（${unmerged.join(", ")}），请核对 *.omp-conflict-theirs / *.omp-conflict-theirs-deleted 后保留正确版本并删除冲突标记文件后再完成。`
-      : null;
-  }
   const untouched = unmerged.filter((rel) => { const prev = preConflictFps.get(rel); return Boolean(prev && fingerprintsEqual(captureWorkspaceFingerprint(workDir, rel), prev)); });
   return untouched.length > 0 ? `冲突文件仍处于未处理的合并冲突状态（${untouched.join(", ")}，可能是删除/修改或二进制冲突），请明确编辑、删除或确认保留方案后再完成。` : null;
 }
@@ -242,7 +237,7 @@ async function withCleanStepWorkspace<T>(
   run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean,
   fn: (cleanWt: ReturnType<typeof workspace.createInternalWorkspace> | null) => Promise<T>,
 ): Promise<T> {
-  const hasDriver = Boolean(run.isGitRepo || workspace.isCowRun(run));
+  const hasDriver = Boolean(run.isGitRepo || workspace.isOvnfsRun(run));
   const cleanWt = enabled && hasDriver && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, stepId) : null;
   try { return await fn(cleanWt); }
   finally { if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName); }
@@ -333,7 +328,7 @@ export async function verifyAndReviewWriteStep(
   const conflictFeedback = checkWriteStepConflicts(run, step, workDir, preConflictFps);
   if (conflictFeedback) return { passed: false, failureKind: "verify", feedback: conflictFeedback };
   const isMergeRes = Boolean(step.allowConflictWorktree || step.conflictFiles?.length);
-  const committed = workspace.sealWorkspaceStep(run, workDir, step.id, step.title, step.baseCommit, isMergeRes);
+  const committed = workspace.sealWorkspaceStep(run, workDir, step.id, step.title, step.baseCommit, isMergeRes, prevCommitSha);
   step.changedFiles = committed.changedFiles;
   step.commitSha = (committed.changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
   const zeroChange = detectWriteZeroChange(step, prevCommitSha, prevOutputHash, input.workerOutput, isMergeRes);

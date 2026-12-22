@@ -30,11 +30,12 @@ export function prepareStepWorkDir(
   run: RunState,
   step: StepState,
   isProjectTrusted = true,
+  ompSettings?: any,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
   if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
-  workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted);
+  workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
     return { ok: true, workDir: step.worktreePath };

@@ -11,7 +11,7 @@
 OMP 提供会话、原生专员发现和 Agent Hub。插件负责把用户的要求交给执行者，调度依赖、记录证据，并在写回前核对交付条件。
 
 1. **调度**。主会话通过 `dag_run`、`dag_control`、`dag_apply` 和 `project_audit` 协调任务。代码管理依赖、受控并发（最多 4 条活跃并行通道排队推进）、合并、命令校验、自动返修及基础设施异常下的模型回退与断点封存暂停；单会话工具循环检测直接复用 OMP 原生 `model.toolCallLoopGuard`。
-2. **工作区**。`write`、`check` 和 `action` 复用 `WorkspaceDriver`。整仓 Git 任务（含干净仓、带未提交改动/未跟踪文件的脏仓与无提交初始仓，未设置 `scopeDir`）统一采用对齐 OMP 的外部 Run 私有裸仓（`~/.omp/rails-workspaces/<hash>/<runId>/repo.git`，通过 `alternates` 共享主仓对象库，零主仓分支/worktree 污染）+ OS 整树写时复制克隆（macOS APFS `cp -cRP` / Linux `cp -a --reflink=always`，非 CoW 卷降级私有 worktree）；非 Git 目录与 `scopeDir` 子目录走 `native_cow`（同样优先整树 CoW 克隆）。受信任项目中 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules` 环境 100% 原样可见且写时复制不回漏、不污染交付差异；`.ompignore` 提供显式排除，不可信项目继续剥离 `.env`/`*.pem`/`*.key`。只有 `write` 产生文件候选，验收后才可写回，受保护文件另需先预览再经宿主确认框写回。
+2. **工作区**。`write`、`check` 和 `action` 复用 `WorkspaceDriver`。默认遵循 OMP 的 `isolation.backend`（`auto`）与 `ovnfs.path`（兜底 `~/.local/bin/ovnfs`），首选极薄 `ovnfs` 驱动覆盖整仓 Git（干净/脏/初始仓）、非 Git 目录与 `scopeDir` 子目录：毫秒级零拷贝挂载，受信任项目中 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules` 自动可见且不污染交付差异，`.ompignore` 与不可信项目秘钥通过 `--rule "hidden ..."` 隐藏。未安装 `ovnfs`（或用户把 `isolation.backend` 设为非 `auto`）时，Git 仓自动回退外部 Run 私有裸仓（`~/.omp/rails-workspaces/<hash>/<runId>/repo.git`）+ detached worktree + 轻量环境桥接（零主仓分支污染）；非 Git 目录与 `scopeDir` 的写步骤明确提示安装 `ovnfs` 或 `git init`。只有 `write` 产生文件候选，验收后才可写回，受保护文件另需先预览再经宿主确认框写回。
 3. **上下文**。每次尝试都新建短期 `createAgentSession`，通过已封存的文件、原话、上游报告和回执传递信息。子会话设置及其限制见第 4 节。
 4. **过程可见性、层级树与运行中纠偏**。通过 `ctx.startAgent` 挂接原生 Agent Hub（含 `onMessage` 回调），同时向所有 Worker 与盲审子会话的 `createAgentSession` 透传 `parentAgentId`（指向所属 DAG 泳道 ID，多路集成盲审挂于主会话）、`rootSessionId` 与 `agentDisplayName`，使 OMP Agent Hub 树视图（`t`）与 Activity 子树过滤（`s`）完整呈现 `Main → DAG 泳道 → Worker / 盲审 → 孙 Agent` 自顶向下层级并准确归属当前会话树；用户从 Agent Hub / Tern / `agent://` 或主会话通过 `dag_control(action="steer")` 发出的纠偏会实时投递至运行中 Worker 子会话（或于校验/复核后排队落实），并同步写入 `userBrief` 使零历史独立盲审按最新口径验收。
 5. **交付证据**。`read` 返回纯静态只读分析，`check` 在一次性隔离副本中运行本地验证与复算并产出命令回执（禁用写文件、MCP、浏览器与外部工具，不受上游未核验项阻塞），`action` 记录外部调用回执，`write` 核对文件差异和声明的校验命令退出码。需要人工决定时，可通过 `need_decision` 暂停相应分支。
@@ -30,7 +30,7 @@ flowchart TB
     Chk --> DGate
     Sched -->|"mode=action"| Act["隔离副本内执行外部操作，保留回执"]
     Act --> DGate
-    Sched -->|"mode=write"| Wt["独立隔离工作区（Git worktree / OS 原生 CoW + .gitignore 环境桥接）+ 短命同构写会话（全套 OMP 原生工具 + need_decision）"]
+    Sched -->|"mode=write"| Wt["独立隔离工作区（首选 ovnfs / 回退私有 Git worktree）+ 短命同构写会话（全套 OMP 原生工具 + need_decision）"]
     Read --> DGate["只读查证 / 干净快照校验 → 按需盲审"]
     Wt --> Gate["封存改动 → 执行适用的校验 → 按需独立盲审"]
     Gate -->|"合并分支，阻断未解决的冲突"| Cand["最终候选与整单验收"]
@@ -71,10 +71,10 @@ flowchart TB
 - **自愈互斥锁**。状态锁采用原子 `linkSync` 发布并记录持有进程 PID 与时间戳；当持有进程已退出，或异常断电遗留超过 2 秒的损坏锁文件时自动安全接管，避免永久锁死仓库。
 
 - **冲突、非 Git 目录与大目录边界**：
-  - 有提交且干净的整仓 Git 使用 `git worktree`，存在未提交跟踪改动或未跟踪非忽略新文件时切到 `native_cow`，两者均自动桥接 `.gitignore` 本地数据与运行环境。未提交的输入若与候选重叠，显示预览并由用户确认，撤回恢复确认前的内容，暂存区保持不变。
+  - 默认首选 `ovnfs`：Git 仓（含干净/脏/无提交初始仓）在私有 `.git` 中封存基线并复用原生 `git fetch + merge` 完成并行三路合并；非 Git 目录与 `scopeDir` 同样通过 `ovnfs` 快照隔离，并行修改不同文件自动无冲突合成，修改同一文件直接标明冲突拦截。未提交的输入若与候选重叠，显示预览并由用户确认，撤回恢复确认前的内容，暂存区保持不变。
   - 无上游写步骤的 `read` 直接读任务目录。`check`、`action` 与 `write` 共用隔离基线，各步骤独立执行。
   - 并行写发生冲突时保留分支快照与冲突来源；追加依赖冲突来源的写步骤可在带冲突标记的工作区中完成合并并重新验收。
-  - 非 Git 目录以及指定 `scopeDir` 子目录的任务走 `native_cow`（默认缓存在 `~/.omp/rails-workspaces/`）。支持写时复制时受管交付文件上限为 50,000 个（`.gitignore` 目录不计入交付文件上限），回退复制时为 10,000 个文件和 512 MiB。限定 `scopeDir` 时自动暂存上层常规配置文件与根级忽略环境供项目级 `fastVerifyCommands` 使用。
+  - 未安装 `ovnfs` 时：整仓 Git 自动回退外部私有裸仓 + detached worktree + 轻量 `.env`/`.venv`/`node_modules` 桥接；非 Git 目录与 `scopeDir` 拒写并提示安装 `ovnfs` 或 `git init`（纯只读步骤不受影响）。
 - **项目治理**。前台直接编辑（含原生 `task` 子代理）和后台写回复用同一套内建保护路径、软链映射和项目 `docSyncRules` 规则。需求文档提示及其限制见[知识与执行治理](knowledge-and-execution-governance.md)。
 
 ---
@@ -92,7 +92,7 @@ flowchart TB
 
 | 执行环节 | 主要模块 |
 | --- | --- |
-| 工作区与合并 | `iso-clone` 提供共享 OS 整树 CoW 克隆、忽略资产降级桥接与外部缓存回收；`git-iso` 管理外部 Run 私有裸仓、脏/初始 Git 基线封存、整树 CoW 挂载与基线漂移校验；`worktree` 封装纯 Git 合并/封存/补丁操作；`native-cow` + `cow-manifest` + `cow-merge` 处理非 Git 与 `scopeDir` 隔离合并；`workspace-driver` 统一调度并保障非致命收尾清理。依赖严格单向无循环。 |
+| 工作区与合并 | `ovnfs-iso` 提供首选 `ovnfs` 隔离驱动（对齐 OMP `isolation.backend` 与 `ovnfs.path`，支持 Git/非 Git/`scopeDir`、快照封存、并行合并、基线漂移检查与孤儿 checkout 回收）；`iso-clone` 提供 `ovnfs` 探测、安全原子写删、外部缓存校验与回退期轻量环境桥接；`git-iso` + `worktree` 管理无 `ovnfs` 时的外部私有裸仓、detached worktree 与 Git 合并/补丁；`workspace-driver` 统一双路调度并保障非致命收尾清理。依赖严格单向无循环。 |
 | 单步执行 | `step-prompt` 向执行与复核提供同一份要求，`agent-method` 即时解析并预载 OMP 专员与技能，`step-executor` 创建短期会话并观测调用，`step-pipeline` 记录回执并管理自动返修（含长度截断自愈）。 |
 | 证据与验收 | `reports` 经单一原子落盘函数持久化长报告、差异、返工草稿与用户原话，并追踪补充输入变化；`fast-verify` 执行命令；`blind-review` 独立复核，并统一负责超长差异外置、计费与模型回退记录。`step-verify` 处理步骤验收，`run-verify` 负责最终候选的整单校验和单次集成盲审，两者只保留各自的状态转换。 |
 | 状态与交付 | `run-lock` 管理自愈文件锁、修订与任务记录读写，`run-store` 应用恢复和答复决定并生成报告。`run-delivery` 负责集成和写回，`fs-diff` 负责指纹、备份与撤回。 |

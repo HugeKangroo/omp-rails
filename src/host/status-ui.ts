@@ -6,6 +6,7 @@ import type { RailsMode, RailsSettings, RunState, StepState } from "../core/type
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
+import { inspectOvnfsReadiness } from "../runner/ovnfs-iso.ts";
 import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 
 const STATUS_KEY = "omp-rails";
@@ -126,6 +127,7 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
   if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
   if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);
   if (run.modelFallbackNote) lines.push(`modelFallback="${run.modelFallbackNote}"`);
+  if (run.workspaceFallbackNote) lines.push(`workspaceFallback="${run.workspaceFallbackNote}"`);
   if (run.error) lines.push(`runError: ${run.error}`);
   return lines.join("\n");
 }
@@ -166,9 +168,25 @@ export function formatHostPermissionBaselineHint(pi: any): string | null {
   if (!missing.length) return null;
   return `OMP 原生权限基线提示（只读，不自动改写全局配置）：当前 ~/.omp/agent/config.yml 尚未配置 ${missing.join("、")}；通用命令权限现由 OMP 原生接管，建议按 docs/omp-recommended-config.md 补齐。`;
 }
+export function formatHostOvnfsBaselineHint(pi: any): string | null {
+  const info = inspectOvnfsReadiness(pi?.pi?.settings);
+  if (info.brokenBin) {
+    return `隔离后端告警（只读）：检测到 ovnfs（${info.brokenBin}）但无法正常执行（${info.brokenReason ?? "异常"}）；Git 仓将降级为私有 worktree 且非 Git 目录不可隔离写，请检查权限、配置或重装：curl -fsSL https://stencil.so/ovnfs.sh | sh。`;
+  }
+  if (!info.resolvedBin) {
+    return "隔离后端提示（只读）：未检测到 ovnfs（完整功能如非 Git 与子目录隔离需要它，Git 仓暂回退私有 worktree）；建议安装 ovnfs：curl -fsSL https://stencil.so/ovnfs.sh | sh（Windows: irm https://stencil.so/ovnfs.ps1 | iex）。";
+  }
+  if (info.configuredBackend !== "auto") {
+    return `隔离后端提示（只读）：本机已安装 ovnfs（${info.resolvedBin}），但 OMP isolation.backend 为 "${info.configuredBackend}"；如需启用 ovnfs，建议在 ~/.omp/agent/config.yml 设为 isolation.backend: auto。`;
+  }
+  if (info.viaFallbackPath && !info.configuredPath) {
+    return `隔离后端提示（只读）：已兜底检测到 ${info.resolvedBin}（未在 PATH 中）；若桌面端/Tern 需原生启用 ovnfs，建议在 ~/.omp/agent/config.yml 配置 ovnfs.path: ${info.resolvedBin}。`;
+  }
+  return null;
+}
 export function formatAuditOutput(pi: any, report: ReturnType<typeof auditProjectKnowledge>): string {
-  const body = formatKnowledgeAuditReport(report), hint = formatHostPermissionBaselineHint(pi);
-  return hint ? `${body}\n\n${hint}` : body;
+  const parts = [formatKnowledgeAuditReport(report), formatHostPermissionBaselineHint(pi), formatHostOvnfsBaselineHint(pi)].filter(Boolean);
+  return parts.join("\n\n");
 }
 export function formatReadOnlyDagSummary(run: RunState | null): string {
   if (!run) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";

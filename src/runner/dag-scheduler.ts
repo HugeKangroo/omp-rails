@@ -84,7 +84,7 @@ export class DagScheduler {
   startRun(input: StartRunInput): RunState {
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
     const needsWorkspace = steps.some(s => s.mode !== "read");
-    const probe = probeWorkspace(input.cwd, input.scopeDir);
+    const probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
     if (!probe.canWrite && (needsWorkspace || input.scopeDir?.trim())) {
       throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     }
@@ -108,7 +108,7 @@ export class DagScheduler {
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
     const run = this.prepareMutableRun("追加步骤", false);
     const eff = runtime ?? this.runtime;
-    store.appendExtendedSteps(run, additions, extraHumanPrompts, eff?.settings.actionRetry, eff?.isProjectTrusted ?? false);
+    store.appendExtendedSteps(run, additions, extraHumanPrompts, eff?.settings.actionRetry, eff?.isProjectTrusted ?? false, eff?.pi?.pi?.settings);
     if (runtime) this.runtime = runtime;
     if (restrictMode === "confirm") run.applyMode = "confirm";
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
@@ -344,7 +344,7 @@ export class DagScheduler {
     if (lane?.agentHubId) step.agentHubId = lane.agentHubId;
     try {
       if (!this.persist({ background: true })) return;
-      const prep = prepareStepWorkDir(run, step, runtime.isProjectTrusted);
+      const prep = prepareStepWorkDir(run, step, runtime.isProjectTrusted, runtime.pi?.pi?.settings);
       if (!prep.ok) { step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now(); this.persist({ background: true }); return; }
       await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal, lane, steerChannel: this.steers.forStep(step.id, lane?.setActivity), persist: () => { this.persist({ background: true }); } });
     } catch (err) {

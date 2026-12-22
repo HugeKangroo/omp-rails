@@ -8,9 +8,10 @@ import { classifyToolCapability } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
 import { PLAYBOOK_OPEN_TAG, STATE_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatHostPermissionBaselineHint } from "../../src/host/status-ui.ts";
-import { cowCaptureBaseline, cowCleanupRun } from "../../src/runner/native-cow.ts";
+import { attachGitIsoWorkspace, initGitRunStore } from "../../src/runner/git-iso.ts";
+import { initOvnfsRun, ovnfsCleanupRun, resolveOvnfsCommand } from "../../src/runner/ovnfs-iso.ts";
 import { cleanupPriorRunArtifacts, pruneStaleSessionRuns, runStateFilePath } from "../../src/runner/run-store.ts";
-import { createStepWorktree, inspectGitRepo } from "../../src/runner/worktree.ts";
+import { inspectGitRepo } from "../../src/runner/worktree.ts";
 
 function runGit(cwd: string, args: string[]): string {
   return execFileSync("git", args, {
@@ -338,45 +339,52 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
     }
   });
 
-  test("auto-GC removes empty CoW parent hash dirs and prunes drifted ready_to_apply + orphan Git worktrees/branches", () => {
+  test("auto-GC removes empty cache parent hash dirs and prunes drifted ready_to_apply + orphan private Git/ovnfs stores", () => {
     const dir = makeTempGitRepo();
     const cacheRoot = realpathSync(mkdtempSync(path.join(tmpdir(), "omp-rails-gc-cache-")));
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      const s1 = cowCaptureBaseline(dir, "run-cow1");
-      const s2 = cowCaptureBaseline(dir, "run-cow2");
-      const hashDir = path.dirname(s1.cacheDir);
-      expect(existsSync(s1.cacheDir)).toBe(true);
-      expect(existsSync(s2.cacheDir)).toBe(true);
-      cowCleanupRun(s1.cacheDir);
-      expect(existsSync(s1.cacheDir)).toBe(false);
-      expect(existsSync(hashDir)).toBe(true);
-      expect(existsSync(s2.cacheDir)).toBe(true);
-      cowCleanupRun(s2.cacheDir);
-      expect(existsSync(s2.cacheDir)).toBe(false);
-      expect(existsSync(hashDir)).toBe(false);
+      const ovnfsBin = resolveOvnfsCommand();
+      if (ovnfsBin) {
+        const s1 = initOvnfsRun({ binary: ovnfsBin, targetRoot: dir, runId: "run-ov1", isGit: true, headSha: inspectGitRepo(dir, true).headSha, isProjectTrusted: true });
+        const s2 = initOvnfsRun({ binary: ovnfsBin, targetRoot: dir, runId: "run-ov2", isGit: true, headSha: inspectGitRepo(dir, true).headSha, isProjectTrusted: true });
+        const hashDir = path.dirname(s1.cacheDir);
+        expect(existsSync(s1.cacheDir)).toBe(true);
+        expect(existsSync(s2.cacheDir)).toBe(true);
+        ovnfsCleanupRun(s1.cacheDir);
+        expect(existsSync(s1.cacheDir)).toBe(false);
+        expect(existsSync(hashDir)).toBe(true);
+        ovnfsCleanupRun(s2.cacheDir);
+        expect(existsSync(s2.cacheDir)).toBe(false);
+        expect(existsSync(hashDir)).toBe(false);
+      }
 
       const oldInfo = inspectGitRepo(dir, true);
-      const driftedWt = createStepWorktree({ repoRoot: dir, runId: "run-drifted1", stepId: "s1", baseCommit: oldInfo.headSha! });
-      const orphanWt = createStepWorktree({ repoRoot: dir, runId: "run-orphan1", stepId: "s1", baseCommit: oldInfo.headSha! });
+      const driftedStore = initGitRunStore({ repoRoot: dir, runId: "run-drifted1", headSha: oldInfo.headSha, isProjectTrusted: true });
+      const driftedWt = attachGitIsoWorkspace({ cacheDir: driftedStore.cacheDir, kind: "step", id: "s1", baseCommit: driftedStore.baseCommit });
+      const orphanStore = initGitRunStore({ repoRoot: dir, runId: "run-orphan1", headSha: oldInfo.headSha, isProjectTrusted: true });
+      const orphanWt = attachGitIsoWorkspace({ cacheDir: orphanStore.cacheDir, kind: "step", id: "s1", baseCommit: orphanStore.baseCommit });
       writeFileSync(path.join(dir, "advance.txt"), "new head\n");
       runGit(dir, ["add", "advance.txt"]);
       runGit(dir, ["commit", "-m", "advance HEAD"]);
       const newInfo = inspectGitRepo(dir, true);
-      const freshWt = createStepWorktree({ repoRoot: dir, runId: "run-fresh1", stepId: "s1", baseCommit: newInfo.headSha! });
+      const freshStore = initGitRunStore({ repoRoot: dir, runId: "run-fresh1", headSha: newInfo.headSha, isProjectTrusted: true });
+      const freshWt = attachGitIsoWorkspace({ cacheDir: freshStore.cacheDir, kind: "step", id: "s1", baseCommit: freshStore.baseCommit });
 
       const runsDir = path.join(dir, ".omp-rails", "runs");
       mkdirSync(runsDir, { recursive: true });
       writeFileSync(runStateFilePath(dir, "sess-drifted"), JSON.stringify({
         schemaVersion: 4, sessionId: "sess-drifted", runId: "run-drifted1", cwd: dir, goal: "old",
-        isGitRepo: true, baseCommit: oldInfo.headSha, gitBaseline: oldInfo.gitBaseline, candidateCommit: oldInfo.headSha,
+        isGitRepo: true, workspaceDriver: "git", workspaceCacheDir: driftedStore.cacheDir,
+        baseCommit: oldInfo.headSha, gitBaseline: oldInfo.gitBaseline, candidateCommit: oldInfo.headSha,
         status: "ready_to_apply", steps: [{ id: "s1", title: "S1", goal: "g", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, worktreePath: driftedWt.worktreePath, branchName: driftedWt.branchName, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
       }));
       writeFileSync(runStateFilePath(dir, "sess-fresh"), JSON.stringify({
         schemaVersion: 4, sessionId: "sess-fresh", runId: "run-fresh1", cwd: dir, goal: "fresh",
-        isGitRepo: true, baseCommit: newInfo.headSha, gitBaseline: newInfo.gitBaseline, candidateCommit: newInfo.headSha,
+        isGitRepo: true, workspaceDriver: "git", workspaceCacheDir: freshStore.cacheDir,
+        baseCommit: newInfo.headSha, gitBaseline: newInfo.gitBaseline, candidateCommit: newInfo.headSha,
         status: "ready_to_apply", steps: [{ id: "s1", title: "S1", goal: "g", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, worktreePath: freshWt.worktreePath, branchName: freshWt.branchName, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
         spentUsd: 0, rigor: "fast", createdAt: 2, updatedAt: 2,
       }));
@@ -386,11 +394,8 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       expect(existsSync(runStateFilePath(dir, "sess-drifted"))).toBe(false);
       expect(existsSync(driftedWt.worktreePath)).toBe(false);
       expect(existsSync(orphanWt.worktreePath)).toBe(false);
-      expect(runGit(dir, ["branch", "--list", "omp-rails/run-drifted1/*"])).toBe("");
-      expect(runGit(dir, ["branch", "--list", "omp-rails/run-orphan1/*"])).toBe("");
       expect(existsSync(runStateFilePath(dir, "sess-fresh"))).toBe(true);
       expect(existsSync(freshWt.worktreePath)).toBe(true);
-      expect(runGit(dir, ["branch", "--list", "omp-rails/run-fresh1/*"])).toContain("omp-rails/run-fresh1/s1");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;

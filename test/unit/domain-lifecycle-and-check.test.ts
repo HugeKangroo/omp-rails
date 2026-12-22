@@ -895,7 +895,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         },
       });
       await sGit.waitForIdle();
-      expect(sGit.getRun()?.workspaceDriver).toBe("git");
+      expect(["ovnfs", "git"]).toContain(sGit.getRun()!.workspaceDriver!);
 
       // Positive: untracked SPEC.md & .omp/plugin-overrides.json switch to native_cow so worker sees both AND non-overlapping ordinary file still auto-applies
       writeFileSync(path.join(repo, "SPEC.md"), "# Spec v1\n");
@@ -928,7 +928,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await sCow.waitForIdle();
       expect(sawSpec).toBe(true);
       expect(sawOverrides).toBe(true);
-      expect(sCow.getRun()?.workspaceDriver).toBe("git");
+      expect(["ovnfs", "git"]).toContain(sCow.getRun()!.workspaceDriver!);
       expect(sCow.getRun()?.status).toBe("applied");
       expect(readFileSync(path.join(repo, "src", "app.txt"), "utf8")).toBe("built\n");
       expect(readFileSync(path.join(repo, "SPEC.md"), "utf8")).toBe("# Spec v1\n");

@@ -4,13 +4,13 @@ import path from "node:path";
 import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import {
-  assertAllowedCowCacheDir, bridgeIgnoredEntries, cloneWorkspaceTreeCow, detectCowSupport,
-  isAllowedCowCacheDir, loadCowIgnoreGlobs, normalizeInRootSymlink, removeCacheRunDir, resolveCowProjectCacheBase,
+  assertAllowedCowCacheDir, bridgeIgnoredEntries, isAllowedCowCacheDir, isCacheBaseWritable,
+  loadCowIgnoreGlobs, normalizeInRootSymlink, removeCacheRunDir, resolveCowProjectCacheBase,
 } from "./iso-clone.ts";
 import { listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, type WorktreeHandle } from "./worktree.ts";
 
 export interface GitRunMeta {
-  targetRoot: string; isCowVolume: boolean; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
+  targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
 }
 export const gitStorePath = (cacheDir: string): string => path.join(cacheDir, "repo.git");
 const gitMetaPath = (cacheDir: string): string => path.join(cacheDir, "meta.json");
@@ -22,11 +22,11 @@ export function readGitRunMeta(cacheDir?: string): GitRunMeta {
   const rec = cacheDir ? readJsonRecord(gitMetaPath(cacheDir)) as Partial<GitRunMeta> | null : null;
   return rec && typeof rec.targetRoot === "string"
     ? {
-        targetRoot: rec.targetRoot, isCowVolume: rec.isCowVolume === true, isProjectTrusted: rec.isProjectTrusted !== false,
+        targetRoot: rec.targetRoot, isProjectTrusted: rec.isProjectTrusted !== false,
         inputEdits: Array.isArray(rec.inputEdits) ? rec.inputEdits.filter((x): x is string => typeof x === "string") : [],
         ...(typeof rec.hostBaseCommit === "string" ? { hostBaseCommit: rec.hostBaseCommit } : {}),
       }
-    : { targetRoot: "", isCowVolume: false, isProjectTrusted: false, inputEdits: [] };
+    : { targetRoot: "", isProjectTrusted: false, inputEdits: [] };
 }
 
 function wireDetachedWorktreeMeta(store: string, leaf: string, workDir: string, headRef: string): string {
@@ -55,11 +55,11 @@ function copyNonCowGitFiles(repoRoot: string, dstRoot: string, files: readonly s
 }
 
 function sealDirtyGitBaseline(
-  repoRoot: string, cacheDir: string, store: string, isCowVolume: boolean, headSha: string | undefined, gitFiles: readonly string[],
+  repoRoot: string, cacheDir: string, store: string, headSha: string | undefined, gitFiles: readonly string[],
 ): string {
   const stageDir = path.join(cacheDir, "_internal", "base-stage");
   safeRemoveTree(stageDir);
-  if (!isCowVolume || !cloneWorkspaceTreeCow(repoRoot, stageDir, { stripSecrets: false })) copyNonCowGitFiles(repoRoot, stageDir, gitFiles);
+  copyNonCowGitFiles(repoRoot, stageDir, gitFiles);
   const wtMeta = wireDetachedWorktreeMeta(store, "base-stage", stageDir, headSha ?? "ref: refs/heads/base");
   try {
     const idxPath = runGit(repoRoot, ["rev-parse", "--git-path", "index"]);
@@ -76,11 +76,10 @@ function sealDirtyGitBaseline(
 export function initGitRunStore(input: {
   repoRoot: string; runId: string; headSha?: string; isProjectTrusted: boolean;
   dirtyInputs?: { gitFiles: string[]; edits: string[] };
-}): { baseCommit: string; cacheDir: string; isCowVolume: boolean } {
+}): { baseCommit: string; cacheDir: string } {
   if (!SAFE_RUN_ID_RE.test(input.runId)) throw new Error(`非法的任务标识 "${input.runId}"，无法建立隔离工作区。`);
   const cacheBase = resolveCowProjectCacheBase(input.repoRoot);
-  const support = detectCowSupport(input.repoRoot, cacheBase);
-  if (!support.writable) throw new Error(`隔离缓存目录不可写（${cacheBase}），请检查权限或设置 OMP_RAILS_WORKSPACE_CACHE_DIR。`);
+  if (!isCacheBaseWritable(cacheBase)) throw new Error(`隔离缓存目录不可写（${cacheBase}），请检查权限或设置 OMP_RAILS_WORKSPACE_CACHE_DIR。`);
   const cacheDir = path.join(cacheBase, input.runId);
   assertAllowedCowCacheDir(cacheDir);
   if (existsSync(cacheDir)) safeRemoveTree(cacheDir);
@@ -102,16 +101,16 @@ export function initGitRunStore(input: {
   writeFileSync(path.join(store, "info", "exclude"), `${excludeBody}${excludeBody.includes(".omp-rails/") ? "" : `${sep}.omp-rails/\n`}`, "utf8");
   const isDirty = Boolean(input.dirtyInputs) || !input.headSha;
   const baseCommit = isDirty
-    ? sealDirtyGitBaseline(input.repoRoot, cacheDir, store, support.isCowVolume, input.headSha, input.dirtyInputs?.gitFiles ?? [])
+    ? sealDirtyGitBaseline(input.repoRoot, cacheDir, store, input.headSha, input.dirtyInputs?.gitFiles ?? [])
     : input.headSha!;
   const ompGlobs = loadCowIgnoreGlobs(input.repoRoot, [".ompignore"]);
   const inputEdits = (input.dirtyInputs?.edits ?? []).filter((f) => !ompGlobs.length || !matchesGlobList(f, ompGlobs));
   const meta: GitRunMeta = {
-    targetRoot: safeRealpath(input.repoRoot), isCowVolume: support.isCowVolume, isProjectTrusted: input.isProjectTrusted,
+    targetRoot: safeRealpath(input.repoRoot), isProjectTrusted: input.isProjectTrusted,
     inputEdits, ...(!isDirty ? { hostBaseCommit: baseCommit } : {}),
   };
   writeFileAtomic(gitMetaPath(cacheDir), JSON.stringify(meta));
-  return { baseCommit, cacheDir, isCowVolume: support.isCowVolume };
+  return { baseCommit, cacheDir };
 }
 
 export function attachGitIsoWorkspace(input: {
@@ -128,18 +127,10 @@ export function attachGitIsoWorkspace(input: {
   safeRemoveTree(path.join(store, "worktrees", leaf));
   const needsFull = input.kind !== "integrate" && !input.skipFullClone;
   const stripSecrets = !meta.isProjectTrusted;
-  if (needsFull && meta.isCowVolume && meta.targetRoot && cloneWorkspaceTreeCow(meta.targetRoot, worktreePath, { stripSecrets })) {
-    wireDetachedWorktreeMeta(store, leaf, worktreePath, input.baseCommit);
-    const reset = runGit(worktreePath, ["reset", "--hard", input.baseCommit]);
-    if (!reset.ok) throw new Error(`同步隔离副本代码基线失败：${reset.stderr.trim()}`);
-    const clean = runGit(worktreePath, ["clean", "-fd"]);
-    if (!clean.ok) throw new Error(`清理隔离副本未受管差异失败：${clean.stderr.trim()}`);
-  } else {
-    mkdirSync(path.dirname(worktreePath), { recursive: true });
-    const add = runGit(store, ["worktree", "add", "--detach", "--force", worktreePath, input.baseCommit]);
-    if (!add.ok) throw new Error(`Failed to create isolated ${input.kind} worktree: ${add.stderr.trim()}`);
-    if (needsFull && meta.targetRoot) bridgeIgnoredEntries(meta.targetRoot, worktreePath, listGitIgnoredRoots(meta.targetRoot), { stripSecrets });
-  }
+  mkdirSync(path.dirname(worktreePath), { recursive: true });
+  const add = runGit(store, ["worktree", "add", "--detach", "--force", worktreePath, input.baseCommit]);
+  if (!add.ok) throw new Error(`Failed to create isolated ${input.kind} worktree: ${add.stderr.trim()}`);
+  if (needsFull && meta.targetRoot) bridgeIgnoredEntries(meta.targetRoot, worktreePath, listGitIgnoredRoots(meta.targetRoot), { stripSecrets });
   return { worktreePath, branchName: input.kind === "step" ? "" : `/_internal/${input.kind}/${leaf}`, baseCommit: input.baseCommit };
 }
 

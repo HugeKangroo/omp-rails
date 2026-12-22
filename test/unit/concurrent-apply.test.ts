@@ -10,22 +10,27 @@ import { capturePreApplyBackups, captureWorkspaceFingerprint, readUndoRecordRaw,
 const original = Array.from({ length: 24 }, (_, i) => `line ${i + 1}\n`).join("");
 const proposed = original.replace("line 1", "candidate");
 const edited = original.replace("line 24", "user");
-let root: string, cwd: string, oldCache: string | undefined;
+let root: string, cwd: string, oldCache: string | undefined, oldDisableOvnfs: string | undefined;
 
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), "rails-concurrent-")));
   cwd = join(root, "project");
   mkdirSync(cwd);
   oldCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+  oldDisableOvnfs = process.env.OMP_RAILS_DISABLE_OVNFS;
   process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = join(root, "cache");
 });
 afterEach(() => {
   if (oldCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
   else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = oldCache;
+  if (oldDisableOvnfs === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+  else process.env.OMP_RAILS_DISABLE_OVNFS = oldDisableOvnfs;
   rmSync(root, { recursive: true, force: true });
 });
 
 async function stage(git: boolean, afterBackup?: () => void) {
+  if (git) process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+  else delete process.env.OMP_RAILS_DISABLE_OVNFS;
   for (const file of ["a.txt", "b.txt"]) writeFileSync(join(cwd, file), original);
   if (git) {
     const run = (...args: string[]) => execFileSync("git", args, { cwd });

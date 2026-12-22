@@ -93,7 +93,7 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
 }
 export function createInitialRunState(params: {
   runId?: string; sessionId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
-  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string; isCowVolume?: boolean;
+  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
   steps: StepState[]; settings: RailsSettings; priorRun?: RunState | null;
@@ -109,7 +109,7 @@ export function createInitialRunState(params: {
     ...(planVer?.length ? { verify: planVer } : {}), ...(params.template ? { template: params.template } : {}),
     applyMode: params.applyMode, autoApplySession: params.autoApplySession,
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
-    workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir, isCowVolume: params.isCowVolume,
+    workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir,
     status: "running", steps: params.steps, spentUsd: 0,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
     ...(recentDeliveries.length ? { recentDeliveries } : {}),
@@ -149,10 +149,11 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   if (!scope) run.error = message;
 }
 export function appendExtendedSteps(
-  run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry, isProjectTrusted = true,
+  run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[],
+  retry?: ActionRetry, isProjectTrusted = true, ompSettings?: any,
 ): void {
   const steps = planExtendedSteps(run, additions, retry);
-  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted);
+  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   const writes = additions.filter(s => s.mode === "write");
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
@@ -355,6 +356,7 @@ export function formatDeliveryReport(run: RunState): string {
   if (run.integratedReview) lines.push(`集成复核：${run.integratedReview.verdict}`);
   if (run.integratedReview?.unverified?.length) lines.push(`集成复核待人工目检/未核验项：${run.integratedReview.unverified.join("；")}`);
   if (run.modelFallbackNote) lines.push(`模型回退：${run.modelFallbackNote}`);
+  if (run.workspaceFallbackNote) lines.push(`隔离降级：${run.workspaceFallbackNote}`);
   if (run.error) lines.push(`注意：${run.error}`);
   lines.push(formatDeliveryOutcome(run));
   return lines.join("\n");

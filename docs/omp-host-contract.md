@@ -1,6 +1,6 @@
-# OMP 宿主能力边界真源（`omp >= 19.8.6`）
+# OMP 宿主能力边界真源（`omp >= 19.8.9`）
 
-本文档定义 **Oh My Pi（OMP）宿主原生能力** 与 **`omp-rails` 插件** 的职责边界，所有条目均以已安装的 `omp/19.8.6` 运行时与上游源码核实结果为准。
+本文档定义 **Oh My Pi（OMP）宿主原生能力** 与 **`omp-rails` 插件** 的职责边界，所有条目均以已安装的 `omp/19.8.9` 运行时与上游源码核实结果为准。
 
 - [开发规范](../AGENTS.md) · [使用说明](../README.md) · [运行架构](architecture.md) · [OMP 推荐配置](omp-recommended-config.md)
 
@@ -12,7 +12,7 @@
 
 ## 1. OMP 原生已接管的地盘（插件禁止再造）
 
-| 能力域 | OMP 原生机制（`omp/19.8.6` 实测） | `omp-rails` 约束 |
+| 能力域 | OMP 原生机制（`omp/19.8.9` 实测） | `omp-rails` 约束 |
 | --- | --- | --- |
 | **通用工具权限与审批 UI** | `ExtensionToolWrapper.execute` + 工具声明 `approval(args)`（`read` / `write` / `exec` + `allow` / `deny` / `prompt`）+ `formatApprovalDetails(args)` + `tools.approvalMode` + `tools.approval.<tool>` + `tools.restrictedFolders` + 原生停靠审批栏（支持拒绝并附纠偏说明） | 禁止在插件层重建通用权限模型或通用确认框架；插件注册的 4 个工具必须声明准确的 `approval` 级别与详情摘要，顺从用户既有的 OMP 权限设置；通用安全规则沉淀在 [OMP 推荐配置](omp-recommended-config.md) 并由 `/audit` 做只读基线检查。 |
 | **Shell 命令准入与危险命令拦截** | Rust 内置 `crates/shell` + `bash.patterns`（逐段匹配，`deny` 在 `yolo` 下仍强制生效，支持 `prompt` / 路径作用域）+ 内置 critical pattern 检测 + `bash.gitGuard` + `bashInterceptor.patterns`（`cat`/`grep`/`find`/`sed -i`/`echo >` 路由至专用工具）+ `toolInterceptor.rules`（防 `eval` 绕过） | **禁止在插件中维护手写 JS Shell 词法解析器、通用命令白名单、灾难命令正则表或 `git push` 自定义弹窗**。主会话与子会话共同继承 `pi.pi.settings` 中的 OMP 原生权限与拦截规则。 |
@@ -24,9 +24,9 @@
 
 ## 2. OMP 演进中的能力（插件冻结扩张、持续跟踪）
 
-| 能力域 | `omp/19.8.6` 现状与实测缺口 | `omp-rails` 当前策略 |
+| 能力域 | `omp/19.8.9` 现状与实测缺口 | `omp-rails` 当前策略 |
 | --- | --- | --- |
-| **底层工作区隔离（`crates/iso` + `task.isolation`）** | `crates/iso` 已提供 APFS / Btrfs / ZFS / OverlayFS / Reflink / ProjFS / `Rcopy`，但：① `task/isolation-runner.ts` 强依赖 Git 仓库（非 Git 目录直接抛错）；② `crates/iso` 尚未通过 `pi.pi` 暴露为稳定扩展 API；③ `task.isolation.apply` 无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | 整仓 Git（干净/脏/初始仓）已对齐 OMP 思路切至「外部 Run 私有裸仓 + OS 整树 CoW 克隆」（完整保留 `.env`/忽略数据、零主仓分支污染）；冻结 `native_cow` 扩张，持续跟踪 OMP 暴露 `crates/iso` 扩展 API 以便后续进一步瘦身。 |
+| **底层工作区隔离（`ovnfs` + `crates/iso` + `task.isolation`）** | OMP 已在 `isolation.backend: "auto"` + `ovnfs.path` 下原生集成 `ovnfs` 与 `crates/iso` PAL，但：① `omp/19.8.9` 尚未通过 `pi.pi` 向扩展暴露 `ovnfsWorkspace` / `crates/iso` API；② `task/worktree.ts` 仍强依赖 Git 仓库且不支持 DAG 多父节点合并；③ `task.isolation.apply` 无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | 已整体移除自研 `native-cow`/`cow-manifest`/`cow-merge` 与手写 `cp -cRP` OS CoW 克隆栈：插件遵循 OMP 的 `isolation.backend` 与 `ovnfs.path`（兜底 `~/.local/bin/ovnfs`），首选通过极薄 `ovnfs-iso.ts` 复用 `ovnfs`（Git/非 Git/`scopeDir` 全覆盖、毫秒级隔离、自动带入 `.env`/`.venv`/`node_modules`），未装 `ovnfs` 时 Git 仓回退极薄私有 worktree；待 OMP 经 `pi.pi` 暴露隔离原语后再直接替换该薄层。 |
 | **原生子代理并发与主会话工具分层（`task` / `eval` / `isReadOnlyAgent`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环；`pi.pi.isReadOnlyAgent` / `SPECIAL_TOOL_NAMES` / `HIDDEN_TOOLS` 与 `pi.getAllTools()` 已原生提供工具能力分类真源。 | `assist` 直接复用 OMP 原生分类按主会话协调职责收口可见工具面（仅默认留只读、宿主元工具、`dag_*` 与纯本地 Git 窄口 `bash`，外加单回合源码读预算 `4 次 / 16KB`，豁免报告与入口地图）；改文件、`task`/`eval`/`lsp`/`debug`、浏览器、MCP 与非 Git Shell 统一路由 `dag_run`，零手写通用 Shell 解析器。 |
 
 ---

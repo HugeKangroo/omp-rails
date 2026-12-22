@@ -3,7 +3,7 @@
 本文档提供一份**脱敏、跨设备可直接复用**的 Oh My Pi（`omp`）宿主推荐配置，方便新设备迁移或其他用户开箱即用地配合 `omp-rails`。
 
 > [!IMPORTANT]
-> **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默覆盖全局配置。
+> **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查：① 本机是否已安装 `ovnfs`（`which ovnfs` 或 `~/.local/bin/ovnfs`，缺失时说明毫秒级全目录隔离收益并**征求用户确认后再代为执行安装**）；② 用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默下载二进制或覆盖全局配置。
 
 > [!NOTE]
 > `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor` 与 `todo.reminders`，保持主会话为唯一沉淀出口。
@@ -91,9 +91,15 @@ bashInterceptor:
   enabled: true                   # 原生引导 cat/rg/find/sed -i/echo > 走专用读写工具
 toolInterceptor:
   enabled: true                   # 原生语义拦截 eval 绕过专用读写与 bash 工具
+
+# 6) 隔离后端（OMP 与 omp-rails 共同遵循：默认 auto 在检测到 ovnfs 时自动启用）
+isolation:
+  backend: auto                   # 勿改成 rcopy 等固定值，否则 OMP 与 omp-rails 均会跳过 ovnfs
+# ovnfs:
+#   path: /Users/<you>/.local/bin/ovnfs  # 留空会自动查 PATH；仅当桌面端/Tern 未继承 ~/.local/bin 的 PATH 时建议显式填全路径
 ```
 
-*(运行 `/audit` 可只读核对上述 OMP 原生权限基线是否已配置，插件绝不静默改写 `~/.omp/agent/config.yml` 中的安全规则。)*
+*(运行 `/audit` 可只读核对上述 OMP 原生权限基线与 `ovnfs` 隔离就绪状态，插件绝不静默改写 `~/.omp/agent/config.yml`。)*
 
 ### 模型角色分工建议（`/model` 原生角色）
 
@@ -128,8 +134,8 @@ sharpshooter:
 
 ## 3. 新设备迁移最小清单
 
-1. 安装 `omp`（`>= 19.4.9`）与 `bun`（`>= 1.4.0`）；
-2. 将第 1 节配置写入 `~/.omp/agent/config.yml` 并完成模型供应商登录；
+1. 安装 `omp`（`>= 19.4.9`）、`bun`（`>= 1.4.0`），并推荐安装 `ovnfs`（macOS/Linux：`curl -fsSL https://stencil.so/ovnfs.sh | sh`；Windows：`irm https://stencil.so/ovnfs.ps1 | iex`）；
+2. 将第 1 节配置写入 `~/.omp/agent/config.yml`（保持 `isolation.backend: auto`，桌面端/Tern 按需显式填写 `ovnfs.path`）并完成模型供应商登录；
 3. 安装或挂载 `omp-rails`：
    ```sh
    omp plugin link /path/to/omp-rails

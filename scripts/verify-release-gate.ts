@@ -14,7 +14,7 @@
  *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
  *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
  *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
- *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `NativeCowDriver` (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`check`/`action` R2 single-shot read-only repair + blind review.
+ *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `ovnfs` isolation (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`check`/`action` R2 single-shot read-only repair + blind review.
  *  10. Integrated multi-branch fastVerify failure (V01) + real cross-process crash recovery (S07/S08).
  *  11. A2 `assist` mode openness & protected-file boundary (multi-file ordinary direct edits allowed, direct write to protected `AGENTS.md` blocked -> pivots to `dag_run` in non-Git dir).
  *  12. Interactive local cut markers: urgent input during independent work, batched choices, verification and reviewed delivery.
@@ -30,8 +30,8 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { auditProjectKnowledge } from "../src/core/knowledge-audit.ts";
 import type { StepState } from "../src/core/types.ts";
@@ -162,10 +162,17 @@ async function runOmpScenario(input: {
       "      - {id: primary, name: primary, contextWindow: 131072, maxTokens: 8192}",
     ].join("\n"));
 
+    const realHome = homedir();
+    const localBin = path.join(realHome, ".local", "bin");
+    const envPath = [process.env.PATH, localBin].filter(Boolean).join(path.delimiter);
+    const ovnfsState = process.env.OVNFS_STATE ?? path.join(realHome, ".local", "state", "ovnfs");
+    const ovnfsMount = process.env.OVNFS_MOUNT ?? path.join(realHome, "checkouts");
     const env: Record<string, string | undefined> = {
       HOME: home,
       TMPDIR: home,
-      PATH: process.env.PATH,
+      PATH: envPath,
+      OVNFS_STATE: ovnfsState,
+      OVNFS_MOUNT: ovnfsMount,
       OMP_RAILS_FALLBACK_LOG_PATH: path.join(home, "rails-fallback.jsonl"),
       ...(input.workspaceCacheDir ? { OMP_RAILS_WORKSPACE_CACHE_DIR: input.workspaceCacheDir } : {}),
     };
@@ -680,7 +687,7 @@ async function checkDirtyGitDelivery() {
       await ask("start");
       await waitForState(() => readRun(cwd).status === "ready_to_apply", "dirty candidate awaiting consent");
       const run = readRun(cwd);
-      assert.equal(run.workspaceDriver, "git");
+      assert.ok(run.workspaceDriver === "ovnfs" || run.workspaceDriver === "git", `unexpected workspaceDriver: ${run.workspaceDriver}`);
       assert.equal(run.applyMode, "confirm");
       assert.equal(run.steps[0].reviewResult?.passed, true);
       assert.equal(reviews, 1);
@@ -1442,7 +1449,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         }, "non-git cow write auto-applied"),
       ]);
       const cowState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(cowState.workspaceDriver, "native_cow", "non-Git write must run via native_cow driver");
+      assert.equal(cowState.workspaceDriver, "ovnfs", "non-Git write must run via ovnfs driver");
       assertSilentAutoApply(events, cwd);
       assert.equal(nonGitReview, true, "non-Git blind reviewer must see both text and binary changes");
       assert.equal(cowState.steps[0]?.reviewResult?.passed, true);
@@ -1854,7 +1861,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed after direct unlock");
       assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "blocked protected file must NOT be written directly to host before apply");
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(st.workspaceDriver, "native_cow", "pivoted non-Git dag_run must execute via NativeCowDriver");
+      assert.equal(st.workspaceDriver, "ovnfs", "pivoted non-Git dag_run must execute via ovnfs driver");
       assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
@@ -1890,6 +1897,7 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
   const complete = "已生成本地 cuts.html，样片的两个切点已验证，可跳转并修订。";
   const slowRead = Promise.withResolvers<void>();
   const calls: string[] = [];
+  const seenCallIds = new Set<string>();
   const humanTurns: string[][] = [];
   const beforeAnalysis: string[] = [];
   const hasBrief = (prompt: string) => [request, sampleReply, batchReply].every(turn => prompt.includes(turn));
@@ -1917,7 +1925,12 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
     async onRequest({ messages: msgs = [] }) {
       const last = msgs.at(-1), text = msgText(last ?? {}), sys = msgText(msgs[0] ?? {});
       const prompt = msgs.map(msgText).join("\n");
-      if (last?.role === "tool") calls.push(last.tool_call_id ?? "missing call id");
+      for (const m of msgs) {
+        if (m.role === "tool") {
+          const cid = m.tool_call_id ?? "missing call id";
+          if (!seenCallIds.has(cid)) { seenCallIds.add(cid); calls.push(cid); }
+        }
+      }
       if (isBlindReviewSession(msgs)) {
         if (last?.role !== "tool") {
           reviewedBrief = hasBrief(prompt);
@@ -2648,22 +2661,49 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
   console.log("  ✓ Scenario 16: heavy strict mode (strict_coordinator + rigor=strict) end-to-end stress suite (.gitignore data/.venv bridging, probe repair, parallel merge, A3 SPEC confirm & action reconciliation)");
 }
 
+function cleanupGateTempOvnfs(): void {
+  try {
+    const ovnfsBin = Bun.which("ovnfs") ?? (existsSync(path.join(homedir(), ".local", "bin", "ovnfs")) ? path.join(homedir(), ".local", "bin", "ovnfs") : undefined);
+    if (!ovnfsBin) return;
+    const realTmp = realpathSync(tmpdir());
+    const listed = spawnSync(ovnfsBin, ["--color", "never", "--json", "ls"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    if (listed.status !== 0 || !listed.stdout) return;
+    const parsed = JSON.parse(listed.stdout);
+    const removed = new Set<string>();
+    for (const item of parsed?.checkouts ?? []) {
+      if (typeof item?.name === "string" && item.name.startsWith("rails-") && typeof item?.source === "string" && (item.source.startsWith(realTmp) || item.source.startsWith(tmpdir()))) {
+        spawnSync(ovnfsBin, ["--color", "never", "rm", "--force", item.name], { encoding: "utf8" });
+        removed.add(item.name);
+      }
+    }
+    for (const snap of parsed?.snapshots ?? []) {
+      if (typeof snap?.id === "string" && typeof snap?.checkout === "string" && (removed.has(snap.checkout) || (snap.orphan && snap.checkout.startsWith("rails-")))) {
+        spawnSync(ovnfsBin, ["--color", "never", "drop", "--if-unused", snap.id], { encoding: "utf8" });
+      }
+    }
+  } catch { /* ignore */ }
+}
+
 console.log(`Running v2 real OMP RPC release gate against ${ompBin} (${detectedOmpVersion})...`);
-for (const rigor of ["fast", "balanced", "strict"] as const) await scenario1OffZeroIntrusion(rigor);
-await scenario2TemplateImplementAndApply();
-await scenario3ParallelMerge();
-await scenario4DynamicExtend();
-await scenario5NeedDecisionAndResume();
-await scenario6CustomAgentAndAudit();
-await scenario7CleanRoomPackaging();
-await scenario8StrictCoordinator();
-await scenario9HeadlessAndNonGitFailClosed();
-await scenario10IntegrationVerifyAndCrashRecovery();
-await scenario11AssistProtectedBoundary();
-await scenario12ParallelDecisions();
-await scenario12ParallelDecisions(true);
-await scenario13SpecialistSkill();
-await scenario14MethodReuse();
-await scenario15DomainsLifecycleAndCheckMode();
-await scenario16StrictModeHeavyHarness();
-console.log(`ALL 16 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+try {
+  for (const rigor of ["fast", "balanced", "strict"] as const) await scenario1OffZeroIntrusion(rigor);
+  await scenario2TemplateImplementAndApply();
+  await scenario3ParallelMerge();
+  await scenario4DynamicExtend();
+  await scenario5NeedDecisionAndResume();
+  await scenario6CustomAgentAndAudit();
+  await scenario7CleanRoomPackaging();
+  await scenario8StrictCoordinator();
+  await scenario9HeadlessAndNonGitFailClosed();
+  await scenario10IntegrationVerifyAndCrashRecovery();
+  await scenario11AssistProtectedBoundary();
+  await scenario12ParallelDecisions();
+  await scenario12ParallelDecisions(true);
+  await scenario13SpecialistSkill();
+  await scenario14MethodReuse();
+  await scenario15DomainsLifecycleAndCheckMode();
+  await scenario16StrictModeHeavyHarness();
+  console.log(`ALL 16 REAL OMP (${detectedOmpVersion}) RPC RELEASE GATES PASSED.`);
+} finally {
+  cleanupGateTempOvnfs();
+}

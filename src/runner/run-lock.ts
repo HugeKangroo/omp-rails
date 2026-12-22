@@ -4,8 +4,8 @@ import path from "node:path";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeSessionId, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
-import { isValidCowSnapRef } from "./cow-manifest.ts";
 import { isAllowedCowCacheDir } from "./iso-clone.ts";
+import { isAllowedOvnfsWorkPath, isValidOvnfsSnapRef, pruneOrphanOvnfsCheckouts } from "./ovnfs-iso.ts";
 import { inspectGitRepo, pruneOrphanWorktrees } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
@@ -106,16 +106,19 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
   const checkPathIn = (raw: string | undefined, prefix: string): boolean => !raw || (path.isAbsolute(raw) && safeRealpath(raw).startsWith(prefix));
   if (parsed.workspaceCacheDir !== undefined) {
     if (typeof parsed.workspaceCacheDir !== "string" || !isAllowedCowCacheDir(parsed.workspaceCacheDir)) return false;
+    const refs = [parsed.baseCommit, parsed.candidateCommit, ...parsed.steps.flatMap((s) => [s.baseCommit, s.commitSha])];
+    if (parsed.workspaceDriver === "ovnfs") {
+      const okPath = (raw?: string) => !raw || isAllowedOvnfsWorkPath(parsed.workspaceCacheDir!, raw, parsed.runId);
+      if (!okPath(parsed.candidateWorktree) || parsed.steps.some((s) => !okPath(s.worktreePath))) return false;
+      return refs.every((r) => r === undefined || isValidOvnfsSnapRef(r));
+    }
+    if (parsed.workspaceDriver !== "git") return false;
     const prefix = safeRealpath(parsed.workspaceCacheDir) + path.sep;
     if (!checkPathIn(parsed.candidateWorktree, prefix) || parsed.steps.some((s) => !checkPathIn(s.worktreePath, prefix))) return false;
-    const refs = [parsed.baseCommit, parsed.candidateCommit, ...parsed.steps.flatMap((s) => [s.baseCommit, s.commitSha])];
-    const validRef = parsed.workspaceDriver === "git" ? (r: string) => /^[a-f0-9]{40}$/.test(r) : isValidCowSnapRef;
-    if (refs.some((r) => r !== undefined && !validRef(r))) return false;
-    return true;
+    return refs.every((r) => r === undefined || /^[a-f0-9]{40}$/.test(r));
   }
-  if (parsed.workspaceDriver === "native_cow") return !(parsed.candidateWorktree || parsed.steps.some((s) => Boolean(s.worktreePath)));
-  const gitWtPrefix = safeRealpath(path.resolve(parsed.cwd, ".omp-rails", "worktrees", parsed.runId)) + path.sep;
-  return checkPathIn(parsed.candidateWorktree, gitWtPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, gitWtPrefix));
+  const legacyPrefix = path.join(safeRealpath(parsed.cwd), ".omp-rails", "worktrees") + path.sep;
+  return checkPathIn(parsed.candidateWorktree, legacyPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, legacyPrefix));
 }
 
 function parseValidatedRun(file: string, repoRoot: string, expectedSessionId?: string): RunState | null {
@@ -216,6 +219,7 @@ export function pruneStaleSessionRuns(
     removeStaleSessionRecord(item.file, item.run, onRemove);
     removed += 1;
   });
-  if (currentGitBaseline) pruneOrphanWorktrees(repoRoot, liveRunIds);
+  pruneOrphanWorktrees(repoRoot, liveRunIds);
+  pruneOrphanOvnfsCheckouts(repoRoot, liveRunIds);
   return removed;
 }

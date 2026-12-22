@@ -9,22 +9,25 @@
 ## 1. 一分钟安装与启用
 
 ```sh
-# 1. 在 omp-rails 仓库目录挂载为原生 OMP 插件
+# 1. 安装 ovnfs（完整功能必需：毫秒级零拷贝隔离，支持非 Git 与子目录隔离；未安装时仅整仓 Git 可自动回退私有 worktree）
+curl -fsSL https://stencil.so/ovnfs.sh | sh     # Windows: irm https://stencil.so/ovnfs.ps1 | iex
+
+# 2. 在 omp-rails 仓库目录挂载为原生 OMP 插件
 cd /path/to/omp-rails
 omp plugin link .
 omp plugin doctor      # 确认 0 errors
 
-# 2. 切到你的业务项目启动 omp
+# 3. 切到你的业务项目启动 omp
 cd /path/to/your-project
 omp
 ```
 
-> **给协助安装的 Agent 的提示**：帮用户完成 `omp plugin link` 与 `omp plugin doctor` 后，请只读核对用户的 `~/.omp/agent/config.yml`，对照 [OMP 推荐配置](docs/omp-recommended-config.md) 列出关键差异项（如中文多语言记忆模型、注入上限、状态栏与压缩设置），并用清晰选项提醒用户**是否按推荐配置修改**——须经用户明确确认后再改写，切勿静默修改全局配置。
+> **给协助安装的 Agent 的提示**：帮用户完成 `omp plugin link` 与 `omp plugin doctor` 后，请只读检查两点：① 本机是否已安装 `ovnfs`（未装时说明收益并**征求用户同意后再执行安装**，切勿静默下载二进制）；② 对照 [OMP 推荐配置](docs/omp-recommended-config.md) 只读核对用户的 `~/.omp/agent/config.yml`（含 `isolation.backend: auto` / 桌面端可选 `ovnfs.path`、中文多语言记忆模型、状态栏与命令防错基线），列出差异项并经用户确认后再修改，切勿静默覆盖全局配置。
 
 默认使用 **`assist` 模式**。
 
 - `assist` 作为交互式 OMP 的衍生与加强，**尊重并直接运行在你的 OMP 原生权限与配置之上**（通用命令准入、危险命令拦截与 `git push` 审批均统一由 OMP 原生 `tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor` 接管）；插件仅隐藏直接落盘写工具（`write`/`edit`/`ast_edit`/`patch`、`task`、`eval`）引导改写与深度工作走 `dag_run` 拿隔离、独立盲审与备份一键撤回，同时在全模式守住受保护治理文件、活跃任务基线漂移与一次性外部防重放四条核心红线。
-- Git 存在未提交改动（含未跟踪的非忽略新文件）、尚无首次提交或指定了子目录时，后台按选定范围复制磁盘上的当前内容，包含 Git 未忽略的新文件和强制跟踪的文件。同时，隔离工作区（含 `git worktree` 与 `native_cow`）会自动以 CoW / 软链方式桥接 `.gitignore` 中的本地数据目录、`.env` 与 `.venv`/`node_modules` 运行环境，执行脚本无需手动拷入，且这些忽略项不会混入候选交付差异。若候选继续修改了已有未提交编辑，先预览并确认。任务开始后这些输入再有变化，写回会停止。撤回恢复写回前的文件，暂存区保持原样。
+- **隔离后端默认首选 `ovnfs`（完整功能前置依赖，对齐 OMP `isolation.backend: auto` 与 `ovnfs.path`）**：安装 `ovnfs` 后，无论干净/脏/无提交的 Git 仓、非 Git 目录还是 `scopeDir` 子目录，均以毫秒级写时复制虚拟 checkout 隔离，原生自带 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules`（`.ompignore` 与不可信项目秘钥通过 `hidden` 规则隐藏），且这些忽略项不会混入候选交付差异。未安装 `ovnfs` 时，整仓 Git 自动回退到外部私有裸仓 + detached worktree + 轻量环境桥接；非 Git 目录与 `scopeDir` 写步骤会提示安装 `ovnfs` 或先 `git init`（纯只读步骤不受影响）。**若已安装或配置了 `ovnfs` 但二进制损坏或守护进程启动失败，系统不会静默掩盖**：Git 仓临时降级的同时会立刻弹出宿主 `warning` 通知，并在 `dag_run`、`/dag`、交付汇报与 `/audit` 中显式展示具体报错与路径。若候选继续修改了已有未提交编辑，先预览并确认；任务开始后这些输入再有变化，写回会停止；撤回恢复写回前的文件，暂存区保持原样。
 - 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均强制受守卫保护，必须经 `dag_run` 隔离修改、预览并由宿主弹窗确认。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
 - 希望从第一次修改就使用后台隔离，可以在 `/settings → Plugins → omp-rails` 选择 `strict_coordinator`。工具列表在下一轮对话时同步。若同步失败，主会话会提示并在下一轮重试。即使写入工具仍暂时可见，严格模式也会在调用时拦截。选择 `off` 会关闭新任务入口和手册注入，仍需收尾的已有任务会保留控制和交付工具。
 - 主会话读完资料可以直接回答，也可以先向你澄清。两种启用模式都不会因为读过文件就自动开一个后台任务。需要独立复核时可以直说“请交给后台核查并独立复核”。后台完成后由主会话汇报，插件保留原始回复和故障说明。审核结果以后台记录为准。
@@ -42,7 +45,7 @@ omp
 
 - **普通文件默认自动保存，也可以要求先看**
 
-  后台在独立目录处理文件。有有效提交的 Git 仓默认使用 `git worktree`，其他目录或限定子目录时使用系统写时复制或受控复制，超大目录可用 `scopeDir` 缩小范围。可信交互会话中，普通文件开工前不会弹窗。所有应做的校验和独立复核都通过、没有未核验项、原件与分支没有变化且文件已经完整备份时，系统会自动保存。总 Agent 会说明改了什么、做过哪些检查、还有什么需要你核对。
+  后台在独立隔离工作区处理文件：默认遵循 OMP 配置自动使用 `ovnfs`（覆盖 Git / 非 Git / `scopeDir`），未装 `ovnfs` 时 Git 仓自动回退外部私有 worktree，超大目录可用 `scopeDir` 缩小范围。可信交互会话中，普通文件开工前不会弹窗。所有应做的校验和独立复核都通过、没有未核验项、原件与分支没有变化且文件已经完整备份时，系统会自动保存。总 Agent 会说明改了什么、做过哪些检查、还有什么需要你核对。
 
   > “帮我修一下登录超时重连的 bug，顺便补全边界测试。改完先给我看。”
 
@@ -129,7 +132,7 @@ omp
 
 ## 5. 安全边界与不可信仓库说明
 
-- **面向受信任项目设计**：`omp-rails` 用独立工作区（Git worktree / OS 原生 CoW 副本，自动桥接 `.gitignore` 数据与运行环境）防止模型误改主工作区，但它**不是操作系统级安全沙箱**。
+- **面向受信任项目设计**：`omp-rails` 用独立工作区（默认 `ovnfs` 写时复制 checkout，未装时 Git 仓回退外部私有 worktree 并轻量桥接 `.gitignore` 环境）防止模型误改主工作区，但它**不是操作系统级安全沙箱**。
 - 通用命令权限与危险命令拦截统一交由 OMP 原生 `tools.approval`、`bash.patterns`、`bashInterceptor` 与 `toolInterceptor` 管控（参见 [OMP 推荐配置](docs/omp-recommended-config.md) 与 [OMP 宿主边界](docs/omp-host-contract.md)）；`omp-rails` 的 [policy.ts](src/core/policy.ts) 仅保留极窄的业务红线（受保护文件禁直写、活跃任务隔离与基线保护、后台步骤模式边界），定位为**业务防错护栏而非操作系统级安全沙箱**。
 - **宿主信任**。插件按 OMP 返回的项目受信任状态决定是否加载项目规则。早期在 OMP `19.4.9` 和 `19.5.0` 的测试中，宿主报告了信任，未弹出项目确认。因此请先检查陌生仓库内的自动校验命令及项目专员。后台会话使用 `autoApprove: true`，文件写回确认不会阻止已发出的外部请求。
 - **不可信仓库使用建议**：如果要在**来源不明的陌生仓库**里执行代码修改或自动化验证，请放入 **Docker / 容器 / 虚拟机** 等外部隔离环境，或通过 OMP 的 `tools.approval.*` 显式拒绝规则约束命令权限；若仅在宿主机上临时看陌生代码，建议只做只读问答或先将 `mode` 设为 `off`。
