@@ -13,7 +13,7 @@ OMP 提供会话、原生专员发现和 Agent Hub。插件负责把用户的要
 1. **调度**。主会话通过 `dag_run`、`dag_control`、`dag_apply` 和 `project_audit` 协调任务。代码管理依赖、受控并发（最多 4 条活跃并行通道排队推进）、合并、命令校验、自动返修及基础设施异常下的模型回退与断点封存暂停；单会话工具循环检测直接复用 OMP 原生 `model.toolCallLoopGuard`。
 2. **工作区**。`write`、`check` 和 `action` 复用 `WorkspaceDriver`。整仓 Git 任务（含干净仓、带未提交改动/未跟踪文件的脏仓与无提交初始仓，未设置 `scopeDir`）统一采用对齐 OMP 的外部 Run 私有裸仓（`~/.omp/rails-workspaces/<hash>/<runId>/repo.git`，通过 `alternates` 共享主仓对象库，零主仓分支/worktree 污染）+ OS 整树写时复制克隆（macOS APFS `cp -cRP` / Linux `cp -a --reflink=always`，非 CoW 卷降级私有 worktree）；非 Git 目录与 `scopeDir` 子目录走 `native_cow`（同样优先整树 CoW 克隆）。受信任项目中 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules` 环境 100% 原样可见且写时复制不回漏、不污染交付差异；`.ompignore` 提供显式排除，不可信项目继续剥离 `.env`/`*.pem`/`*.key`。只有 `write` 产生文件候选，验收后才可写回，受保护文件另需先预览再经宿主确认框写回。
 3. **上下文**。每次尝试都新建短期 `createAgentSession`，通过已封存的文件、原话、上游报告和回执传递信息。子会话设置及其限制见第 4 节。
-4. **过程可见性与运行中纠偏**。通过 `ctx.startAgent` 挂接原生 Agent Hub（含 `onMessage` 回调），复用实时日志、进度、单点取消与中途纠偏；用户从 Agent Hub / Tern / `agent://` 或主会话通过 `dag_control(action="steer")` 发出的纠偏会实时投递至运行中 Worker 子会话（或于校验/复核后排队落实），并同步写入 `userBrief` 使零历史独立盲审按最新口径验收。
+4. **过程可见性、层级树与运行中纠偏**。通过 `ctx.startAgent` 挂接原生 Agent Hub（含 `onMessage` 回调），同时向所有 Worker 与盲审子会话的 `createAgentSession` 透传 `parentAgentId`（指向所属 DAG 泳道 ID，多路集成盲审挂于主会话）、`rootSessionId` 与 `agentDisplayName`，使 OMP Agent Hub 树视图（`t`）与 Activity 子树过滤（`s`）完整呈现 `Main → DAG 泳道 → Worker / 盲审 → 孙 Agent` 自顶向下层级并准确归属当前会话树；用户从 Agent Hub / Tern / `agent://` 或主会话通过 `dag_control(action="steer")` 发出的纠偏会实时投递至运行中 Worker 子会话（或于校验/复核后排队落实），并同步写入 `userBrief` 使零历史独立盲审按最新口径验收。
 5. **交付证据**。`read` 返回纯静态只读分析，`check` 在一次性隔离副本中运行本地验证与复算并产出命令回执（禁用写文件、MCP、浏览器与外部工具，不受上游未核验项阻塞），`action` 记录外部调用回执，`write` 核对文件差异和声明的校验命令退出码。需要人工决定时，可通过 `need_decision` 暂停相应分支。
 
 ---

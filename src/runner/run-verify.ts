@@ -97,8 +97,10 @@ async function maybeReviewIntegratedCandidate(
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true);
   const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
+  const hubIds = [...new Set(passedWrites.map((s) => s.agentHubId).filter((id): id is string => Boolean(id)))];
   const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {
     step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
+    ...(hubIds.length === 1 ? { parentAgentId: hubIds[0] } : {}),
     workerOutput: workerOutput || undefined, ...offloaded, artifacts, signal: options.signal,
   });
   if (rev.offloadError) return { ok: false, reason: `集成复核完整差异落盘失败：${rev.offloadError}` };

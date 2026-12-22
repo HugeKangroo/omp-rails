@@ -136,8 +136,10 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
     if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对内容：${off.offloadError}`, fatal: true };
   }
   lane?.setActivity(`${step.title}: 独立盲审中`);
+  const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const rev = await invokeBlindReviewWithBilling(run, runtime, effectiveSettings, remainingReviewAttempts(retriesUsed), {
     step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step),
+    ...(parentAgentId ? { parentAgentId } : {}),
     reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage,
   });

@@ -148,8 +148,10 @@ async function invokeWorkerTurn(
     : undefined;
   const changes = changesSince(run, step);
   if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
+  const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes,
+    ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
     ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,

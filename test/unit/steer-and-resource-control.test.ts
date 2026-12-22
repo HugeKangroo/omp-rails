@@ -291,4 +291,86 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     const laneMsg = formatStepLaneDelivery(midRun, midRun.steps[0]!);
     expect(laneMsg).toContain("无需调用 dag_control(status) 或 wait");
   });
+
+  test("child worker & blind-review createAgentSession propagate parentAgentId, rootSessionId, displayName, and unique retry agentId for OMP Agent Hub tree view", async () => {
+    const cwd = makeProject();
+    const seenCreates: any[] = [];
+    let attemptSeen = 0;
+    const fakePi = {
+      getAllTools: () => [],
+      pi: {
+        SessionManager: { inMemory: () => ({ id: "mem" }) },
+        createAgentSession: async (opts: any) => {
+          seenCreates.push(opts);
+          const isReview = String(opts.agentId).includes("-review");
+          return {
+            session: {
+              messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: isReview ? "VERDICT: PASS\nAll good." : "done" }], usage }],
+              getActiveToolNames: () => ["read", "edit"],
+              setActiveToolsByName: async () => undefined,
+              subscribe: () => () => undefined,
+              prompt: async () => {
+                if (!isReview) {
+                  attemptSeen += 1;
+                  const target = opts.agentId === "rails-v2-w1" ? "a.ts" : "b.ts";
+                  writeFileSync(path.join(opts.cwd, target), `export const v = ${attemptSeen + 1};\n`);
+                }
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const hostCtx = {
+      agent: { kind: "main", id: "Main", name: "main", depth: 0 },
+      sessionManager: { getSessionId: () => "root-sess-abc" },
+      startAgent: async (spec: any, runFn: any) => {
+        const id = `hub-${spec.name}`;
+        const done = Promise.resolve().then(() => runFn({ id, signal: new AbortController().signal, setActivity: () => undefined, append: () => undefined }));
+        return { id, done, close: () => undefined };
+      },
+    };
+
+    const scheduler = new DagScheduler("root-sess-abc");
+    scheduler.startRun({
+      cwd, goal: "Hierarchy check",
+      steps: [
+        { id: "w1", title: "Step W1", goal: "edit a", mode: "write", review: true },
+        { id: "w2", title: "Step W2", goal: "edit b", mode: "write", review: false },
+      ],
+      runtime: {
+        pi: fakePi, hostCtx, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true,
+        launcher: createSubagentBridge(hostCtx),
+      },
+    });
+    await scheduler.waitForIdle();
+    expect(scheduler.getRun()!.status).toBe("ready_to_apply");
+
+    const w1Worker = seenCreates.find((o) => o.agentId === "rails-v2-w1");
+    const w1Review = seenCreates.find((o) => o.agentId === "rails-v2-w1-review");
+    const w2Worker = seenCreates.find((o) => o.agentId === "rails-v2-w2");
+    const integratedReview = seenCreates.find((o) => o.agentId === "rails-v2-_integrate-review");
+    expect(w1Worker?.parentAgentId).toBe("hub-w1");
+    expect(w1Worker?.rootSessionId).toBe("root-sess-abc");
+    expect(w1Worker?.agentDisplayName).toBe("Step W1");
+    expect(w1Review?.parentAgentId).toBe("hub-w1");
+    expect(w1Review?.rootSessionId).toBe("root-sess-abc");
+    expect(w1Review?.agentDisplayName).toBe("Step W1 独立复核");
+    expect(w2Worker?.parentAgentId).toBe("hub-w2");
+    expect(w2Worker?.rootSessionId).toBe("root-sess-abc");
+    expect(integratedReview?.parentAgentId).toBe("Main");
+    expect(integratedReview?.rootSessionId).toBe("root-sess-abc");
+
+    seenCreates.length = 0;
+    const retryStep = buildDagSteps([{ id: "retry-step", title: "Retry Step", goal: "g", mode: "read" }])[0]!;
+    retryStep.attempt = 2;
+    await executeStepTurn({
+      pi: fakePi, hostCtx, settings: DEFAULT_SETTINGS, step: retryStep, workDir: cwd, repoRoot: cwd,
+      parentAgentId: "hub-retry", rootSessionId: "root-sess-abc", isProjectTrusted: true, upstreamSummaries: [],
+    });
+    expect(seenCreates[0]?.agentId).toBe("rails-v2-retry-step-a2");
+    expect(seenCreates[0]?.parentAgentId).toBe("hub-retry");
+    expect(seenCreates[0]?.rootSessionId).toBe("root-sess-abc");
+  });
 });

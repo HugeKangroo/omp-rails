@@ -110,7 +110,7 @@ interface ReviewMaterials extends PlanContext {
   upstreamDeliverables?: readonly UpstreamDeliverable[];
 }
 interface ReviewRequest extends ReviewMaterials {
-  step: StepState; workDir: string; repoRoot: string;
+  step: StepState; workDir: string; repoRoot: string; parentAgentId?: string; rootSessionId?: string;
   signal?: AbortSignal; onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
 }
 export interface RunBlindReviewInput extends ReviewRequest {
@@ -133,8 +133,11 @@ export async function invokeBlindReviewWithBilling(
     }
     diffPath = offDiff.diffPath;
   }
+  const parentAgentId = input.parentAgentId ?? step.agentHubId;
+  const rootSessionId = input.rootSessionId ?? run.sessionId;
   const request = {
     ...planContext(run), ...input, ...(diffPath ? { diffPath } : {}), repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
+    ...(parentAgentId ? { parentAgentId } : {}), ...(rootSessionId ? { rootSessionId } : {}),
     upstreamDeliverables: upstreamEvidence(run, step),
   };
   const onUsage = (usage: UsageSummary) => { run.spentUsd += usage.costUsd; step.spentUsd += usage.costUsd; };
@@ -330,9 +333,12 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
   const maxAttempts = (input.maxReviewAttempts ?? 2) > 1 ? 2 : 1;
   let modelFallbackNote: string | undefined;
   for (let attemptsUsed = 1; ; attemptsUsed++) {
+    reviewStep.attempt = attemptsUsed;
     const turn = await executeStepTurn({
       pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
       repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
+      ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
+      ...(input.rootSessionId ? { rootSessionId: input.rootSessionId } : {}),
       noContextFiles: true, reviewerSpec, upstreamSummaries: [],
       signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
     });

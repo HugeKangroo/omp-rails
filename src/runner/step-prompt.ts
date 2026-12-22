@@ -31,6 +31,7 @@ export interface PlanContext {
 }
 export interface StepTurnRequest extends PlanContext {
   step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
+  parentAgentId?: string; rootSessionId?: string;
   upstreamSummaries: readonly UpstreamDeliverable[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
@@ -186,6 +187,25 @@ export function buildStepUserPrompt(
   }
   const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
   return parts.join("\n\n");
+}
+export function buildChildAgentIdentity(input: Pick<ExecuteStepTurnInput, "step" | "hostCtx" | "parentAgentId" | "rootSessionId">): {
+  agentId: string; agentDisplayName: string; parentTaskPrefix: string; parentAgentId?: string; rootSessionId?: string;
+} {
+  const safeId = input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-");
+  const suffix = input.step.attempt > 1 ? `-a${input.step.attempt}` : "";
+  const agentId = `rails-v2-${safeId}${suffix}`;
+  const hostAgentId = typeof input.hostCtx?.agent?.id === "string" ? input.hostCtx.agent.id.trim() : "";
+  const parentAgentId = input.parentAgentId?.trim() || hostAgentId || undefined;
+  let hostSessionId = "";
+  try {
+    const raw = typeof input.hostCtx?.sessionManager?.getSessionId === "function" ? input.hostCtx.sessionManager.getSessionId() : "";
+    if (typeof raw === "string") hostSessionId = raw.trim();
+  } catch (err) { void err; }
+  const rootSessionId = input.rootSessionId?.trim() || hostSessionId || undefined;
+  return {
+    agentId, agentDisplayName: input.step.title?.trim() || input.step.id, parentTaskPrefix: agentId,
+    ...(parentAgentId ? { parentAgentId } : {}), ...(rootSessionId ? { rootSessionId } : {}),
+  };
 }
 export function pickModelSpec(
   input: Pick<ExecuteStepTurnInput, "step" | "settings" | "escalateModel" | "noContextFiles">,

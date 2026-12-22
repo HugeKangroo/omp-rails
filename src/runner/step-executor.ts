@@ -15,7 +15,7 @@ import {
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
 import {
-  appendStepSystemPrompt, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
+  appendStepSystemPrompt, buildChildAgentIdentity, buildStepSystemPrompt, buildStepUserPrompt, pickModelSpec,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
@@ -294,12 +294,12 @@ async function runSingleChildAttempt(
   const allowDecision = input.noContextFiles !== true, customTools = allowDecision ? [needDecisionTool] : [];
   try {
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
-    const agentId = `rails-v2-${input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+    const identity = buildChildAgentIdentity(input);
     const method = prepareMethod(input, agentSpec);
     const stepPromptBlock = buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
-      cwd: input.workDir, agentId, parentTaskPrefix: agentId, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
+      cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
       ...childCapabilities(input.pi, fullOmp, agentSpec, scopeMode, isolatedWorkspace),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
