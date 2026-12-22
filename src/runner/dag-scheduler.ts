@@ -1,4 +1,4 @@
-import { buildDagSteps, findReadySteps, isLinearPlan, MAX_CONCURRENT_LANES } from "../core/dag-graph.ts";
+import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, MAX_CONCURRENT_LANES, winnerLineageIds } from "../core/dag-graph.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
 import type { RunState, StepInput, StepState } from "../core/types.ts";
@@ -173,6 +173,9 @@ export class DagScheduler {
   async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[]): Promise<RunState> {
     const run = this.prepareMutableRun("恢复");
     if (runtime) this.runtime = runtime;
+    if (!stepId && isAwaitingWinnerSelect(run)) {
+      throw new Error('竞优分支已全部结束，请先调用 dag_control(action="select", stepId="<胜出步骤id>") 选定胜出分支（如需重跑单个失败分支请显式传 stepId），或调用 dag_apply(action="discard") 全部放弃。');
+    }
     const toWait = store.resumeTargets(run, retryFailed, stepId);
     if (run.steps.some((s) => s.status === "running")) { for (const s of toWait) await this.waitForStepIdle(s.id); } else await this.waitForIdle();
     if (store.isRunTerminalOrStale(this.run, run)) throw new Error("等待期间计划状态已变更，无法恢复。");
@@ -192,6 +195,24 @@ export class DagScheduler {
     run.ownerPid = process.pid; run.error = undefined; run.interrupted = undefined; run.status = "running";
     if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
     else { this.persist(); this.kickSchedule(); }
+    return run;
+  }
+
+  async selectWinner(stepId: string, runtime?: SchedulerRuntime, humanPrompts?: readonly string[]): Promise<RunState> {
+    const run = this.prepareMutableRun("选定胜出分支");
+    if (runtime) this.runtime = runtime;
+    await this.waitForIdle();
+    if (store.isRunTerminalOrStale(this.run, run)) throw new Error("等待期间计划状态已变更，无法选定胜出分支。");
+    const winner = store.resolveSelectableWinner(run, stepId);
+    const keepIds = winnerLineageIds(run.steps, winner.id);
+    const dropped = run.steps.filter((s) => s.mode === "write" && !keepIds.has(s.id) && s.worktreePath);
+    delivery.cleanupStepWorktreeHandles(run, dropped.map((s) => ({ worktreePath: s.worktreePath!, branchName: s.branchName })));
+    for (const s of dropped) { s.worktreePath = undefined; s.branchName = undefined; }
+    applyUserBrief(run, humanPrompts);
+    store.clearRunCandidate(run);
+    run.selectedWinnerStepId = winner.id; run.ownerPid = process.pid; run.error = undefined; run.status = "running";
+    this.persist();
+    await this.finalizeIfSettled();
     return run;
   }
 
@@ -268,7 +289,8 @@ export class DagScheduler {
       const ready = this.readySteps(run);
       if (ready.length) {
         const running = run.steps.filter((s) => s.status === "running").length;
-        const availableSlots = Math.max(0, MAX_CONCURRENT_LANES - running);
+        const laneCap = run.maxConcurrency ? Math.min(MAX_CONCURRENT_LANES, Math.max(1, run.maxConcurrency)) : MAX_CONCURRENT_LANES;
+        const availableSlots = Math.max(0, laneCap - running);
         if (availableSlots === 0) return;
         const linear = this.activeTasks.size === 0 && running === 0 && ready.length === 1 && isLinearPlan(run.steps);
         for (const step of ready.slice(0, availableSlots)) {

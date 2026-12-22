@@ -1,10 +1,12 @@
 import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
-import type { ActionRetry, ConflictSources, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
+import type { ActionRetry, ConflictSources, DeliveryPolicy, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
 const EXEC_MODES = new Set(["check", "action", "write"]);
 const WRITE_MODES = new Set(["write"]);
 
-export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[]): StepInput[] {
+export function normalizeCustomPlanSteps(
+  steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[], deliveryPolicy?: DeliveryPolicy,
+): StepInput[] {
   if (verify?.length && !steps.some(s => EXEC_MODES.has(s.mode))) {
     throw new Error("顶层 verify 用于实际执行命令，需要 write、check 或 action 步骤。纯只读补查请省略 verify。");
   }
@@ -13,7 +15,7 @@ export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance
   const terminalWrites = findTerminalModeIds(steps, WRITE_MODES);
   return steps.map((s) => {
     const step = { ...s, verify: cleanStringList(s.verify), acceptance: cleanStringList(s.acceptance) };
-    if (terminalWrites.size >= 2 && terminalWrites.has(s.id)) return step;
+    if (deliveryPolicy !== "select" && terminalWrites.size >= 2 && terminalWrites.has(s.id)) return step;
     if (terminalExec.has(s.id) && verify?.length) step.verify = [...verify, ...(step.verify ?? []).filter(v => !verify.includes(v))];
     if (!referenced.has(s.id) || terminalWrites.has(s.id)) {
       const criteria = new Set([...(acceptance ?? []), ...(step.acceptance ?? [])]);
@@ -69,8 +71,36 @@ export function restoreSkippedDependents(steps: StepState[], restored: Set<strin
 
 export interface ExpandTemplateInput {
   template: TemplateName; goal: string; context?: string; rigor: RigorMode;
-  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action";
+  acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action" | "write";
   retryable?: boolean; canWrite?: boolean;
+}
+
+function expandSwarmExploreSteps(input: ExpandTemplateInput, fullGoal: string, retryOpt: { retryable?: boolean }): StepInput[] {
+  const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean);
+  if (branchGoals.length === 1) throw new Error('template="swarm_explore" 的 branches 至少需提供 2 路（或省略 branches 使用默认 2 路对比）；单路探索请用 template="investigate" 或 "action"。');
+  if (branchGoals.length > 4) throw new Error(`template="swarm_explore" 最多支持 4 路并行分支（当前传入 ${branchGoals.length} 路），请拆分批次执行。`);
+  const bMode = input.branchMode === "action" || input.branchMode === "check" || input.branchMode === "write" ? input.branchMode : "read";
+  if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需本地命令校验请设 branchMode="check" 或 "write"，外部工具设 branchMode="action"。');
+  const specs = branchGoals.length >= 2
+    ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}`)
+    : ["方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。", "方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。"];
+  const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
+  const steps: StepInput[] = specs.map((goal, idx) => ({
+    id: branchIds[idx]!, title: bMode === "write" ? `竞优方案 ${idx + 1}` : `并行探索 ${idx + 1}`, goal: `${goal}\n\n目标：${fullGoal}`, mode: bMode,
+    ...(bMode === "action" ? retryOpt : {}), ...(bMode !== "read" && input.verify?.length ? { verify: input.verify } : {}),
+    ...(bMode === "write" && input.acceptance?.length ? { acceptance: input.acceptance } : {}),
+  }));
+  steps.push({
+    id: "synthesize", title: bMode === "write" ? "竞优对比与推荐" : "多路汇合综合", mode: "read", dependsOn: branchIds, join: bMode === "write" ? "settled" : "all",
+    acceptance: input.acceptance, review: input.rigor === "fast" ? undefined : true,
+    goal: (bMode === "write"
+      ? "对比所有并行竞优写分支的实测验证结果、改动范围、失败原因与核心权衡（切勿合并各路代码），输出中立对照表并明确给出推荐晋升的唯一分支 id 或建议全部放弃及依据。"
+      : "综合所有并行探索分支的事实、数据与依据：按核心机制与关键差异去重，如实保留分歧、未覆盖盲区与未核实项；"
+        + "按目标实际需要输出中立对照表或汇总结论（仅在目标要求选型或给方案时再给出推荐方案、落地步骤及转向条件），"
+        + "并从「事前验尸」视角点出最可能导致整体失败的 2–3 个隐含风险。")
+      + `\n\n目标：${fullGoal}`,
+  });
+  return steps;
 }
 
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
@@ -103,25 +133,5 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
       { id: "refactor", title: "隔离重构实现", mode: "write", dependsOn: ["analyze"], acceptance: input.acceptance, verify: input.verify, review, goal: `依据上游分析方案完成重构，保持行为与契约一致，补全必要测试。\n\n目标：${fullGoal}` },
     ];
   }
-  const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean);
-  if (branchGoals.length === 1) throw new Error('template="swarm_explore" 的 branches 至少需提供 2 路（或省略 branches 使用默认 2 路对比）；单路探索请用 template="investigate" 或 "action"。');
-  if (branchGoals.length > 4) throw new Error(`template="swarm_explore" 最多支持 4 路并行分支（当前传入 ${branchGoals.length} 路），请拆分批次执行。`);
-  const bMode = input.branchMode === "action" || input.branchMode === "check" ? input.branchMode : "read";
-  if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需本地命令校验请设 branchMode="check"，外部工具设 branchMode="action"。');
-  const specs = branchGoals.length >= 2
-    ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}`)
-    : ["方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。", "方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。"];
-  const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
-  const steps: StepInput[] = specs.map((goal, idx) => ({
-    id: branchIds[idx]!, title: `并行探索 ${idx + 1}`, goal: `${goal}\n\n目标：${fullGoal}`, mode: bMode,
-    ...(bMode === "action" ? retryOpt : {}), ...(bMode !== "read" && input.verify?.length ? { verify: input.verify } : {}),
-  }));
-  steps.push({
-    id: "synthesize", title: "多路汇合综合", mode: "read", dependsOn: branchIds, join: "all",
-    acceptance: input.acceptance, review: input.rigor === "fast" ? undefined : true,
-    goal: "综合所有并行探索分支的事实、数据与依据：按核心机制与关键差异去重，如实保留分歧、未覆盖盲区与未核实项；"
-      + "按目标实际需要输出中立对照表或汇总结论（仅在目标要求选型或给方案时再给出推荐方案、落地步骤及转向条件），"
-      + `并从「事前验尸」视角点出最可能导致整体失败的 2–3 个隐含风险。\n\n目标：${fullGoal}`,
-  });
-  return steps;
+  return expandSwarmExploreSteps(input, fullGoal, retryOpt);
 }

@@ -151,13 +151,13 @@ function observeChildToolSideEffects(
 }
 function buildChildModeGuardExtension(
   pi: any, mode: StepMode, workDir: string, readOnlyRepair: boolean,
-  onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker,
+  onReadPath: ((rel: string) => void) | undefined, tracker: ToolLifecycleTracker, immutablePaths?: readonly string[],
 ) {
   return (childPi: any) => {
     childPi.on("tool_call", (ev: any) => {
       const decision = evaluateToolPolicy({
         actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: false,
-        mode: "assist", directActive: true, stepMode: mode, readOnlyRepair,
+        mode: "assist", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths,
       });
       return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
     });
@@ -285,7 +285,7 @@ async function runSingleChildAttempt(
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const needDecisionTool = buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); });
   const guardExtension = buildChildModeGuardExtension(
-    input.pi, input.step.mode, input.workDir, repairLock, (rel) => { readPaths.add(rel); }, tracker,
+    input.pi, input.step.mode, input.workDir, repairLock, (rel) => { readPaths.add(rel); }, tracker, input.immutablePaths,
   );
   const onAbort = () => safeAbortChild();
   input.signal?.addEventListener("abort", onAbort, { once: true });

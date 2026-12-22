@@ -3,7 +3,8 @@ import {
   cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
-import { buildDagSteps, cleanStringList, isLinearPlan } from "../core/dag-graph.ts";
+import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_LANES } from "../core/dag-graph.ts";
+import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
 import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
@@ -72,15 +73,26 @@ function parseStepsParam(raw: unknown): StepInput[] {
   if (invalidIdx >= 0) throw new Error(`参数 steps[${invalidIdx}] 必须是步骤对象。`);
   return raw;
 }
-function parseDagRunOptions(params: Record<string, unknown>) {
+function parseMaxConcurrency(raw: unknown): number | undefined {
+  if (raw == null || raw === "") return undefined;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENT_LANES) {
+    throw new Error(`maxConcurrency 必须是 1-${MAX_CONCURRENT_LANES} 之间的整数（收到 ${String(raw)}）。`);
+  }
+  return n;
+}
+function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
   const goal = trimStr(params?.goal);
   if (!goal) throw new Error("请提供清晰的 goal。");
   return {
     goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
     scopeDir: trimStr(params.scopeDir) || undefined,
     template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
-    branchMode: parseEnumParam(params.branchMode, ["read", "check", "action"], " branchMode"),
+    branchMode: parseEnumParam(params.branchMode, ["read", "check", "action", "write"], " branchMode"),
     applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
+    deliveryPolicy: parseEnumParam(params.deliveryPolicy, ["merge", "select"], " deliveryPolicy"),
+    maxConcurrency: parseMaxConcurrency(params.maxConcurrency),
+    immutablePaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.immutablePaths)),
     acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
@@ -104,17 +116,18 @@ function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(mode, false, !isLinearPlan(run.steps)) : "";
 }
 function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unknown>, cwd: string, settings: RailsSettings, ctx: any) {
-  const opt = parseDagRunOptions(params);
+  const opt = parseDagRunOptions(params, cwd);
   if (settings.mode === "off") return { blockedResult: textResult("后台模式已关闭，无法启动新任务。", { blocked: true }) };
   const template = opt.template ?? "implement";
+  const deliveryPolicy = opt.deliveryPolicy ?? (!opt.customSteps && template === "swarm_explore" && opt.branchMode === "write" ? "select" : undefined);
   const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
   const steps = opt.customSteps
-    ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify)
+    ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy)
     : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
   buildDagSteps(steps, settings.actionRetry);
   const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
   if (isRunActive(existing)) throw new Error(`当前项目已有进行中的后台计划 (${existing!.runId})，请先处理或取消。`);
-  return { opt, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
+  return { opt: { ...opt, deliveryPolicy }, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
 }
 function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   const option = (values: readonly string[], description: string) =>
@@ -134,7 +147,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
-      branchMode: option(["read", "check", "action"], "swarm_explore only: branch mode — read (default), check, or action."),
+      branchMode: option(["read", "check", "action", "write"], "swarm_explore only: branch mode — read (default), check, action, or write (competing hypotheses, auto-enables deliveryPolicy='select')."),
+      deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
+      maxConcurrency: kit.num("Optional concurrency cap (1–4, default 4; set 1 or 2 for memory/GPU-heavy builds or experiments)."),
+      immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
       retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
       scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),
       briefTurns: kit.num(BRIEF_TURNS),
@@ -247,7 +263,11 @@ function controlStatus(run: RunState | null, stepId?: string, mode?: RailsSettin
 
 async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
   let run: RunState, heading: string;
-  if (params.action === "resume") {
+  if (params.action === "select") {
+    if (!stepId) throw new Error('action="select" 必须指定胜出分支的 stepId。');
+    run = await scheduler.selectWinner(stepId, runtime, brief?.humanPrompts);
+    heading = `已选定胜出分支 ${run.selectedWinnerStepId ?? stepId} 并淘汰其余分支。`;
+  } else if (params.action === "resume") {
     const cur = scheduler.getRun();
     if (deps.currentReply && !cur?.interrupted && (!scope || scope.runId !== cur?.runId)) {
       return textResult("恢复已拦截：需要用户明确要求继续当前任务。", { blocked: true });
@@ -279,10 +299,10 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
     approval: (args: Record<string, unknown>) => (args?.action === "status" ? "read" as const : "write" as const),
     formatApprovalDetails: (args: Record<string, unknown>) =>
       [args?.action && `action=${args.action}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason || args?.message).slice(0, 100)].filter(Boolean).join(" · "),
-    description: "Control the current session's dag_run (no runId arg): status, steer (mid-run guidance/queue to running step), pause/resume, extend, answer, cancel, or switch to 'direct' / 'layered' in assist mode.",
+    description: "Control the current session's dag_run (no runId arg): status, steer, pause/resume, extend, answer, select (promote one winning branch in deliveryPolicy='select'), cancel, or switch to 'direct' / 'layered' in assist mode.",
     parameters: kit.obj({
-      action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "cancel", "direct", "layered"]),
-      stepId: kit.str("Target step id for 'status', 'steer', 'answer', 'pause', 'resume' or 'cancel'. Omit for a whole-plan or all-running-steps operation."),
+      action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "select", "cancel", "direct", "layered"]),
+      stepId: kit.str("Target step id for 'status', 'steer', 'answer', 'select', 'pause', 'resume' or 'cancel'. Omit for a whole-plan or all-running-steps operation."),
       message: kit.str("Mid-run guidance/correction for action='steer' (delivered live to the active worker session or queued before pass, and synced into blind review criteria)."),
       deliverAs: kit.en(["steer", "followUp"], "For action='steer': 'steer' (default, interrupt at next turn boundary) or 'followUp' (queue after current completion)."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
@@ -316,7 +336,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
           const verb = action === "pause" ? "暂停" : "取消";
           return controlResult(ctx, settings, run, `已${verb}${stepId ? `步骤 ${stepId}` : "当前计划"}。`, scope);
         }
-        if (action !== "resume" && action !== "extend" && action !== "answer") return textResult(`未知 action "${action}"。`);
+        if (action !== "resume" && action !== "extend" && action !== "select" && action !== "answer") return textResult(`未知 action "${action}"。`);
         const request = { scheduler, runtime, params, stepId, scope, brief: deps.currentPrompts?.(cwd, params) };
         if (action !== "answer") return await continuePlan(deps, request);
         if (scope?.answering) return textResult("请等待上一条答复处理完成后，再分别转交其余答复。", { blocked: true });

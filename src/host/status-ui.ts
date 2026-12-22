@@ -92,7 +92,8 @@ function formatReview(status: string, unverified = 0) {
   return status + (unverified ? `(+${unverified} unverified)` : "");
 }
 export function formatPrerequisites(step: StepState): string {
-  return `前序步骤需全部通过 [${step.dependsOn.join(", ")}]`;
+  const label = step.join === "settled" ? "前序步骤需全部收口（至少 1 路通过）" : "前序步骤需全部通过";
+  return `${label} [${step.dependsOn.join(", ")}]`;
 }
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];
@@ -126,6 +127,9 @@ export function formatCompactStatus(run: RunState, diagnostic = false): string {
   if (run.undone) lines.push("undone=true 已撤回");
   if (run.autoApplied) lines.push(`autoApplied=true appliedFiles=[${formatFileList(run.appliedFiles ?? [], 10)}]`);
   if (run.autoApplyHoldReason) lines.push(`autoApplyHoldReason="${run.autoApplyHoldReason}"`);
+  if (run.deliveryPolicy === "select") lines.push(`deliveryPolicy=select${run.selectedWinnerStepId ? ` winner=${run.selectedWinnerStepId}` : " (awaiting select)"}`);
+  if (run.maxConcurrency) lines.push(`maxConcurrency=${run.maxConcurrency}`);
+  if (run.immutablePaths?.length) lines.push(`immutablePaths=[${formatFileList(run.immutablePaths, 8)}]`);
   if (run.modelFallbackNote) lines.push(`modelFallback="${run.modelFallbackNote}"`);
   if (run.workspaceFallbackNote) lines.push(`workspaceFallback="${run.workspaceFallbackNote}"`);
   if (run.error) lines.push(`runError: ${run.error}`);

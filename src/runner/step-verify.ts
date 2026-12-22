@@ -2,6 +2,7 @@ import path from "node:path";
 import { outputMismatch } from "./agent-method.ts";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { findImmutableViolations, resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import { safeLstat } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
@@ -304,6 +305,18 @@ function detectWriteZeroChange(
   return !prevOutputHash || shortHash(workerOutput.trim()) === prevOutputHash;
 }
 
+function immutableWriteFailure(
+  run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], zeroChange: boolean,
+): StepGateOutcome | null {
+  const frozen = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths);
+  const violated = findImmutableViolations(workspace.toProjectRelPaths(run, changedFiles), frozen, run.scopeDir);
+  if (!violated.length) return null;
+  return {
+    passed: false, failureKind: "verify", ...(zeroChange ? { zeroChange: true } : {}),
+    feedback: `步骤修改了冻结只读路径（${violated.join(", ")}），已拒绝在篡改状态下执行校验；请还原这些冻结文件并仅修改实现代码。`,
+  };
+}
+
 export async function verifyAndReviewWriteStep(
   input: VerifyAttempt, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>, persist: () => void,
 ): Promise<StepGateOutcome> {
@@ -332,6 +345,8 @@ export async function verifyAndReviewWriteStep(
   step.changedFiles = committed.changedFiles;
   step.commitSha = (committed.changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
   const zeroChange = detectWriteZeroChange(step, prevCommitSha, prevOutputHash, input.workerOutput, isMergeRes);
+  const immFail = immutableWriteFailure(run, input.runtime.isProjectTrusted, committed.changedFiles, zeroChange);
+  if (immFail) return immFail;
   const newIgnored = workspace.listWorkspaceIgnoredFiles(run, workDir).filter((f) => !baselineIgnored.has(f));
   step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...newIgnored])];
   if (newIgnored.length) persist();

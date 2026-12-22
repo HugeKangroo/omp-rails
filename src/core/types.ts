@@ -6,7 +6,8 @@ export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor",
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "check" | "action" | "write";
 export type WorkspaceDriverKind = "ovnfs" | "git";
-type JoinPolicy = "all";
+export type DeliveryPolicy = "merge" | "select";
+export type JoinPolicy = "all" | "settled";
 export type ApplyMode = "auto" | "confirm";
 type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
@@ -71,5 +72,6 @@ export interface RunState {
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
+  deliveryPolicy?: DeliveryPolicy; selectedWinnerStepId?: string; maxConcurrency?: number; immutablePaths?: string[];
   previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[];
 }

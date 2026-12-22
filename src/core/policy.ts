@@ -1,5 +1,5 @@
 import path from "node:path";
-import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
+import { collectSensitiveGovernance, findImmutableViolations, loadProjectDocSyncRules } from "./doc-governance.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths } from "./tool-observation.ts";
@@ -34,6 +34,7 @@ export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
   directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean; readBudget?: MainReadBudget;
+  immutablePaths?: readonly string[];
 }
 
 const ALLOW: PolicyDecision = { action: "allow" };
@@ -202,6 +203,14 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   return ALLOW;
 }
 
+function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, patterns?: readonly string[]): PolicyDecision | null {
+  if (!patterns?.length || !rawPaths.length) return null;
+  const rels = normalizeRepoTargets(rawPaths, cwd, cwd);
+  const hits = findImmutableViolations(rels, patterns);
+  if (!hits.length) return null;
+  return block("L2", `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`);
+}
+
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), cls = classifyToolCapability(input.pi, rawName);
   const stepMode = input.stepMode ?? "write";
@@ -209,15 +218,20 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
     if ((stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
       return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
     }
+    const imm = checkWorkerImmutablePaths(extractBashProtectedTargets(input.ev.input.command), input.cwd, input.immutablePaths);
+    if (imm) return imm;
   }
   if (stepMode === "read" || cls === "control" || cls === "read_only") return ALLOW;
   if (cls === "local_file_mutate") {
     if (stepMode === "action" || stepMode === "check") {
       return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。`);
     }
-    if (extractDirectWritePaths(input.ev).some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
+    const targets = extractDirectWritePaths(input.ev);
+    if (targets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
       return block("L2", "请使用当前副本内的文件路径，交付由主会话处理。");
     }
+    const imm = checkWorkerImmutablePaths(targets, input.cwd, input.immutablePaths);
+    if (imm) return imm;
   } else if (stepMode === "check" && cls === "external") {
     return block("L1", `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。`);
   }

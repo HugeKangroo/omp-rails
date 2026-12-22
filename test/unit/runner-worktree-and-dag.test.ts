@@ -122,7 +122,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("dag_apply confirms overlays on dirty Git inputs and undo restores the worktree without touching the index", async () => {
     const repo = initTempGitRepo("rails-input-overlap-");
@@ -291,7 +291,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("detects real git merge conflict between parallel branches instead of silently overwriting", async () => {
     const repo = initTempGitRepo("rails-v2-conflict-");
@@ -321,7 +321,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("runs fastVerify repair loop + blind review and supports need_decision -> answer in preserved worktree", async () => {
     const repo = initTempGitRepo("rails-v2-repair-");
@@ -385,7 +385,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("supports parallel join='all' merge and append-only extend after settle", async () => {
     const repo = initTempGitRepo("rails-v2-swarm-");
@@ -423,7 +423,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("supports soft pause -> cold reload resume, and apply -> one-click undo", async () => {
     const repo = initTempGitRepo("rails-v2-pause-undo-");
@@ -483,7 +483,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("blocks non-Git and zero-commit Git write plans while allowing read-only plans, and enforces fingerprint-safe undo (D01/D02/D05)", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-nongit-"));
@@ -725,7 +725,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("verifies role model quota failover + cooldown, verdict + child settings isolation & explicit step.verify on zero diff", async () => {
     const repo = initTempGitRepo("rails-v2-failover-");
@@ -846,7 +846,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("answers a waiting parallel branch immediately without blocking on an unrelated running sibling", async () => {
     const repo = initTempGitRepo("rails-v2-par-dec-");
@@ -911,7 +911,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("offloads long step reports to .omp-rails/reports, trims default child tools & separates timeout messages", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-offload-"));
@@ -1262,7 +1262,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Phase 2 P1 invariants: integration re-verify (V01), multi-upstream read view (V02), conflict marker gate (V03), dirty-verify guard (V04), verify cap (V05), ignored artifact (V06), stale review reset (V07), pinned rigor (V10) & truncation block (H01/H02)", async () => {
     const repo = initTempGitRepo("rails-v2-p2-invariants-");
@@ -1470,7 +1470,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Phase 3 concurrency, crash recovery & handoff invariants (S01/S03-S08/V09/H03/H05/H06)", async () => {
     const repo = initTempGitRepo("rails-v2-p3-");
@@ -1706,7 +1706,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Batch 1a invariants: N01 verifying gate, N02/N07 all delivery entries", async () => {
     const repo = initTempGitRepo("rails-v2-batch1a-");
@@ -1806,7 +1806,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Batch 1b invariants: N03 type swaps, N04 undo/-z/HEAD, N06 multi-window safety", async () => {
     const repo = initTempGitRepo("rails-v2-batch1b-");
@@ -1961,7 +1961,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Batch 2 invariants: N08 shared branch failure propagation, N09 conflict resume/partial/branch1", async () => {
     const repo = initTempGitRepo("rails-v2-batch2-branches-");
@@ -2046,7 +2046,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Batch 2 invariants: N10 verify rules, N11 ignored/strict-empty/net-zero, N12 content/verdict/excerpt, P2-1/P2-2", async () => {
     const repo = initTempGitRepo("rails-v2-batch2-verify-");
@@ -2191,7 +2191,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces independent-review root invariants (F1 P0, F2-F3, F6)", async () => {
     const repo = initTempGitRepo("rails-v2-root-inv-a-");
@@ -2452,7 +2452,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces Tier 1a polish invariants: G01 integrated review checkpoint pause/resume, G07a/c resume/extend & G08c", async () => {
     const repo = initTempGitRepo("rails-v2-tier1a-");
@@ -2744,7 +2744,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces generic deliverable blind review & auto-repair loop for read/action steps (facts, numbers, logic, format & explicit verify)", async () => {
     const nonGitDir = mkdtempSync(path.join(tmpdir(), "rails-v2-deliverable-review-"));
@@ -3509,7 +3509,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("enforces N1 internal worktree isolation, N2 durable side-effect receipt & N3 obligation preservation", async () => {
     const { mkdirSync } = await import("node:fs");

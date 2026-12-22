@@ -840,7 +840,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
       // dag_run supports template='swarm_explore' with branchMode='action' in non-Git dirs and validates invalid branchMode:
       const badBranchMode = await tools.get("dag_run")!.execute("d-bad", {
-        goal: "Invalid mode", template: "swarm_explore", branchMode: "write",
+        goal: "Invalid mode", template: "swarm_explore", branchMode: "invalid",
       }, undefined, undefined, ctx);
       expect(badBranchMode.content[0].text).toContain("未知 branchMode");
 

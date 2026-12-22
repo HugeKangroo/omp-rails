@@ -64,6 +64,38 @@ function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   };
 }
 
+export function loadProjectImmutablePaths(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): string[] {
+  let patterns: string[] = [];
+  forEachProjectOverride(cwd, isProjectTrusted, "immutablePaths", onWarning, (file, root) => {
+    const raw = readPluginOverrideSettings(file, onWarning).section?.immutablePaths;
+    if (raw === undefined) return;
+    if (!Array.isArray(raw)) { onWarning?.(`Ignored immutablePaths in ${file}: expected an array.`); return; }
+    patterns = [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, root)).filter((x): x is string => x !== null))];
+  });
+  return patterns;
+}
+export function normalizeImmutablePatterns(cwd: string, raw?: readonly string[]): string[] {
+  if (!raw?.length) return [];
+  return [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
+}
+export function resolveEffectiveImmutablePaths(cwd: string, isProjectTrusted: boolean, runPatterns?: readonly string[]): string[] {
+  const fromProject = loadProjectImmutablePaths(cwd, isProjectTrusted);
+  const fromRun = normalizeImmutablePatterns(cwd, runPatterns);
+  return [...new Set([...fromProject, ...fromRun])];
+}
+export function findImmutableViolations(changedFiles: readonly string[], patterns: readonly string[], scopeDir?: string): string[] {
+  if (!patterns.length || !changedFiles.length) return [];
+  const pfx = scopeDir ? `${normalizeRelPath(scopeDir).replace(/\/+$/, "")}/` : "";
+  const hits: string[] = [];
+  for (const file of changedFiles) {
+    const norm = normalizeRelPath(file);
+    if (!norm) continue;
+    const stripped = pfx && norm.startsWith(pfx) ? norm.slice(pfx.length) : norm;
+    if (matchesGlobList(norm, patterns) || (stripped !== norm && matchesGlobList(stripped, patterns))) hits.push(norm);
+  }
+  return [...new Set(hits)].sort();
+}
+
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
   let rules: DocSyncRule[] | undefined;
   forEachProjectOverride(cwd, isProjectTrusted, "docSyncRules", onWarning, (file, root) => {

@@ -1,4 +1,4 @@
-import type { ActionRetry, RunStatus, StepInput, StepMode, StepState } from "./types.ts";
+import type { ActionRetry, DeliveryPolicy, JoinPolicy, RunState, RunStatus, StepInput, StepMode, StepState } from "./types.ts";
 
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
@@ -28,8 +28,9 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
   const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
   const handoff = input.handoff && { acceptance: cleanStringList(input.handoff.acceptance), verify: cleanStringList(input.handoff.verify) };
   const retryable = typeof input.retryable === "boolean" ? input.retryable : input.mode === "action" && retry === "auto";
+  const join: JoinPolicy = input.join === "settled" ? "settled" : "all";
   return {
-    id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join: "all",
+    id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join,
     ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
     ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
@@ -51,6 +52,9 @@ function validateStepFields(step: StepState, steps: readonly StepState[]): void 
   for (const dep of step.dependsOn) if (!steps.some(s => s.id === dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
   if (step.mode === "read" && count) {
     throw new Error(`Read-only step "${step.id}" cannot run verify commands; use mode="check" for isolated local verification.`);
+  }
+  if (step.join === "settled" && step.mode !== "read") {
+    throw new Error(`Step "${step.id}" uses join="settled", which is only supported on mode="read" synthesis/comparison steps.`);
   }
   const badCmd = commands.find((cmd) => !isValidVerifyCommand(cmd));
   if (badCmd !== undefined) {
@@ -122,13 +126,17 @@ const passed = (step: StepState) => step.status === "passed";
 
 export function isStepReady(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   const deps = dependencies(step, byId);
-  return step.status === "pending" && deps.length === step.dependsOn.length && deps.every(passed);
+  if (step.status !== "pending" || deps.length !== step.dependsOn.length) return false;
+  if (step.join === "settled") return deps.length > 0 && deps.every(d => !isStepActive(d)) && deps.some(passed);
+  return deps.every(passed);
 }
 
 export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   if (step.status !== "pending" && step.status !== "paused") return false;
   const deps = dependencies(step, byId);
-  return deps.length !== step.dependsOn.length || !deps.every(dep => passed(dep) || isStepActive(dep));
+  if (deps.length !== step.dependsOn.length) return true;
+  if (step.join === "settled") return !deps.some(isStepActive) && !deps.some(passed);
+  return !deps.every(dep => passed(dep) || isStepActive(dep));
 }
 
 export function findReadySteps(steps: readonly StepState[]): StepState[] {
@@ -198,6 +206,18 @@ export function collectTerminalWriteSteps(steps: readonly StepState[]): StepStat
   const covered = new Set(writes.flatMap(s => collectUpstreamWriteSteps(s, steps)));
   return writes.filter(s => !covered.has(s));
 }
+export function resolveDeliverableWriteSteps(run: Pick<RunState, "steps" | "deliveryPolicy" | "selectedWinnerStepId">): StepState[] {
+  const terminal = collectTerminalWriteSteps(run.steps);
+  if (run.deliveryPolicy !== "select") return terminal;
+  if (!run.selectedWinnerStepId) return [];
+  return terminal.filter(s => s.id === run.selectedWinnerStepId);
+}
+export function winnerLineageIds(steps: readonly StepState[], winnerId: string): Set<string> {
+  return collectAncestorIds([winnerId], new Map(steps.map(s => [s.id, s])));
+}
+export function isAwaitingWinnerSelect(run: Pick<RunState, "steps" | "deliveryPolicy" | "selectedWinnerStepId">): boolean {
+  return run.deliveryPolicy === "select" && !run.selectedWinnerStepId && !run.steps.some(isStepActive) && collectTerminalWriteSteps(run.steps).length > 0;
+}
 
 export function isLinearPlan(steps: readonly StepState[]): boolean {
   if (steps.length <= 1) return true;
@@ -207,11 +227,23 @@ export function isLinearPlan(steps: readonly StepState[]): boolean {
     && parents.length === steps.length - 1 && new Set(parents).size === parents.length;
 }
 
-export function projectRunStatus(steps: readonly StepState[]): RunStatus {
+export function projectRunStatus(steps: readonly StepState[], deliveryPolicy?: DeliveryPolicy, selectedWinnerStepId?: string): RunStatus {
   if (steps.some((s) => s.status === "running")) return "running";
   if (steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";
   if (steps.some((s) => s.status === "paused")) return "paused";
   if (steps.some((s) => s.status === "pending")) return "running";
+  if (deliveryPolicy === "select") {
+    const candidates = collectTerminalWriteSteps(steps);
+    if (!selectedWinnerStepId) {
+      if (candidates.length > 0) return "paused";
+      if (steps.some(s => s.status === "failed")) return "failed";
+      return steps.some(s => s.status === "cancelled") ? "cancelled" : "completed";
+    }
+    const lineage = winnerLineageIds(steps, selectedWinnerStepId);
+    const bad = steps.filter(s => lineage.has(s.id) && isUnfinishedStep(s));
+    if (bad.length) return "failed";
+    return candidates.some(c => c.id === selectedWinnerStepId) ? "ready_to_apply" : "completed";
+  }
   const incomplete = steps.filter(isUnfinishedStep);
   const hasMutations = steps.some((s) => s.status === "passed" && (Boolean(s.commitSha) || s.changedFiles.length > 0));
   if (incomplete.length) return hasMutations || incomplete.some(s => s.status === "failed") ? "failed" : "cancelled";

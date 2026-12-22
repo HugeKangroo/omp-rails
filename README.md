@@ -69,7 +69,7 @@ omp
 
   你可以按步骤精确控制范围，例如说“只恢复本地分析，先别导出”。若所配可选角色模型（OMP `/model` 中的 `Rails Brain` / `Rails Worker` 或旧版 `brainModel` / `workerModel`）配额耗尽或服务异常，插件会自动回退到当前主会话活跃模型完成执行或独立复核；若连主会话模型也暂时断网或无可用额度，已完成步骤和待复核快照会原地封存为暂停状态，恢复网络或切换可用模型后继续即可直接从断点补审或续跑，不会作废已完成成果。
 
-  并行执行的分支可在 Agent Hub 查看。合并发生冲突时保留分支快照和冲突文件清单，解决后还需重新验收。
+  并行执行的分支可在 Agent Hub 查看。默认合并模式（`deliveryPolicy="merge"`）发生冲突时保留分支快照和冲突文件清单，解决后还需重新验收。做多方案实验或算法调优时，可按竞优模式（`deliveryPolicy="select"` 或 `swarm_explore` 传 `branchMode="write"`）并行改同一批文件、允许部分失败支路不影响汇总（裁判 `read` 步骤用 `join="settled"`），对比实测后调用 `dag_control(action="select")` 仅晋升唯一冠军并自动丢弃其余分支（也可 `discard` 全部放弃）。内存或算力紧张的任务可通过 `maxConcurrency`（`1..4`）限制并发数；评测脚本、基准数据等需防执行期篡改的路径可通过项目 `.omp/plugin-overrides.json` 或单次 `dag_run(immutablePaths: [...])` 设为冻结只读（调用期与校验前双闸门阻断）。
 
 - **一次性外部操作与重试**
 
@@ -113,7 +113,7 @@ omp
 
 ## 4. 极简设置与可选诊断命令
 
-在 OMP 的 **`/settings → Plugins → omp-rails`** 设置 3 项全局意图偏好，在 OMP 原生 **`/model`** 选择器中按需为 **`Rails Brain`**（只读分析、独立盲审与升级返修）和 **`Rails Worker`**（文件修改、本地核验与外部操作）绑定模型（插件启动时自动注册这两个原生角色标签，未绑定则自动继承当前主会话活跃模型，无需手改配置；已有的旧版 `brainModel`/`workerModel` 覆盖仍自动向后兼容）。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands` 和 `docSyncRules`。
+在 OMP 的 **`/settings → Plugins → omp-rails`** 设置 3 项全局意图偏好，在 OMP 原生 **`/model`** 选择器中按需为 **`Rails Brain`**（只读分析、独立盲审与升级返修）和 **`Rails Worker`**（文件修改、本地核验与外部操作）绑定模型（插件启动时自动注册这两个原生角色标签，未绑定则自动继承当前主会话活跃模型，无需手改配置；已有的旧版 `brainModel`/`workerModel` 覆盖仍自动向后兼容）。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands`、`docSyncRules`、`requireApproval` 与 `immutablePaths`（执行期冻结只读路径）。
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |

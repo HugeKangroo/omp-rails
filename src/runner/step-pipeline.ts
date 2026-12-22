@@ -2,6 +2,7 @@ import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
 import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
+import { resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import { SAFE_RUN_ID_RE, safeLstat } from "../core/paths.ts";
 import { blockingReceipt, requiresReconciliation } from "../core/receipts.ts";
 import {
@@ -34,7 +35,8 @@ export function prepareStepWorkDir(
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
-  if (step.mode === "read" && !upstreamWrites.length) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
+  const skipCompetingMerge = step.mode === "read" && run.deliveryPolicy === "select" && upstreamWrites.length > 1;
+  if (step.mode === "read" && (!upstreamWrites.length || skipCompetingMerge)) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
   workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
@@ -150,9 +152,11 @@ async function invokeWorkerTurn(
   const changes = changesSince(run, step);
   if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
+  const immutablePaths = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.immutablePaths);
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes,
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
+    ...(immutablePaths.length ? { immutablePaths } : {}),
     ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,

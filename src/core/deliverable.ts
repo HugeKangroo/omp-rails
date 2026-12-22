@@ -167,7 +167,16 @@ export function collectUpstreamDeliverables(run: RunState, step: StepState, chan
   let summaries = 0;
   for (const [id, depth] of nearestFirst) {
     const source = byId.get(id);
-    if (!source || id === step.id || source.status !== "passed") continue;
+    if (!source || id === step.id) continue;
+    if (source.status !== "passed") {
+      if (depth === 0 && step.join === "settled") {
+        direct.push({
+          id, title: source.title, summary: `[${source.status}] ${source.error ?? "该竞优分支未通过"}`,
+          checks: source.verifyRuns?.map(checkEvidence),
+        });
+      }
+      continue;
+    }
     const { title, summary, reportPath, reportToc, receiptPath, artifacts, decisionHistory } = source;
     const unverified = deliveryGaps(source);
     const evidence = unverified.length || decisionHistory?.length || reportPath || receiptPath;

@@ -46,7 +46,7 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: omit by default (balanced merges multi-write checks into one final blind review); pass true only for extra per-step review, false to skip optional review."),
     retryable: kit.bool("Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation (payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent operations. Ignored on write steps."),
-    join: kit.en(["all"], "Advanced: 'all' (default, wait for all dependsOn steps)."),
+    join: kit.en(["all", "settled"], "Advanced: 'all' (default, wait for all dependsOn to pass) or 'settled' (read-only comparison step: runs once all dependsOn settle with >=1 passed)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: brief constraints, order, or fallback only (never include secrets or multi-KB line-by-line code/test specs — workers read the repo and SPEC directly)."),
     useSkills: kit.arr(kit.str(), "Advanced: preload selected visible OMP skill names (fixed on retry)."),

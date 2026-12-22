@@ -7,10 +7,10 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
-  collectTerminalWriteSteps, stepCommands,
+  collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, resolveDeliverableWriteSteps, stepCommands, winnerLineageIds,
   isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
 } from "../core/dag-graph.ts";
-import type { ActionRetry, ApplyMode, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
+import type { ActionRetry, ApplyMode, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
 import {
   cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace,
@@ -25,15 +25,21 @@ export interface DecisionAnswerOptions {
 export interface StartRunInputBase {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
   acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
-  applyMode?: ApplyMode; autoApplySession?: string; steps: StepInput[];
+  applyMode?: ApplyMode; autoApplySession?: string; deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number;
+  immutablePaths?: readonly string[]; steps: StepInput[];
 }
-export const hasUnfinishedWork = (run: RunState): boolean => run.steps.some(isUnfinishedStep);
+export function hasUnfinishedWork(run: RunState): boolean {
+  if (run.deliveryPolicy !== "select") return run.steps.some(isUnfinishedStep);
+  if (!run.selectedWinnerStepId) return true;
+  const lineage = winnerLineageIds(run.steps, run.selectedWinnerStepId);
+  return run.steps.some(s => lineage.has(s.id) && isUnfinishedStep(s));
+}
 export const isCandidateVerified = (run: RunState, expectedConfigHash?: string): boolean =>
   run.schemaVersion === RUN_SCHEMA_VERSION && !hasUnfinishedWork(run) && Boolean(run.candidateCommit)
   && run.verifiedCandidateCommit === run.candidateCommit && Boolean(run.verifiedConfigHash)
   && (!expectedConfigHash || run.verifiedConfigHash === expectedConfigHash);
 export function projectSafeRunStatus(run: RunState, phase: "status" | "integrate" = "status"): RunStatus {
-  const projected = projectRunStatus(run.steps);
+  const projected = projectRunStatus(run.steps, run.deliveryPolicy, run.selectedWinnerStepId);
   if (projected === "failed" && !run.steps.some(s => s.status === "failed")) {
     run.error ??= "任务有未完成的步骤，已保留隔离成果。请核对未完成项，不能直接写回部分改动。";
   }
@@ -68,7 +74,7 @@ function normalizeLegacySteps(steps: StepState[]): void {
 }
 export function normalizeHydratedRun(loaded: RunState): RunState {
   normalizeLegacySteps(loaded.steps);
-  const hasTerminalWrites = Boolean(loaded.baseCommit) && collectTerminalWriteSteps(loaded.steps).length > 0;
+  const hasTerminalWrites = Boolean(loaded.baseCommit) && resolveDeliverableWriteSteps(loaded).length > 0;
   if (loaded.status === "waiting_decision" && !loaded.steps.some((s) => s.status === "waiting_decision" && Boolean(s.decision))) {
     loaded.status = projectSafeRunStatus(loaded);
   }
@@ -96,6 +102,7 @@ export function createInitialRunState(params: {
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string;
   goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
   template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
+  deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number; immutablePaths?: readonly string[];
   steps: StepState[]; settings: RailsSettings; priorRun?: RunState | null;
 }): RunState {
   const now = Date.now(), sid = normalizeSessionId(params.sessionId);
@@ -108,6 +115,9 @@ export function createInitialRunState(params: {
     ...(params.context?.trim() ? { context: params.context.trim() } : {}), ...(planAcc?.length ? { acceptance: [...new Set(planAcc)] } : {}),
     ...(planVer?.length ? { verify: planVer } : {}), ...(params.template ? { template: params.template } : {}),
     applyMode: params.applyMode, autoApplySession: params.autoApplySession,
+    ...(params.deliveryPolicy ? { deliveryPolicy: params.deliveryPolicy } : {}),
+    ...(params.maxConcurrency ? { maxConcurrency: params.maxConcurrency } : {}),
+    ...(params.immutablePaths?.length ? { immutablePaths: [...params.immutablePaths] } : {}),
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir,
     status: "running", steps: params.steps, spentUsd: 0,
@@ -158,6 +168,7 @@ export function appendExtendedSteps(
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
     if (run.status !== "verifying") releaseInternalCandidateWorkspace(run);
+    run.selectedWinnerStepId = undefined;
     clearRunCandidate(run);
   } else invalidateCandidateVerification(run);
   Object.assign(run, { steps, error: undefined, ownerPid: process.pid, status: "running" });
@@ -234,13 +245,31 @@ export function applyStepDecisionAnswer(
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
 }
+export function resolveSelectableWinner(run: RunState, stepId: string): StepState {
+  if (run.deliveryPolicy !== "select") throw new Error('当前计划未启用竞优模式（deliveryPolicy="select"），无需选定胜出分支。');
+  if (run.steps.some(isStepActive)) throw new Error("竞优分支尚未全部结束，请等待各路完成后再选定胜出分支。");
+  const candidates = collectTerminalWriteSteps(run.steps);
+  if (!candidates.length) throw new Error("当前没有可供晋升的已通过写分支。");
+  const direct = candidates.find(s => s.id === stepId);
+  if (direct) return direct;
+  const target = run.steps.find(s => s.id === stepId && s.status === "passed");
+  if (target) {
+    const up = collectUpstreamWriteSteps(target, run.steps).filter(u => candidates.some(c => c.id === u.id));
+    if (up.length === 1) return up[0]!;
+  }
+  throw new Error(`步骤 "${stepId}" 不是可晋升的已通过竞优分支；可选：${candidates.map(c => c.id).join(", ")}。`);
+}
 export const needsCandidateVerificationOrRebuild = (run: RunState, expectedConfigHash?: string): boolean => {
   if (!run.baseCommit || run.steps.some(isStepActive)) return false;
-  if (collectTerminalWriteSteps(run.steps).length > 0 && !isCandidateVerified(run, expectedConfigHash)) return true;
+  if (resolveDeliverableWriteSteps(run).length > 0 && !isCandidateVerified(run, expectedConfigHash)) return true;
   return run.status === "paused" && run.candidateCommit === run.baseCommit;
 };
-const isSupersededPreMergeWrite = (run: RunState, step: StepState): boolean =>
-  step.mode === "write" && Boolean(run.integratedReview) && run.steps.filter((s) => s.mode === "write" && s.status === "passed").length > 1;
+const isSupersededPreMergeWrite = (run: RunState, step: StepState): boolean => {
+  if (run.deliveryPolicy === "select" && run.selectedWinnerStepId && step.mode === "write") {
+    return !winnerLineageIds(run.steps, run.selectedWinnerStepId).has(step.id);
+  }
+  return step.mode === "write" && Boolean(run.integratedReview) && run.steps.filter((s) => s.mode === "write" && s.status === "passed").length > 1;
+};
 function stepUnverifiedNotes(step: StepState, skipDeliveryGaps = false): string[] {
   const risk = externalWarning(step);
   const notes = !skipDeliveryGaps && step.status === "passed" ? deliveryGaps(step) : [];
@@ -305,6 +334,11 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
   if (run.status === "paused") {
+    if (isAwaitingWinnerSelect(run)) {
+      const candidates = collectTerminalWriteSteps(run.steps);
+      return `并行竞优分支已全部收口，尚未合并或写回工作区（可选胜出分支：${candidates.map(c => c.id).join(", ")}）。`
+        + '请对比各路实测结果后调用 dag_control(action="select", stepId="<胜出步骤id>") 晋升唯一冠军（其余自动丢弃），若都不达标请调用 dag_apply(action="discard") 全部放弃。';
+    }
     const why = run.error ?? run.steps.find((s) => s.status === "paused" && s.error)?.error;
     return `任务已暂停${why ? `（${why}）` : ""}，已完成成果与断点已封存保留，尚未写回工作区。恢复后按用户指定范围调用 dag_control(action="resume", stepId=...) 或 cancel（整单恢复省略 stepId，无需重跑已完成步骤）。${sealed}`;
   }

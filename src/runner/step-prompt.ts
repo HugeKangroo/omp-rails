@@ -71,7 +71,7 @@ export interface PlanContext {
 }
 export interface StepTurnRequest extends PlanContext {
   step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
-  parentAgentId?: string; rootSessionId?: string;
+  parentAgentId?: string; rootSessionId?: string; immutablePaths?: readonly string[];
   upstreamSummaries: readonly UpstreamDeliverable[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
@@ -197,7 +197,7 @@ export function assignmentSections(
   return parts;
 }
 export function buildStepUserPrompt(
-  input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair" | "inlineBudget">,
+  input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair" | "inlineBudget" | "immutablePaths">,
 ): string {
   const parts: string[] = [];
   const budget = createInlineBudget(input.inlineBudget);
@@ -205,6 +205,9 @@ export function buildStepUserPrompt(
     parts.push("[READ-ONLY REPAIR MODE: One-time external tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
   parts.push(...assignmentSections(input, input.upstreamSummaries, budget));
+  if (input.step.mode === "write" && input.immutablePaths?.length) {
+    parts.push(`Frozen read-only paths (NEVER modify, delete, or overwrite during this run — any edit fails verification):\n- ${input.immutablePaths.join("\n- ")}`);
+  }
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const commands = stepCommands(input.step);
   if (commands?.length) {

@@ -1,5 +1,5 @@
-import { collectTerminalWriteSteps } from "../core/dag-graph.ts";
-import { inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
+import { findImmutableViolations, inspectChangedGovernance, resolveEffectiveImmutablePaths, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
@@ -80,7 +80,7 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
   if (projected === "completed" && pendingPlanCheck) {
     enterZeroDiffPlanVerify(run);
   } else if (projected === "ready_to_apply" && hasWorkspace) {
-    const terminalWrites = collectTerminalWriteSteps(run.steps);
+    const terminalWrites = resolveDeliverableWriteSteps(run);
     if (terminalWrites.length === 0) {
       if (pendingPlanCheck) enterZeroDiffPlanVerify(run); else run.status = "completed";
     } else if (terminalWrites.some((t) => !t.commitSha || !workspace.workspaceSnapshotExists(run, t.commitSha))) {
@@ -225,6 +225,13 @@ function checkPatchApproval(
   const current = inspectCandidate(run, (dir) => inspectRunGovernance(run, isProjectTrusted, approved.changedFiles, dir));
   if (sensitiveKey(current) !== approved.sensitiveKey) return "受保护文件或符号链接映射已变化，请重新预览并确认。";
 }
+function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
+  const frozen = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths);
+  const violated = findImmutableViolations(workspace.toProjectRelPaths(run, files), frozen, run.scopeDir);
+  if (violated.length > 0) return `候选改动包含冻结只读路径（${violated.join(", ")}），已阻止写回工作区。`;
+  const escaping = files.filter((f) => parentEscapesWorkspace(targetDir, f));
+  if (escaping.length > 0) return `候选改动包含越界或受保护内部路径（${escaping.join(", ")}），已阻止写回工作区。`;
+}
 export function executeRunApply(
   run: RunState, isProjectTrusted: boolean, onBeforePatch: (() => void) | undefined, approved: ApprovedApplyTarget, canAutoApply?: () => boolean,
 ): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
@@ -234,8 +241,8 @@ export function executeRunApply(
   if (run.status === "completed") return { ok: true, appliedFiles: [] };
   const targetDir = workspace.resolveRunTargetDir(run), files = workspace.listWorkspaceChangedFiles(run, run.baseCommit!, run.candidateCommit!);
   if (!sameFiles(approved.changedFiles, workspace.toProjectRelPaths(run, files))) return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
-  const escapingPaths = files.filter((f) => parentEscapesWorkspace(targetDir, f));
-  if (escapingPaths.length > 0) return fail(`候选改动包含越界或受保护内部路径（${escapingPaths.join(", ")}），已阻止写回工作区。`);
+  const scopeErr = checkApplyFileScope(run, targetDir, files, isProjectTrusted);
+  if (scopeErr) return fail(scopeErr);
   let undo: ReturnType<typeof prepareUndo>;
   try { undo = prepareUndo(run, targetDir, files, approved); }
   catch (err) { return fail(`撤回备份失败，未写回任何文件。${err instanceof Error ? err.message : String(err)}`); }

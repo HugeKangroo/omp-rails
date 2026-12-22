@@ -1,5 +1,6 @@
-import { collectTerminalWriteSteps, stepCommands } from "../core/dag-graph.ts";
+import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
+import { findImmutableViolations, resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
@@ -15,7 +16,13 @@ export interface IntegratedVerifyResult {
 export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
   settings?: RailsSettings; signal?: AbortSignal;
 }
-export const passedWriteSteps = (run: RunState) => run.steps.filter((s) => s.mode === "write" && s.status === "passed");
+export function passedWriteSteps(run: RunState): StepState[] {
+  const all = run.steps.filter((s) => s.mode === "write" && s.status === "passed");
+  if (run.deliveryPolicy !== "select") return all;
+  if (!run.selectedWinnerStepId) return [];
+  const lineage = winnerLineageIds(run.steps, run.selectedWinnerStepId);
+  return all.filter((s) => lineage.has(s.id));
+}
 export function integratedVerifyPlan(run: RunState, writes: readonly StepState[] = passedWriteSteps(run)) {
   const plan = run.verify ?? [];
   const commands = writes.flatMap(s => (writes.length === 1 ? stepCommands(s) : s.verify) ?? []);
@@ -33,7 +40,7 @@ function coversPlan(run: RunState, step: StepState, hash: string): boolean {
 export function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit: string, fullChanged: readonly string[], currentHash: string): boolean {
   if (!run.baseCommit) return false;
   const passedWrites = passedWriteSteps(run);
-  const terminalWrites = collectTerminalWriteSteps(run.steps);
+  const terminalWrites = resolveDeliverableWriteSteps(run);
   if (terminalWrites.length !== 1) return false;
   const only = terminalWrites[0]!;
   if (only.commitSha !== candidateCommit || only.verifiedCommitSha !== candidateCommit) return false;
@@ -45,7 +52,7 @@ export function isAlreadyFullyVerifiedSingleStep(run: RunState, candidateCommit:
 export function hasPendingPlanLevelChecks(run: RunState, passedWrites: readonly StepState[], isProjectTrusted: boolean): boolean {
   if (passedWrites.length === 0) return false;
   if (!run.verify?.length && !run.acceptance?.length && run.rigor === "fast") return false;
-  const terminalWrites = collectTerminalWriteSteps(run.steps);
+  const terminalWrites = resolveDeliverableWriteSteps(run);
   const candidate = terminalWrites.length === 1
     ? terminalWrites[0]
     : (terminalWrites.length === 0 && passedWrites.length === 1 ? passedWrites[0] : undefined);
@@ -79,7 +86,7 @@ async function maybeReviewIntegratedCandidate(
   if ((!options.reviewStep && !options.pi) || !effectiveSettings) return { ok: true };
   const allOptedOut = run.rigor === "fast" && passedWrites.length > 0 && passedWrites.every((s) => s.review === false);
   const acceptance = [...new Set([...(run.acceptance ?? []), ...passedWrites.flatMap((s) => s.acceptance ?? [])])];
-  const termWrites = collectTerminalWriteSteps(run.steps);
+  const termWrites = resolveDeliverableWriteSteps(run);
   const depIds = (termWrites.length > 0 ? termWrites : passedWrites).map((s) => s.id);
   const decisionHistory = run.steps.filter((s) => s.status === "passed").flatMap((s) => s.decisionHistory ?? []);
   const synthStep: StepState = {
@@ -121,6 +128,9 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   }
   const passedWrites = passedWriteSteps(run);
   const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
+  const frozen = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, options.isProjectTrusted, run.immutablePaths);
+  const violated = findImmutableViolations(projectChangedFiles, frozen, run.scopeDir);
+  if (violated.length > 0) return { ok: false, reason: `候选改动触及冻结只读路径（${violated.join(", ")}），已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
@@ -170,7 +180,7 @@ export function applyIntegratedVerifyOutcome(
       }
     }
   } else if (check.reviewPaused) {
-    const termKey = collectTerminalWriteSteps(run.steps).map((t) => t.commitSha ?? "").join(",");
+    const termKey = resolveDeliverableWriteSteps(run).map((t) => t.commitSha ?? "").join(",");
     run.pendingIntegratedReview = {
       output: "", commitSha: expectedCandidate, ...(termKey ? { baseCommit: termKey } : {}),
       ...(check.configHash ? { verifiedConfigHash: check.configHash } : {}),
