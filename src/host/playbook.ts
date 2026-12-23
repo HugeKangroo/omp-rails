@@ -135,6 +135,16 @@ export function inspectHostPromptAnchors(existingSystemPrompt: unknown): { match
   return { matched, missing };
 }
 
+export function detectHostPromptAnchorDrift(existingSystemPrompt: unknown): string[] {
+  const parts = Array.isArray(existingSystemPrompt)
+    ? existingSystemPrompt.filter((p): p is string => typeof p === "string")
+    : (typeof existingSystemPrompt === "string" ? [existingSystemPrompt] : []);
+  const joined = parts.join("\n");
+  if (!joined.includes("# Engineering") && !joined.includes("⁂ Runtime")) return [];
+  const { missing } = inspectHostPromptAnchors(parts);
+  return missing.filter((id) => id !== "separate_checkouts" || joined.includes("# Separate checkouts"));
+}
+
 function patchNativePartForRails(text: string, mode: "rails" | "strict_coordinator"): string {
   let out = text;
   for (const rule of HOST_PROMPT_PATCH_RULES) {

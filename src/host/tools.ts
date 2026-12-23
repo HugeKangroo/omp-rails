@@ -38,7 +38,8 @@ const DAG_RUN_DESCRIPTION =
   + "(use `template='swarm_explore'` for competing approaches; reserve bare `goal` for a single focused task).\n"
   + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (let workers read inputs directly; omit `review`/`applyMode` by default).\n"
   + "- Modes: `write` (isolated edits), `check` (isolated verification, no edits/MCP), `read` (static analysis), "
-  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an irreversible one-time mutation).";
+  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an irreversible one-time mutation).\n"
+  + "- Lifecycle: outputs land only after verify/apply; never kill running steps via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();

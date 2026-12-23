@@ -188,8 +188,19 @@ export function formatHostOvnfsBaselineHint(pi: any): string | null {
   }
   return null;
 }
-export function formatAuditOutput(pi: any, report: ReturnType<typeof auditProjectKnowledge>): string {
-  const parts = [formatKnowledgeAuditReport(report), formatHostPermissionBaselineHint(pi), formatHostOvnfsBaselineHint(pi)].filter(Boolean);
+export function formatHostPromptAnchorHint(missing?: readonly string[]): string | null {
+  if (!missing?.length) return null;
+  return `OMP 宿主提示词漂移提示（只读）：当前 OMP 原生系统提示词未命中 ${missing.join(", ")} 折叠锚点，对应段落已安全降级为原样保留；建议更新 omp-rails 或暂将 mode 切为 native_prompt。`;
+}
+export function formatAuditOutput(
+  pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[],
+): string {
+  const parts = [
+    formatKnowledgeAuditReport(report),
+    formatHostPermissionBaselineHint(pi),
+    formatHostOvnfsBaselineHint(pi),
+    formatHostPromptAnchorHint(missingPromptAnchors),
+  ].filter(Boolean);
   return parts.join("\n\n");
 }
 export function formatReadOnlyDagSummary(run: RunState | null): string {
@@ -200,6 +211,7 @@ export function registerDiagnosticCommands(
   pi: any, getScheduler: (cwd: string, ctx?: any) => DagScheduler, resolveRepoRoot: (cwd: string) => string,
   makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime },
   directControl?: { state: () => DirectModeState },
+  getMissingPromptAnchors?: () => readonly string[],
 ): void {
   const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
     description,
@@ -230,5 +242,5 @@ export function registerDiagnosticCommands(
       return direct?.active ? `${base}\n当前会话处于临时直通状态（在对话中说“恢复隔离”即可切回）。` : base;
     });
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
-    (_args, _ctx, cwd) => formatAuditOutput(pi, auditProjectKnowledge(resolveRepoRoot(cwd))));
+    (_args, _ctx, cwd) => formatAuditOutput(pi, auditProjectKnowledge(resolveRepoRoot(cwd)), getMissingPromptAnchors?.()));
 }

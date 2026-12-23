@@ -10,9 +10,12 @@ import {
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers } from "./core/tool-observation.ts";
-import { isGuidedMode, type RailsSettings, type RunState } from "./core/types.ts";
+import { isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
-import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, isWakeupTailMessage, reconcileHostSystemPrompt } from "./host/playbook.ts";
+import {
+  buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, detectHostPromptAnchorDrift,
+  isWakeupTailMessage, reconcileHostSystemPrompt,
+} from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler } from "./runner/dag-scheduler.ts";
@@ -238,6 +241,25 @@ function registerMainToolHooks(
   });
 }
 
+function createHostPromptDriftTracker() {
+  let warned = false, missing: string[] = [];
+  return {
+    reset() { warned = false; missing = []; },
+    missing: () => missing,
+    observe(mode: RailsSettings["mode"], systemPrompt: unknown, ctx: any) {
+      if (!usesRailsPrompt(mode)) { missing = []; return; }
+      missing = detectHostPromptAnchorDrift(systemPrompt);
+      if (missing.length > 0 && !warned) {
+        warned = true;
+        ctx?.ui?.notify?.(
+          `检测到 OMP 原生提示词结构已变动（未命中锚点：${missing.join(", ")}），部分主会话提示词治理已安全降级；建议升级 omp-rails 或暂将 mode 切为 native_prompt。`,
+          "warning",
+        );
+      }
+    },
+  };
+}
+
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
@@ -286,13 +308,15 @@ export default function railsExtension(pi: any): void {
     resolveTrust: resolveProjectTrust, loadSettings, directMode,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
   };
+  const promptDrift = createHostPromptDriftTracker();
   registerHarnessTools(bindings);
-  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode);
+  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode, promptDrift.missing);
 
   let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
       if (ctx?.agent?.kind === "sub") return;
+      promptDrift.reset();
       unbindRetryKey?.();
       const { cwd, settings, run } = await syncSessionSurface(ctx, true);
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
@@ -321,6 +345,7 @@ export default function railsExtension(pi: any): void {
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, run);
     if (isRetry) run = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
+    promptDrift.observe(settings.mode, ev?.systemPrompt, ctx);
     const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey));
     const nextPrompt = reconcileHostSystemPrompt(ev?.systemPrompt, settings.mode, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;

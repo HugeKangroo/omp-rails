@@ -49,3 +49,4 @@
 1. **查 `omp config list` 与本文第 1 节**：OMP 原生是否已有对应配置、工具审批或拦截器？（有 → 写进 [OMP 推荐配置](omp-recommended-config.md) 或 `/audit` 只读检查，严禁在 `src/` 重复实现。）
 2. **核对第 3 节 4 项核心**：该改动是否直接服务于盲审、受保护文件、写前备份撤回或一次性外部防重放？（否 → 停止并先与负责人确认。）
 3. **验证宿主协议复用**：能否直接复用 `approval(args)`、`formatApprovalDetails`、`ctx.agent`、`pi.pi.settings` 或 `/model` 角色，而不是手写旁路？
+4. **持续监控上游变动**：本地升级 OMP 后跑 `bun run check:omp -- --notes` 核验 34 项宿主 API、`pi.pi` 全量导出、`BUNDLED_AGENTS` 与 7/7 提示词锚点；上游新版本与源码变动由 `bun run watch:omp` 及 `.github/workflows/watch-omp-upstream.yml`（每日自动拉取最新 `omp-linux-x64` 实跑 `check:omp` 并去重开/更新 `omp-upstream` 跟踪 Issue）持续守卫；用户侧升级 OMP 导致锚点失效时由 `detectHostPromptAnchorDrift` 自动安全降级并通过一次性提示与 `/audit` 暴露诊断。

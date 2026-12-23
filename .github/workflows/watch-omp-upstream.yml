@@ -1,0 +1,114 @@
+name: Watch OMP Upstream Compatibility
+
+on:
+  schedule:
+    - cron: "17 1 * * *"
+  workflow_dispatch:
+    inputs:
+      force_issue:
+        description: "Create or update tracking issue even when baseline matches latest release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch-omp:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Inspect upstream OMP releases and commits
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bun run scripts/watch-omp-upstream.ts --out /tmp/omp-watch.md --json /tmp/omp-watch.json
+
+      - name: Download latest omp-linux-x64 and run live check:omp probe
+        id: probe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_ISSUE: ${{ github.event.inputs.force_issue || 'false' }}
+        run: |
+          HAS_NEW=$(bun -e 'const d = JSON.parse(await Bun.file("/tmp/omp-watch.json").text()); console.log(d.hasNewRelease ? "true" : "false");')
+          ASSET_URL=$(bun -e 'const d = JSON.parse(await Bun.file("/tmp/omp-watch.json").text()); console.log(d.linuxAssetUrl || "");')
+          if [ "$HAS_NEW" = "true" ] || [ "$FORCE_ISSUE" = "true" ]; then
+            if [ -n "$ASSET_URL" ]; then
+              curl -fsSL "$ASSET_URL" -o /tmp/omp-upstream
+              chmod +x /tmp/omp-upstream
+              bun run scripts/check-omp-compat.ts --binary /tmp/omp-upstream --json /tmp/omp-probe.json || true
+              bun run scripts/watch-omp-upstream.ts --probe-result /tmp/omp-probe.json --out /tmp/omp-watch.md --json /tmp/omp-watch.json
+            fi
+          fi
+
+      - name: Create or update tracking issue on new release
+        uses: actions/github-script@v7
+        env:
+          FORCE_ISSUE: ${{ github.event.inputs.force_issue || 'false' }}
+        with:
+          script: |
+            const fs = require("node:fs");
+            const data = JSON.parse(fs.readFileSync("/tmp/omp-watch.json", "utf8"));
+            const body = fs.readFileSync("/tmp/omp-watch.md", "utf8");
+            const force = process.env.FORCE_ISSUE === "true";
+            if (!data.hasNewRelease && !force) {
+              core.info(`Baseline ${data.baselineTag} matches latest ${data.latestTag}; no issue needed.`);
+              return;
+            }
+            const label = "omp-upstream";
+            try {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: label,
+                color: "1d76db",
+                description: "Automated upstream Oh My Pi compatibility & prompt drift monitor",
+              });
+            } catch (err) {
+              if (err.status !== 422) core.warning(`Label ensure warning: ${err.message}`);
+            }
+            const openIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: label,
+              per_page: 20,
+            });
+            const title = `[OMP Upstream] ${data.latestTag} 变动监控（基线 ${data.baselineTag}）`;
+            const fpTag = `<!-- omp-watch-fp:${data.fingerprint} -->`;
+            const existing = openIssues.data[0];
+            if (existing) {
+              if (typeof existing.body === "string" && existing.body.includes(fpTag)) {
+                core.info(`Issue #${existing.number} already matches fingerprint ${data.fingerprint}; skipping update.`);
+                return;
+              }
+              await github.rest.issues.update({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                title,
+                body,
+              });
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body: `每日巡检发现上游状态更新：\`${data.latestTag}\`（风险等级：${data.riskLevel}），主贴报告已刷新。`,
+              });
+              core.info(`Updated existing tracking issue #${existing.number}.`);
+              return;
+            }
+            const created = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title,
+              body,
+              labels: [label],
+            });
+            core.info(`Created tracking issue #${created.data.number}.`);

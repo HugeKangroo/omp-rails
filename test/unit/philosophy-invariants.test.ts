@@ -23,7 +23,7 @@ import path from "node:path";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import railsExtension from "../../src/entry.ts";
-import { buildPlaybookBlock, buildStaticPlaybookBlock, inspectHostPromptAnchors, reconcileHostSystemPrompt } from "../../src/host/playbook.ts";
+import { buildPlaybookBlock, buildStaticPlaybookBlock, detectHostPromptAnchorDrift, inspectHostPromptAnchors, reconcileHostSystemPrompt } from "../../src/host/playbook.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -318,6 +318,18 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
         "<project-context>\nOS: darwin\n</project-context>\n\n<critical>\n- Each response MUST advance the task; completion only stopping condition.\n</critical>\n\n# Memory\nKeep.",
       ];
       expect(inspectHostPromptAnchors(nativeSample).missing).toEqual([]);
+      expect(detectHostPromptAnchorDrift(nativeSample)).toEqual([]);
+      expect(detectHostPromptAnchorDrift([nativeSample[0]!.replace(/\n\n# Separate checkouts\novnfs new --name x/, ""), nativeSample[1]!])).toEqual([]);
+      expect(detectHostPromptAnchorDrift("BASE")).toEqual([]);
+      expect(detectHostPromptAnchorDrift([nativeSample[0]!.replace("# Tone\n", "# Style\n"), nativeSample[1]!])).toEqual(["tone"]);
+      const driftNotices: string[] = [];
+      const driftCtx = { ...ctx, ui: { confirm: async () => true, setStatus: () => undefined, notify: (m: string) => driftNotices.push(m) } };
+      const driftedSample = [nativeSample[0]!.replace("# Tone\n", "# Style\n"), nativeSample[1]!];
+      await before({ reason: "prompt", prompt: "drift1", systemPrompt: driftedSample }, driftCtx);
+      await before({ reason: "prompt", prompt: "drift2", systemPrompt: driftedSample }, driftCtx);
+      expect(driftNotices).toHaveLength(1);
+      expect(driftNotices[0]).toContain("tone");
+      expect(driftNotices[0]).toContain("native_prompt");
       const pIdle = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt as string[];
       expect(pIdle[0]).toContain("# Engineering");
       expect(pIdle[0]).toContain("# Escalation");

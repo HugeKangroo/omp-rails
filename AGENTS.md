@@ -44,5 +44,5 @@
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：
   1. `bun run check`（`typecheck` + `check:loc` + `check:quality` + `test/unit`）
-  2. `bun run check:e2e`（先跑 `check:omp` 核对当前 OMP 宿主 API 契约、原生工具分类及基础 `systemPrompt` 漂移，可用 `bun run check:omp -- --notes` / `--update`；再跑真实 OMP RPC 与本地模拟模型，零 API 费用）。`scripts/verify-release-gate.ts` 覆盖 16 组场景，包括模式与审核、主会话答复、隔离写入、未提交改动叠加与撤回、受保护文件确认、故障恢复、专员与技能复用、三态生命周期回滚与本地 `check` 核验以及安装验证。
+  2. `bun run check:e2e`（先跑 `check:omp` 核对当前 OMP 宿主 API 契约、`pi.pi` 全量导出、`BUNDLED_AGENTS`、原生工具分类及完整 `before_agent_start` `systemPrompt` 7/7 锚点漂移，可用 `bun run check:omp -- --notes` / `--update`；上游变动雷达用 `bun run watch:omp`，配合 `.github/workflows/watch-omp-upstream.yml` 每日自动实测上游最新 `omp-linux-x64` 并开/更新跟踪 Issue；再跑真实 OMP RPC 与本地模拟模型，零 API 费用）。`scripts/verify-release-gate.ts` 覆盖 16 组场景，包括模式与审核、主会话答复、隔离写入、未提交改动叠加与撤回、受保护文件确认、故障恢复、专员与技能复用、三态生命周期回滚与本地 `check` 核验以及安装验证。
 - **保护工作区**：严禁修改、删除或 `git add -A` 混入 `docs/` 下已有的未跟踪历史评审与证据文件；打包前用 `bun pm pack --dry-run --ignore-scripts` 核对文件清单；未经用户明确要求不推送、不执行破坏性 Git 操作。

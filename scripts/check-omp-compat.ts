@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { HOST_PROMPT_ANCHOR_IDS, inspectHostPromptAnchors } from "../src/host/playbook.ts";
@@ -12,16 +12,23 @@ interface ApiSpec {
   usedBy: string;
 }
 
+interface BundledAgentEntry {
+  readOnly: boolean;
+  tools: string[];
+}
+
 interface HostSnapshot {
   ompVersion: string;
   apiTypes: Record<string, string>;
+  piExports: string[];
   nativeTools: string[];
   readOnlyMap: Record<string, boolean | null>;
+  bundledAgents: Record<string, BundledAgentEntry>;
   criticalBlocks: string[];
   promptHeadings: string[];
   promptConflictLines: string[];
   normalizedPromptHash: string;
-  matchedAnchors?: string[];
+  matchedAnchors: string[];
 }
 
 const BASELINE_PATH = path.resolve(import.meta.dir, "omp-host-baseline.json");
@@ -73,14 +80,16 @@ function parseArgs(argv: readonly string[]) {
   let update = false;
   let strict = false;
   let showNotes = false;
+  let jsonOut = "";
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--update") update = true;
     else if (a === "--strict") strict = true;
     else if (a === "--notes") showNotes = true;
     else if (a === "--binary" && argv[i + 1]) binary = argv[++i]!;
+    else if (a === "--json" && argv[i + 1]) jsonOut = argv[++i]!;
   }
-  return { binary, update, strict, showNotes };
+  return { binary, update, strict, showNotes, jsonOut };
 }
 
 function getOmpVersion(binary: string): string {
@@ -103,10 +112,14 @@ function normalizeHostPrompt(rawPrompt: unknown): {
     .join("\n\n")
     .replace(/<omp-rails-playbook>[\s\S]*?<\/omp-rails-playbook>/g, "")
     .replace(/<memories>[\s\S]*?<\/memories>/g, "")
+    .replace(/<skills>[\s\S]*?<\/skills>/g, "<skills>(redacted)</skills>")
     .replace(/<workstation>[\s\S]*?<\/workstation>/g, "<workstation>(redacted)</workstation>")
     .replace(/<project-context>[\s\S]*?<\/project-context>/g, "<project-context>(redacted)</project-context>")
     .replace(/\/Users\/[^\s"'`)]+/g, "<HOME>")
+    .replace(/\/home\/[^\s"'`)]+/g, "<HOME>")
+    .replace(/\/root\/[^\s"'`)]+/g, "<HOME>")
     .replace(/\/private\/var\/[^\s"'`)]+/g, "<TMP>")
+    .replace(/\/tmp\/[^\s"'`)]+/g, "<TMP>")
     .replace(/Today:\s*\d{4}-\d{2}-\d{2}/g, "Today: <DATE>");
 
   const criticalBlocks: string[] = [];
@@ -128,11 +141,29 @@ async function probeHost(binary: string): Promise<HostSnapshot> {
   const ompVersion = getOmpVersion(binary);
   const tmpRoot = mkdtempSync(path.join(tmpdir(), "rails-omp-compat-"));
   const extPath = path.join(tmpRoot, "compat-probe.ts");
+  const promptOutPath = path.join(tmpRoot, "captured-prompt.json");
   const contractPaths = API_CONTRACT.map((c) => c.path);
+
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch() {
+      const body = [
+        `data: ${JSON.stringify({ id: "cmpl-compat", object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}`,
+        `data: ${JSON.stringify({ id: "cmpl-compat", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}`,
+        "data: [DONE]",
+        "",
+      ].join("\n\n");
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+
   writeFileSync(extPath, `
+import { writeFileSync } from "node:fs";
 const PATHS = ${JSON.stringify(contractPaths)};
 const KEY_TOOLS = ${JSON.stringify(KEY_TOOL_PROBES)};
 const HARNESS = new Set(${JSON.stringify([...HARNESS_TOOLS])});
+const PROMPT_OUT = ${JSON.stringify(promptOutPath)};
 function typeAt(root: any, dotted: string): string {
   let cur = root;
   for (const seg of dotted.split(".")) {
@@ -143,11 +174,13 @@ function typeAt(root: any, dotted: string): string {
 }
 export default function(pi: any) {
   let emitted = false;
-  pi.on("session_start", (_ev: any, ctx: any) => {
+  let capturedPrompt = false;
+  pi.on("session_start", async (_ev: any, ctx: any) => {
     if (emitted) return;
     emitted = true;
     const apiTypes: Record<string, string> = {};
     for (const p of PATHS) apiTypes[p] = typeAt({ pi, ctx }, p);
+    const piExports = pi?.pi && typeof pi.pi === "object" ? Object.keys(pi.pi).sort() : [];
     const allRaw = typeof pi.getAllTools === "function" ? pi.getAllTools() : [];
     const allNames = (Array.isArray(allRaw) ? allRaw : [])
       .map((t: any) => (typeof t === "string" ? t : t?.name))
@@ -163,7 +196,28 @@ export default function(pi: any) {
         catch { readOnlyMap[n] = null; }
       } else readOnlyMap[n] = null;
     }
-    console.error("OMP_COMPAT_PROBE=" + JSON.stringify({ apiTypes, nativeTools, readOnlyMap }));
+    const bundledAgents: Record<string, { readOnly: boolean; tools: string[] }> = {};
+    try {
+      const rawAgents = typeof pi?.pi?.BUNDLED_AGENTS === "function"
+        ? pi.pi.BUNDLED_AGENTS()
+        : (Array.isArray(pi?.pi?.BUNDLED_AGENTS) ? pi.pi.BUNDLED_AGENTS : (typeof pi?.pi?.discoverAgents === "function" ? (await pi.pi.discoverAgents(ctx.cwd))?.agents : []));
+      for (const a of (Array.isArray(rawAgents) ? rawAgents : [])) {
+        if (a?.source && a.source !== "bundled") continue;
+        const name = typeof a?.name === "string" ? a.name.trim() : "";
+        if (!name) continue;
+        const tools = Array.isArray(a?.tools) ? [...a.tools].map(String).sort() : [];
+        let readOnly = false;
+        try { readOnly = Boolean(pi?.pi?.isReadOnlyAgent?.(a)); } catch {}
+        bundledAgents[name] = { readOnly, tools };
+      }
+    } catch {}
+    console.error("OMP_COMPAT_PROBE=" + JSON.stringify({ apiTypes, piExports, nativeTools, readOnlyMap, bundledAgents }));
+  });
+  pi.on("before_agent_start", (ev: any) => {
+    if (capturedPrompt) return;
+    capturedPrompt = true;
+    writeFileSync(PROMPT_OUT, JSON.stringify(ev?.systemPrompt ?? ""), "utf8");
+    console.error("OMP_COMPAT_PROMPT=ok");
   });
 }
 `, "utf8");
@@ -173,7 +227,7 @@ export default function(pi: any) {
   writeFileSync(path.join(agentDir, "models.yml"), [
     "providers:",
     "  compat-probe:",
-    "    baseUrl: http://127.0.0.1:1/v1",
+    `    baseUrl: http://127.0.0.1:${server.port}/v1`,
     "    api: openai-completions",
     "    apiKey: stub",
     "    models:",
@@ -197,18 +251,29 @@ export default function(pi: any) {
   ].join("\n"), "utf8");
   const lockPath = path.join(tmpRoot, "omp-plugins.lock.json");
   writeFileSync(lockPath, JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }), "utf8");
+  const stubBinDir = path.join(tmpRoot, "bin");
+  mkdirSync(stubBinDir, { recursive: true });
+  const stubOvnfs = path.join(stubBinDir, "ovnfs");
+  writeFileSync(stubOvnfs, "#!/bin/sh\necho \"ovnfs 0.1.0\"\n", "utf8");
+  chmodSync(stubOvnfs, 0o755);
+  const effectivePath = `${process.env.PATH ?? "/usr/bin:/bin"}:${stubBinDir}`;
   try {
     const proc = spawn(binary, ["--mode", "rpc", "--cwd", tmpRoot, "--no-session", "--model", "compat-probe/probe-model", "-e", extPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OMP_CODING_AGENT_DIR: agentDir, OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
+      env: { ...process.env, PATH: effectivePath, PI_CODING_AGENT_DIR: agentDir, OMP_CODING_AGENT_DIR: agentDir, OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
     });
     let stderr = "";
-    let stdoutBuf = "";
-    type ProbePayload = { apiTypes: Record<string, string>; nativeTools: string[]; readOnlyMap: Record<string, boolean | null> };
+    type ProbePayload = {
+      apiTypes: Record<string, string>;
+      piExports: string[];
+      nativeTools: string[];
+      readOnlyMap: Record<string, boolean | null>;
+      bundledAgents: Record<string, BundledAgentEntry>;
+    };
     const { probeData, systemPrompt } = await new Promise<{ probeData: ProbePayload; systemPrompt: unknown }>((resolve, reject) => {
       let capturedProbe: ProbePayload | null = null;
       let capturedPrompt: unknown = null;
-      const timer = setTimeout(() => { proc.kill(); reject(new Error(`Timed out probing ${binary} (15s)`)); }, 15_000);
+      const timer = setTimeout(() => { proc.kill(); reject(new Error(`Timed out probing ${binary} (20s); stderr=${stderr.slice(-400)}`)); }, 20_000);
       const tryFinish = () => {
         if (capturedProbe && capturedPrompt !== null) {
           clearTimeout(timer);
@@ -223,31 +288,21 @@ export default function(pi: any) {
           if (idx >= 0 && !capturedProbe) {
             try { capturedProbe = JSON.parse(line.slice(idx + "OMP_COMPAT_PROBE=".length)); } catch {}
           }
+          if (line.includes("OMP_COMPAT_PROMPT=ok") && capturedPrompt === null && existsSync(promptOutPath)) {
+            try { capturedPrompt = JSON.parse(readFileSync(promptOutPath, "utf8")); } catch {}
+          }
         }
         tryFinish();
       });
-      proc.stdout.on("data", (d) => {
-        stdoutBuf += d.toString();
-        const lines = stdoutBuf.split("\n");
-        stdoutBuf = lines.pop() ?? "";
-        for (const line of lines) {
-          if (!line.trim()) continue;
-          try {
-            const msg = JSON.parse(line);
-            if (msg.type === "response" && msg.id === "compat-state") {
-              capturedPrompt = msg.data?.systemPrompt ?? "";
-              tryFinish();
-            }
-          } catch {}
-        }
-      });
-      proc.stdin.write(JSON.stringify({ id: "compat-state", type: "get_state" }) + "\n");
+      proc.stdout.on("data", () => undefined);
+      proc.stdin.write(JSON.stringify({ id: "compat-prompt", type: "prompt", message: "ping" }) + "\n");
     });
 
     const promptInfo = normalizeHostPrompt(systemPrompt);
     const anchorCheck = inspectHostPromptAnchors(systemPrompt);
     return { ompVersion, ...probeData, ...promptInfo, matchedAnchors: anchorCheck.matched };
   } finally {
+    server.stop(true);
     rmSync(tmpRoot, { recursive: true, force: true });
   }
 }
@@ -262,6 +317,21 @@ function diffLists(label: string, prev: readonly string[], curr: readonly string
   return out;
 }
 
+function diffBundledAgents(prev: Record<string, BundledAgentEntry> | undefined, curr: Record<string, BundledAgentEntry>): string[] {
+  const out: string[] = [];
+  const base = prev ?? {};
+  const names = [...new Set([...Object.keys(base), ...Object.keys(curr)])].sort();
+  for (const name of names) {
+    const a = base[name], b = curr[name];
+    if (!a && b) out.push(`  + Bundled agent added: ${name} (readOnly=${b.readOnly}, tools=[${b.tools.join(", ")}])`);
+    else if (a && !b) out.push(`  - Bundled agent removed: ${name}`);
+    else if (a && b && (a.readOnly !== b.readOnly || a.tools.join(",") !== b.tools.join(","))) {
+      out.push(`  ~ Bundled agent changed: ${name} (readOnly ${a.readOnly}->${b.readOnly}; tools [${a.tools.join(", ")}] -> [${b.tools.join(", ")}])`);
+    }
+  }
+  return out;
+}
+
 function fetchUpstreamNotes(fromVer: string, toVer: string): void {
   const clean = (v: string) => v.replace(/^omp\//i, "").replace(/^v/i, "");
   const a = clean(fromVer), b = clean(toVer);
@@ -271,7 +341,7 @@ function fetchUpstreamNotes(fromVer: string, toVer: string): void {
     console.log(`\nUpstream notes (${a}..${b}): unavailable via gh api (${res.stderr?.trim() || "no data"}).`);
     return;
   }
-  const relevantRe = /(extension|subagent|createAgentSession|isReadOnlyAgent|discoverAgents|system.?prompt|critical|startAgent|\bwait\b|\bask\b|skill|tool|rpc|plugin|settings|loop.?guard)/i;
+  const relevantRe = /(extension|subagent|createAgentSession|isReadOnlyAgent|discoverAgents|system.?prompt|critical|startAgent|\bwait\b|\bask\b|skill|tool|rpc|plugin|settings|loop.?guard|ovnfs|iso)/i;
   const subjects = res.stdout.trim().split("\n").map((l) => l.trim()).filter((l) => l && !/^Merge\b/i.test(l));
   const matched = subjects.filter((s) => relevantRe.test(s));
   console.log(`\n=== Upstream OMP commits (v${a}..v${b}): ${matched.length} relevant / ${subjects.length} total ===`);
@@ -294,42 +364,41 @@ for (const spec of API_CONTRACT) {
   }
 }
 
-console.log(`Required host APIs: ${API_CONTRACT.filter((c) => c.required).length - contractFailures.length}/${API_CONTRACT.filter((c) => c.required).length} OK`);
-const baseAnchors = HOST_PROMPT_ANCHOR_IDS.filter((id) => id !== "critical_context");
-const missingBaseAnchors = baseAnchors.filter((id) => !(current as { matchedAnchors?: string[] }).matchedAnchors?.includes(id));
-console.log(`Host prompt reconcile anchors: ${baseAnchors.length - missingBaseAnchors.length}/${baseAnchors.length} OK`);
-if (missingBaseAnchors.length) {
-  console.error(`  ! Missing base prompt reconcile anchors: ${missingBaseAnchors.join(", ")}`);
-}
+const requiredTotal = API_CONTRACT.filter((c) => c.required).length;
+console.log(`Required host APIs: ${requiredTotal - contractFailures.length}/${requiredTotal} OK`);
+const missingAnchors = HOST_PROMPT_ANCHOR_IDS.filter((id) => !current.matchedAnchors.includes(id));
+console.log(`Host prompt reconcile anchors: ${HOST_PROMPT_ANCHOR_IDS.length - missingAnchors.length}/${HOST_PROMPT_ANCHOR_IDS.length} OK`);
+console.log(`pi.pi exports: ${current.piExports.length} · Bundled agents: ${Object.keys(current.bundledAgents).sort().join(", ") || "(none)"}`);
+if (missingAnchors.length) console.error(`  ! Missing prompt reconcile anchors: ${missingAnchors.join(", ")}`);
 if (optionalMissing.length) {
   console.log(`Optional host APIs absent (${optionalMissing.length}):`);
   for (const m of optionalMissing) console.log(`  ~ ${m}`);
 }
-if (contractFailures.length) {
-  console.error("\nCRITICAL: Missing or broken required OMP host APIs:");
-  for (const f of contractFailures) console.error(`  ✗ ${f}`);
-  process.exit(1);
-}
 
 if (opts.update || !existsSync(BASELINE_PATH)) {
+  if (contractFailures.length) {
+    console.error("\nCRITICAL: Missing or broken required OMP host APIs:");
+    for (const f of contractFailures) console.error(`  ✗ ${f}`);
+    process.exit(1);
+  }
   writeFileSync(BASELINE_PATH, JSON.stringify(current, null, 2) + "\n", "utf8");
-  console.log(`Baseline ${existsSync(BASELINE_PATH) ? "updated" : "created"}: ${path.relative(process.cwd(), BASELINE_PATH)} (${current.ompVersion})`);
-  console.log(`Native tools (${current.nativeTools.length}), critical blocks (${current.criticalBlocks.length}), prompt hash (${current.normalizedPromptHash}).`);
+  console.log(`Baseline updated: ${path.relative(process.cwd(), BASELINE_PATH)} (${current.ompVersion})`);
+  console.log(`Native tools (${current.nativeTools.length}), pi.pi exports (${current.piExports.length}), bundled agents (${Object.keys(current.bundledAgents).length}), critical blocks (${current.criticalBlocks.length}), prompt hash (${current.normalizedPromptHash}).`);
   process.exit(0);
 }
 
 const baseline = JSON.parse(readFileSync(BASELINE_PATH, "utf8")) as HostSnapshot;
 const drifts: string[] = [];
 
-if (baseline.ompVersion !== current.ompVersion) {
-  drifts.push(`Version changed: ${baseline.ompVersion} -> ${current.ompVersion}`);
-}
+if (baseline.ompVersion !== current.ompVersion) drifts.push(`Version changed: ${baseline.ompVersion} -> ${current.ompVersion}`);
 for (const spec of API_CONTRACT) {
   const prev = baseline.apiTypes[spec.path] ?? "undefined";
   const curr = current.apiTypes[spec.path] ?? "undefined";
   if (prev !== curr) drifts.push(`API type changed: ${spec.path} (${prev} -> ${curr})`);
 }
+drifts.push(...diffLists("pi.pi exports", baseline.piExports ?? [], current.piExports));
 drifts.push(...diffLists("Native tools", baseline.nativeTools, current.nativeTools));
+drifts.push(...diffBundledAgents(baseline.bundledAgents, current.bundledAgents));
 
 const allRoTools = [...new Set([...Object.keys(baseline.readOnlyMap), ...Object.keys(current.readOnlyMap)])].sort();
 for (const t of allRoTools) {
@@ -338,8 +407,10 @@ for (const t of allRoTools) {
   if (prev !== curr) drifts.push(`isReadOnlyAgent(${t}) changed: ${String(prev)} -> ${String(curr)}`);
 }
 
+if (missingAnchors.length) drifts.push(`Host prompt reconcile anchors missing (${missingAnchors.join(", ")})`);
+
 if (baseline.normalizedPromptHash !== current.normalizedPromptHash) {
-  drifts.push(`Base systemPrompt changed (hash ${baseline.normalizedPromptHash} -> ${current.normalizedPromptHash})`);
+  drifts.push(`Full systemPrompt changed (hash ${baseline.normalizedPromptHash} -> ${current.normalizedPromptHash})`);
   drifts.push(...diffLists("Prompt headings", baseline.promptHeadings, current.promptHeadings));
   drifts.push(...diffLists("Conflict-sensitive lines", baseline.promptConflictLines, current.promptConflictLines));
   const prevCrit = new Set(baseline.criticalBlocks), currCrit = new Set(current.criticalBlocks);
@@ -347,11 +418,29 @@ if (baseline.normalizedPromptHash !== current.normalizedPromptHash) {
   for (const b of baseline.criticalBlocks) if (!currCrit.has(b)) drifts.push(`  - <critical> removed/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
 }
 
-if (missingBaseAnchors.length) {
-  drifts.push(`Host prompt reconcile anchors missing (${missingBaseAnchors.join(", ")})`);
+if (opts.jsonOut) {
+  writeFileSync(opts.jsonOut, JSON.stringify({
+    ompVersion: current.ompVersion,
+    baselineVersion: baseline.ompVersion,
+    requiredApisOk: requiredTotal - contractFailures.length,
+    requiredApisTotal: requiredTotal,
+    contractFailures,
+    optionalMissing,
+    matchedAnchors: current.matchedAnchors,
+    missingAnchors,
+    totalAnchors: HOST_PROMPT_ANCHOR_IDS.length,
+    drifts,
+  }, null, 2) + "\n", "utf8");
 }
+
+if (contractFailures.length) {
+  console.error("\nCRITICAL: Missing or broken required OMP host APIs:");
+  for (const f of contractFailures) console.error(`  ✗ ${f}`);
+  process.exit(1);
+}
+
 if (drifts.length === 0) {
-  console.log(`Zero drift vs baseline (${baseline.ompVersion}). All host APIs, tool classifications, and base prompt guardrails match.`);
+  console.log(`Zero drift vs baseline (${baseline.ompVersion}). All host APIs, pi.pi exports, bundled agents, tool classifications, and 7/7 prompt anchors match.`);
   process.exit(0);
 }
 
