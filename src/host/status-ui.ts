@@ -2,7 +2,7 @@ import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
-import type { RailsMode, RailsSettings, RunState, StepState } from "../core/types.ts";
+import { isGuidedMode, type RailsMode, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
@@ -18,7 +18,7 @@ interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning"
 interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
   if (mode === "off") return {};
-  const directLine = mode === "assist" && opts?.directMode?.active
+  const directLine = isGuidedMode(mode) && opts?.directMode?.active
     ? (opts.directMode.source === "auto_fallback" ? "已回退原生模式" : "原生直通中")
     : undefined;
   const line = mode === "strict_coordinator" ? "总控模式" : directLine;

@@ -7,7 +7,7 @@ import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_LANES } fr
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
-import { TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
+import { isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { isRunActive } from "../runner/run-lock.ts";
 import { resolveWaitingDecisionStep } from "../runner/run-store.ts";
@@ -27,20 +27,18 @@ const errText = (err: unknown): string => err instanceof Error ? err.message : S
 const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Default execution & blind-review engine in assist and strict modes. Main session focuses on communication, planning, decomposition, and coordination — "
-  + "delegate audits, verification, edits, and external actions to isolated worker sessions via `dag_run` "
-  + "(inherits native tools, .gitignore data/venvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
-  + "Before dispatching, assess ambiguities or risky trade-offs: if scope is unsettled, restate your plan and align first "
-  + "(use read-only `task(agent='scout')` in assist mode for fast pre-plan repo mapping instead of bulk main-session reads). If clear, plan and dispatch directly.\n"
-  + "Skip only for pure Q&A, quick index glances (within read budget), read-only `task(agent='scout')` recon (assist), local git commands via `bash`, or explicit `dag_control(action='direct')`.\n\n"
-  + "# Quick Start\n"
-  + "- Plan parallel vs serial once file boundaries are known: for 2+ disjoint modules, edits, or checks, pass custom `steps` WITHOUT mutual `dependsOn` "
-  + "(state each step's file scope, add a join check if needed), or `template='swarm_explore'` (`branchMode='write'` for competing implementations). Use bare `goal` for single focused tasks.\n"
-  + "- Keep dispatch contracts concise: state goal, file scope, acceptance, and verify commands — let workers read source/SPEC directly (no multi-KB inline pseudocode; omit `review`/`applyMode` by default).\n"
-  + "- Step modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation, no edits/MCP), `read` (static analysis), "
-  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
-  + "- Lifecycle: outputs land in cwd only after verification & apply — call `wait` for quick single steps, "
-  + "or brief the user and end your turn for automatic wakeup (never emit premature conclusions while running or kill steps via `proc://.../kill`).";
+  "Isolated execution & blind-review engine (domain-neutral: code, docs, research, ops, analysis). "
+  + "Main session handles planning, decomposition, and coordination; delegate deep analysis, checks, file edits, and external ops here "
+  + "(inherits native tools, .gitignore data/venvs, uncommitted edits; auto-verifies, blind-reviews, auto-applies ordinary files with 1-click undo). "
+  + "Skip only for pure Q&A, known file/image/report/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or confirmed `direct` mode.\n\n"
+  + "# Parallel-First Decomposition\n"
+  + "- Unknown layout? Run read-only `task(agent='scout')` first to map boundaries.\n"
+  + "- For 2+ independent sub-goals, dimensions, or disjoint outputs, NEVER bundle into 1 step — "
+  + "split into sibling `steps[]` without mutual `dependsOn` so they run in parallel, putting `dependsOn` ONLY on synthesis/verify steps "
+  + "(use `template='swarm_explore'` for competing approaches; reserve bare `goal` for a single focused task).\n"
+  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (let workers read inputs directly; omit `review`/`applyMode` by default).\n"
+  + "- Modes: `write` (isolated edits), `check` (isolated verification, no edits/MCP), `read` (static analysis), "
+  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an irreversible one-time mutation).";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
@@ -138,8 +136,9 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       `${Array.isArray(args?.steps) ? `${args.steps.length} steps` : `template=${String(args?.template ?? "implement")}`} · ${trimStr(args?.goal).slice(0, 120)}`,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Clear overall goal (single-step default when omitting steps; prefer custom parallel steps for multi-module work)."),
-      steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template). Omit or share dependsOn to run steps in parallel with auto-merge."),
+      goal: kit.str("Overall objective. Bare goal is ONLY for a single focused task; split 2+ independent tracks/outputs into parallel steps[]."),
+      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/outputs/dimensions (omit dependsOn on parallel siblings; add dependsOn only on synthesis/verify). "
+        + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read'|'check',dependsOn:['part-a','part-b']}]."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
       applyMode: option(["auto", "confirm"],
@@ -178,7 +177,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         );
       } catch (err) {
         const msg = errText(err);
-        const fb = settings.mode === "assist" && deps.directMode
+        const fb = isGuidedMode(settings.mode) && deps.directMode
           ? await deps.directMode.triggerAutoFallback(ctx, { source: "dag_run_launch_error", reason: msg, error: err })
           : { unlocked: false };
         return textResult(`启动失败：${msg}${formatFallbackUnlockNote(fb, "请直接使用原生工具继续完成任务")}`);

@@ -123,7 +123,14 @@ describe("core/settings, governance & knowledge-audit", () => {
 
       const defaults = loadRailsSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json"), isProjectTrusted: false });
       expect(defaults).toEqual(DEFAULT_SETTINGS);
-      expect(defaults.mode).toBe("assist");
+      expect(defaults.mode).toBe("rails");
+
+      const legacyLock = path.join(dir, "legacy-lock.json");
+      writeFileSync(legacyLock, JSON.stringify({ settings: { "omp-rails": { mode: "assist" } } }));
+      expect(loadRailsSettings({ cwd: dir, pluginLockPath: legacyLock, isProjectTrusted: false }).mode).toBe("rails");
+      const nativeLock = path.join(dir, "native-lock.json");
+      writeFileSync(nativeLock, JSON.stringify({ settings: { "omp-rails": { mode: "native_prompt" } } }));
+      expect(loadRailsSettings({ cwd: dir, pluginLockPath: nativeLock, isProjectTrusted: false }).mode).toBe("native_prompt");
 
       const untrusted = loadRailsSettings({ cwd: dir, pluginLockPath: lockFile, isProjectTrusted: false });
       expect(untrusted.mode).toBe("strict_coordinator");
@@ -219,8 +226,8 @@ describe("core/settings, governance & knowledge-audit", () => {
       symlinkSync(outsideOverrides, path.join(dir, ".omp", "plugin-overrides.json"));
 
       // Omitted isProjectTrusted defaults fail-closed (false); symlink outside workspace is rejected even if trusted:
-      expect(loadRailsSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json") }).mode).toBe("assist");
-      expect(loadRailsSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json"), isProjectTrusted: true }).mode).toBe("assist");
+      expect(loadRailsSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json") }).mode).toBe("rails");
+      expect(loadRailsSettings({ cwd: dir, pluginLockPath: path.join(dir, "missing.json"), isProjectTrusted: true }).mode).toBe("rails");
 
       // Custom docSyncRules honor label & requireApproval even on AGENTS.md/custom paths:
       rmSync(path.join(dir, ".omp", "plugin-overrides.json"));

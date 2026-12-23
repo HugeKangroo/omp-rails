@@ -12,7 +12,7 @@ export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
 
-export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "assist", rigor: "balanced", brainModel: "", workerModel: "" };
+export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "" };
 
 const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
@@ -74,12 +74,13 @@ function collectProjectOverrideFiles(cwd: string): string[] {
 
 function parseModeValue(raw: unknown): RailsMode | undefined {
   if (raw === false || raw === null) return "off";
-  if (raw === true) return "assist";
+  if (raw === true) return "rails";
   if (typeof raw !== "string") return undefined;
   const low = raw.trim().toLowerCase();
   if (MODE_SET.has(low)) return low as RailsMode;
+  if (low === "assist" || low === "on" || low === "true" || low === "enabled") return "rails";
+  if (low === "native-prompt" || low === "native") return "native_prompt";
   if (low === "coordinator" || low === "strict") return "strict_coordinator";
-  if (low === "on" || low === "true" || low === "enabled") return "assist";
   return low === "false" || low === "none" || low === "disabled" ? "off" : undefined;
 }
 

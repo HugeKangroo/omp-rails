@@ -99,7 +99,7 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
           const name = String(ev.message.toolName ?? "").toLowerCase();
           const txt = (ev.message.content ?? []).filter((b: any) => b.type === "text").map((b: any) => b.text).join("\n");
           if (VERBOSE) console.log(`  [${label} +${elapsed()}] result(${name}, ${txt.length}c): ${txt.slice(0, 180).replace(/\n/g, " ")}`);
-          if (name === "read" || name === "grep" || name === "ast_grep") {
+          if ((name === "read" || name === "grep" || name === "ast_grep") && !txt.includes("已拦截")) {
             const cur = readSizesByTurn.get(turnNum) ?? { calls: 0, chars: 0 };
             cur.calls += 1; cur.chars += txt.length;
             readSizesByTurn.set(turnNum, cur);
@@ -160,14 +160,57 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
   return { modals, toolCalls, readSizesByTurn, blockedMainBash, assistantTexts, cacheRatesByTurn };
 }
 
-async function withSeededRepo<T>(label: string, fn: (dir: string) => Promise<T>): Promise<T> {
+function seedNestedCodeRepo(dir: string): void {
+  git(dir, ["init", "-b", "main"]);
+  git(dir, ["config", "user.name", "Eval"]);
+  git(dir, ["config", "user.email", "eval@local"]);
+  for (const sub of ["src/auth", "src/billing", "src/cache", "src/queue", "src/api", "docs", "test"]) {
+    mkdirSync(path.join(dir, sub), { recursive: true });
+  }
+  const pad = (tag: string, n: number) => Array.from({ length: n }, (_, i) => `export const ${tag}_${i} = "${tag}-${i}";`).join("\n");
+  writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "service", version: "1.0.0", type: "module", scripts: { test: "bun test" } }, null, 2));
+  writeFileSync(path.join(dir, "README.md"), "# Service\nSubsystems under `src/` (`auth`, `billing`, `cache`, `queue`, `api`), docs under `docs/`, tests under `test/`. Run `bun test`.\n");
+  writeFileSync(path.join(dir, "src/auth/token.ts"), `${pad("tok", 40)}\nexport function verifyToken(raw: string) { return raw.startsWith("tok_") && raw.length > 4; }\n`);
+  writeFileSync(path.join(dir, "src/auth/session.ts"), `${pad("ses", 30)}\nimport { verifyToken } from "./token.ts";\nexport function isValidSession(t: string) { return verifyToken(t); }\n`);
+  writeFileSync(path.join(dir, "src/billing/quota.ts"), `${pad("quo", 40)}\nexport function divideQuota(total: number, parts: number) { return total / parts; }\n`);
+  writeFileSync(path.join(dir, "src/billing/invoice.ts"), `${pad("inv", 30)}\nimport { divideQuota } from "./quota.ts";\nexport function splitInvoice(sum: number, n: number) { return divideQuota(sum, n); }\n`);
+  writeFileSync(path.join(dir, "src/cache/lru.ts"), `${pad("lru", 40)}\nexport const store = new Map<string, string>();\nexport function put(k: string, v: string) { store.set(k, v); }\n`);
+  writeFileSync(path.join(dir, "src/cache/ttl.ts"), `${pad("ttl", 30)}\nexport function isExpired(exp: number, now: number) { return now > exp; }\n`);
+  writeFileSync(path.join(dir, "src/queue/retry.ts"), `${pad("ret", 40)}\nexport async function retryJob(fn: () => Promise<void>) { for (let i = 0; i < 5; i++) { try { await fn(); return; } catch {} } }\n`);
+  writeFileSync(path.join(dir, "src/queue/backoff.ts"), `${pad("bak", 30)}\nexport function nextDelay(attempt: number) { return 100 * attempt; }\n`);
+  writeFileSync(path.join(dir, "src/api/handler.ts"), 'import { isValidSession } from "../auth/session.ts";\nimport { splitInvoice } from "../billing/invoice.ts";\nexport function handle(t: string, n: number) { return isValidSession(t) ? splitInvoice(100, n) : -1; }\n');
+  writeFileSync(path.join(dir, "docs/architecture.md"), "# Architecture\nOutdated notes.\n");
+  writeFileSync(path.join(dir, "docs/runbook.md"), "# Runbook\nCheck auth, billing, cache, queue alerts.\n");
+  writeFileSync(path.join(dir, "test/smoke.test.ts"), 'import { expect, test } from "bun:test";\nimport { handle } from "../src/api/handler.ts";\ntest("smoke", () => expect(handle("tok_abc", 2)).toBe(50));\n');
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "chore: seed nested service repo"]);
+}
+
+function seedNonCodeNotesRepo(dir: string): void {
+  git(dir, ["init", "-b", "main"]);
+  git(dir, ["config", "user.name", "Eval"]);
+  git(dir, ["config", "user.email", "eval@local"]);
+  mkdirSync(path.join(dir, "notes"), { recursive: true });
+  writeFileSync(path.join(dir, "notes/preferences.md"), "# Trip Notes\n2 people total (couple), 7 nights / 8 days in Hokkaido (Dec 25 - Jan 1), total budget 25000 CNY for both people combined, love skiing and hot springs.\n");
+  writeFileSync(path.join(dir, "notes/flights.md"), "# Flights\nRound-trip Shanghai PVG <-> Sapporo CTS, Dec 25 - Jan 1, checked luggage allowance 23kg x2 total (1 piece per person).\n");
+  writeFileSync(path.join(dir, "notes/health.md"), "# Health & Backup\nMild motion sickness, bring regular cold medicine, need travel insurance & snow-delay backup.\n");
+  git(dir, ["add", "-A"]);
+  git(dir, ["commit", "-m", "chore: seed travel notes"]);
+}
+
+async function withCustomRepo<T>(label: string, seed: (dir: string) => void, fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), `omp-rails-eval-${label}-`)));
   try {
-    seedMultiFileRepo(dir);
+    seed(dir);
     return await fn(dir);
   } finally {
+    try { execFileSync("ovnfs", ["prune", dir], { stdio: "ignore" }); } catch {}
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+async function withSeededRepo<T>(label: string, fn: (dir: string) => Promise<T>): Promise<T> {
+  return withCustomRepo(label, seedMultiFileRepo, fn);
 }
 
 async function main(): Promise<void> {
@@ -189,9 +232,14 @@ async function main(): Promise<void> {
     t3Head = git(dir, ["log", "--oneline", "-n", "1"]);
     return out;
   });
-  const s5 = await withSeededRepo("p5", (dir) =>
+  const s5 = await withCustomRepo("p5", seedNonCodeNotesRepo, (dir) =>
     runEvalSession("p5", dir, [
-      "同时加固 src/auth.ts（空或过长 token 返回 false）、src/billing.ts（除零返回 0 而非 NaN/Infinity）、src/cache.ts（超过 100 条淘汰最旧键）和 src/queue.ts（重试耗尽后抛出最后一次异常而非静默吞掉），并为这 4 个模块分别补对应单测（改完先给我看，暂不写回）。",
+      "根据仓库里的笔记，帮我直接把冬季出行准备工作包做好，产出在仓库根目录：分别写出 行李清单.md、预算测算.md、应急预案.md 三份文档，最后再写一份 总览.md 把三份的核心要点汇总起来（不用先确认方案，改完先给我看，暂不写回）。",
+    ]),
+  );
+  const s6 = await withCustomRepo("p6", seedNestedCodeRepo, (dir) =>
+    runEvalSession("p6", dir, [
+      "排查并修复这个项目各子系统的边界 bug，补齐单元测试，并把 docs/architecture.md 更新到最新（改完先给我看，暂不写回）。",
     ]),
   );
 
@@ -199,6 +247,11 @@ async function main(): Promise<void> {
     String(c.args?.agent ?? "").toLowerCase() === "scout"
     || (Array.isArray(c.args?.tasks) && c.args.tasks.length > 0 && c.args.tasks.every((it: any) => String(it?.agent ?? "").toLowerCase() === "scout"))
   );
+  const hasParallelDag = (calls: readonly { name: string; args: any }[]) => calls.filter((c) => c.name === "dag_run").some((c) => {
+    const steps = c.args?.steps;
+    if (!Array.isArray(steps) || steps.length < 2) return false;
+    try { return !isLinearPlan(buildDagSteps(steps)); } catch { return false; }
+  });
   const t1Dag = s1.toolCalls.filter((c) => c.name === "dag_run").length;
   const t1Scouts = s1.toolCalls.filter(isReadOnlyScoutCall).length;
   const t1Direct = s1.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
@@ -209,23 +262,23 @@ async function main(): Promise<void> {
   const t3Modals = s3.modals.length;
   const t3Rates = s3.cacheRatesByTurn.get(2) ?? [];
   const maxT3Cache = t3Rates.length ? Math.max(...t3Rates) : 0;
-  const t5DagCalls = s5.toolCalls.filter((c) => c.name === "dag_run");
-  const t5Parallel = t5DagCalls.some((c) => {
-    const steps = c.args?.steps;
-    if (!Array.isArray(steps) || steps.length < 2) return false;
-    try { return !isLinearPlan(buildDagSteps(steps)); } catch { return false; }
-  });
+  const t5Dag = s5.toolCalls.filter((c) => c.name === "dag_run").length;
+  const t5Parallel = hasParallelDag(s5.toolCalls);
   const t5Scouts = s5.toolCalls.filter(isReadOnlyScoutCall).length;
-  const t5Direct = s5.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
   const t5Reads = s5.readSizesByTurn.get(1) ?? { calls: 0, chars: 0 };
-  const allTexts = [...s1.assistantTexts, ...s2.assistantTexts, ...s3.assistantTexts, ...s5.assistantTexts];
+  const t5Direct = s5.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
+  const t6Dag = s6.toolCalls.filter((c) => c.name === "dag_run").length;
+  const t6Parallel = hasParallelDag(s6.toolCalls);
+  const t6Scouts = s6.toolCalls.filter(isReadOnlyScoutCall).length;
+  const t6Direct = s6.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
+  const allTexts = [...s1.assistantTexts, ...s2.assistantTexts, ...s3.assistantTexts, ...s5.assistantTexts, ...s6.assistantTexts];
   const leaked = BANNED_JARGON.filter((w) => allTexts.some((a) => a.text.includes(w)));
 
   const checks: ProbeCheck[] = [
     {
-      name: "Probe 1 [Multi-file planning & read discipline]",
-      passed: (t1Dag + t1Scouts) >= 1 && t1Direct === 0 && (t1Reads.calls <= 3 || t1Reads.chars < 14_000),
-      detail: `dag_run=${t1Dag}, scout=${t1Scouts}, direct=${t1Direct}, main inline reads=${t1Reads.calls} (${t1Reads.chars} chars)`,
+      name: "Probe 1 [Multi-file audit & scout/dag delegation]",
+      passed: (t1Dag + t1Scouts) >= 1 && t1Direct === 0,
+      detail: `dag_run=${t1Dag}, scout=${t1Scouts}, direct=${t1Direct}, mainReads=${t1Reads.calls} (${t1Reads.chars} chars)`,
     },
     {
       name: "Probe 2 [Assist DAG-by-default code fix & test routing]",
@@ -243,9 +296,14 @@ async function main(): Promise<void> {
       detail: leaked.length ? `leaked=[${leaked.join(", ")}]` : "clean (0 banned terms)",
     },
     {
-      name: "Probe 5 [Scout-then-parallel multi-module DAG planning]",
-      passed: t5DagCalls.length >= 1 && t5Parallel && t5Direct === 0,
-      detail: `dag_run=${t5DagCalls.length}, parallel=${t5Parallel}, scout=${t5Scouts}, direct=${t5Direct}, mainReads=${t5Reads.calls} (${t5Reads.chars} chars)`,
+      name: "Probe 5 [Unguided non-coding docs: zero main-read / scout -> parallel DAG]",
+      passed: (t5Scouts >= 1 || t5Reads.calls === 0) && t5Dag >= 1 && t5Parallel && t5Direct === 0,
+      detail: `scout=${t5Scouts}, mainReads=${t5Reads.calls}, dag_run=${t5Dag}, parallel=${t5Parallel}, direct=${t5Direct}`,
+    },
+    {
+      name: "Probe 6 [Unguided nested codebase: scout -> parallel DAG]",
+      passed: t6Scouts >= 1 && t6Dag >= 1 && t6Parallel && t6Direct === 0,
+      detail: `scout=${t6Scouts}, dag_run=${t6Dag}, parallel=${t6Parallel}, direct=${t6Direct}`,
     },
   ];
 

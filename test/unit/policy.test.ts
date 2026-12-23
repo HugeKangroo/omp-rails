@@ -101,7 +101,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       ]) {
         expect(activeTools).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "patch", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
+      for (const hide of ["grep", "edit", "write", "ast_edit", "patch", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
         expect(activeTools).not.toContain(hide);
       }
 
@@ -152,7 +152,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
     }
   });
 
-  test("main-session bash allows pure local Git zero-modal, blocks non-Git bypasses to dag_run, enforces protected files & active-run drift, and per-turn read budget caps bulk source reads", async () => {
+  test("main-session bash allows pure local Git zero-modal, blocks non-Git bypasses to dag_run, enforces protected files & active-run drift, routes search/dir-read to scout, and keeps concrete file reads unrestricted", async () => {
     const dir = makeTempGitRepo();
     try {
       mkdirSync(path.join(dir, ".omp-rails", "reports"), { recursive: true });
@@ -219,29 +219,37 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       }
 
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "audit", systemPrompt: "BASE" }, ctx);
-      for (const exemptPath of ["AGENTS.md", "README.md", "SPEC.md:1-80", ".omp-rails/reports/scratch.md", "agent://step1", "local://1.log"]) {
-        expect(toolCall({ toolName: "read", input: { path: exemptPath } }, ctx)).toBeUndefined();
+      mkdirSync(path.join(dir, "src"), { recursive: true });
+      for (const concretePath of [
+        "AGENTS.md", "README.md", "SPEC.md:1-80", ".omp-rails/reports/scratch.md",
+        "agent://step1", "local://1.log", "skill://sharpen", "src/f0.ts", "src/f1.ts", "src/f2.ts", "src/f3.ts", "src/f4.ts",
+      ]) {
+        expect(toolCall({ toolName: "read", input: { path: concretePath } }, ctx)).toBeUndefined();
       }
-      for (let i = 0; i < 4; i++) {
-        expect(toolCall({ toolName: "read", input: { path: `src/f${i}.ts` } }, ctx)).toBeUndefined();
-      }
-      const fifth = toolCall({ toolName: "read", input: { path: "src/f4.ts" } }, ctx);
-      expect(fifth?.block).toBe(true);
-      expect(fifth?.reason).toContain('dag_run(mode="read")');
-      expect(toolCall({ toolName: "glob", input: { pattern: "src/*.ts" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "read", input: { path: ".omp-rails/reports/scratch.md" } }, ctx)).toBeUndefined();
-
-      handlers.get("agent_end")!({}, ctx);
-      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "large file", systemPrompt: "BASE" }, ctx);
-      expect(toolCall({ toolName: "read", input: { path: "src/big.ts" } }, ctx)).toBeUndefined();
       toolResult({ toolName: "read", input: { path: "src/big.ts" }, content: [{ type: "text", text: "x".repeat(17_000) }] }, ctx);
-      const afterBig = toolCall({ toolName: "read", input: { path: "src/next.ts" } }, ctx);
-      expect(afterBig?.block).toBe(true);
-      expect(afterBig?.reason).toContain("16KB");
+      expect(toolCall({ toolName: "read", input: { path: "src/next.ts" } }, ctx)).toBeUndefined();
+
+      for (const scoutRouted of [
+        { toolName: "read", input: { path: "." } },
+        { toolName: "read", input: { path: "src" } },
+        { toolName: "glob", input: { pattern: "src/*.ts" } },
+        { toolName: "grep", input: { pattern: "foo" } },
+        { toolName: "find", input: { query: "foo" } },
+        { toolName: "ast_grep", input: { pattern: "foo" } },
+        { toolName: "bash", input: { command: "git ls-files" } },
+        { toolName: "bash", input: { command: "git ls-tree -r --name-only HEAD" } },
+        { toolName: "bash", input: { command: "git grep divideQuota" } },
+      ]) {
+        const res = toolCall(scoutRouted, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("scout");
+      }
 
       await tools.get("dag_control")!.execute("d-direct", { action: "direct", reason: "run tests directly" }, undefined, undefined, ctx);
+      expect(toolCall({ toolName: "bash", input: { command: "git ls-files" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "read", input: { path: "src/next.ts" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "read", input: { path: "." } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "glob", input: { pattern: "src/*.ts" } }, ctx)).toBeUndefined();
       await tools.get("dag_control")!.execute("d-layer", { action: "layered" }, undefined, undefined, ctx);
 
       const runFile = runStateFilePath(dir);
@@ -277,7 +285,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       const evalWorker = (toolName: string, input: any, stepMode: "read" | "check" | "write" | "action" = "write", readOnlyRepair = false) =>
         evaluateToolPolicy({
           actor: "worker", pi, ev: { toolName, input }, cwd: dir, repoRoot: dir,
-          trusted: true, mode: "assist", directActive: true, stepMode, readOnlyRepair,
+          trusted: true, mode: "rails", directActive: true, stepMode, readOnlyRepair,
         });
 
       expect(evalWorker("bash", { command: "rm -rf dist && mkdir -p dist" }).action).toBe("allow");

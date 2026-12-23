@@ -1,5 +1,5 @@
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
-import type { RailsSettings, RunState } from "../core/types.ts";
+import { isGuidedMode, type RailsSettings, type RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { offloadPreviewPatch } from "../runner/reports.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
@@ -41,7 +41,8 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     goal: kit.str("Concrete goal for this step."),
     mode: kit.en(["read", "check", "action", "write"],
       "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), 'read' (static read-only, no verify), or 'action' (browser/MCP/external ops)."),
-    dependsOn: kit.arr(kit.str(), "Prerequisite step ids; omit or share to run in parallel."),
+    dependsOn: kit.arr(kit.str(), "Prerequisite step ids that MUST finish first. Omit or leave [] to run IN PARALLEL with sibling steps; "
+      + "add ids ONLY for true upstream dependencies or final synthesis/verification."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: omit by default (balanced merges multi-write checks into one final blind review); pass true only for extra per-step review, false to skip optional review."),
@@ -154,7 +155,7 @@ async function handleApplyCommit(
     const mode = deps.loadSettings(ctx, cur.launchCwd ?? cur.cwd, isTrusted).mode;
     const latest = scheduler.getRun();
     syncHostStatusUi(ctx, mode, latest, { directMode: deps.directMode?.state() });
-    if (latest?.status === "apply_failed" && mode === "assist" && deps.directMode) {
+    if (latest?.status === "apply_failed" && isGuidedMode(mode) && deps.directMode) {
       const fb = await deps.directMode.triggerAutoFallback(ctx, { source: "apply_failed", reason: res.error ?? "写回工作区中断", runId: cur.runId });
       return textResult(`写回失败：${res.error}${formatFallbackUnlockNote(fb, "可直接核查或处理工作区")}`);
     }

@@ -322,7 +322,7 @@ describe("F6-F11 delivery & review regressions", () => {
         { id: "sib", title: "Sib", goal: "Sib", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
       ],
     });
-    syncHostStatusUi({ ui }, "assist", q1StepOnly, { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", q1StepOnly, { liveTransition: true });
     expect(notices).toHaveLength(0);
 
     // 2. Sibling finishes and run settles to waiting_decision for the SAME question (askedAt: 1000) -> notifies ONCE:
@@ -333,15 +333,15 @@ describe("F6-F11 delivery & review regressions", () => {
         { ...q1StepOnly.steps[1], status: "passed" },
       ],
     });
-    syncHostStatusUi({ ui }, "assist", q1RunFlipped, { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", q1RunFlipped, { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 2b. Next turn before_agent_start passes a fresh ctx.ui wrapper while the SAME question is still waiting -> NO duplicate notify:
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q1RunFlipped, { liveTransition: true });
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", q1RunFlipped, { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 2c. Answering clears waiting (transient running sync) -> a subsequent new question notifies again even on a fresh ctx.ui wrapper:
-    syncHostStatusUi({ ui }, "assist", mkRun({ status: "running" }), { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", mkRun({ status: "running" }), { liveTransition: true });
     expect(notices).toHaveLength(1);
 
     // 3. A second question arrives (new askedAt: 2000) -> notifies again:
@@ -352,7 +352,7 @@ describe("F6-F11 delivery & review regressions", () => {
         { ...q1StepOnly.steps[1], status: "passed" },
       ],
     });
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", q2, { liveTransition: true });
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", q2, { liveTransition: true });
     expect(notices).toHaveLength(2);
 
     // 4. Ready candidate notifies once per candidateCommit, again on new commit:
@@ -361,20 +361,20 @@ describe("F6-F11 delivery & review regressions", () => {
       { ...q1StepOnly.steps[1], status: "passed" },
     ];
     const r1 = mkRun({ status: "ready_to_apply", steps: settledSteps, candidateCommit: "c1" });
-    syncHostStatusUi({ ui }, "assist", r1, { liveTransition: true });
-    syncHostStatusUi({ ui }, "assist", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) }, { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", r1, { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", { ...r1, steps: r1.steps.map((s: any) => ({ ...s, status: "passed" })) }, { liveTransition: true });
     expect(notices).toHaveLength(3);
-    syncHostStatusUi({ ui }, "assist", { ...r1, candidateCommit: "c2" }, { liveTransition: true });
+    syncHostStatusUi({ ui }, "rails", { ...r1, candidateCommit: "c2" }, { liveTransition: true });
     expect(notices).toHaveLength(4);
 
     // 5. Auto-applied notice fires ONLY on liveTransition, NEVER on cold restart sync:
     const autoAppliedRun = mkRun({ status: "applied", autoApplied: true, appliedFiles: ["a.ts", "b.ts"], steps: settledSteps });
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun);
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", autoAppliedRun);
     expect(notices).toHaveLength(4);
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", autoAppliedRun, { liveTransition: true });
     expect(notices).toHaveLength(5);
     expect(notices[4]!.msg).toContain("安全写回");
-    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "assist", autoAppliedRun, { liveTransition: true });
+    syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", autoAppliedRun, { liveTransition: true });
     expect(notices).toHaveLength(5);
   });
 
@@ -465,13 +465,10 @@ describe("F6-F11 delivery & review regressions", () => {
     }
   });
 
-  test("F11: playbook guides independent read-only self-check (已证实/不符/未核实), retryable/one-time action split, and waiting_decision non-replay rules", () => {
-    const block = buildPlaybookBlock("assist", null)!;
-    expect(block).toContain("已证实/不符/未核实");
-    expect(block).toContain("默认 retryable");
-    expect(block).toContain("retryable=false");
-    expect(block).toContain("一次性不可逆外部提交");
-    const waitingBlock = buildPlaybookBlock("assist", {
+  test("F11: waiting_decision non-replay rules and truncated receipt log review prompt", () => {
+    const block = buildPlaybookBlock("rails", null)!;
+    expect(block).toContain("已生效成果 / 验证证据 / 默认假设与待目检项");
+    const waitingBlock = buildPlaybookBlock("rails", {
       runId: "r-wait", cwd: "/tmp", goal: "g", isGitRepo: false, status: "waiting_decision",
       steps: [{
         id: "act", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all",

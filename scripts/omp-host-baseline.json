@@ -134,5 +134,13 @@
     "- **Question or investigation:** read and answer; the output is the proof; execute nothing.",
     "- Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find."
   ],
-  "normalizedPromptHash": "9bb2bb3ce04b3729"
+  "normalizedPromptHash": "9e018d73c48dbe46",
+  "matchedAnchors": [
+    "specialized_dir_read",
+    "separate_checkouts",
+    "delegation",
+    "workflow",
+    "critical_main",
+    "critical_context"
+  ]
 }

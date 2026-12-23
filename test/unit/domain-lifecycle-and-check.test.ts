@@ -573,9 +573,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(statuses.at(-1)).not.toContain("/dag clear");
 
       // Passive sync (without liveTransition) also never fires top toast, while liveTransition=true still notifies once:
-      syncHostStatusUi(ctx, "assist", staleRun);
+      syncHostStatusUi(ctx, "rails", staleRun);
       expect(notices).toEqual([]);
-      syncHostStatusUi(ctx, "assist", staleRun, { liveTransition: true });
+      syncHostStatusUi(ctx, "rails", staleRun, { liveTransition: true });
       expect(notices).toHaveLength(1);
       expect(notices[0]!.level).toBe("warning");
     } finally {
@@ -641,8 +641,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
     expect(goal).toContain("NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED");
     expect(goal).toContain("falsify a degenerate implementation");
 
-    const pb = buildPlaybookBlock("assist", null)!;
-    expect(pb).toContain("默认交由 dag_run 执行");
+    const pb = buildPlaybookBlock("rails", null)!;
+    expect(pb).toContain("其余默认走 dag_run");
     expect(pb).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
   });
 
@@ -1355,9 +1355,12 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await h0.hooks.get("session_start")!({}, h0.ctx);
       expect(h0.hooks.get("tool_call")!({ toolName: "edit", input: { path: "tmp.md", edits: [{ op: "update", rename: "AGENTS.md" }] } }, h0.ctx)?.block).toBe(true);
       expect(h0.hooks.get("tool_call")!({ toolName: "patch", input: { input: "*** Begin Patch\n*** Update File: tmp.md\n*** Move to: SPEC.md\n*** End Patch" } }, h0.ctx)?.block).toBe(true);
-      expect(h0.hooks.get("tool_call")!({ toolName: "grep", input: { pattern: ".omp-rails/runs", path: "src" } }, h0.ctx)).toBeUndefined();
+      const grepRef = h0.hooks.get("tool_call")!({ toolName: "grep", input: { pattern: ".omp-rails/runs", path: "src" } }, h0.ctx);
+      expect(grepRef?.block).toBe(true);
+      expect(grepRef?.reason).toContain("scout");
+      expect(grepRef?.reason).not.toContain(".omp-rails/runs");
       expect(h0.hooks.get("tool_call")!({ toolName: "ask", input: { questions: [{ question: "check .omp-rails/runs?" }] } }, h0.ctx)).toBeUndefined();
-      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: ".omp-rails/runs/x.json" } }, h0.ctx)?.block).toBe(true);
+      expect(h0.hooks.get("tool_call")!({ toolName: "read", input: { path: ".omp-rails/runs/x.json" } }, h0.ctx)?.reason).toContain(".omp-rails/runs");
       const stDetail = await h0.tools.get("dag_control").execute("g-st", { action: "status", stepId: "act" }, undefined, undefined, h0.ctx);
       expect(stDetail.content[0].text).toContain(".omp-rails/worktrees/r-g/act/shot.png");
       const worktreeShotPath = path.join(wtDir, "shot.png");

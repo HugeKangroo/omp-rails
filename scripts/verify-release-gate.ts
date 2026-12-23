@@ -110,7 +110,7 @@ interface ScenarioDriver {
 
 async function runOmpScenario(input: {
   name: string;
-  mode: "off" | "assist" | "strict_coordinator";
+  mode: "off" | "rails" | "native_prompt" | "assist" | "strict_coordinator";
   rigor?: "fast" | "balanced" | "strict";
   extensionMode?: "repo" | "tarball-link";
   withSkills?: boolean;
@@ -1089,10 +1089,10 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   const skillsBlockMatch = capturedSysPrompt.match(/<skills>([\s\S]*?)<\/skills>/i);
   assert.ok(skillsBlockMatch, "OMP system prompt must contain a <skills>...</skills> catalog block");
   const skillsBlock = skillsBlockMatch[1]!;
-  for (const autoName of ["sharpen", "interrogate", "benchmark-check"]) {
+  for (const autoName of ["interrogate", "benchmark-check"]) {
     assert.ok(skillsBlock.includes(`- ${autoName}:`), `auto-invocable bundled skill "${autoName}" must be listed in <skills>`);
   }
-  for (const manualName of ["skill-distill", "doc-sync", "unslop"]) {
+  for (const manualName of ["sharpen", "skill-distill", "doc-sync", "unslop"]) {
     assert.ok(!skillsBlock.includes(`- ${manualName}:`), `manual-only skill "${manualName}" must not leak into <skills>`);
   }
   console.log("  ✓ Scenario 7: clean-room bun pm pack (0 broken links) -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
@@ -1224,10 +1224,12 @@ async function scenario8StrictCoordinator(): Promise<void> {
   for (const mut of ["edit", "write", "bash"]) {
     assert.ok(!mainTools.includes(mut), `strict_coordinator must hide native ${mut} from main session`);
   }
+  let lastSwitchSys = "";
   await runOmpScenario({
-    name: "s8-switch", mode: "assist", withUI: true,
-    onRequest({ tools = [] }) {
+    name: "s8-switch", mode: "rails", withUI: true,
+    onRequest({ tools = [], messages = [] }) {
       mainTools = tools.map(t => t.function?.name ?? t.name);
+      lastSwitchSys = messages.filter(m => m.role === "system").map(msgText).join("\n");
       return sseText("收到。");
     },
     async drive({ home, send, waitForNext }) {
@@ -1235,25 +1237,35 @@ async function scenario8StrictCoordinator(): Promise<void> {
         writeFileSync(path.join(home, "plugins.json"), JSON.stringify({ settings: { "omp-rails": { mode } } }));
         const ended = waitForNext(e => e.type === "agent_end", id);
         mainTools = [];
+        lastSwitchSys = "";
         await send({ type: "prompt", id, message: id });
         await ended;
-        if (mode !== "assist") assert.equal(mainTools.includes("dag_run"), mode === "strict_coordinator", id);
+        const guided = mode === "rails" || mode === "native_prompt" || mode === "assist";
+        assert.equal(mainTools.includes("dag_run"), mode !== "off", id);
         for (const tool of ["write", "edit"]) assert.equal(mainTools.includes(tool), mode === "off", id + " " + tool);
         assert.equal(mainTools.includes("bash"), mode !== "strict_coordinator", id + " bash");
-        if (mode !== "off") assert.equal(mainTools.includes("wait"), mode === "assist", id + " wait");
+        if (mode !== "off") assert.equal(mainTools.includes("wait"), guided, id + " wait");
+        if (mode === "rails" || mode === "assist") {
+          assert.ok(lastSwitchSys.includes("<omp-rails-playbook>"), `${id} must inject playbook`);
+          assert.ok(lastSwitchSys.includes("Managed automatically by `dag_run`"), `${id} must reconcile native checkout block`);
+        } else if (mode === "native_prompt") {
+          assert.ok(!lastSwitchSys.includes("<omp-rails-playbook>"), `${id} must NOT inject playbook in native_prompt`);
+          assert.ok(!lastSwitchSys.includes("Managed automatically by `dag_run`"), `${id} must leave native systemPrompt untouched`);
+        }
       }
       await observe("off", "initial-off");
       const baseline = mainTools;
-      await observe("assist", "initial-assist");
+      await observe("rails", "initial-rails");
+      await observe("native_prompt", "native-prompt");
       await observe("strict_coordinator", "strict");
       const switched = waitForNext(e => e.type === "response" && e.id === "switch", "new session");
       await send({ type: "new_session", id: "switch" });
       assert.equal((await switched).success, true);
       await observe("strict_coordinator", "strict-again");
-      await observe("assist", "assist-layered");
+      await observe("assist", "assist-legacy-alias");
       await observe("off", "restore-off");
       assert.ok(baseline.every(tool => mainTools.includes(tool)), "restore original native tools in off mode");
-      await observe("assist", "enable");
+      await observe("rails", "enable");
     },
   });
   console.log("  ✓ Scenario 8: review policy across mode and rigor, strict tool surface and live switching");
@@ -1868,7 +1880,8 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         return sseText("已转入后台流水线。");
       }
       if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
-        if (!toolNames.includes("write") && !toolNames.includes("edit") && toolNames.includes("bash") && toolNames.includes("task") && toolNames.includes("dag_run")) {
+        if (!toolNames.includes("write") && !toolNames.includes("edit") && !toolNames.includes("glob") && !toolNames.includes("grep")
+          && toolNames.includes("read") && toolNames.includes("bash") && toolNames.includes("task") && toolNames.includes("dag_run")) {
           initialLayeredHidWrite = true;
         }
         stepN = -2;

@@ -281,15 +281,15 @@ describe("Competing parallel writes (deliveryPolicy='select'), maxConcurrency & 
     const frozen = ["eval.py", "benchmarks/**"];
     expect(evaluateToolPolicy({
       actor: "worker", pi, ev: { toolName: "edit", input: { path: "eval.py" } },
-      cwd: repo, repoRoot: repo, trusted: true, mode: "assist", directActive: true, stepMode: "write", immutablePaths: frozen,
+      cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "write", immutablePaths: frozen,
     }).action).toBe("block");
     expect(evaluateToolPolicy({
       actor: "worker", pi, ev: { toolName: "bash", input: { command: "echo fake > benchmarks/frozen.json" } },
-      cwd: repo, repoRoot: repo, trusted: true, mode: "assist", directActive: true, stepMode: "write", immutablePaths: frozen,
+      cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "write", immutablePaths: frozen,
     }).action).toBe("block");
     expect(evaluateToolPolicy({
       actor: "worker", pi, ev: { toolName: "edit", input: { path: "algo.ts" } },
-      cwd: repo, repoRoot: repo, trusted: true, mode: "assist", directActive: true, stepMode: "write", immutablePaths: frozen,
+      cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "write", immutablePaths: frozen,
     }).action).toBe("allow");
 
     // 2. Project-level .omp/plugin-overrides.json immutablePaths catches out-of-band file tamper BEFORE verify runs, then allows clean repair:

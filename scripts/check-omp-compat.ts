@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { HOST_PROMPT_ANCHOR_IDS, inspectHostPromptAnchors } from "../src/host/playbook.ts";
 
 interface ApiSpec {
   path: string;
@@ -20,6 +21,7 @@ interface HostSnapshot {
   promptHeadings: string[];
   promptConflictLines: string[];
   normalizedPromptHash: string;
+  matchedAnchors?: string[];
 }
 
 const BASELINE_PATH = path.resolve(import.meta.dir, "omp-host-baseline.json");
@@ -243,7 +245,8 @@ export default function(pi: any) {
     });
 
     const promptInfo = normalizeHostPrompt(systemPrompt);
-    return { ompVersion, ...probeData, ...promptInfo };
+    const anchorCheck = inspectHostPromptAnchors(systemPrompt);
+    return { ompVersion, ...probeData, ...promptInfo, matchedAnchors: anchorCheck.matched };
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });
   }
@@ -292,6 +295,12 @@ for (const spec of API_CONTRACT) {
 }
 
 console.log(`Required host APIs: ${API_CONTRACT.filter((c) => c.required).length - contractFailures.length}/${API_CONTRACT.filter((c) => c.required).length} OK`);
+const baseAnchors = HOST_PROMPT_ANCHOR_IDS.filter((id) => id !== "critical_context");
+const missingBaseAnchors = baseAnchors.filter((id) => !(current as { matchedAnchors?: string[] }).matchedAnchors?.includes(id));
+console.log(`Host prompt reconcile anchors: ${baseAnchors.length - missingBaseAnchors.length}/${baseAnchors.length} OK`);
+if (missingBaseAnchors.length) {
+  console.error(`  ! Missing base prompt reconcile anchors: ${missingBaseAnchors.join(", ")}`);
+}
 if (optionalMissing.length) {
   console.log(`Optional host APIs absent (${optionalMissing.length}):`);
   for (const m of optionalMissing) console.log(`  ~ ${m}`);
@@ -338,6 +347,9 @@ if (baseline.normalizedPromptHash !== current.normalizedPromptHash) {
   for (const b of baseline.criticalBlocks) if (!currCrit.has(b)) drifts.push(`  - <critical> removed/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
 }
 
+if (missingBaseAnchors.length) {
+  drifts.push(`Host prompt reconcile anchors missing (${missingBaseAnchors.join(", ")})`);
+}
 if (drifts.length === 0) {
   console.log(`Zero drift vs baseline (${baseline.ompVersion}). All host APIs, tool classifications, and base prompt guardrails match.`);
   process.exit(0);

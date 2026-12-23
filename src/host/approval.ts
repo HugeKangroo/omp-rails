@@ -2,7 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ReconciliationDecision } from "../core/decisions.ts";
-import type { RunState, StepState } from "../core/types.ts";
+import { isGuidedMode, type RailsMode, type RunState, type StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
 import { isCandidateVerified } from "../runner/run-store.ts";
@@ -227,7 +227,7 @@ async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<H
 export function createDirectModeController(deps: {
   resolveTrust: (ctx: any, cwd: string) => boolean;
   resolveSessionId?: (ctx: any) => string | undefined;
-  loadMode: (ctx: any, cwd: string, trusted?: boolean) => "off" | "assist" | "strict_coordinator";
+  loadMode: (ctx: any, cwd: string, trusted?: boolean) => RailsMode;
   syncSurface: (ctx: any) => Promise<unknown>;
 }): DirectModeController {
   let current: DirectModeState = { active: false };
@@ -240,7 +240,7 @@ export function createDirectModeController(deps: {
       const logPath = appendFallbackLog({
         source: info.source, cwd, sessionId: deps.resolveSessionId?.(ctx), runId: info.runId, reason: info.reason, error: info.error,
       });
-      if (ctx?.hasUI !== true || !trusted || deps.loadMode(ctx, cwd, trusted) !== "assist") return { unlocked: false, logPath };
+      if (ctx?.hasUI !== true || !trusted || !isGuidedMode(deps.loadMode(ctx, cwd, trusted))) return { unlocked: false, logPath };
       current = { active: true, source: "auto_fallback", reason: info.reason.trim().slice(0, 180) || undefined, logPath };
       await deps.syncSurface(ctx);
       try { ctx?.ui?.notify?.(`隔离执行异常，已自动回退到原生模式${logPath ? `（日志：${logPath}）` : ""}。`, "warning"); } catch { void 0; }
@@ -262,7 +262,7 @@ export function createDirectModeController(deps: {
     },
     async restoreLayered(ctx) {
       const cwd = ctx?.cwd ?? process.cwd(), mode = deps.loadMode(ctx, cwd);
-      if (mode !== "assist") return { ok: true, message: "当前非伴随模式，无需恢复分层。" };
+      if (!isGuidedMode(mode)) return { ok: true, message: "当前非引导模式，无需恢复分层。" };
       current = { active: false };
       await deps.syncSurface(ctx);
       return { ok: true, message: "已恢复隔离分层执行模式。" };

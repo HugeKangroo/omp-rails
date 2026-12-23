@@ -1064,7 +1064,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const merged = capturedCreateOpts.systemPrompt(["Native OMP"]);
       expect(Array.isArray(merged)).toBe(true);
       expect(merged[0]).toBe("Native OMP");
-      expect(merged[1]).toContain("run relevant verification checks where applicable");
+      expect(merged[1]).toContain("assigned files/scope");
+      expect(merged[1]).toContain("check results");
 
       // Timeout failure message explicitly distinguishes timeout from code assertion failure:
       const timeoutMsg = formatFastVerifyFailure({ id: "v1", command: "bun test", exitCode: 124, timedOut: true, timeoutSec: 90, outputTail: "" });

@@ -1,5 +1,7 @@
-export const RAILS_MODES = ["off", "assist", "strict_coordinator"] as const;
+export const RAILS_MODES = ["off", "rails", "native_prompt", "strict_coordinator"] as const;
 export type RailsMode = (typeof RAILS_MODES)[number];
+export const isGuidedMode = (mode: RailsMode): boolean => mode === "rails" || mode === "native_prompt";
+export const usesRailsPrompt = (mode: RailsMode): boolean => mode === "rails" || mode === "strict_coordinator";
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
 export type RigorMode = (typeof RIGOR_MODES)[number];
 export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor", "swarm_explore"] as const;

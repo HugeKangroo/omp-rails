@@ -1,6 +1,7 @@
 ---
 name: sharpen
-description: Read-only pre-work alignment for vague goals, unfamiliar domains, or design trade-offs — reframes concepts, aligns open choices with recommendations, and emits a dag_run contract. Skip for clear small edits.
+description: Read-only pre-work alignment workshop for vague goals, unfamiliar domains, or design trade-offs — reframes concepts, aligns open choices with recommendations, and emits a dag_run contract.
+disable-model-invocation: true
 ---
 
 # Sharpen (Unified Pre-Work Alignment Workshop)

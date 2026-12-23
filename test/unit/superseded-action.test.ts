@@ -89,7 +89,7 @@ test("one-shot action with missing receipt pauses for human reconciliation and n
   expect(before.steps[0]).toMatchObject({ status: "waiting_decision", decision: { kind: "unconfirmed_action" } });
   expect(externalIssue(before.steps[0]!)).toBe("unknown");
   const notices: string[] = [];
-  syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "assist", before, { liveTransition: true });
+  syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "rails", before, { liveTransition: true });
   expect(notices[0]).toContain("核实");
   expect(notices[0]).not.toContain("重试");
 

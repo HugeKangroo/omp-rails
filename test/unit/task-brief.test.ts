@@ -444,7 +444,7 @@ test("a change of options invalidates a quote even at the same timestamp", async
 test("shrinking or temporarily deferring the same set of questions does not prompt again", () => {
   const run = seedChoices();
   const notices: string[] = [];
-  const sync = () => syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "assist", run, { liveTransition: true });
+  const sync = () => syncHostStatusUi({ ui: { notify: (text: string) => notices.push(text) } }, "rails", run, { liveTransition: true });
   sync();
   run.status = "running";
   run.steps[0].status = "running";

@@ -98,7 +98,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     steps[2]!.status = "running";
     const last = steps[3]!;
     const counts = "2/4 已通过 · 1 进行中 · 1 等待前序步骤";
-    for (const text of [formatStatusLine("assist", run), formatReadOnlyDagSummary(run), buildPlaybookBlock("assist", run),
+    for (const text of [formatStatusLine("rails", run), formatReadOnlyDagSummary(run), buildPlaybookBlock("rails", run),
       formatDeliveryReport(run), formatStepLaneDelivery(run, steps[1]!)]) {
       expect(text).toContain(counts);
     }
@@ -107,18 +107,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       ["paused", "已暂停"], ["failed", "失败"], ["cancelled", "已取消"], ["skipped", "已跳过"],
     ] as const) {
       last.status = status;
-      expect(formatStatusLine("assist", run)).toContain("2/4 已通过 · 1 进行中 · 1 " + description);
+      expect(formatStatusLine("rails", run)).toContain("2/4 已通过 · 1 进行中 · 1 " + description);
     }
     steps[2]!.status = "passed";
     run.status = "ready_to_apply";
     run.candidateCommit = "candidate";
-    expect(formatStatusLine("assist", run)).toContain("3/4 已通过 · 1 已跳过");
-    expect(buildPlaybookBlock("assist", run)).toContain("3/4 已通过 · 1 已跳过");
+    expect(formatStatusLine("rails", run)).toContain("3/4 已通过 · 1 已跳过");
+    expect(buildPlaybookBlock("rails", run)).toContain("3/4 已通过 · 1 已跳过");
   });
 
-  test("injects playbook at most once and stays silent in off mode", () => {
+  test("injects playbook at most once and stays silent in off and native_prompt modes", () => {
     expect(buildPlaybookBlock("off", null)).toBeNull();
-    const block = buildPlaybookBlock("assist", null)!;
+    expect(buildPlaybookBlock("native_prompt", null)).toBeNull();
+    const block = buildPlaybookBlock("rails", null)!;
     expect(block).toContain(PLAYBOOK_OPEN_TAG);
     const once = injectPlaybookOnce("Base prompt", block) as string;
     const twice = injectPlaybookOnce(once, block) as string;
@@ -135,46 +136,49 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
     const strictBlock = buildPlaybookBlock("strict_coordinator", null)!;
     expect(strictBlock).toContain("严格总控模式");
-    expect(block).toContain("当前为伴随模式");
-    expect(strictBlock).not.toContain("当前为伴随模式");
-    expect(block.length).toBeLessThan(1_300);
+    expect(block).toContain("当前为 Rails 模式");
+    expect(strictBlock).not.toContain("当前为 Rails 模式");
+    expect(block.length).toBeLessThan(950);
     expect(block).not.toContain("allowActionRetry=true");
     expect(block).not.toContain("当前阶段规程");
     expect(block).not.toContain("仅用户明示直改");
-    expect(block).toContain("默认交由 dag_run 执行");
-    expect(block).toContain("你的上下文是最稀缺的资源");
+    expect(block).toContain("其余默认走 dag_run");
+    expect(block).toContain("上下文是稀缺资源");
     expect(block).toContain("当前未提交改动");
     expect(block).toContain("不用后台");
-    expect(block).toContain("原生 task");
+    expect(block).toContain("可写 task");
     for (const guide of [block, strictBlock]) {
-      for (const cue of ["规划拆解", "勿跨轮串行传话", "steps + dependsOn", "事前验尸", "验收标准", "待目检项"]) {
+      for (const cue of ["规划拆解", "事前验尸", "验收标准", "待目检项"]) {
         expect(guide).toContain(cue);
       }
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
     }
     expect(block).toContain("自动写回");
     expect(strictBlock).not.toContain("项目需求真源：");
-    const specBlock = buildPlaybookBlock("assist", null, null, "docs/SPEC.md")!;
-    expect(specBlock).toContain("伴随模式");
+    const specBlock = buildPlaybookBlock("rails", null, null, "docs/SPEC.md")!;
+    expect(specBlock).toContain("Rails 模式");
     expect(specBlock).toContain("agent://<id>");
     expect(specBlock).not.toContain("agentHubId");
-    expect(specBlock).toContain("优先复用 Skill");
-    expect(specBlock).toContain("## 计划拆解");
+    expect(specBlock).toContain("## 对齐与人话汇报");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
-    // State-gated run phase guides inject ONLY when run is active/waiting/ready/failed:
-    const readyGuide = buildPlaybookBlock("assist", {
+    // State-gated run phase guides inject ONLY when run is active/waiting/ready/failed (including native_prompt dynamic state):
+    const readyRun: any = {
       runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.ts"], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
-    })!;
+    };
+    const readyGuide = buildPlaybookBlock("rails", readyRun)!;
     expect(readyGuide).toContain("当前阶段规程（待确认写回）");
     expect(readyGuide).toContain('dag_apply(action="preview")');
     expect(readyGuide).not.toContain("allowActionRetry=true");
     expect(readyGuide).not.toContain("唤起宿主确认弹窗");
     expect(readyGuide).not.toContain("拍板落盘");
     expect(readyGuide).not.toContain("回“写回”");
-    const runningGuide = buildPlaybookBlock("assist", {
+    const nativeReadyGuide = buildPlaybookBlock("native_prompt", readyRun)!;
+    expect(nativeReadyGuide).not.toContain(PLAYBOOK_OPEN_TAG);
+    expect(nativeReadyGuide).toContain("当前阶段规程（待确认写回）");
+    const runningGuide = buildPlaybookBlock("rails", {
       runId: "r-run", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
@@ -198,12 +202,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       ],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     };
-    const multiBlock = buildPlaybookBlock("assist", multiWaitRun)!;
+    const multiBlock = buildPlaybookBlock("rails", multiWaitRun)!;
     expect(multiBlock).toContain("共 2 个问题");
     expect(multiBlock).toContain("Q1?");
     expect(multiBlock).toContain("Q2?");
-    expect(formatStatusLine("assist", multiWaitRun)).toContain("1 进行中 · 2 待答复");
-    expect(formatStatusLine("assist", multiWaitRun)).not.toContain("请在对话中回复");
+    expect(formatStatusLine("rails", multiWaitRun)).toContain("1 进行中 · 2 待答复");
+    expect(formatStatusLine("rails", multiWaitRun)).not.toContain("请在对话中回复");
 
     const [first, second, slow] = multiWaitRun.steps;
     const prerequisite = { ...slow, id: "ready" };
@@ -214,9 +218,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     const wake = formatStepLaneDelivery(multiWaitRun, prerequisite);
     expect(wake).toContain("Q1?");
     expect(wake).not.toContain("Q2?");
-    expect(formatStatusLine("assist", multiWaitRun)).toContain("请在对话中回复");
-    expect(buildPlaybookBlock("assist", multiWaitRun)).toContain("共 2 个问题，本次先问 1 个");
-    expect(buildPlaybookBlock("assist", multiWaitRun)).not.toContain("Q2?");
+    expect(formatStatusLine("rails", multiWaitRun)).toContain("请在对话中回复");
+    expect(buildPlaybookBlock("rails", multiWaitRun)).toContain("共 2 个问题，本次先问 1 个");
+    expect(buildPlaybookBlock("rails", multiWaitRun)).not.toContain("Q2?");
     multiWaitRun.steps.pop();
     second.decision.timing = "now";
     expect(formatStepLaneDelivery(multiWaitRun, second)).toContain("Q2?");
@@ -261,7 +265,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(appended.length).toBe(1);
     expect(formatStatusLine("off", null)).toBeUndefined();
     expect(formatStatusLine("strict_coordinator", null)).toBe("总控模式");
-    expect(formatStatusLine("assist", {
+    expect(formatStatusLine("rails", {
       runId: "r-ready", cwd: "/tmp", goal: "g", isGitRepo: false, status: "ready_to_apply",
       steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
@@ -763,21 +767,24 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const toolResultHook = handlers.get("tool_result")!;
       const ctx = { cwd: nonGit, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
 
-      // Layered assist allows lightweight source reads (<=4/turn), caps bulk reads to dag_run(mode="read"), blocks direct mutating calls until direct mode is unlocked, and ALWAYS blocks protected files:
+      // Layered assist allows unlimited concrete file reads, routes directory reads & repo searches to scout, blocks direct mutating calls until direct mode is unlocked, and ALWAYS blocks protected files:
       inputHook({ source: "user" }, ctx);
-      for (let i = 0; i < 4; i += 1) {
+      for (let i = 0; i < 5; i += 1) {
         expect(toolCallHook({ toolName: "read", input: { path: `f${i}.md` } }, ctx)).toBeUndefined();
         expect(toolResultHook({ toolName: "read", input: { path: `f${i}.md` }, content: "ok" }, ctx)).toBeUndefined();
       }
-      expect(toolCallHook({ toolName: "read", input: { path: "f4.md" } }, ctx)?.block).toBe(true);
       expect(toolCallHook({ toolName: "read", input: { path: "README.md" } }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "read", input: { path: "." } }, ctx)?.reason).toContain("scout");
+      expect(toolCallHook({ toolName: "glob", input: { pattern: "*.md" } }, ctx)?.reason).toContain("scout");
       const layeredEditBlock = toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx);
       expect(layeredEditBlock?.block).toBe(true);
       expect(layeredEditBlock?.reason).toContain('dag_control(action="direct"');
       expect(toolCallHook({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
 
-      // After user confirms dag_control(action="direct"), ordinary edits & bash run freely without nags while protected files STILL block:
+      // After user confirms dag_control(action="direct"), ordinary edits, directory reads, search & bash run freely without nags while protected files STILL block:
       await tools.get("dag_control")!.execute("dir1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+      expect(toolCallHook({ toolName: "read", input: { path: "." } }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "glob", input: { pattern: "*.md" } }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "ast_edit", input: { path: "b.md" } }, ctx)).toBeUndefined();
@@ -808,10 +815,9 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       await tools.get("dag_control")!.execute("c1", { action: "cancel" }, undefined, undefined, project);
 
       // Playbook exposes Rubric co-design, Pre-Mortem (事前验尸), branchMode, and UNVERIFIED disclosure guidance:
-      const pb = buildPlaybookBlock("assist", null)!;
+      const pb = buildPlaybookBlock("rails", null)!;
       expect(pb).toContain("事前验尸");
       expect(pb).toContain("验收标准");
-      expect(pb).toContain('mode="check"');
       expect(pb).toContain("默认假设与待目检项");
 
       // P0-1 & R6: Custom multi-step DAG merges top-level + local acceptance & verify on terminal/non-read steps instead of dropping top-level:
@@ -1179,11 +1185,11 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           try {
             const roCtx = { cwd: freshDir, isProjectTrusted: true };
             inputHook({ source: "user" }, roCtx);
-            for (let i = 1; i <= 4; i += 1) {
+            for (let i = 1; i <= 5; i += 1) {
               expect(toolCallHook({ toolName: "read", input: { path: `f${i}.txt` } }, roCtx)).toBeUndefined();
               expect(toolResultHook({ toolName: "read", input: { path: `f${i}.txt` }, content: [{ type: "text", text: "ok" }] }, roCtx)).toBeUndefined();
             }
-            expect(toolCallHook({ toolName: "read", input: { path: "f5.txt" } }, roCtx)?.block).toBe(true);
+            expect(toolCallHook({ toolName: "read", input: { path: "." } }, roCtx)?.reason).toContain("scout");
             expect(readdirSync(isolatedCache).length).toBe(0);
             expect(extractDirectWritePaths({ toolName: "apply_patch", input: { path: "safe.ts", patch: "*** Update File: AGENTS.md\n" } })).toEqual(["safe.ts", "AGENTS.md"]);
             expect(extractDirectWritePaths({ toolName: "patch", input: { path: "safe.ts", input: "*** Add File: other.ts\n" } })).toEqual(["safe.ts", "other.ts"]);
@@ -1288,34 +1294,34 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         setStatus: (_k: string, text: string | undefined) => statuses.push(text),
         notify: (msg: string, level: string) => notices.push({ msg, level }),
       };
-      syncHostStatusUi({ ui }, "assist", baseRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", baseRun, { liveTransition: true });
       expect(notices.length).toBe(0);
 
       const failedRun = { ...baseRun, status: "failed", steps: [{ ...baseRun.steps[0], status: "failed" }, baseRun.steps[1]] };
-      expect(formatStatusLine("assist", failedRun)).toContain("后台任务失败");
+      expect(formatStatusLine("rails", failedRun)).toContain("后台任务失败");
       const failedMerge = { ...failedRun, steps: baseRun.steps.map((step: any) => ({ ...step, status: "passed" })) };
-      expect(formatStatusLine("assist", failedMerge)).toContain("后台任务失败 · 步骤 2/2 已通过");
-      expect(formatStatusLine("assist", failedRun)).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
-      syncHostStatusUi({ ui }, "assist", failedRun);
+      expect(formatStatusLine("rails", failedMerge)).toContain("后台任务失败 · 步骤 2/2 已通过");
+      expect(formatStatusLine("rails", failedRun)).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
+      syncHostStatusUi({ ui }, "rails", failedRun);
       expect(notices).toHaveLength(0);
-      syncHostStatusUi({ ui }, "assist", failedRun, { liveTransition: true });
-      syncHostStatusUi({ ui }, "assist", failedRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", failedRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", failedRun, { liveTransition: true });
       expect(notices).toHaveLength(1);
       expect(notices[0]!.level).toBe("error");
       expect(notices[0]!.msg).toContain("0/2 已通过 · 1 等待前序步骤 · 1 失败");
 
       const waitRun = { ...baseRun, status: "waiting_decision", steps: [{ ...baseRun.steps[0], status: "waiting_decision" }, baseRun.steps[1]] };
-      syncHostStatusUi({ ui }, "assist", waitRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", waitRun, { liveTransition: true });
       expect(notices).toHaveLength(2);
       expect(notices[1]!.level).toBe("warning");
 
       const readyRun = { ...baseRun, status: "ready_to_apply", steps: [{ ...baseRun.steps[0], status: "passed" }, { ...baseRun.steps[1], status: "passed" }] };
-      syncHostStatusUi({ ui }, "assist", readyRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", readyRun, { liveTransition: true });
       expect(notices).toHaveLength(3);
       expect(notices[2]!.level).toBe("info");
 
       const applyFailedRun = { ...readyRun, status: "apply_failed" };
-      syncHostStatusUi({ ui }, "assist", applyFailedRun, { liveTransition: true });
+      syncHostStatusUi({ ui }, "rails", applyFailedRun, { liveTransition: true });
       expect(notices).toHaveLength(4);
       expect(notices[3]!.level).toBe("error");
 

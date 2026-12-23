@@ -176,7 +176,7 @@ test("extractControlPlaneSummary prioritizes summary headings, drops spentUsd fr
   expect(secondRun.recentDeliveries?.length).toBe(1);
   expect(secondRun.recentDeliveries![0]!.goal).toBe("First audit");
   expect(secondRun.recentDeliveries![0]!.summary).toContain("First delivery contract locked.");
-  const playbook = buildPlaybookBlock("assist", secondRun, null, null)!;
+  const playbook = buildPlaybookBlock("rails", secondRun, null, null)!;
   expect(playbook).toContain("近期已完成交付索引");
   expect(playbook).toContain("First audit");
   expect(playbook).toContain("Second audit");
@@ -216,20 +216,19 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   const report = formatDeliveryReport(run);
   expect(report).not.toContain("汇报前请先读取");
   expect(report).toContain("仅缺细节时");
-  const runningPlaybook = buildPlaybookBlock("assist", run, null, null)!;
-  expect(runningPlaybook).toContain("目录短定位");
+  const runningPlaybook = buildPlaybookBlock("rails", run, null, null)!;
   expect(runningPlaybook).toContain("深读、多文件分析");
-  expect(runningPlaybook).toContain("接单评估与先对齐");
-  expect(runningPlaybook).toContain("复述理解的目标、拟定计划与验收标准");
+  expect(runningPlaybook).toContain("## 对齐与人话汇报");
+  expect(runningPlaybook).toContain("复述理解的目标、计划、验收标准");
   expect(runningPlaybook).toContain("不人为限题数");
-  expect(runningPlaybook).toContain("调 ask 前先在正文用简明人话交代背景");
-  expect(runningPlaybook).toContain("自明汇报");
-  expect(runningPlaybook).toContain("绝不拿主会话粗读提前下最终结论");
+  expect(runningPlaybook).toContain("调 ask 前先用人话交代背景");
+  expect(runningPlaybook).toContain("自明交代");
+  expect(runningPlaybook).toContain("绝不拿粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
-  const readyPlaybook = buildPlaybookBlock("assist", { ...run, status: "ready_to_apply", candidateCommit: "abc123" }, null, null)!;
-  expect(readyPlaybook).toContain("符合自明性");
+  const readyPlaybook = buildPlaybookBlock("rails", { ...run, status: "ready_to_apply", candidateCommit: "abc123" }, null, null)!;
+  expect(readyPlaybook).toContain("自明展示");
   expect(readyPlaybook).toContain("为什么需确认");
-  expect(readyPlaybook).toContain("直接调用 dag_apply(action=\"apply\")");
+  expect(readyPlaybook).toContain("直接调 dag_apply(action=\"apply\")");
   expect(readyPlaybook).not.toContain("唤起宿主弹窗由用户确认");
 });
 

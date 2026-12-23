@@ -10,7 +10,7 @@ Follow the first-principles knowledge hierarchy:
 1. **Reproducible scripts & config first** (`scripts/`, `.omp/plugin-overrides.json` `fastVerifyCommands` / `docSyncRules`) for any repeatable check or transformation.
 2. **Two-layer single-source docs second** (`README.md`, `SPEC.md`/`docs/SPEC.md`, `docs/`): one canonical home per topic, current truth only; stay single-file when small, split into 2 layers (lean Layer-1 index + focused Layer-2 topic/domain docs, never 3+ layers) once oversized; separate conventions from verified facts.
 3. **Lean `AGENTS.md` map third** (strict line budget, hard boundaries + trigger pointers only; delete any sentence that fails the No-Op Test).
-4. **Do NOT auto-generate Skills by default.** Only propose a `.omp/skills/**` entry when the user explicitly requests a recurring, non-scriptable interactive SOP and after checking for overlap.
+4. **Do NOT auto-generate project `.omp/skills/**` by default.** Only propose a project `.omp/skills/**` entry when the user explicitly requests a recurring, non-scriptable interactive SOP and after checking for overlap (OMP's own `~/.omp/agent/managed-skills` is managed separately via `manage_skill` / `skill-distill`).
 
 Keep unrelated working-tree changes outside the task. Never write unverified assumptions as project facts.
 

@@ -157,7 +157,7 @@ function buildChildModeGuardExtension(
     childPi.on("tool_call", (ev: any) => {
       const decision = evaluateToolPolicy({
         actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: false,
-        mode: "assist", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths,
+        mode: "rails", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths,
       });
       return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
     });

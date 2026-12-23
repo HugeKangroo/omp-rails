@@ -387,8 +387,8 @@ test("convergence-aware retry grants grace rounds when converging, stops early o
 });
 
 test("failed-run wakeup requires first-paragraph disclosure and native ask options without bloating idle playbook", () => {
-  const idle = buildPlaybookBlock("assist", null)!;
-  expect(idle.length).toBeLessThan(1_300);
+  const idle = buildPlaybookBlock("rails", null)!;
+  expect(idle.length).toBeLessThan(950);
 
   const failedRun: any = {
     runId: "r-fail",
@@ -407,7 +407,7 @@ test("failed-run wakeup requires first-paragraph disclosure and native ask optio
     updatedAt: 1,
   };
 
-  const failedPlaybook = buildPlaybookBlock("assist", failedRun)!;
+  const failedPlaybook = buildPlaybookBlock("rails", failedRun)!;
   expect(failedPlaybook).toContain("首段先用人话交付核心结论");
   expect(failedPlaybook).toContain("勿藏在底部注释");
   expect(failedPlaybook).toContain("原生 ask");
@@ -462,7 +462,7 @@ test("child sessions disable todo reminders, classifyTurnOutcome preserves compl
   ], { externalAborted: false });
   expect(keptNewerFull.assistantText).toBe(longerReplacement.trim());
 
-  const interruptedLine = formatStatusLine("assist", {
+  const interruptedLine = formatStatusLine("rails", {
     runId: "r-int",
     cwd: root,
     goal: "Check status",

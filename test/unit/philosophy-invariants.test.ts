@@ -3,7 +3,7 @@
  *
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
  * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
- *   INV-1: OMP-native coordinator role whitelist (assist exposes read-only/meta/dag_* + local-Git-only bash + read-only-agent task + per-turn read budget, hiding/routing editors/writable-task/eval/lsp/debug/MCP/non-Git bash to dag_run; strict_coordinator remains strict test boundary hiding task/bash/wait)
+ *   INV-1: OMP-native coordinator role whitelist (assist exposes unlimited concrete-file read, host meta tools, dag_*, local-Git bash, and read-only-agent task(scout), hiding/routing glob/find/grep/ast_grep, directory read, editors, writable-task, eval/lsp/debug/MCP/non-Git bash; strict_coordinator remains strict test boundary hiding task/bash/wait)
  *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
  *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
  *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
@@ -23,7 +23,7 @@ import path from "node:path";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import railsExtension from "../../src/entry.ts";
-import { buildPlaybookBlock, buildStaticPlaybookBlock } from "../../src/host/playbook.ts";
+import { buildPlaybookBlock, buildStaticPlaybookBlock, inspectHostPromptAnchors, reconcileHostSystemPrompt } from "../../src/host/playbook.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 
 function git(cwd: string, args: string[]): string {
@@ -68,28 +68,39 @@ function mountHost(initialTools: string[], readOnly: ReadonlySet<string>) {
 }
 
 describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
-  test("INV-1 [OMP-native coordinator role whitelist]: assist routes editors/writable-task/eval/lsp/debug/MCP/non-Git bash & bulk reads to dag_run while preserving read-only, host meta tools, read-only task(scout), and zero-modal local Git", async () => {
+  test("INV-1 [OMP-native coordinator role whitelist]: assist routes search/dir-read to scout and editors/writable-task/eval/lsp/debug/MCP/non-Git bash to dag_run while preserving unlimited concrete-file read, host meta tools, read-only task(scout), and zero-modal local Git", async () => {
     const dir = makeRepo();
     try {
       const initial = [
-        "read", "grep", "glob", "ask", "todo", "wait", "learn", "manage_skill",
+        "read", "grep", "glob", "find", "ast_grep", "ask", "todo", "wait", "learn", "manage_skill",
         "update_notes", "report_issue", "goal", "bash", "edit", "write", "ast_edit", "task", "eval",
         "lsp", "debug", "mcp_notion_search", "custom_plugin_exec",
       ];
-      const { handlers, getActive } = mountHost(initial, new Set(["read", "grep", "glob", "ask", "todo", "wait"]));
+      const { handlers, getActive } = mountHost(initial, new Set(["read", "grep", "glob", "find", "ast_grep", "ask", "todo", "wait"]));
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "work", systemPrompt: "BASE" }, ctx);
 
       for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "task", "dag_run"]) {
         expect(getActive()).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
+      for (const hide of ["glob", "find", "grep", "ast_grep", "edit", "write", "ast_edit", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
         expect(getActive()).not.toContain(hide);
       }
 
       const call = handlers.get("tool_call")!;
       expect(call({ toolName: "task", input: { agent: "scout", task: "map src" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "task", input: { context: "map", tasks: [{ agent: "scout", task: "a" }, { agent: "scout", task: "b" }] } }, ctx)).toBeUndefined();
+      for (const scoutRouted of [
+        { toolName: "glob", input: { path: "**/*" } },
+        { toolName: "find", input: { query: "auth" } },
+        { toolName: "grep", input: { pattern: "foo" } },
+        { toolName: "ast_grep", input: { pattern: "foo" } },
+        { toolName: "read", input: { path: "." } },
+      ]) {
+        const res = call(scoutRouted, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("scout");
+      }
       for (const hiddenProducer of [
         { toolName: "edit", input: { path: "app.ts" } },
         { toolName: "write", input: { path: "app.ts", content: "x" } },
@@ -129,12 +140,12 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
         expect(res?.reason).toContain("dag_run");
       }
 
-      for (let i = 0; i < 4; i++) {
+      // Concrete file reads, skill://, and report paths have zero count/size truncation cap
+      for (let i = 0; i < 6; i++) {
         expect(call({ toolName: "read", input: { path: `src/mod${i}.ts` } }, ctx)).toBeUndefined();
       }
-      const bulkRead = call({ toolName: "read", input: { path: "src/mod4.ts" } }, ctx);
-      expect(bulkRead?.block).toBe(true);
-      expect(bulkRead?.reason).toContain('dag_run(mode="read")');
+      expect(call({ toolName: "read", input: { path: "app.ts" } }, ctx)).toBeUndefined();
+      expect(call({ toolName: "read", input: { path: "skill://sharpen" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "read", input: { path: "AGENTS.md" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "read", input: { path: ".omp-rails/reports/run-1/step.md" } }, ctx)).toBeUndefined();
     } finally {
@@ -207,23 +218,23 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const pi = { pi: { isReadOnlyAgent: ({ tools: t }: { tools: string[] }) => t.every((x) => x === "read") } };
       expect(evaluateToolPolicy({
         actor: "worker", pi, ev: { toolName: "edit", input: { path: "../escape.ts" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "write",
       }).action).toBe("block");
       expect(evaluateToolPolicy({
         actor: "worker", pi, ev: { toolName: "write", input: { path: "app.ts", content: "x" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "check",
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "check",
       }).action).toBe("block");
       expect(evaluateToolPolicy({
         actor: "worker", pi, ev: { toolName: "bash", input: { command: "git push origin main" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "write",
       }).action).toBe("block");
       expect(evaluateToolPolicy({
         actor: "worker", pi, ev: { toolName: "bash", input: { command: "git push --dry-run origin main" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "write",
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "write",
       }).action).toBe("allow");
       expect(evaluateToolPolicy({
         actor: "worker", pi, ev: { toolName: "bash", input: { command: "curl https://example.com" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist", directActive: true, stepMode: "action", readOnlyRepair: true,
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "action", readOnlyRepair: true,
       }).action).toBe("block");
 
       const { tools } = mountHost(["read", "bash"], new Set(["read"]));
@@ -292,62 +303,87 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const before = handlers.get("before_agent_start")!;
       const call = handlers.get("tool_call")!;
 
-      const pIdle = (await before({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx))?.systemPrompt;
+      const nativeSample = [
+        [
+          "# Engineering\n- Correctness first.",
+          "# Specialized Tools\n- File/directory reads: `read` (directory lists entries).",
+          "# Separate checkouts\novnfs new --name x",
+          "# Delegation\nFan genuine slices in one `tasks[]` batch. NEVER spawn then idle.",
+          "⁂ Workflow\n# 1. Before Editing\nEdit directly.\n# 2. Verify\nRun tests.",
+          "⁂ Delivery\n- NEVER fabricate output.",
+          "⁂ Critical\n<critical>\n- NEVER yield while actionable work remains.\n</critical>",
+        ].join("\n\n"),
+        "<project-context>\nOS: darwin\n</project-context>\n\n<critical>\n- Each response MUST advance the task; completion only stopping condition.\n</critical>\n\n# Memory\nKeep.",
+      ];
+      expect(inspectHostPromptAnchors(nativeSample).missing).toEqual([]);
+      const pIdle = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt as string[];
+      expect(pIdle[0]).toContain("# Engineering");
+      expect(pIdle[0]).toContain("⁂ Delivery");
+      expect(pIdle[0]).toContain("Managed automatically by `dag_run`");
+      expect(pIdle[0]).not.toContain("ovnfs new");
+      expect(pIdle[0]).not.toContain("# 1. Before Editing");
+      expect(pIdle[0]).not.toContain("# 2. Verify");
+      expect(pIdle[1]).toContain("# Memory");
+      expect(pIdle[1]).not.toContain("Each response MUST advance the task");
+      expect(reconcileHostSystemPrompt(pIdle, "rails", buildStaticPlaybookBlock("rails", null))).toBe(pIdle);
+      expect(reconcileHostSystemPrompt(nativeSample, "native_prompt", null)).toBe(nativeSample);
+      expect(reconcileHostSystemPrompt(nativeSample, "off", null)).toBe(nativeSample);
       expect(call({ toolName: "bash", input: { command: "git commit -m 'local'" } }, ctx)).toBeUndefined();
 
       const activeDrift = evaluateToolPolicy({
         actor: "main", pi: { pi: { isReadOnlyAgent: () => false } },
         ev: { toolName: "bash", input: { command: "git checkout -b other" } },
-        cwd: dir, repoRoot: dir, trusted: true, mode: "assist",
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails",
         run: { runId: "r-act", cwd: dir, goal: "g", isGitRepo: true, status: "running", steps: [], spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1 },
       });
       expect(activeDrift.action).toBe("block");
 
       await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
-      const pDirect = (await before({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx))?.systemPrompt;
-      expect(pDirect).toBe(pIdle);
+      const pDirect = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt;
+      expect(pDirect).toEqual(pIdle);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  test("INV-7 [Prompt contract & drift guardrail]: locks main-session planner/coordinator identity, forbids pink-elephant jargon leaks, and enforces prompt size budgets", () => {
-    const assistStatic = buildStaticPlaybookBlock("assist", "SPEC.md")!;
+  test("INV-7 [Prompt contract & drift guardrail]: locks main-session planner/coordinator identity, single-source split, zero pink-elephant jargon leaks, and strict size budgets", () => {
+    const railsStatic = buildStaticPlaybookBlock("rails", "SPEC.md")!;
     const strictStatic = buildStaticPlaybookBlock("strict_coordinator", "SPEC.md")!;
-    expect(assistStatic).toContain("规划拆解");
-    expect(assistStatic).not.toContain("不精读大篇原文或重规划");
-    expect(assistStatic).not.toContain("仅按需再读本次相关的 docs/spec/*.md");
-    expect(assistStatic).toContain("原生 bash");
-    expect(assistStatic).toContain("retryable=false");
-    expect(assistStatic).toContain("勿写超长伪代码");
-    expect(assistStatic).toContain("普通改动默认自动写回");
-    expect(assistStatic).toContain('task(agent="scout")');
-    expect(assistStatic).toContain("主动并行");
+    expect(buildStaticPlaybookBlock("native_prompt", "SPEC.md")).toBeNull();
+    expect(railsStatic).toContain("规划拆解");
+    expect(railsStatic).not.toContain("不精读大篇原文或重规划");
+    expect(railsStatic).not.toContain("仅按需再读本次相关的 docs/spec/*.md");
+    expect(railsStatic).toContain("原生 bash");
+    expect(railsStatic).toContain("自动写回");
+    expect(railsStatic).toContain('task(agent="scout")');
+    expect(railsStatic).toContain("事前验尸");
     expect(strictStatic).not.toContain('task(agent="scout")');
-    expect(assistStatic.length).toBeLessThanOrEqual(2_200);
-    expect(strictStatic.length).toBeLessThanOrEqual(2_200);
+    expect(railsStatic.length).toBeLessThanOrEqual(950);
+    expect(strictStatic.length).toBeLessThanOrEqual(950);
 
     const { tools } = mountHost(["read", "bash"], new Set(["read"]));
     const dagRunDesc = String(tools.get("dag_run")?.description ?? "");
     expect(dagRunDesc).toContain("planning, decomposition, and coordination");
     expect(dagRunDesc).toContain("local git commands");
     expect(dagRunDesc).toContain("Keep dispatch contracts concise");
+    expect(dagRunDesc).toContain("Parallel-First Decomposition");
+    expect(dagRunDesc).toContain("retryable=false");
     expect(dagRunDesc).not.toContain("Often the only field you need.");
     expect(String(tools.get("dag_run")?.parameters?.properties?.goal?.description ?? "")).not.toContain("Often the only field you need.");
-    expect(dagRunDesc.length).toBeLessThanOrEqual(2_200);
+    expect(dagRunDesc.length).toBeLessThanOrEqual(1_500);
 
-    const readyBlock = buildPlaybookBlock("assist", {
+    const readyBlock = buildPlaybookBlock("rails", {
       runId: "r-inv7", cwd: "/tmp", goal: "g", isGitRepo: true, status: "ready_to_apply", candidateCommit: "abc",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["AGENTS.md"], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
-    const waitingBlock = buildPlaybookBlock("assist", {
+    const waitingBlock = buildPlaybookBlock("rails", {
       runId: "r-inv7w", cwd: "/tmp", goal: "g", isGitRepo: true, status: "waiting_decision",
       steps: [{ id: "a", title: "A", goal: "A", mode: "action", retryable: false, dependsOn: [], join: "all", status: "waiting_decision", decision: { kind: "unconfirmed_action", question: "q", askedAt: 1 }, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     const surfaceTexts = [
-      assistStatic, strictStatic, readyBlock, waitingBlock, dagRunDesc,
+      railsStatic, strictStatic, readyBlock, waitingBlock, dagRunDesc,
       readFileSync(path.resolve(import.meta.dir, "../../src/host/tool-apply.ts"), "utf8"),
       readFileSync(path.resolve(import.meta.dir, "../../src/host/approval.ts"), "utf8"),
       readFileSync(path.resolve(import.meta.dir, "../../src/runner/run-store.ts"), "utf8"),

@@ -94,33 +94,31 @@ export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: Di
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
   const decisionRule = input.noContextFiles === true
     ? ""
-    : " Check local examples and available methods first. For changing facts consult primary sources when allowed. Separate requests from background information."
-      + " Respect mandatory steps. Test a small baseline and a counterexample. If needed, combine tools or devise a temporary check, then test a fresh case."
-      + " Hand off the decisive observation, how to reproduce it and what would change your conclusion. Skip unnecessary work."
-      + " Make reversible choices within scope and report assumptions. Only the main session talks to the user."
-      + " Lead your final reply with a brief `## Summary` (key outcome/changes, contracts/assumptions, and unverified scope) before supporting details."
-      + " Call `need_decision` for missing access, incompatible requirements, a human checkpoint or an unapproved irreversible action."
-      + " Explain the impact. Use timing=now for critical blockers, required checkpoints or costly rework, otherwise batch. Independent work can continue.";
+    : " Only the main session talks to the user; make reversible in-scope choices and report assumptions."
+      + " Lead your final reply with a brief `## Summary` (key outcome/changes, assumptions, and unverified scope) before supporting details."
+      + " Call `need_decision` for missing access, incompatible requirements, a required human checkpoint, or an unapproved irreversible action"
+      + " (timing=now for critical blockers or costly rework, otherwise batch).";
   const modeGuidance = input.readOnlyRepair
-    ? "You are in READ-ONLY repair/reconciliation mode because a one-time external side-effecting tool ALREADY happened in an earlier attempt. Non-read-only external tools (bash, eval, mutating calls) have been removed from your active tool list. Do NOT fabricate or claim a new external mutation — only revise the report/explanation based on the captured receipt, run read-only verification if available, or call `need_decision` if human reconciliation or explicit re-authorization is needed."
+    ? "You are in READ-ONLY repair/reconciliation mode because a one-time external side-effecting tool ALREADY ran in an earlier attempt. "
+      + "Non-read-only external tools have been removed; do NOT claim a new external mutation — revise the report from the captured receipt, verify read-only, or call `need_decision`."
     : (input.step.mode === "read"
-      ? `Stay strictly read-only. Separate verified facts (citing observed files/lines/sources) from inferences; explicitly flag unverified facts, gaps, or uncovered scope instead of guessing to pad your answer.${decisionRule} Finish with a concise, well-structured factual report.`
+      ? `Stay strictly read-only. Cite observed files/lines/sources and flag unverified gaps instead of guessing.${decisionRule}`
       : (input.step.mode === "check"
-        ? "You are executing an isolated local verification and recomputation step. Use read-only and local workspace tools (bash, eval, lsp, debug) to run tests, scripts, builds, diagnostics, or calculations against this isolated snapshot (gitignored local data, .env, and virtualenvs/dependencies are bridged in) without modifying project deliverables. "
-          + `Cite exact commands, exit codes, and observed outputs; distinguish verified results from remaining gaps.${decisionRule} Finish with a concise verification report.`
+        ? "Isolated local verification/recomputation step (gitignored local data, .env, and virtualenvs are bridged in; no file edits or external/MCP tools). "
+          + `Cite exact commands, exit codes, and observed outputs.${decisionRule}`
         : (input.step.mode === "action"
-          ? "Use OMP tools (browser/eval, MCP, LSP, commands) without modifying local workspace files. "
-            + "Never repeat a one-time submission, even after a timeout. Check its status before taking further action. "
-            + `Keep tool evidence that identifies the target without exposing credentials.${decisionRule} Report facts, preview/media paths and unverified boundaries.`
-          : `You are working inside an isolated workspace (gitignored local data, .env, and virtualenvs/dependencies are bridged in). Produce clean, minimal deliverables directly on disk; stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; run relevant verification checks where applicable. Keep source code free of redundant narrating comments (express code intent via names, types, and tests) and keep prose/docs accurate and concise. In your final summary, state concrete deliverables/changes, exact verification results, any visual/media preview paths produced, and any unverified scope or remaining risk — never claim unverified results.${decisionRule}`)));
+          ? "External action step (browser/MCP/LSP/commands; do not edit local workspace files). "
+            + `Never repeat a one-time submission after a timeout — check its status first and keep redacted target evidence.${decisionRule}`
+          : "Isolated write workspace (gitignored local data, .env, and virtualenvs are bridged in). "
+            + "Stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; "
+            + `keep source code free of redundant narrating comments and report concrete changes, check results, preview/media paths, and unverified scope.${decisionRule}`)));
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
     modeGuidance,
     ...(input.step.mode === "read" ? [] : [
-      "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored file changes back via the main session. "
-        + "Never modify host/global paths outside this workspace (~, ~/.local/bin, global configs, symlinks, or global packages); if a required runtime binary is missing, report the blocker or call need_decision instead of altering the host environment.",
+      "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. "
+        + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.",
     ]),
-    "Never invent file paths, figures, APIs, test results, or external facts. Do not attempt to write global skills or memory.",
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
