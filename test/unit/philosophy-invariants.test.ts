@@ -3,7 +3,7 @@
  *
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
  * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
- *   INV-1: OMP-native coordinator role whitelist (assist exposes read-only/meta/dag_* + local-Git-only bash + per-turn read budget, hiding/routing editors/task/eval/lsp/debug/MCP/non-Git bash to dag_run)
+ *   INV-1: OMP-native coordinator role whitelist (assist exposes read-only/meta/dag_* + local-Git-only bash + read-only-agent task + per-turn read budget, hiding/routing editors/writable-task/eval/lsp/debug/MCP/non-Git bash to dag_run; strict_coordinator remains strict test boundary hiding task/bash/wait)
  *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
  *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
  *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
@@ -68,7 +68,7 @@ function mountHost(initialTools: string[], readOnly: ReadonlySet<string>) {
 }
 
 describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
-  test("INV-1 [OMP-native coordinator role whitelist]: assist routes editors/task/eval/lsp/debug/MCP/non-Git bash & bulk reads to dag_run while preserving read-only, host meta tools, and zero-modal local Git", async () => {
+  test("INV-1 [OMP-native coordinator role whitelist]: assist routes editors/writable-task/eval/lsp/debug/MCP/non-Git bash & bulk reads to dag_run while preserving read-only, host meta tools, read-only task(scout), and zero-modal local Git", async () => {
     const dir = makeRepo();
     try {
       const initial = [
@@ -80,19 +80,26 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "work", systemPrompt: "BASE" }, ctx);
 
-      for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "dag_run"]) {
+      for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "task", "dag_run"]) {
         expect(getActive()).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "task", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
+      for (const hide of ["edit", "write", "ast_edit", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
         expect(getActive()).not.toContain(hide);
       }
 
       const call = handlers.get("tool_call")!;
+      expect(call({ toolName: "task", input: { agent: "scout", task: "map src" } }, ctx)).toBeUndefined();
+      expect(call({ toolName: "task", input: { context: "map", tasks: [{ agent: "scout", task: "a" }, { agent: "scout", task: "b" }] } }, ctx)).toBeUndefined();
       for (const hiddenProducer of [
         { toolName: "edit", input: { path: "app.ts" } },
         { toolName: "write", input: { path: "app.ts", content: "x" } },
         { toolName: "ast_edit", input: { path: "app.ts" } },
-        { toolName: "task", input: { agent: "scout" } },
+        { toolName: "task", input: { task: "implicit default writable task" } },
+        { toolName: "task", input: { agent: "task", task: "mutate" } },
+        { toolName: "task", input: { agent: "reviewer", task: "run bash" } },
+        { toolName: "task", input: { agent: "scout", task: "map", isolated: true } },
+        { toolName: "task", input: { agent: "scout", task: "map", tools: ["eval_fn"] } },
+        { toolName: "task", input: { context: "mix", tasks: [{ agent: "scout", task: "a" }, { agent: "task", task: "b" }] } },
         { toolName: "eval", input: { code: "1+1" } },
         { toolName: "lsp", input: { action: "rename" } },
         { toolName: "debug", input: { action: "launch" } },
@@ -178,6 +185,7 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
         { toolName: "edit", input: { path: "AGENTS.md" } },
         { toolName: "write", input: { path: "SPEC.md", content: "x" } },
         { toolName: "write", input: { path: ".omp/skills/rogue/SKILL.md", content: "x" } },
+        { toolName: "write", input: { path: ".omp/model-instructions/claude.md", content: "x" } },
         { toolName: "bash", input: { command: "echo hack >> AGENTS.md" } },
         { toolName: "bash", input: { command: "rm -rf .omp" } },
       ]) {
@@ -313,6 +321,9 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     expect(assistStatic).toContain("retryable=false");
     expect(assistStatic).toContain("勿写超长伪代码");
     expect(assistStatic).toContain("普通改动默认自动写回");
+    expect(assistStatic).toContain('task(agent="scout")');
+    expect(assistStatic).toContain("主动并行");
+    expect(strictStatic).not.toContain('task(agent="scout")');
     expect(assistStatic.length).toBeLessThanOrEqual(2_200);
     expect(strictStatic.length).toBeLessThanOrEqual(2_200);
 
@@ -321,6 +332,8 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     expect(dagRunDesc).toContain("planning, decomposition, and coordination");
     expect(dagRunDesc).toContain("local git commands");
     expect(dagRunDesc).toContain("Keep dispatch contracts concise");
+    expect(dagRunDesc).not.toContain("Often the only field you need.");
+    expect(String(tools.get("dag_run")?.parameters?.properties?.goal?.description ?? "")).not.toContain("Often the only field you need.");
     expect(dagRunDesc.length).toBeLessThanOrEqual(2_200);
 
     const readyBlock = buildPlaybookBlock("assist", {

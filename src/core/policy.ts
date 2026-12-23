@@ -34,7 +34,49 @@ export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
   directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean; readBudget?: MainReadBudget;
-  immutablePaths?: readonly string[];
+  immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>;
+}
+interface AgentDefLike { name?: unknown; source?: unknown; tools?: unknown; }
+
+function readBundledAgents(pi: any): AgentDefLike[] {
+  const raw = pi?.pi?.BUNDLED_AGENTS;
+  const list = typeof raw === "function" ? raw() : raw;
+  return Array.isArray(list) ? list as AgentDefLike[] : [];
+}
+
+function isVerifiedReadOnlyAgent(pi: any, agent: AgentDefLike): boolean {
+  if (typeof pi?.pi?.isReadOnlyAgent !== "function") return false;
+  try { return Boolean(pi.pi.isReadOnlyAgent(agent)); } catch (err) { void err; return false; }
+}
+
+function collectReadOnlyNames(pi: any, agents: readonly AgentDefLike[], trusted: boolean): Set<string> {
+  const out = new Set<string>();
+  for (const raw of agents) {
+    const name = typeof raw?.name === "string" ? raw.name.trim().toLowerCase() : "";
+    if (!name || (!trusted && raw.source === "project")) continue;
+    if (isVerifiedReadOnlyAgent(pi, raw)) out.add(name);
+  }
+  return out;
+}
+
+export function fallbackReadOnlyAgentNames(pi: any): ReadonlySet<string> {
+  const bundled = readBundledAgents(pi);
+  if (bundled.length) return collectReadOnlyNames(pi, bundled, true);
+  if (typeof pi?.pi?.discoverAgents !== "function" && typeof pi?.pi?.isReadOnlyAgent === "function") return new Set(["scout"]);
+  return new Set();
+}
+
+export async function resolveReadOnlyAgentNames(pi: any, cwd: string, trusted: boolean): Promise<ReadonlySet<string>> {
+  if (typeof pi?.pi?.discoverAgents !== "function") return fallbackReadOnlyAgentNames(pi);
+  try {
+    const discovered = await pi.pi.discoverAgents(cwd);
+    const list: AgentDefLike[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
+    return collectReadOnlyNames(pi, list, trusted);
+  } catch (err) {
+    void err;
+    const bundled = readBundledAgents(pi);
+    return bundled.length ? collectReadOnlyNames(pi, bundled, true) : new Set();
+  }
 }
 
 const ALLOW: PolicyDecision = { action: "allow" };
@@ -61,7 +103,8 @@ export function isGitStageOrCommitCommand(command: unknown): boolean {
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
   if (mode === "strict_coordinator") return toolName !== "wait" && isHostReadOnlyTool(pi, toolName);
-  if (toolName.toLowerCase() === "bash") return true;
+  const low = toolName.toLowerCase();
+  if (low === "bash" || low === "task") return true;
   if (isHostReadOnlyTool(pi, toolName) || isHostSessionMetaTool(pi, toolName)) return true;
   return classifyToolCapability(pi, toolName) === "read_only";
 }
@@ -239,6 +282,45 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   return block("L2", `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`);
 }
 
+function isReadOnlyTaskItem(item: unknown, allowed: ReadonlySet<string>): boolean {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+  const rec = item as Record<string, unknown>;
+  if (rec.isolated === true || (Array.isArray(rec.tools) && rec.tools.length > 0)) return false;
+  const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : "";
+  return Boolean(agent && allowed.has(agent));
+}
+
+function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
+  if (input.actor !== "main" || input.mode !== "assist" || input.directActive) return ALLOW;
+  const inp = input.ev?.input;
+  const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
+  if (inp && typeof inp === "object" && !Array.isArray(inp)) {
+    const rec = inp as Record<string, unknown>;
+    const topBlocked = rec.isolated === true || (Array.isArray(rec.tools) && rec.tools.length > 0);
+    const items = rec.tasks !== undefined ? (Array.isArray(rec.tasks) ? rec.tasks : []) : [rec];
+    if (!topBlocked && items.length > 0 && items.every((item) => isReadOnlyTaskItem(item, allowed))) return ALLOW;
+  }
+  return block(
+    "L1",
+    "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；"
+      + "改文件、跑测或外部操作请交由 dag_run 隔离执行，或经 dag_control(action=\"direct\", reason=\"...\") 确认切原生。",
+  );
+}
+
+function checkMainReadBudget(input: PolicyEvalInput, name: string): PolicyDecision | null {
+  if (input.actor !== "main" || input.directActive || !input.readBudget) return null;
+  if (isMainReadBudgetExempt(name, input.ev, input.cwd, input.repoRoot)) return null;
+  if (input.readBudget.calls < MAIN_READ_MAX_CALLS && input.readBudget.chars < MAIN_READ_MAX_CHARS) return null;
+  const delegate = input.mode === "assist"
+    ? '只读 task(agent="scout") 快速侦察汇总，或交由 dag_run(mode="read") 独立调研'
+    : 'dag_run(mode="read") 隔离执行并带回精炼摘要';
+  return block(
+    "L1",
+    `主会话本轮内联源码读取已达轻量定位上限（${MAIN_READ_MAX_CALLS} 次 / ${Math.round(MAIN_READ_MAX_CHARS / 1000)}KB），已拦截本次批量读取。`
+      + `请停止在主会话继续批量深读，将多文件源码分析或调研交由${delegate}（读取 .omp-rails/reports/ 报告与项目入口文档不受限制）。`,
+  );
+}
+
 export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor === "worker") return evaluateWorkerToolPolicy(input);
   if (input.mode === "off") return ALLOW;
@@ -249,24 +331,20 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
     const iso = checkInternalIsolationAccess(input.pi, input.ev, input.run);
     if (iso) return iso;
   }
-  if (harnessCall) return ALLOW;
-  const low = name.toLowerCase();
-  if (low === "bash") {
-    return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);
+  if (harnessCall) {
+    return input.actor === "recursive"
+      ? block("L2", "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并向主会话汇报。")
+      : ALLOW;
   }
+  const low = name.toLowerCase();
+  if (low === "bash") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);
+  if (low === "task") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("task") : evaluateMainTaskPolicy(input);
   if (!isHostReadOnlyTool(input.pi, name)) {
     const prot = checkProtectedPaths(extractDirectWritePaths(input.ev), input.cwd, input.repoRoot, input.trusted);
     if (prot) return prot;
   }
-  if (input.actor === "main" && !input.directActive && input.readBudget && !isMainReadBudgetExempt(name, input.ev, input.cwd, input.repoRoot)) {
-    if (input.readBudget.calls >= MAIN_READ_MAX_CALLS || input.readBudget.chars >= MAIN_READ_MAX_CHARS) {
-      return block(
-        "L1",
-        `主会话本轮内联源码读取已达轻量定位上限（${MAIN_READ_MAX_CALLS} 次 / ${Math.round(MAIN_READ_MAX_CHARS / 1000)}KB），已拦截本次批量读取。`
-          + "请停止在主会话继续批量深读，将多文件源码分析或调研交由 dag_run(mode=\"read\") 隔离执行并带回精炼摘要（读取 .omp-rails/reports/ 报告与项目入口文档不受限制）。",
-      );
-    }
-  }
+  const budget = checkMainReadBudget(input, name);
+  if (budget) return budget;
   if (input.actor === "recursive" || isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
   if (input.mode === "strict_coordinator") return strictBlock(name);
   if (!input.directActive) {

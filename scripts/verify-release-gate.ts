@@ -1791,6 +1791,8 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
 async function scenario11AssistProtectedBoundary(): Promise<void> {
   let protectedWriteBlocked = false;
   let initialLayeredHidWrite = false;
+  let writableTaskBlocked = false;
+  let scoutTaskRan = false;
   let directUnlockedWrite = false;
   let stepN = 0;
   await runOmpScenario({
@@ -1802,18 +1804,46 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
+      const sys = msgText(msgs[0] ?? {});
       const toolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
       if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nProtected AGENTS.md verified.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Updated AGENTS.md in CoW workspace.");
         return sseToolCall("c-s11-ag", "write", { path: "AGENTS.md", content: "# Managed Rules\n" });
       }
+      if (sys.startsWith("# Task")) return sseText("map-workspace");
+      if (!sys.includes("<omp-rails-playbook>")) {
+        scoutTaskRan = true;
+        const payload = { summary: "Workspace mapped", files: [], architecture: "single-folder" };
+        if (last?.role === "tool") return sseText(JSON.stringify(payload));
+        return toolNames.includes("yield")
+          ? sseToolCall("c-s11-scout-yield", "yield", { data: payload })
+          : sseText(JSON.stringify(payload));
+      }
       if (isBgWakeup(last)) return sseText("收到后台任务完成通知。");
+      const taskSchema = (body.tools ?? []).find((t: any) => (t?.function?.name ?? t?.name) === "task");
+      const isBatchTask = Boolean(taskSchema?.function?.parameters?.properties?.tasks);
+      const makeTaskArgs = (agent: string, desc: string) => isBatchTask
+        ? { context: desc, tasks: [{ name: agent, agent, task: desc, solutionSpace: "files" }] }
+        : { name: agent, agent, task: desc, solutionSpace: "files" };
       const lastTool = last?.role === "tool"
         ? last
         : (stepN === 1 && msgText(last ?? {}).includes("Tool command inventory changed") ? [...msgs].reverse().find((m: any) => m?.role === "tool") : undefined);
       if (lastTool) {
         const txt = msgText(lastTool);
+        if (stepN === -2 && txt.includes("已拦截") && txt.includes("dag_run")) {
+          writableTaskBlocked = true;
+          stepN = -1;
+          return sseToolCall("m-s11-scout", "task", makeTaskArgs("scout", "map workspace files"));
+        }
+        if (stepN === -1) {
+          stepN = 0;
+          return sseToolCall("m-s11-wait-scout", "wait", {});
+        }
+        if (stepN === 0) {
+          stepN = 1;
+          return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
+        }
         if (stepN === 1 && txt.includes("已获得用户确认")) {
           if (toolNames.includes("write")) directUnlockedWrite = true;
           stepN = 2;
@@ -1838,9 +1868,11 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         return sseText("已转入后台流水线。");
       }
       if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
-        if (!toolNames.includes("write") && !toolNames.includes("edit") && toolNames.includes("bash") && toolNames.includes("dag_run")) initialLayeredHidWrite = true;
-        stepN = 1;
-        return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
+        if (!toolNames.includes("write") && !toolNames.includes("edit") && toolNames.includes("bash") && toolNames.includes("task") && toolNames.includes("dag_run")) {
+          initialLayeredHidWrite = true;
+        }
+        stepN = -2;
+        return sseToolCall("m-s11-bad-task", "task", makeTaskArgs("task", "attempt writable task"));
       }
       return sseText("收到。");
     },
@@ -1854,7 +1886,9 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
           return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
         }, "protected AGENTS.md pivoted to dag_run ready_to_apply"),
       ]);
-      assert.equal(initialLayeredHidWrite, true, "Route A assist must hide write/edit while keeping bash & dag_run visible");
+      assert.equal(initialLayeredHidWrite, true, "Route A assist must hide write/edit while keeping bash, task & dag_run visible");
+      assert.equal(writableTaskBlocked, true, "Route A assist must block writable native task calls and route to dag_run");
+      assert.equal(scoutTaskRan, true, "Route A assist must allow read-only native task(agent='scout') to execute");
       assert.equal(directUnlockedWrite, true, "1-click dag_control(direct) must unlock native write in assist mode");
       assert.equal(protectedWriteBlocked, true, "direct mode must STILL hard-block protected-file write in assist mode");
       assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed after direct unlock");
@@ -1865,7 +1899,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
-  console.log("  ✓ Scenario 11: layered assist hides direct writes, unlocks ordinary edits via 1-click dag_control(direct), while hard-blocking AGENTS.md & pivoting to NativeCoW dag_run");
+  console.log("  ✓ Scenario 11: layered assist gates writable task while allowing read-only scout, unlocks ordinary edits via direct, and hard-blocks AGENTS.md to ovnfs dag_run");
 }
 
 async function expectMainReply({ events, waitFor }: ScenarioDriver, input: string, expected: string, role: "custom" | "user" = "custom"): Promise<void> {

@@ -13,7 +13,8 @@ interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: bo
 
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
 const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
-  { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
+  { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true },
+  { rel: ".omp/model-instructions", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
   { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
   { rel: "docs/SPEC.md", isDir: false }, { rel: "docs/spec", isDir: true }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
 ];
@@ -47,7 +48,7 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
   if (!norm) return false;
   return isInstructionBasename(norm) || isSpecDocPath(norm)
-    || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm)
+    || /(?:^|\/)\.omp\/(?:skills|agents|model-instructions)(?:\/|$)/.test(norm)
     || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
 }
 function parseRule(raw: unknown, cwd: string): DocSyncRule | null {

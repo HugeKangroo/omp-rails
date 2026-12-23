@@ -1571,8 +1571,10 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const onCall = hooks.get("tool_call")!;
       const onResult = hooks.get("tool_result")!;
 
-      // Default layered assist blocks direct task/edit until dag_control(direct) unlocks them; once unlocked, native task & ordinary edits run freely while protected files STILL block:
-      expect(onCall({ toolName: "task", input: { agent: "scout", task: "map src" } }, trustedCtx)?.block).toBe(true);
+      // Default layered assist allows read-only scout task, blocks writable/implicit task & direct edit until dag_control(direct) unlocks them:
+      expect(onCall({ toolName: "task", input: { agent: "scout", task: "map src" } }, trustedCtx)).toBeUndefined();
+      expect(onCall({ toolName: "task", input: { task: "implicit default task agent" } }, trustedCtx)?.block).toBe(true);
+      expect(onCall({ toolName: "task", input: { agent: "mut-agent", task: "run local helper" } }, trustedCtx)?.block).toBe(true);
       expect(onCall({ toolName: "edit", input: { path: "src/a.ts" } }, trustedCtx)?.block).toBe(true);
       await tools.get("dag_control")!.execute("d-task", { action: "direct", reason: "test" }, undefined, undefined, trustedCtx);
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;

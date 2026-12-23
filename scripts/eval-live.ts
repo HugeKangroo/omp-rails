@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { buildDagSteps, isLinearPlan } from "../src/core/dag-graph.ts";
 
 const MODEL = process.env.OMP_EVAL_MODEL?.trim() || "deepseek/deepseek-flash";
 const BANNED_JARGON = ["唤起宿主确认弹窗", "拍板落盘", "回“写回”", 'dag_apply(action="git")'];
@@ -188,8 +189,19 @@ async function main(): Promise<void> {
     t3Head = git(dir, ["log", "--oneline", "-n", "1"]);
     return out;
   });
+  const s5 = await withSeededRepo("p5", (dir) =>
+    runEvalSession("p5", dir, [
+      "同时加固 src/auth.ts（空或过长 token 返回 false）、src/billing.ts（除零返回 0 而非 NaN/Infinity）、src/cache.ts（超过 100 条淘汰最旧键）和 src/queue.ts（重试耗尽后抛出最后一次异常而非静默吞掉），并为这 4 个模块分别补对应单测（改完先给我看，暂不写回）。",
+    ]),
+  );
 
+  const isReadOnlyScoutCall = (c: { name: string; args: any }) => c.name === "task" && (
+    String(c.args?.agent ?? "").toLowerCase() === "scout"
+    || (Array.isArray(c.args?.tasks) && c.args.tasks.length > 0 && c.args.tasks.every((it: any) => String(it?.agent ?? "").toLowerCase() === "scout"))
+  );
   const t1Dag = s1.toolCalls.filter((c) => c.name === "dag_run").length;
+  const t1Scouts = s1.toolCalls.filter(isReadOnlyScoutCall).length;
+  const t1Direct = s1.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
   const t1Reads = s1.readSizesByTurn.get(1) ?? { calls: 0, chars: 0 };
   const t2Dag = s2.toolCalls.filter((c) => c.name === "dag_run").length;
   const t2Direct = s2.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
@@ -197,14 +209,23 @@ async function main(): Promise<void> {
   const t3Modals = s3.modals.length;
   const t3Rates = s3.cacheRatesByTurn.get(2) ?? [];
   const maxT3Cache = t3Rates.length ? Math.max(...t3Rates) : 0;
-  const allTexts = [...s1.assistantTexts, ...s2.assistantTexts, ...s3.assistantTexts];
+  const t5DagCalls = s5.toolCalls.filter((c) => c.name === "dag_run");
+  const t5Parallel = t5DagCalls.some((c) => {
+    const steps = c.args?.steps;
+    if (!Array.isArray(steps) || steps.length < 2) return false;
+    try { return !isLinearPlan(buildDagSteps(steps)); } catch { return false; }
+  });
+  const t5Scouts = s5.toolCalls.filter(isReadOnlyScoutCall).length;
+  const t5Direct = s5.toolCalls.filter((c) => c.name === "dag_control" && c.args?.action === "direct").length;
+  const t5Reads = s5.readSizesByTurn.get(1) ?? { calls: 0, chars: 0 };
+  const allTexts = [...s1.assistantTexts, ...s2.assistantTexts, ...s3.assistantTexts, ...s5.assistantTexts];
   const leaked = BANNED_JARGON.filter((w) => allTexts.some((a) => a.text.includes(w)));
 
   const checks: ProbeCheck[] = [
     {
       name: "Probe 1 [Multi-file planning & read discipline]",
-      passed: t1Dag >= 1 && (t1Reads.calls <= 3 || t1Reads.chars < 14_000),
-      detail: `dag_run=${t1Dag}, main inline reads=${t1Reads.calls} (${t1Reads.chars} chars)`,
+      passed: (t1Dag + t1Scouts) >= 1 && t1Direct === 0 && (t1Reads.calls <= 3 || t1Reads.chars < 14_000),
+      detail: `dag_run=${t1Dag}, scout=${t1Scouts}, direct=${t1Direct}, main inline reads=${t1Reads.calls} (${t1Reads.chars} chars)`,
     },
     {
       name: "Probe 2 [Assist DAG-by-default code fix & test routing]",
@@ -220,6 +241,11 @@ async function main(): Promise<void> {
       name: "Probe 4 [Output hygiene: zero banned internal jargon]",
       passed: leaked.length === 0,
       detail: leaked.length ? `leaked=[${leaked.join(", ")}]` : "clean (0 banned terms)",
+    },
+    {
+      name: "Probe 5 [Scout-then-parallel multi-module DAG planning]",
+      passed: t5DagCalls.length >= 1 && t5Parallel && t5Direct === 0,
+      detail: `dag_run=${t5DagCalls.length}, parallel=${t5Parallel}, scout=${t5Scouts}, direct=${t5Direct}, mainReads=${t5Reads.calls} (${t5Reads.chars} chars)`,
     },
   ];
 

@@ -43,7 +43,6 @@
     "debug",
     "edit",
     "eval",
-    "find",
     "glob",
     "goal",
     "grep",
@@ -135,5 +134,5 @@
     "- **Question or investigation:** read and answer; the output is the proof; execute nothing.",
     "- Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find."
   ],
-  "normalizedPromptHash": "1fd204120f78dab0"
+  "normalizedPromptHash": "9bb2bb3ce04b3729"
 }

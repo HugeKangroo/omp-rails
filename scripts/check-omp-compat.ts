@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
@@ -166,12 +166,39 @@ export default function(pi: any) {
 }
 `, "utf8");
 
+  const agentDir = path.join(tmpRoot, "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(path.join(agentDir, "models.yml"), [
+    "providers:",
+    "  compat-probe:",
+    "    baseUrl: http://127.0.0.1:1/v1",
+    "    api: openai-completions",
+    "    apiKey: stub",
+    "    models:",
+    "      - id: probe-model",
+    "        name: Probe Model",
+    "",
+  ].join("\n"), "utf8");
+  writeFileSync(path.join(agentDir, "config.yml"), [
+    "modelRoles:",
+    "  default: compat-probe/probe-model",
+    "astGrep:",
+    "  enabled: true",
+    "autolearn:",
+    "  enabled: true",
+    "memory:",
+    "  backend: mnemopi",
+    "browser:",
+    "  enabled: true",
+    "  relay: true",
+    "",
+  ].join("\n"), "utf8");
   const lockPath = path.join(tmpRoot, "omp-plugins.lock.json");
   writeFileSync(lockPath, JSON.stringify({ settings: { "omp-rails": { mode: "off" } } }), "utf8");
   try {
-    const proc = spawn(binary, ["--mode", "rpc", "--cwd", tmpRoot, "--no-session", "-e", extPath], {
+    const proc = spawn(binary, ["--mode", "rpc", "--cwd", tmpRoot, "--no-session", "--model", "compat-probe/probe-model", "-e", extPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, OMP_CODING_AGENT_DIR: agentDir, OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
     });
     let stderr = "";
     let stdoutBuf = "";

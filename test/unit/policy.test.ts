@@ -54,7 +54,7 @@ function mountExtension(initialTools: string[], readOnlyTools: ReadonlySet<strin
 }
 
 describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC", () => {
-  test("OMP-native coordinator role whitelist keeps read-only/meta/read-extensions/bash while hiding & blocking editors, task, eval, lsp, debug, MCP, and non-read plugins", async () => {
+  test("OMP-native coordinator role whitelist keeps read-only/meta/read-extensions/bash/read-only-task while hiding & blocking editors, writable task, eval, lsp, debug, MCP, and non-read plugins", async () => {
     const dir = makeTempGitRepo();
     try {
       const initial = [
@@ -68,7 +68,16 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       let activeTools = [...initial];
       railsExtension({
         pi: {
-          isReadOnlyAgent: ({ tools: list }: { tools: string[] }) => list.every((t) => ro.has(t)),
+          isReadOnlyAgent: ({ tools: list }: { tools?: string[] }) => Boolean(list?.length && list.every((t) => ro.has(t))),
+          discoverAgents: async () => ({
+            agents: [
+              { name: "scout", source: "bundled", tools: ["read", "grep"] },
+              { name: "reviewer", source: "bundled", tools: ["read", "bash"] },
+              { name: "task", source: "bundled" },
+              { name: "proj-mapper", source: "project", tools: ["read", "grep"] },
+              { name: "proj-writer", source: "project", tools: ["read", "edit"] },
+            ],
+          }),
           SPECIAL_TOOL_NAMES: new Set(["resolve", "reject", "propose", "report_issue"]),
           HIDDEN_TOOLS: { goal: {}, think: {} },
         },
@@ -88,11 +97,11 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
 
       for (const keep of [
         "read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "propose",
-        "custom_readonly_ext", "bash", "dag_run", "dag_apply",
+        "custom_readonly_ext", "bash", "task", "dag_run", "dag_apply",
       ]) {
         expect(activeTools).toContain(keep);
       }
-      for (const hide of ["edit", "write", "ast_edit", "patch", "task", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
+      for (const hide of ["edit", "write", "ast_edit", "patch", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
         expect(activeTools).not.toContain(hide);
       }
 
@@ -100,7 +109,30 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       expect(toolCall({ toolName: "manage_skill", input: { action: "delete", name: "old-skill" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "update_notes", input: { note: "ok" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "custom_readonly_ext", input: { q: "info" } }, ctx)).toBeUndefined();
-      for (const blockedName of ["mcp_notion_search", "custom_plugin_tool", "lsp", "debug", "edit", "task", "eval"]) {
+      expect(toolCall({ toolName: "task", input: { agent: "scout", task: "map repo" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "task", input: { agent: "proj-mapper", task: "map repo" } }, ctx)).toBeUndefined();
+      expect(toolCall({ toolName: "task", input: { context: "parallel recon", tasks: [{ agent: "scout", task: "a" }, { agent: "proj-mapper", task: "b" }] } }, ctx)).toBeUndefined();
+      for (const badTask of [
+        { task: "implicit default" },
+        { agent: "task", task: "mutate" },
+        { agent: "reviewer", task: "uses bash" },
+        { agent: "proj-writer", task: "edits" },
+        { agent: "scout", task: "iso", isolated: true },
+        { agent: "scout", task: "tools", tools: ["my_fn"] },
+        { context: "bad batch", tasks: [{ agent: "scout", task: "ok" }, { agent: "reviewer", task: "bash" }] },
+        { context: "empty batch", tasks: [] },
+      ]) {
+        const res = toolCall({ toolName: "task", input: badTask }, ctx);
+        expect(res?.block).toBe(true);
+        expect(res?.reason).toContain("dag_run");
+      }
+      const untrustedCtx = { ...ctx, isProjectTrusted: false };
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "untrusted", systemPrompt: "BASE" }, untrustedCtx);
+      expect(toolCall({ toolName: "task", input: { agent: "scout", task: "map" } }, untrustedCtx)).toBeUndefined();
+      expect(toolCall({ toolName: "task", input: { agent: "proj-mapper", task: "project agent untrusted" } }, untrustedCtx)?.block).toBe(true);
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "trusted", systemPrompt: "BASE" }, ctx);
+
+      for (const blockedName of ["mcp_notion_search", "custom_plugin_tool", "lsp", "debug", "edit", "eval"]) {
         const res = toolCall({ toolName: blockedName, input: { path: "README.md" } }, ctx);
         expect(res?.block).toBe(true);
         expect(res?.reason).toContain("dag_run");
@@ -110,6 +142,11 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       expect(activeTools).toContain("mcp_notion_search");
       expect(activeTools).toContain("lsp");
       expect(toolCall({ toolName: "mcp_notion_search", input: { query: "spec" } }, ctx)).toBeUndefined();
+
+      const subCtx = { ...ctx, agent: { kind: "sub", id: "scout-1", name: "scout", depth: 1 } };
+      expect(await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "map", systemPrompt: "SCOUT_BASE" }, subCtx)).toBeUndefined();
+      expect(handlers.get("context")!({ messages: [{ role: "user", content: "map" }] }, subCtx)).toBeUndefined();
+      expect(toolCall({ toolName: "dag_run", input: { goal: "nested" } }, subCtx)?.block).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -167,7 +167,9 @@ describe("core/settings, governance & knowledge-audit", () => {
       expect(isGovernanceSensitivePath("nested/CLAUDE.md")).toBe(true);
       expect(isGovernanceSensitivePath(".omp/agents/auditor.md")).toBe(true);
       expect(isGovernanceSensitivePath(".omp/skills/foo/SKILL.md")).toBe(true);
+      expect(isGovernanceSensitivePath(".omp/model-instructions/claude.md")).toBe(true);
       expect(isGovernanceSensitivePath("packages/app/.omp/agents/custom.md")).toBe(true);
+      expect(isGovernanceSensitivePath("packages/app/.omp/model-instructions/all.md")).toBe(true);
       expect(isGovernanceSensitivePath("packages/app/.omp/plugin-overrides.json")).toBe(true);
       expect(isGovernanceSensitivePath("src/index.ts")).toBe(false);
 

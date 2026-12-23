@@ -5,8 +5,8 @@ import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import {
-  evaluateToolPolicy, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
-  isMainReadBudgetExempt, isMainVisibleTool, type MainReadBudget, type PolicyDecision,
+  evaluateToolPolicy, fallbackReadOnlyAgentNames, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
+  isMainReadBudgetExempt, isMainVisibleTool, resolveReadOnlyAgentNames, type MainReadBudget, type PolicyDecision,
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers, extractContentText, isUnexecutedToolResult } from "./core/tool-observation.ts";
@@ -212,6 +212,7 @@ function registerMainToolHooks(
     loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings;
     turns: ReturnType<typeof createTurnTracker>;
     isDirectActive: () => boolean;
+    getReadOnlyAgents: (cwd: string, trusted: boolean) => ReadonlySet<string>;
   },
 ): void {
   for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
@@ -234,6 +235,7 @@ function registerMainToolHooks(
     const decision = evaluateToolPolicy({
       actor: isSubAgent ? "recursive" : "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
       directActive, run: scheduler?.getRun(), readBudget: !directActive ? deps.turns.getReadBudget() : undefined,
+      readOnlyAgents: !directActive ? deps.getReadOnlyAgents(cwd, trusted) : undefined,
     });
     const gated = dispatchPolicyDecision(decision);
     if (gated) return gated;
@@ -263,16 +265,21 @@ export default function railsExtension(pi: any): void {
   ensureRailsModelTags(pi);
   const toolSurface = createToolSurfaceManager(pi);
   const turns = createTurnTracker(pi);
+  const roAgentsCache = new Map<string, ReadonlySet<string>>();
+  const roKey = (cwd: string, trusted: boolean) => `${path.resolve(cwd)}::${trusted ? "1" : "0"}`;
   let directMode!: ReturnType<typeof createDirectModeController>;
 
   const syncSessionSurface = async (ctx: any, resetTurn: boolean) => {
-    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd);
-    if (resetTurn) { turns.reset(); directMode.reset(); }
-    const settings = loadSettings(ctx, cwd);
+    const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
+    if (resetTurn) { turns.reset(); directMode.reset(); roAgentsCache.clear(); }
+    const settings = loadSettings(ctx, cwd, trusted);
     if (settings.mode !== "assist" && directMode.isActive()) directMode.reset();
     const scheduler = getScheduler(cwd, ctx);
     const run = scheduler.hydrate(cwd);
     const direct = directMode.state();
+    if (settings.mode === "assist" && !direct.active) {
+      roAgentsCache.set(roKey(cwd, trusted), await resolveReadOnlyAgentNames(pi, cwd, trusted));
+    }
     syncHostStatusUi(ctx, settings.mode, run, { directMode: direct });
     await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx, direct.active);
     return { cwd, repoKey, settings, run };
@@ -295,15 +302,20 @@ export default function railsExtension(pi: any): void {
   let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
+      if (ctx?.agent?.kind === "sub") return;
       unbindRetryKey?.();
       const { cwd, settings, run } = await syncSessionSurface(ctx, true);
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
     });
   }
-  registerMainToolHooks(pi, { resolveRepoKey, getScheduler, loadSettings, turns, isDirectActive: () => directMode.isActive() });
+  registerMainToolHooks(pi, {
+    resolveRepoKey, getScheduler, loadSettings, turns, isDirectActive: () => directMode.isActive(),
+    getReadOnlyAgents: (cwd, trusted) => roAgentsCache.get(roKey(cwd, trusted)) ?? fallbackReadOnlyAgentNames(pi),
+  });
 
   pi.on("context", (ev: any, ctx: any) => {
+    if (ctx?.agent?.kind === "sub") return undefined;
     const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
     if (mode === "off") return undefined;
     const scheduler = getScheduler(cwd, ctx);
@@ -314,6 +326,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
+    if (ctx?.agent?.kind === "sub") return undefined;
     let { cwd, repoKey, settings, run } = await syncSessionSurface(ctx, false);
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, run);
@@ -324,6 +337,7 @@ export default function railsExtension(pi: any): void {
   });
 
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
+    if (ctx?.agent?.kind === "sub") return;
     unbindRetryKey?.(); unbindRetryKey = undefined;
     syncHostStatusUi(ctx, "off", null);
     await shutdownSchedulers(schedulers.values());

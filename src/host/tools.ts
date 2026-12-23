@@ -28,19 +28,19 @@ const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() :
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
   "Default execution & blind-review engine in assist and strict modes. Main session focuses on communication, planning, decomposition, and coordination — "
-  + "delegate deep reading, codebase exploration, audits, verification, edits, and external actions to fresh isolated worker sessions via `dag_run` "
-  + "(inherits native tools, .gitignore data/virtualenvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
-  + "Before dispatching, assess missing info, ambiguities, conflicts, or risky trade-offs: when intent or scope is genuinely unsettled, pause, restate your plan, and align first "
-  + "(delegate heavy source reading to `dag_run` rather than reading whole codebases or long docs in the main session just to plan a dispatch). If clear, plan and dispatch directly.\n"
-  + "Skip only for pure Q&A, quick directory/index glances, tiny single-point lookups (within the main-session read budget), local git commands via `bash` (governed by OMP permissions without switching to direct mode), or explicit `dag_control(action='direct')`.\n\n"
+  + "delegate audits, verification, edits, and external actions to isolated worker sessions via `dag_run` "
+  + "(inherits native tools, .gitignore data/venvs, and uncommitted files; auto-verifies, blind-reviews, and auto-applies verified ordinary files with 1-click undo).\n"
+  + "Before dispatching, assess ambiguities or risky trade-offs: if scope is unsettled, restate your plan and align first "
+  + "(use read-only `task(agent='scout')` in assist mode for fast pre-plan repo mapping instead of bulk main-session reads). If clear, plan and dispatch directly.\n"
+  + "Skip only for pure Q&A, quick index glances (within read budget), read-only `task(agent='scout')` recon (assist), local git commands via `bash`, or explicit `dag_control(action='direct')`.\n\n"
   + "# Quick Start\n"
-  + "- Decompose to fit the task: pass `goal` for a single focused objective, or custom `steps` (`dependsOn`) to structure exploration, parallel modules, and downstream checks in ONE call.\n"
-  + "- Keep dispatch contracts concise: state goal, boundaries, acceptance criteria, and verify commands — let isolated workers read source/SPEC directly to design code & test details "
-  + "(avoid multi-KB inline pseudocode in `instructions`, and omit `review`/`applyMode` by default).\n"
-  + "- Step modes: `write` (isolated edits/generated files), `check` (isolated tests/builds/recomputation with gitignored data/venvs, no edits/MCP), "
-  + "`read` (static analysis), `action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
-  + "- Lifecycle: isolated outputs land in main cwd only after verification & apply — call `wait` for quick single steps, "
-  + "or brief the user and end your turn for automatic wakeup (never emit premature final conclusions from shallow main-session reads while running, never kill running steps via `proc://.../kill`).";
+  + "- Plan parallel vs serial once file boundaries are known: for 2+ disjoint modules, edits, or checks, pass custom `steps` WITHOUT mutual `dependsOn` "
+  + "(state each step's file scope, add a join check if needed), or `template='swarm_explore'` (`branchMode='write'` for competing implementations). Use bare `goal` for single focused tasks.\n"
+  + "- Keep dispatch contracts concise: state goal, file scope, acceptance, and verify commands — let workers read source/SPEC directly (no multi-KB inline pseudocode; omit `review`/`applyMode` by default).\n"
+  + "- Step modes: `write` (isolated edits), `check` (isolated tests/builds/recomputation, no edits/MCP), `read` (static analysis), "
+  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an isolated irreversible external mutation).\n"
+  + "- Lifecycle: outputs land in cwd only after verification & apply — call `wait` for quick single steps, "
+  + "or brief the user and end your turn for automatic wakeup (never emit premature conclusions while running or kill steps via `proc://.../kill`).";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
@@ -138,7 +138,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       `${Array.isArray(args?.steps) ? `${args.steps.length} steps` : `template=${String(args?.template ?? "implement")}`} · ${trimStr(args?.goal).slice(0, 120)}`,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Clear overall goal. Often the only field you need."),
+      goal: kit.str("Clear overall goal (single-step default when omitting steps; prefer custom parallel steps for multi-module work)."),
       steps: kit.arr(stepSchema, "Optional custom DAG steps (overrides template). Omit or share dependsOn to run steps in parallel with auto-merge."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),

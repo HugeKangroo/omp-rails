@@ -27,7 +27,7 @@
 | 能力域 | `omp/19.8.9` 现状与实测缺口 | `omp-rails` 当前策略 |
 | --- | --- | --- |
 | **底层工作区隔离（`ovnfs` + `crates/iso` + `task.isolation`）** | OMP 已在 `isolation.backend: "auto"` + `ovnfs.path` 下原生集成 `ovnfs` 与 `crates/iso` PAL，但：① `omp/19.8.9` 尚未通过 `pi.pi` 向扩展暴露 `ovnfsWorkspace` / `crates/iso` API；② `task/worktree.ts` 仍强依赖 Git 仓库且不支持 DAG 多父节点合并；③ `task.isolation.apply` 无写前指纹备份/一键撤回与受保护文件预览确认闭环。 | 已整体移除自研 `native-cow`/`cow-manifest`/`cow-merge` 与手写 `cp -cRP` OS CoW 克隆栈：插件遵循 OMP 的 `isolation.backend` 与 `ovnfs.path`（兜底 `~/.local/bin/ovnfs`），首选通过极薄 `ovnfs-iso.ts` 复用 `ovnfs`（Git/非 Git/`scopeDir` 全覆盖、毫秒级隔离、自动带入 `.env`/`.venv`/`node_modules`），未装 `ovnfs` 时 Git 仓回退极薄私有 worktree；待 OMP 经 `pi.pi` 暴露隔离原语后再直接替换该薄层。 |
-| **原生子代理并发与主会话工具分层（`task` / `eval` / `isReadOnlyAgent`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环；`pi.pi.isReadOnlyAgent` / `SPECIAL_TOOL_NAMES` / `HIDDEN_TOOLS` 与 `pi.getAllTools()` 已原生提供工具能力分类真源。 | `assist` 直接复用 OMP 原生分类按主会话协调职责收口可见工具面（仅默认留只读、宿主元工具、`dag_*` 与纯本地 Git 窄口 `bash`，外加单回合源码读预算 `4 次 / 16KB`，豁免报告与入口地图）；改文件、`task`/`eval`/`lsp`/`debug`、浏览器、MCP 与非 Git Shell 统一路由 `dag_run`，零手写通用 Shell 解析器。 |
+| **原生子代理并发与主会话工具分层（`task` / `eval` / `isReadOnlyAgent`）** | 原生 `task` 支持 batch 并发与 `before_subagent_spawn`，但不自带零历史盲审、受保护文件隔离预览与写前指纹撤回闭环；`pi.pi.discoverAgents`、`pi.pi.isReadOnlyAgent`、`SPECIAL_TOOL_NAMES`、`HIDDEN_TOOLS` 与 `pi.getAllTools()` 已原生提供工具与专员能力分类真源。 | `assist` 直接复用 OMP 原生分类按主会话协调职责收口可见工具面（默认保留只读、宿主元工具、`dag_*`、纯本地 Git 窄口 `bash` 与经 `discoverAgents` + `isReadOnlyAgent` 机械校验的只读专员窄口 `task` 如 `scout`，外加单回合源码读预算 `4 次 / 16KB`，豁免报告与入口地图）；可写 `task`、改文件、`eval`/`lsp`/`debug`、浏览器、MCP 与非 Git Shell 统一路由 `dag_run`，零手写通用 Shell 解析器。`strict_coordinator` 保持严格全隐藏，作为测试与受控护栏验证接口。 |
 
 ---
 
@@ -36,7 +36,7 @@
 凡不属于以下 4 项的新增代码，默认视为越界：
 
 1. **零历史独立盲审与确定性 `fastVerify` 闭环**：在干净封存快照中执行机械校验、反例证伪核查与收敛感知返修（弥补 OMP `advisor` 共享主上下文的盲区）。
-2. **受保护治理文件硬边界与预览确认**：对 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/plugin-overrides.json` 及项目 `requireApproval`（含软链）禁止直写，强制经 `dag_run` 隔离修改 → `dag_apply(preview)` 差异核对 → 宿主确认写回（弥补 `tools.restrictedFolders` 仅支持目录且阻断只读的缺口）。
+2. **受保护治理文件硬边界与预览确认**：对 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json` 及项目 `requireApproval`（含软链）禁止直写，强制经 `dag_run` 隔离修改 → `dag_apply(preview)` 差异核对 → 宿主确认写回（弥补 `tools.restrictedFolders` 仅支持目录且阻断只读的缺口）。
 3. **写前指纹备份、基线漂移阻断与一键撤回**：写回前完整备份原件指纹、写后校验一致性、活跃任务期间保护内部状态与主仓基线、随时支持一键安全撤回。
 4. **一次性不可逆外部操作防重放账本**：对 `mode="action"` 且 `retryable: false` 的不可逆外部变更追踪三态生命周期，回执缺失或异常时锁定只读补证并交由人工核实，绝不自动重放。
 
