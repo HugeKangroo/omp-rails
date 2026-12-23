@@ -139,10 +139,11 @@ export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, S
   return !deps.every(dep => passed(dep) || isStepActive(dep));
 }
 
-export function findReadySteps(steps: readonly StepState[]): StepState[] {
-  const byId = new Map(steps.map((s) => [s.id, s]));
+const indexById = <T extends { id: string }>(steps: readonly T[]): Map<string, T> => new Map(steps.map((s) => [s.id, s]));
+export const findReadySteps = (steps: readonly StepState[]): StepState[] => {
+  const byId = indexById(steps);
   return steps.filter((s) => isStepReady(s, byId));
-}
+};
 
 function ancestorDistances<T>(
   startIds: readonly string[], byId: ReadonlyMap<string, T>, parents: (step: T) => readonly string[],
@@ -168,15 +169,13 @@ function pruneDominatedSteps(candidates: readonly StepState[], byId: ReadonlyMap
 }
 
 export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
-  const byId = new Map(steps.map((s) => [s.id, s]));
   const relevant = steps.filter((s) => modes.has(s.mode));
-  const ancestors = collectAncestorIds(relevant.flatMap((s) => s.dependsOn ?? []), byId);
+  const ancestors = collectAncestorIds(relevant.flatMap((s) => s.dependsOn ?? []), indexById(steps));
   return new Set(relevant.filter((s) => !ancestors.has(s.id)).map((s) => s.id));
 }
 
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
-  const byId = new Map(steps.map((s) => [s.id, s]));
-  const result: StepState[] = [], seen = new Set<string>();
+  const byId = indexById(steps), result: StepState[] = [], seen = new Set<string>();
   const walk = (cur: StepState): void => {
     for (const dep of dependencies(cur, byId)) {
       if (!passed(dep) || seen.has(dep.id)) continue;
@@ -191,8 +190,7 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
 export function resolveCommonWriteAncestor(
   steps: readonly StepState[], leftSteps: StepState | readonly StepState[], rightStep: StepState,
 ): { ref?: string; ambiguous?: boolean } {
-  const byId = new Map(steps.map((s) => [s.id, s]));
-  const leftList = Array.isArray(leftSteps) ? leftSteps : [leftSteps];
+  const byId = indexById(steps), leftList = Array.isArray(leftSteps) ? leftSteps : [leftSteps];
   const ancL = collectAncestorDistances(leftList.map((s) => s.id), byId);
   const ancR = collectAncestorDistances([rightStep.id], byId);
   const common = steps.filter((s) => ancL.has(s.id) && ancR.has(s.id) && s.status === "passed" && Boolean(s.commitSha));
@@ -212,9 +210,8 @@ export function resolveDeliverableWriteSteps(run: Pick<RunState, "steps" | "deli
   if (!run.selectedWinnerStepId) return [];
   return terminal.filter(s => s.id === run.selectedWinnerStepId);
 }
-export function winnerLineageIds(steps: readonly StepState[], winnerId: string): Set<string> {
-  return collectAncestorIds([winnerId], new Map(steps.map(s => [s.id, s])));
-}
+export const winnerLineageIds = (steps: readonly StepState[], winnerId: string): Set<string> =>
+  collectAncestorIds([winnerId], indexById(steps));
 export function isAwaitingWinnerSelect(run: Pick<RunState, "steps" | "deliveryPolicy" | "selectedWinnerStepId">): boolean {
   return run.deliveryPolicy === "select" && !run.selectedWinnerStepId && !run.steps.some(isStepActive) && collectTerminalWriteSteps(run.steps).length > 0;
 }

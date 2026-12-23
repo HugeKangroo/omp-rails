@@ -2,6 +2,7 @@ import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
+import { RAILS_BRAIN_ROLE } from "../core/settings.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
@@ -192,6 +193,13 @@ export function formatHostPromptAnchorHint(missing?: readonly string[]): string 
   if (!missing?.length) return null;
   return `OMP 宿主提示词漂移提示（只读）：当前 OMP 原生系统提示词未命中 ${missing.join(", ")} 折叠锚点，对应段落已安全降级为原样保留；建议更新 omp-rails 或暂将 mode 切为 native_prompt。`;
 }
+export function formatHostBrainModelHint(pi: any): string | null {
+  const getRole = pi?.pi?.settings?.getModelRole;
+  if (typeof getRole !== "function" || getRole.call(pi.pi.settings, RAILS_BRAIN_ROLE)) return null;
+  const stronger = getRole.call(pi.pi.settings, "advisor") || getRole.call(pi.pi.settings, "slow");
+  if (typeof stronger !== "string" || !stronger.trim()) return null;
+  return `后台盲审模型提示（只读）：当前已配置强评审/顾问角色（${stronger.trim()}），但未绑定 rails-brain；后台独立盲审暂继承主会话活跃模型。建议在 /model 中将 rails-brain 绑定为同级强模型，避免弱模型盲审漏检后再由 advisor 补洞。`;
+}
 export function formatAuditOutput(
   pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[],
 ): string {
@@ -199,6 +207,7 @@ export function formatAuditOutput(
     formatKnowledgeAuditReport(report),
     formatHostPermissionBaselineHint(pi),
     formatHostOvnfsBaselineHint(pi),
+    formatHostBrainModelHint(pi),
     formatHostPromptAnchorHint(missingPromptAnchors),
   ].filter(Boolean);
   return parts.join("\n\n");

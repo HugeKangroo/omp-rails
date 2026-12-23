@@ -51,12 +51,15 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
     || /(?:^|\/)\.omp\/(?:skills|agents|model-instructions)(?:\/|$)/.test(norm)
     || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
 }
+export function normalizeImmutablePatterns(cwd: string, raw?: readonly unknown[]): string[] {
+  if (!raw?.length) return [];
+  return [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
+}
 function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   if (!Array.isArray(rec.when) || !Array.isArray(rec.docs)) return null;
-  const when = [...new Set(rec.when.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
-  const docs = [...new Set(rec.docs.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
+  const when = normalizeImmutablePatterns(cwd, rec.when), docs = normalizeImmutablePatterns(cwd, rec.docs);
   if (!when.length || !docs.length) return null;
   return {
     when, docs,
@@ -64,25 +67,24 @@ function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
     ...(typeof rec.requireApproval === "boolean" ? { requireApproval: rec.requireApproval } : {}),
   };
 }
-
-export function loadProjectImmutablePaths(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): string[] {
-  let patterns: string[] = [];
-  forEachProjectOverride(cwd, isProjectTrusted, "immutablePaths", onWarning, (file, root) => {
-    const raw = readPluginOverrideSettings(file, onWarning).section?.immutablePaths;
+function loadProjectOverrideArray<T>(
+  cwd: string, isProjectTrusted: boolean, key: "immutablePaths" | "docSyncRules",
+  onWarning: ((msg: string) => void) | undefined, parse: (raw: unknown[], root: string) => T,
+): T | undefined {
+  let result: T | undefined;
+  forEachProjectOverride(cwd, isProjectTrusted, key, onWarning, (file, root) => {
+    const raw = readPluginOverrideSettings(file, onWarning).section?.[key];
     if (raw === undefined) return;
-    if (!Array.isArray(raw)) { onWarning?.(`Ignored immutablePaths in ${file}: expected an array.`); return; }
-    patterns = [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, root)).filter((x): x is string => x !== null))];
+    if (!Array.isArray(raw)) { onWarning?.(`Ignored ${key} in ${file}: expected an array.`); return; }
+    result = parse(raw, root);
   });
-  return patterns;
+  return result;
 }
-export function normalizeImmutablePatterns(cwd: string, raw?: readonly string[]): string[] {
-  if (!raw?.length) return [];
-  return [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
+export function loadProjectImmutablePaths(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): string[] {
+  return loadProjectOverrideArray(cwd, isProjectTrusted, "immutablePaths", onWarning, (raw, root) => normalizeImmutablePatterns(root, raw)) ?? [];
 }
 export function resolveEffectiveImmutablePaths(cwd: string, isProjectTrusted: boolean, runPatterns?: readonly string[]): string[] {
-  const fromProject = loadProjectImmutablePaths(cwd, isProjectTrusted);
-  const fromRun = normalizeImmutablePatterns(cwd, runPatterns);
-  return [...new Set([...fromProject, ...fromRun])];
+  return [...new Set([...loadProjectImmutablePaths(cwd, isProjectTrusted), ...normalizeImmutablePatterns(cwd, runPatterns)])];
 }
 export function findImmutableViolations(changedFiles: readonly string[], patterns: readonly string[], scopeDir?: string): string[] {
   if (!patterns.length || !changedFiles.length) return [];
@@ -96,16 +98,8 @@ export function findImmutableViolations(changedFiles: readonly string[], pattern
   }
   return [...new Set(hits)].sort();
 }
-
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
-  let rules: DocSyncRule[] | undefined;
-  forEachProjectOverride(cwd, isProjectTrusted, "docSyncRules", onWarning, (file, root) => {
-    const raw = readPluginOverrideSettings(file, onWarning).section?.docSyncRules;
-    if (raw === undefined) return;
-    if (!Array.isArray(raw)) { onWarning?.(`Ignored docSyncRules in ${file}: expected an array.`); return; }
-    rules = raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null);
-  });
-  return rules;
+  return loadProjectOverrideArray(cwd, isProjectTrusted, "docSyncRules", onWarning, (raw, root) => raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null));
 }
 
 function buildSpecSyncHint(specPath: string | null, changed: readonly string[], codeChanges: readonly string[]): string | undefined {

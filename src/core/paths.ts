@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import path from "node:path";
 
@@ -21,11 +20,6 @@ export function readOptionalText(filePath?: string): string | undefined {
 export function readSortedDirEntries(dir: string): Dirent[] {
   try { return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }
   catch { return []; }
-}
-export function withTempEmptyFile<T>(dir: string, fn: (emptyPath: string) => T): T {
-  const empty = path.join(dir, `.empty-${process.pid}-${randomUUID().slice(0, 6)}`);
-  writeFileSync(empty, "", "utf8");
-  try { return fn(empty); } finally { rmSync(empty, { force: true }); }
 }
 function getCompiledGlob(pattern: string): Bun.Glob | null {
   const existing = compiledGlobCache.get(pattern);
@@ -76,23 +70,19 @@ export function isProtectedRepoRelPath(relPath: string): boolean {
   const parts = norm.split("/"), head = parts[0]?.toLowerCase();
   return parts.some((s) => s === "" || s === "." || s === "..") || head === ".git" || head === ".omp-rails";
 }
-function firstNonDirAncestor(rootDir: string, relPath: string): { rel: string; symlink: boolean } | null {
-  const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
-  let cur = rootDir;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    cur = path.join(cur, parts[i]!);
-    const st = safeLstat(cur);
-    if (!st) return null;
-    if (!st.isDirectory()) return { rel: parts.slice(0, i + 1).join("/"), symlink: st.isSymbolicLink() };
-  }
-  return null;
-}
 export function hasSymlinkAncestor(rootDir: string, relPath: string): boolean {
-  try { return firstNonDirAncestor(rootDir, relPath)?.symlink ?? false; }
-  catch { return true; }
+  try {
+    const parts = normalizeRelPath(relPath).split("/").filter(Boolean);
+    let cur = rootDir;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = path.join(cur, parts[i]!);
+      const st = safeLstat(cur);
+      if (!st) return false;
+      if (!st.isDirectory()) return st.isSymbolicLink();
+    }
+    return false;
+  } catch { return true; }
 }
-export const findBlockingNonDirAncestor = (rootDir: string, relPath: string): string | null =>
-  firstNonDirAncestor(rootDir, relPath)?.rel ?? null;
 export function everyDescendant(root: string, dir: string, accept: (rel: string, entry: Dirent) => boolean): boolean {
   try {
     return readdirSync(path.join(root, dir), { withFileTypes: true }).every((entry) => {

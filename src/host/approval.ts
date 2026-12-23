@@ -102,12 +102,13 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
     errorReason: "写回已中止：宿主确认交互失败，工作区未作任何修改。",
   });
 }
+const RETRY_NO_UI_REASON = "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。";
+const RETRY_CANCEL_REASON = "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。";
 export async function verifyHostActionRetryApproval(ctx: any, _run: RunState, step: StepState, _answer: string): Promise<HostApplyApprovalResult> {
   return promptHostConfirm(ctx, {
     title: `确认重新执行「${step.title}」`,
     body: formatActionStepBody(step, "点 Yes：重新执行（若上次已生效会导致重复操作）；点 No：继续暂停。"),
-    noUiReason: "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。",
-    cancelReason: "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。",
+    noUiReason: RETRY_NO_UI_REASON, cancelReason: RETRY_CANCEL_REASON,
     errorReason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。",
   });
 }
@@ -119,7 +120,7 @@ async function confirmExternalFallback(
     : "点 Yes：标记已完成并继续后续（不重跑）；点 No：继续暂停。";
   const title = allowRetry ? `确认重新执行「${step.title}」` : `确认「${step.title}」已生效`;
   if ((await ctx.ui.confirm(title, formatActionStepBody(step, prompt))) === true) return { decision: allowRetry ? "retry" : "confirmed" };
-  return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权；请立即停轮告知用户，严禁重试或绕过。" : undefined);
+  return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
 }
 export async function verifyHostExternalReconciliation(
   ctx: any, _run: RunState, step: StepState, _answer: string, allowRetry: boolean, canOfferRetry: boolean,
@@ -128,7 +129,7 @@ export async function verifyHostExternalReconciliation(
     return {
       decision: "keep_paused",
       reason: allowRetry
-        ? "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。"
+        ? RETRY_NO_UI_REASON
         : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。",
     };
   }
@@ -136,12 +137,11 @@ export async function verifyHostExternalReconciliation(
   const optRetry = "确认未生效，重新执行（可能重复操作）", optKeep = "先保持暂停", optCancel = "取消本次任务";
   const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
   const detail = actionPauseDetail(step), receiptText = summarizeActionReceipt(step);
-  const titleParts = [
+  const title = [
     `请核实「${step.title}」的外部执行结果`,
     `原因：为防重复操作已暂停${detail ? `（${detail}）` : ""}`,
     ...(receiptText ? [`上次记录：${receiptText}`] : []),
-  ];
-  const title = titleParts.join("\n");
+  ].join("\n");
   try {
     if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, step, allowRetry, kept);
     const choices = allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]);
@@ -149,7 +149,7 @@ export async function verifyHostExternalReconciliation(
     if (picked === optDone) return { decision: "confirmed" };
     if (picked === optRetry) return { decision: "retry" };
     if (picked === optCancel) return { decision: "cancel_run" };
-    return kept(allowRetry ? "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主界面保持暂停；请立即停轮告知用户，严禁重试或绕过。" : undefined);
+    return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
   } catch { return kept("外部操作核实交互失败，步骤保持等待拍板状态。"); }
 }
 export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {

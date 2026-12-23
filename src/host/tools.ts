@@ -10,7 +10,7 @@ import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates
 import { isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { isRunActive } from "../runner/run-lock.ts";
-import { resolveWaitingDecisionStep } from "../runner/run-store.ts";
+import { assertCanStartNewRun, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
@@ -100,14 +100,10 @@ function runningWaitGuidance(mode: RailsSettings["mode"] | undefined, forLaunch 
   if (mode === "strict_coordinator") {
     return forLaunch ? "请简报进度并结束本轮等待自动唤醒" : "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。";
   }
-  if (parallel) {
-    return forLaunch
-      ? "多步并行已启动，无需调用 wait，请直接简报分工并结束本轮等待自动唤醒（勿轮询 status）"
-      : "多步并行运行中，请直接简报进度并结束本轮等待自动唤醒（勿调 wait 或 status 轮询，完成前勿拿粗读提前下最终结论）。";
-  }
+  const head = parallel ? "多步并行已启动" : "后台任务已启动";
   return forLaunch
-    ? "短任务可调用 wait 等待完成并直接交付；单次 wait 超时未完请直接简报进度结束本轮等自动唤醒（勿连续 wait 轮询）"
-    : "可调用 wait 等待完成并直接交付，或简报进度结束本轮等自动唤醒（wait 超时未完时直接简报进度结束本轮，勿拿粗读提前下最终结论）。";
+    ? `${head}，无需调用 wait，请直接简报${parallel ? "分工" : "进度"}并结束本轮等待自动唤醒（勿轮询 wait 或 status）`
+    : "后台任务运行中，请直接简报进度并结束本轮等待自动唤醒（勿调 wait 或 status 轮询，完成前勿拿粗读提前下最终结论）。";
 }
 function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
   const { due } = runProgress(run);
@@ -125,7 +121,7 @@ function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unkno
     : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
   buildDagSteps(steps, settings.actionRetry);
   const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
-  if (isRunActive(existing)) throw new Error(`当前项目已有进行中的后台计划 (${existing!.runId})，请先处理或取消。`);
+  assertCanStartNewRun(existing);
   return { opt: { ...opt, deliveryPolicy }, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
 }
 function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
@@ -138,10 +134,10 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
       goal: kit.str("Overall objective. Bare goal is ONLY for a single focused task; split 2+ independent tracks/outputs into parallel steps[]."),
-      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/outputs/dimensions (omit dependsOn on parallel siblings; add dependsOn only on synthesis/verify). "
-        + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read'|'check',dependsOn:['part-a','part-b']}]."),
+      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/outputs/dimensions (omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[] instead of a shell-only check step). "
+        + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read',dependsOn:['part-a','part-b']}]."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
-      verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run from isolated cwd (relative paths, commands only; check/write/action)."),
+      verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),
       applyMode: option(["auto", "confirm"],
         "Optional: omit/'auto' (default, auto-applies verified ordinary files with 1-click undo; protected files & uncommitted overlays auto-enforce confirm) or 'confirm' ONLY when user asks to preview first."),
       context: kit.str("Optional constraints, user preferences, or background context."),
@@ -178,7 +174,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         );
       } catch (err) {
         const msg = errText(err);
-        const fb = isGuidedMode(settings.mode) && deps.directMode
+        const fb = !(err instanceof RunLaunchConflictError) && isGuidedMode(settings.mode) && deps.directMode
           ? await deps.directMode.triggerAutoFallback(ctx, { source: "dag_run_launch_error", reason: msg, error: err })
           : { unlocked: false };
         return textResult(`启动失败：${msg}${formatFallbackUnlockNote(fb, "请直接使用原生工具继续完成任务")}`);

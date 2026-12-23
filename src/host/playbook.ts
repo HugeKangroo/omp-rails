@@ -82,8 +82,8 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
             + "(parallel batch allowed) instead of browsing directories inline.",
           "- Multi-track work (2+ independent sub-goals, dimensions, or disjoint outputs — code, docs, research, ops): "
             + "split into parallel `dag_run` `steps[]` with `dependsOn` only on synthesis/verification.",
-          "- Quick single step may use `wait`; for parallel `dag_run`, brief the plan and end turn "
-            + "for automatic wakeup (never poll or kill running steps via `proc://.../kill`).",
+          "- Reserve `wait` for read-only `scout` recon; after launching `dag_run`, brief the plan and end turn "
+            + "for automatic wakeup (never poll `wait`/`status` or kill running steps via `proc://.../kill`).",
         ].join("\n")),
   },
   {
@@ -123,26 +123,20 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
 
 export const HOST_PROMPT_ANCHOR_IDS = HOST_PROMPT_PATCH_RULES.map((r) => r.id);
 
+const promptStringParts = (raw: unknown): string[] =>
+  Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string") : (typeof raw === "string" ? [raw] : []);
+
 export function inspectHostPromptAnchors(existingSystemPrompt: unknown): { matched: string[]; missing: string[] } {
-  const parts = Array.isArray(existingSystemPrompt)
-    ? existingSystemPrompt.filter((p): p is string => typeof p === "string")
-    : (typeof existingSystemPrompt === "string" ? [existingSystemPrompt] : []);
+  const parts = promptStringParts(existingSystemPrompt);
   const matched: string[] = [], missing: string[] = [];
-  for (const rule of HOST_PROMPT_PATCH_RULES) {
-    if (parts.some((p) => rule.pattern.test(p))) matched.push(rule.id);
-    else missing.push(rule.id);
-  }
+  for (const rule of HOST_PROMPT_PATCH_RULES) (parts.some((p) => rule.pattern.test(p)) ? matched : missing).push(rule.id);
   return { matched, missing };
 }
 
 export function detectHostPromptAnchorDrift(existingSystemPrompt: unknown): string[] {
-  const parts = Array.isArray(existingSystemPrompt)
-    ? existingSystemPrompt.filter((p): p is string => typeof p === "string")
-    : (typeof existingSystemPrompt === "string" ? [existingSystemPrompt] : []);
-  const joined = parts.join("\n");
+  const parts = promptStringParts(existingSystemPrompt), joined = parts.join("\n");
   if (!joined.includes("# Engineering") && !joined.includes("⁂ Runtime")) return [];
-  const { missing } = inspectHostPromptAnchors(parts);
-  return missing.filter((id) => id !== "separate_checkouts" || joined.includes("# Separate checkouts"));
+  return inspectHostPromptAnchors(parts).missing.filter((id) => id !== "separate_checkouts" || joined.includes("# Separate checkouts"));
 }
 
 function patchNativePartForRails(text: string, mode: "rails" | "strict_coordinator"): string {
@@ -175,7 +169,7 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
   if (run.status === "running" || run.status === "verifying") {
     const waitRule = mode === "strict_coordinator"
       ? "简报进展并结束本轮等待自动唤醒，勿用 dag_control(status) 轮询。"
-      : "单步短任务可用原生 wait 当轮交付；多步并行或 wait 超时未完直接简报进展结束本轮等自动唤醒（勿连续 wait 轮询，勿用 proc://.../kill 中止步骤）。";
+      : "简报进展并结束本轮等待自动唤醒，勿用 wait 或 dag_control(status) 轮询（wait 仅用于只读 scout；勿用 proc://.../kill 中止步骤）。";
     return `当前阶段规程（运行中）：${waitRule}后台未完切勿拿主会话粗读提前下最终结论；运行中纠偏用 dag_control(action="steer")，追加下游用 extend。`;
   }
   if (run.status === "ready_to_apply") {

@@ -172,11 +172,10 @@ export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?:
   return normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
 }
 
-export function resolveRailsRoleModelSpec(
-  ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined,
-  role: string,
-  legacySpec?: string,
-): string | undefined {
+type OmpModelRoles = { getModelRole?: (role: string) => string | undefined };
+type ResolvedModel = { model: unknown; thinking?: string };
+
+export function resolveRailsRoleModelSpec(ompSettings: OmpModelRoles | undefined, role: string, legacySpec?: string): string | undefined {
   const bound = typeof ompSettings?.getModelRole === "function" ? ompSettings.getModelRole(role) : undefined;
   if (typeof bound === "string" && bound.trim()) return `@${role}`;
   return normalizeModelSpec(legacySpec);
@@ -232,11 +231,7 @@ export function listHostModels(hostCtx: any): any[] {
 
 const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
 
-function lookupRoleEntries(
-  base: string,
-  ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined,
-  seenRoles: ReadonlySet<string>,
-): { role: string; entries: string[] } | null {
+function lookupRoleEntries(base: string, ompSettings: OmpModelRoles | undefined, seenRoles: ReadonlySet<string>): { role: string; entries: string[] } | null {
   if (typeof ompSettings?.getModelRole !== "function" || seenRoles.size >= 4) return null;
   const role = (base.startsWith("@") ? base.slice(1) : base).toLowerCase();
   if (!role || role.includes("/") || seenRoles.has(role)) return null;
@@ -248,8 +243,8 @@ function lookupRoleEntries(
 
 function resolveSingleModelEntry(
   rawEntry: string, inheritedThinking: string | undefined, hostCtx: any, models: readonly any[],
-  ompSettings: { getModelRole?: (role: string) => string | undefined } | undefined, seenRoles: ReadonlySet<string>,
-): { model: unknown; thinking?: string } | null {
+  ompSettings: OmpModelRoles | undefined, seenRoles: ReadonlySet<string>,
+): ResolvedModel | null {
   const normalized = normalizeModelSpec(rawEntry);
   if (!normalized) return null;
   const exactFull = findModelBySpec(models, normalized);
@@ -273,17 +268,12 @@ function resolveSingleModelEntry(
   return resolved != null ? { model: resolved, ...(thinking ? { thinking } : {}) } : null;
 }
 
-export function resolveExplicitModelSpec(
-  spec: string | undefined, hostCtx: any, ompSettings?: { getModelRole?: (role: string) => string | undefined },
-): { model: unknown; thinking?: string } | null {
+export function resolveExplicitModelSpec(spec: string | undefined, hostCtx: any, ompSettings?: OmpModelRoles): ResolvedModel | null {
   const normalized = normalizeModelSpec(spec);
-  if (!normalized) return null;
-  return resolveSingleModelEntry(normalized, undefined, hostCtx, listHostModels(hostCtx), ompSettings, new Set());
+  return normalized ? resolveSingleModelEntry(normalized, undefined, hostCtx, listHostModels(hostCtx), ompSettings, new Set()) : null;
 }
 
-export function resolveModelSpec(
-  spec: string | undefined, hostCtx: any, ompSettings?: { getModelRole?: (role: string) => string | undefined },
-): { model: unknown; thinking?: string } {
+export function resolveModelSpec(spec: string | undefined, hostCtx: any, ompSettings?: OmpModelRoles): ResolvedModel {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return { model: hostCtx?.model };
   const hit = resolveExplicitModelSpec(normalized, hostCtx, ompSettings);

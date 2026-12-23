@@ -5,8 +5,8 @@ import path from "node:path";
 import { hasConflictMarkers, matchesGlobList, normalizeRelPath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
-import { assertAllowedCowCacheDir, copyEntryAtomic, isAllowedCowCacheDir, loadCowIgnoreGlobs, removeCacheRunDir, resolveCowProjectCacheBase, resolveOvnfsCommand } from "./iso-clone.ts";
-import { commitStepChanges, findUnresolvedConflictFiles, listIgnoredUntrackedFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
+import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, removeCacheRunDir, resolveCowProjectCacheBase, resolveOvnfsCommand } from "./iso-clone.ts";
+import { commitStepChanges, findUnresolvedConflictFiles, listIgnoredUntrackedFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, sealDirtyBaseCommit, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
 
 export { inspectOvnfsReadiness, resolveOvnfsCommand, type OvnfsReadiness } from "./iso-clone.ts";
 export const OVNFS_SNAP_PREFIX = "ovnfs-";
@@ -147,17 +147,10 @@ export function initOvnfsRun(input: {
   const mountScopeRel = mountSource !== realTarget ? normalizeRelPath(path.relative(mountSource, realTarget)) : undefined;
   const isDirty = Boolean(input.dirtyInputs) || !input.headSha;
   if (input.isGit && isDirty) {
-    for (const [args, label] of [
-      [["add", "-A"], "建立脏仓基线失败"],
-      [["-c", "commit.gpgsign=false", "commit", "--no-verify", "--allow-empty", "-m", "omp-rails(base): snapshot"], "封存脏仓基线失败"],
-    ] as const) {
-      const res = runGit(baseCheckoutPath, args);
-      if (!res.ok) { ovnfsRmQuiet(input.binary, baseCheckout); throw new Error(`${label}：${res.stderr.trim()}`); }
-    }
+    try { sealDirtyBaseCommit(baseCheckoutPath); } catch (err) { ovnfsRmQuiet(input.binary, baseCheckout); throw err; }
   }
   const baseSnap = runOvnfsJson<{ snapshot: { id: string } }>(input.binary, ["snap", baseCheckout, "-m", "base"]).snapshot.id;
-  const ompGlobs = loadCowIgnoreGlobs(realTarget, [".ompignore"]);
-  const inputEdits = (input.dirtyInputs?.edits ?? []).filter((f) => !ompGlobs.length || !matchesGlobList(f, ompGlobs));
+  const inputEdits = filterOmpIgnoredPaths(realTarget, input.dirtyInputs?.edits);
   const meta: OvnfsRunMeta = {
     binary: input.binary, targetRoot: realTarget, mountSource, mountDir: path.dirname(baseCheckoutPath),
     ...(mountScopeRel ? { mountScopeRel } : {}), prefix, baseCheckout, baseCheckoutPath, baseSnap,
@@ -278,8 +271,7 @@ export function ovnfsBuildPreview(
     const { changes, stat, patch } = diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false, withPreview);
     const changedFiles = changes.map((c) => c.path), editSet = new Set(meta.inputEdits);
     const overlapped = changedFiles.filter((f) => editSet.has(f));
-    const statLines = withPreview ? stat.map((s) => ` ${s.path} | ${s.binary ? "Bin" : `+${s.added ?? 0} -${s.deleted ?? 0}`}`) : [];
-    const diffStat = withPreview ? [overlapped.length ? `叠加到未提交的文件，需确认：${overlapped.join(", ")}` : "", ...statLines].filter(Boolean).join("\n") : "";
+    const diffStat = withPreview ? stat.map((s) => ` ${s.path} | ${s.binary ? "Bin" : `+${s.added ?? 0} -${s.deleted ?? 0}`}`).join("\n") : "";
     return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat, diffPatch: withPreview ? patch : "", truncated: false };
   }, options?.candidateDir);
 }

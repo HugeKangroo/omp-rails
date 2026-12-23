@@ -4,9 +4,9 @@ import path from "node:path";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeSessionId, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
-import { isAllowedCowCacheDir } from "./iso-clone.ts";
+import { isAllowedCowCacheDir, pruneOrphanCacheDirs } from "./iso-clone.ts";
 import { isAllowedOvnfsWorkPath, isValidOvnfsSnapRef, pruneOrphanOvnfsCheckouts } from "./ovnfs-iso.ts";
-import { inspectGitRepo, pruneOrphanWorktrees } from "./worktree.ts";
+import { inspectGitRepo } from "./worktree.ts";
 
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
 const LOCK_WAIT_MS = 1_500, STALE_MALFORMED_LOCK_MS = 2_000;
@@ -219,7 +219,7 @@ export function pruneStaleSessionRuns(
     removeStaleSessionRecord(item.file, item.run, onRemove);
     removed += 1;
   });
-  pruneOrphanWorktrees(repoRoot, liveRunIds);
+  pruneOrphanCacheDirs(repoRoot, liveRunIds);
   pruneOrphanOvnfsCheckouts(repoRoot, liveRunIds);
   return removed;
 }

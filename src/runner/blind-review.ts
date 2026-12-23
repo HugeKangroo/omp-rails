@@ -324,9 +324,9 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
     goal: buildBlindReviewGoal({ ...input, inlineBudget, specPath, localSpecPath, visionCapable: routing.visionCapable }),
     mode: canProbe ? "check" : "read", dependsOn: [], join: "all", agent: "reviewer",
     ...(routing.modelSpec ? { model: routing.modelSpec } : {}),
-    instructions: canProbe
-      ? "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and file diffs directly against the deliverable and workspace files. You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) inside this disposable snapshot when static evidence leaves an edge case unproven; never modify workspace files or call external services. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:."
-      : "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and any file diffs directly against the deliverable and workspace files. Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
+    instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and file diffs directly against the deliverable and workspace files."
+      + (canProbe ? " You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) inside this disposable snapshot when static evidence leaves an edge case unproven; never modify workspace files or call external services." : "")
+      + " Never fake-PASS uninspected visual/media qualities; list them under UNVERIFIED:.",
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
   let usage = ZERO_USAGE;

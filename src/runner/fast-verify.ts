@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { isValidVerifyCommand } from "../core/dag-graph.ts";
 import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
 import { forEachProjectOverride, readPluginOverrideSettings } from "../core/settings.ts";
@@ -122,7 +121,7 @@ export function snapshotVerifyConfig(
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, i: r.inputs ?? null, t: r.timeoutSec })),
     extra: orderedCommands(extraCommands),
   });
-  const hash = createHash("sha256").update(payload).digest("hex").slice(0, 16);
+  const hash = new Bun.CryptoHasher("sha256").update(payload).digest("hex").slice(0, 16);
   return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}) };
 }
 export const computeVerifyConfigHash = (...args: Parameters<typeof snapshotVerifyConfig>) => snapshotVerifyConfig(...args).hash;

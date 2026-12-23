@@ -218,7 +218,7 @@ export class DagScheduler {
 
   async cancelRun(stepId?: string): Promise<RunState> {
     this.refreshIdleRun();
-    const runRef = store.assertCancellableRun(this.run, stepId);
+    const runRef = store.assertRunMutable(this.run, "取消", { blockCompleted: true, allowApplyFailed: !stepId });
     this.assertNotOwnedElsewhere(runRef, "取消");
     const changed = store.markTargetStepsCancelled(runRef, stepId);
     if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; }

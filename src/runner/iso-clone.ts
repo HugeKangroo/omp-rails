@@ -171,6 +171,11 @@ export function loadCowIgnoreGlobs(rootDir: string, files = [".ompignore", ".git
   }
   return [...new Set(globs)];
 }
+export function filterOmpIgnoredPaths(rootDir: string, paths?: readonly string[]): string[] {
+  if (!paths?.length) return [];
+  const ompGlobs = loadCowIgnoreGlobs(rootDir, [".ompignore"]);
+  return ompGlobs.length ? paths.filter((f) => !matchesGlobList(f, ompGlobs)) : [...paths];
+}
 export function normalizeInRootSymlink(rootDir: string, rel: string, rawTarget: string): string {
   if (!path.isAbsolute(rawTarget)) return rawTarget;
   const realRoot = safeRealpath(rootDir);

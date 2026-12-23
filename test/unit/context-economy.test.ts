@@ -283,6 +283,23 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(activeTools).not.toContain("edit");
   expect(existsSync(logPath)).toBe(false);
 
+  // Business state conflict (existing ready_to_apply run) must NEVER trip automatic fallback:
+  const { saveActiveRun } = await import("../../src/runner/run-lock.ts");
+  const { RUN_SCHEMA_VERSION } = await import("../../src/runner/run-lock.ts");
+  saveActiveRun({
+    schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-ready-hold", cwd, launchCwd: cwd,
+    goal: "held", isGitRepo: false, status: "ready_to_apply", candidateCommit: "snap-1",
+    verifiedCandidateCommit: "snap-1", verifiedConfigHash: "h1", spentUsd: 0, rigor: "balanced",
+    createdAt: 1, updatedAt: 1,
+    steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
+  }, { replaceExisting: true });
+  const conflict = await dagRun.execute("conf1", { goal: "new task" }, undefined, undefined, ctx);
+  expect(conflict.content[0].text).toContain("待确认写回的成果");
+  expect(conflict.content[0].text).not.toContain("已自动回退到原生执行模式");
+  expect(activeTools).not.toContain("edit");
+  expect(existsSync(logPath)).toBe(false);
+  rmSync(path.join(cwd, ".omp-rails"), { recursive: true, force: true });
+
   // Declined confirm keeps layered mode:
   confirmAnswer = false;
   const declined = await dagControl.execute("dir-no", { action: "direct", reason: "need direct" }, undefined, undefined, ctx);

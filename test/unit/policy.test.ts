@@ -7,7 +7,7 @@ import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { classifyToolCapability } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
 import { PLAYBOOK_OPEN_TAG, STATE_OPEN_TAG } from "../../src/host/playbook.ts";
-import { formatHostPermissionBaselineHint } from "../../src/host/status-ui.ts";
+import { formatHostBrainModelHint, formatHostPermissionBaselineHint } from "../../src/host/status-ui.ts";
 import { attachGitIsoWorkspace, initGitRunStore } from "../../src/runner/git-iso.ts";
 import { initOvnfsRun, ovnfsCleanupRun, resolveOvnfsCommand } from "../../src/runner/ovnfs-iso.ts";
 import { cleanupPriorRunArtifacts, pruneStaleSessionRuns, runStateFilePath } from "../../src/runner/run-store.ts";
@@ -310,6 +310,9 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       expect(formatHostPermissionBaselineHint({
         pi: { settings: { getGlobalSettings: () => ({ bash: { patterns: [{ match: "rm -rf /*", approval: "deny" }] }, bashInterceptor: { enabled: true }, toolInterceptor: { enabled: true } }) } },
       })).toBeNull();
+      expect(formatHostBrainModelHint({})).toBeNull();
+      expect(formatHostBrainModelHint({ pi: { settings: { getModelRole: (r: string) => (r === "advisor" ? "openrouter/deepseek/v4.1:max" : undefined) } } })).toContain("rails-brain");
+      expect(formatHostBrainModelHint({ pi: { settings: { getModelRole: (r: string) => (r === "rails-brain" || r === "advisor" ? "strong" : undefined) } } })).toBeNull();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

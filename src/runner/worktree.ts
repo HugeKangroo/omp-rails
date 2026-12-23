@@ -2,7 +2,6 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { hasConflictMarkers } from "../core/paths.ts";
-import { pruneOrphanCacheDirs } from "./iso-clone.ts";
 
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 
@@ -160,6 +159,14 @@ export function commitExists(repoOrGitDir: string, sha: string): boolean {
 export const listChangedFilesBetween = (repoOrGitDir: string, baseCommit: string, headCommit: string): string[] =>
   listGitPaths(repoOrGitDir, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
 
+export function sealDirtyBaseCommit(workDir: string): string {
+  const add = runGit(workDir, ["add", "-A"]);
+  if (!add.ok) throw new Error(`建立脏仓基线失败：${add.stderr.trim()}`);
+  const commit = runGit(workDir, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "--allow-empty", "-m", "omp-rails(base): snapshot"]);
+  if (!commit.ok) throw new Error(`封存脏仓基线失败：${commit.stderr.trim()}`);
+  return runGit(workDir, ["rev-parse", "HEAD"]).stdout.trim();
+}
+
 export function buildCandidatePreview(
   repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[], omitPatch = false,
 ): CandidatePreview {
@@ -167,10 +174,9 @@ export function buildCandidatePreview(
   const editSet = new Set(inputEdits ?? []);
   const overlapped = changedFiles.filter((file) => editSet.has(file));
   if (omitPatch) return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat: "", diffPatch: "", truncated: false };
-  const rawStat = runGit(repoOrGitDir, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
-  const stat = overlapped.length ? [`叠加到未提交的文件，需确认：${overlapped.join(", ")}`, rawStat].filter(Boolean).join("\n") : rawStat;
+  const diffStat = runGit(repoOrGitDir, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
   const patchRes = runGit(repoOrGitDir, ["diff", baseCommit, candidateCommit]);
-  return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat: stat, diffPatch: patchRes.stdout, truncated: !patchRes.ok };
+  return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat, diffPatch: patchRes.stdout, truncated: !patchRes.ok };
 }
 
 export function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {
@@ -227,8 +233,4 @@ export function applyPreparedPatch(repoRoot: string, patch: Buffer): { ok: boole
   if (patch.length === 0) return { ok: true };
   const apply = runGitBuffer(repoRoot, ["apply", "--whitespace=nowarn"], patch);
   return apply.ok ? { ok: true } : { ok: false, error: apply.stderr.trim() || "git apply failed." };
-}
-
-export function pruneOrphanWorktrees(repoRoot: string, keepRunIds: ReadonlySet<string>): number {
-  return pruneOrphanCacheDirs(repoRoot, keepRunIds);
 }

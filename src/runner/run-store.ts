@@ -97,12 +97,9 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   }
   return loaded;
 }
-export function createInitialRunState(params: {
+export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "steps"> & {
   runId?: string; sessionId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
-  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string;
-  goal: string; context?: string; acceptance?: readonly string[]; verify?: readonly string[];
-  template?: TemplateName; applyMode?: ApplyMode; autoApplySession?: string; humanPrompts?: readonly string[];
-  deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number; immutablePaths?: readonly string[];
+  gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string;
   steps: StepState[]; settings: RailsSettings; priorRun?: RunState | null;
 }): RunState {
   const now = Date.now(), sid = normalizeSessionId(params.sessionId);
@@ -184,12 +181,6 @@ export function markTargetStepsPaused(run: RunState, stepId?: string): StepState
   for (const step of paused) step.status = "paused";
   return paused;
 }
-export function assertCancellableRun(run: RunState | null, stepId?: string): RunState {
-  if (!run) throw new Error("当前项目没有可取消的任务计划。");
-  const s = run.status;
-  if (s === "applied" || s === "applying" || s === "completed" || s === "cancelled" || (stepId && s === "apply_failed")) throw new Error(`任务计划已处于终态 (${s})，无法取消。`);
-  return run;
-}
 export function markTargetStepsCancelled(run: RunState, stepId?: string): StepState[] {
   const targets = targetSteps(run, stepId);
   const changed = targets.filter(isStepActive);
@@ -206,10 +197,11 @@ export function clearRunCandidate(run: RunState): void {
   Object.assign(run, { conflictSources: undefined, candidateCommit: undefined, candidateBranch: undefined, candidateWorktree: undefined, pendingIntegratedReview: undefined });
   if (run.status !== "applying") { run.integratedReview = undefined; run.integratedVerifyRuns = undefined; }
 }
+export class RunLaunchConflictError extends Error {}
 export function assertCanStartNewRun(existing: RunState | null): void {
-  if (isRunActive(existing)) throw new Error(`当前项目已有进行中的任务计划 (${existing!.runId})，请先查看、回答、恢复或取消后再启动新计划。`);
-  if (existing?.status === "ready_to_apply") throw new Error(`当前项目有待确认写回的成果 (${existing.runId})，请先 preview/apply 落盘或 discard 放弃后再启动新计划，避免丢失未应用改动。`);
-  if (existing?.status === "apply_failed") throw new Error(`当前项目上次写回中断 (${existing.runId})，请先核对主目录改动状态或撤回/取消后再启动新计划。`);
+  if (isRunActive(existing)) throw new RunLaunchConflictError(`当前项目已有进行中的任务计划 (${existing!.runId})，请先查看、回答、恢复或取消后再启动新计划。`);
+  if (existing?.status === "ready_to_apply") throw new RunLaunchConflictError(`当前项目有待确认写回的成果 (${existing.runId})，请先 preview/apply 落盘或 discard 放弃后再启动新计划，避免丢失未应用改动。`);
+  if (existing?.status === "apply_failed") throw new RunLaunchConflictError(`当前项目上次写回中断 (${existing.runId})，请先核对主目录改动状态或撤回/取消后再启动新计划。`);
 }
 export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepState {
   const { waiting } = runProgress(run);
@@ -301,10 +293,15 @@ export function resolveDisplayArtifactPaths(run: RunState, step: StepState, path
     return detail?.path ? `${display[i]} (${detail.path})` : (detail?.unavailableReason ? `${display[i]}（不可预览：${detail.unavailableReason}）` : display[i]!);
   });
 }
-export function assertRunMutable(run: RunState | null, verb: string, blockCompleted = true): RunState {
+export function assertRunMutable(
+  run: RunState | null, verb: string, options: { blockCompleted?: boolean; allowApplyFailed?: boolean } | boolean = true,
+): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
-  const s = run.status;
-  if (s === "applied" || s === "applying" || s === "apply_failed" || s === "cancelled" || ((blockCompleted || run.undone) && s === "completed")) throw new Error(`任务计划已处于终态 (${s})，无法${verb}。`);
+  const s = run.status, blockCompleted = typeof options === "boolean" ? options : (options.blockCompleted ?? true);
+  const blockApplyFailed = typeof options === "boolean" ? true : !options.allowApplyFailed;
+  if (s === "applied" || s === "applying" || s === "cancelled" || (blockApplyFailed && s === "apply_failed") || ((blockCompleted || run.undone) && s === "completed")) {
+    throw new Error(`任务计划已处于终态 (${s})，无法${verb}。`);
+  }
   return run;
 }
 export const isRunTerminalOrStale = (current: RunState | null, expected: RunState): boolean =>

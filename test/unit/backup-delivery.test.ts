@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
-import { readUndoRecordRaw } from "../../src/runner/fs-diff.ts";
+import { captureWorkspaceFingerprint, filterUserInputEdits, readUndoRecordRaw, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import { resolveCowProjectCacheBase } from "../../src/runner/iso-clone.ts";
 import { tryAutoApplyCandidate } from "../../src/runner/run-delivery.ts";
 import { clearRunCandidate, loadActiveRun, saveActiveRun } from "../../src/runner/run-store.ts";
@@ -288,5 +288,109 @@ describe("delivery evidence and undo", () => {
     expect(run.autoApplyHoldReason).toContain("当前会话");
     expect(readUndoRecordRaw(cwd)).toBe(previous);
     expect(existsSync(join(cwd, "a.txt"))).toBe(false);
+  });
+
+  for (const disableOvnfs of ["0", "1"] as const) {
+    test(`consecutive auto-apply continues smoothly on untouched self-applied files across turns (disableOvnfs=${disableOvnfs})`, async () => {
+      const prevEnv = process.env.OMP_RAILS_DISABLE_OVNFS;
+      process.env.OMP_RAILS_DISABLE_OVNFS = disableOvnfs;
+      try {
+        writeFileSync(join(cwd, "a.txt"), "v0");
+        writeFileSync(join(cwd, "b.txt"), "v0");
+        commitBaseline();
+
+        const t1 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v1") });
+        expect(t1.getRun()?.status).toBe("applied");
+        expect(t1.getRun()?.autoApplied).toBe(true);
+        expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v1");
+
+        const t2 = await stage(["b.txt"], { edit: (dir) => writeFileSync(join(dir, "b.txt"), "v1") });
+        expect(t2.getRun()?.status).toBe("applied");
+        expect(t2.getRun()?.autoApplied).toBe(true);
+
+        const t3 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v2") });
+        expect(t3.getRun()?.status).toBe("applied");
+        expect(t3.getRun()?.autoApplied).toBe(true);
+        expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v2");
+
+        expect(new DagScheduler().undoLastApply(cwd).ok).toBe(true);
+        expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v1");
+        expect(readUndoRecordRaw(cwd)).toBeNull();
+      } finally {
+        if (prevEnv === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+        else process.env.OMP_RAILS_DISABLE_OVNFS = prevEnv;
+      }
+    });
+  }
+
+  test("even a 1-byte manual edit to a previously auto-applied file enforces preview and confirm", async () => {
+    writeFileSync(join(cwd, "a.txt"), "v0");
+    writeFileSync(join(cwd, "user.txt"), "v0");
+    commitBaseline();
+
+    const t1 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v1") });
+    expect(t1.getRun()?.status).toBe("applied");
+    expect(t1.getRun()?.autoApplied).toBe(true);
+
+    writeFileSync(join(cwd, "a.txt"), "v1!");
+    const t2 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v2") });
+    expect(t2.getRun()?.status).toBe("ready_to_apply");
+    expect(t2.getRun()?.applyMode).toBe("confirm");
+    expect(t2.getRun()?.autoApplyHoldReason).toContain("未提交");
+    const preview = t2.previewApply(true).preview!;
+    expect(preview.inputEdits).toEqual(["a.txt"]);
+    expect(preview.diffStat).toContain("叠加到未提交的文件");
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v1!");
+
+    expect(t2.applyChanges(true, approve(t2)).ok).toBe(true);
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v2");
+
+    const t3 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v3") });
+    expect(t3.getRun()?.status).toBe("ready_to_apply");
+    expect(t3.getRun()?.applyMode).toBe("confirm");
+    expect(t3.previewApply(true).preview?.inputEdits).toEqual(["a.txt"]);
+    await t3.discardRun();
+  });
+
+  test("mixed untouched self-applied file and manual dirty file holds only on the user-edited file", async () => {
+    writeFileSync(join(cwd, "a.txt"), "v0");
+    writeFileSync(join(cwd, "user.txt"), "v0");
+    commitBaseline();
+
+    const t1 = await stage(["a.txt"], { edit: (dir) => writeFileSync(join(dir, "a.txt"), "v1") });
+    expect(t1.getRun()?.status).toBe("applied");
+
+    writeFileSync(join(cwd, "user.txt"), "manual");
+    const t2 = await stage(["a.txt", "user.txt"], {
+      edit(dir) {
+        writeFileSync(join(dir, "a.txt"), "v2");
+        writeFileSync(join(dir, "user.txt"), "v2");
+      },
+    });
+    expect(t2.getRun()?.status).toBe("ready_to_apply");
+    expect(t2.getRun()?.applyMode).toBe("confirm");
+    expect(t2.previewApply(true).preview?.inputEdits).toEqual(["user.txt"]);
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v1");
+    expect(readFileSync(join(cwd, "user.txt"), "utf8")).toBe("manual");
+    await t2.discardRun();
+  });
+
+  test("scopeDir targetRoot normalizes selfApplied keys and rejects symlink ancestors", () => {
+    const sub = join(cwd, "sub");
+    mkdirSync(sub);
+    writeFileSync(join(sub, "note.txt"), "v1");
+    const after = captureWorkspaceFingerprint(sub, "note.txt");
+    saveApplyUndoRecord(cwd, { runId: "r-scope", targetRoot: sub, autoApplied: true }, [
+      { relPath: "note.txt", existed: false, pre: { exists: false }, after },
+    ], true);
+    expect(filterUserInputEdits(cwd, ["sub/note.txt"])).toEqual([]);
+    writeFileSync(join(sub, "note.txt"), "v1-edited");
+    expect(filterUserInputEdits(cwd, ["sub/note.txt"])).toEqual(["sub/note.txt"]);
+
+    const realDir = join(cwd, "real");
+    mkdirSync(realDir);
+    writeFileSync(join(realDir, "x.txt"), "v1");
+    symlinkSync("real", join(cwd, "linked"));
+    expect(filterUserInputEdits(cwd, ["linked/x.txt"])).toEqual(["linked/x.txt"]);
   });
 });

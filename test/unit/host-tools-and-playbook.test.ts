@@ -184,13 +184,13 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     expect(runningGuide).toContain("当前阶段规程（运行中）");
-    expect(runningGuide).toContain("可用原生 wait");
+    expect(runningGuide).toContain("wait 仅用于只读 scout");
     const strictRunningGuide = buildPlaybookBlock("strict_coordinator", {
       runId: "r-run-s", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
-    expect(strictRunningGuide).not.toContain("可用原生 wait");
+    expect(strictRunningGuide).not.toContain("wait 仅用于只读 scout");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -1168,7 +1168,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ...ctx,
           startAgent: () => ({ id: "bg-1", done: new Promise(() => undefined), cancel: () => undefined }),
         });
-        expect(slowRunRes.content[0].text).toContain("可调用 wait 等待完成");
+        expect(slowRunRes.content[0].text).toContain("无需调用 wait");
         const activeRunId = slowRunRes.details?.runId as string;
         await Promise.resolve();
         expect(toolCallHook({ toolName: "wait", input: {} }, ctx)).toBeUndefined();

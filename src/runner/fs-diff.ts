@@ -12,8 +12,7 @@ import { gitPathAbsentAtCommit, readGitBlobAtCommit } from "./worktree.ts";
 export const COPY_MAX_BYTES = 512 * 1024 * 1024;
 export const MAX_VERIFIED_HASH_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_STREAM_HASH_BYTES = 512 * 1024 * 1024;
-const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_HASH_FILE_BYTES = 32 * 1024 * 1024;
+const MAX_UNDO_FILE_BYTES = 2 * 1024 * 1024, MAX_HASH_FILE_BYTES = 32 * 1024 * 1024, MAX_SELF_APPLIED_ENTRIES = 256;
 const UNDO_FILE_REL = ".omp-rails/last-apply-undo.json";
 export function hashFileStreaming(absPath: string, maxBytes = MAX_STREAM_HASH_BYTES): string | undefined {
   const st = safeLstat(absPath);
@@ -41,6 +40,7 @@ interface StaleUndoBlobRef { dir: string; targetRoot?: string; }
 interface ApplyUndoRecord {
   version: 2; runId: string; baseCommit?: string; candidateCommit?: string; targetRoot?: string;
   undoBlobDir?: string; prevUndoBlobDirs?: StaleUndoBlobRef[]; appliedAt: number; files: UndoFileBackup[];
+  selfApplied?: Record<string, FileFingerprint>;
 }
 export interface RestoreUndoResult { ok: boolean; restoredFiles: string[]; skippedFiles: string[]; driftedFiles: string[]; error?: string; }
 function captureFileFingerprint(absPath: string, maxHashBytes = MAX_VERIFIED_HASH_BYTES): FileFingerprint {
@@ -185,18 +185,56 @@ function cleanupStaleBlobRefs(cwd: string, refs: readonly StaleUndoBlobRef[], ke
     if (safeTarget && isSafeUndoBlobDir(safeTarget, ref.dir)) safeRemoveTree(ref.dir);
   }
 }
+const toUndoProjectRel = (realRoot: string, targetRoot: string, relPath: string): string =>
+  targetRoot !== realRoot ? normalizeRelPath(path.relative(realRoot, path.join(targetRoot, relPath))) : normalizeRelPath(relPath);
+const isTrackableSelfAppliedFingerprint = (fp: unknown): fp is FileFingerprint =>
+  Boolean(fp && typeof fp === "object" && typeof (fp as FileFingerprint).exists === "boolean" && (fp as FileFingerprint).kind !== "too_large" && (fp as FileFingerprint).kind !== "other");
+const matchesSelfAppliedFingerprint = (realRoot: string, rel: string, fp: unknown): fp is FileFingerprint =>
+  Boolean(rel && !hasSymlinkAncestor(realRoot, rel) && isTrackableSelfAppliedFingerprint(fp) && fingerprintsEqual(captureWorkspaceFingerprint(realRoot, rel), fp));
+function computeNextSelfApplied(
+  cwd: string, prev: Record<string, FileFingerprint> | undefined,
+  backups: readonly UndoFileBackup[], targetRoot: string | undefined, autoApplied: boolean,
+): Record<string, FileFingerprint> | undefined {
+  const realRoot = safeRealpath(path.resolve(cwd)), safeTarget = resolveSafeUndoTargetRoot(cwd, targetRoot) ?? realRoot;
+  const next = new Map<string, FileFingerprint>();
+  for (const [rawRel, fp] of Object.entries(prev ?? {})) {
+    const rel = normalizeRelPath(rawRel);
+    if (matchesSelfAppliedFingerprint(realRoot, rel, fp)) next.set(rel, fp);
+  }
+  for (const entry of backups) {
+    const projRel = toUndoProjectRel(realRoot, safeTarget, entry.relPath);
+    next.delete(projRel);
+    if (autoApplied && isTrackableSelfAppliedFingerprint(entry.after)) next.set(projRel, entry.after);
+  }
+  const entries = [...next.entries()].slice(-MAX_SELF_APPLIED_ENTRIES);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+export function filterUserInputEdits(cwd: string, inputEdits: readonly string[]): string[] {
+  if (!inputEdits.length) return [];
+  const selfApplied = parseUndoJson(readUndoRecordRaw(cwd))?.selfApplied;
+  if (!selfApplied || typeof selfApplied !== "object") return [...inputEdits];
+  const realRoot = safeRealpath(path.resolve(cwd));
+  return inputEdits.filter((raw) => {
+    const rel = normalizeRelPath(raw);
+    return !Object.hasOwn(selfApplied, rel) || !matchesSelfAppliedFingerprint(realRoot, rel, selfApplied[rel]);
+  });
+}
 export function saveApplyUndoRecord(
-  cwd: string, meta: { runId: string; baseCommit?: string; candidateCommit?: string; targetRoot?: string },
+  cwd: string, meta: { runId: string; baseCommit?: string; candidateCommit?: string; targetRoot?: string; autoApplied?: boolean },
   preBackups: readonly UndoFileBackup[], finalized: boolean,
 ): void {
   const prevRecord = parseUndoJson(readUndoRecordRaw(cwd));
   const firstBlob = preBackups.find((b) => b.blobPath)?.blobPath, undoBlobDir = firstBlob ? path.dirname(firstBlob) : undefined;
   const carried = collectCarryBlobs(prevRecord, undoBlobDir);
+  const selfApplied = finalized
+    ? computeNextSelfApplied(cwd, prevRecord?.selfApplied, preBackups, meta.targetRoot, meta.autoApplied === true)
+    : prevRecord?.selfApplied;
   const record: ApplyUndoRecord = {
     version: 2, runId: meta.runId, appliedAt: Date.now(), files: [...preBackups],
     ...(meta.baseCommit ? { baseCommit: meta.baseCommit } : {}), ...(meta.candidateCommit ? { candidateCommit: meta.candidateCommit } : {}),
     ...(meta.targetRoot && meta.targetRoot !== cwd ? { targetRoot: meta.targetRoot } : {}),
     ...(undoBlobDir ? { undoBlobDir } : {}), ...(!finalized && carried.length > 0 ? { prevUndoBlobDirs: carried } : {}),
+    ...(selfApplied ? { selfApplied } : {}),
   };
   writeUndoRaw(cwd, JSON.stringify(record, null, 2));
   if (finalized && carried.length > 0) cleanupStaleBlobRefs(cwd, carried, undoBlobDir);
@@ -240,7 +278,7 @@ function precheckUndoEntries(rootCwd: string, targetRoot: string, record: ApplyU
   let missingFingerprint = false;
   const realRoot = safeRealpath(path.resolve(rootCwd));
   for (const entry of entries) {
-    const projRel = targetRoot !== realRoot ? normalizeRelPath(path.relative(realRoot, path.join(targetRoot, entry.relPath))) : entry.relPath;
+    const projRel = toUndoProjectRel(realRoot, targetRoot, entry.relPath);
     if (parentEscapesWorkspace(targetRoot, entry.relPath) || (targetRoot !== realRoot && parentEscapesWorkspace(realRoot, projRel))) { skippedFiles.push(entry.relPath); continue; }
     if (!entry.after) { missingFingerprint = true; driftedFiles.push(entry.relPath); continue; }
     if (hasSymlinkAncestor(targetRoot, entry.relPath)) { driftedFiles.push(entry.relPath); continue; }

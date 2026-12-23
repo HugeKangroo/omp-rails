@@ -102,30 +102,29 @@ function findSummaryHeadingBody(cleaned: string): string | null {
   return null;
 }
 
+function extractCleanedAndHeading(rawText: string): { cleaned: string; headingBody: string | null } {
+  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
+  return { cleaned, headingBody: cleaned ? findSummaryHeadingBody(cleaned) : null };
+}
+
 export function extractSemanticSummarySection(
   rawText: string,
   options: { headingMaxChars?: number; inlineMaxChars?: number } = {},
 ): { text: string; fromHeading: boolean; complete: boolean } {
-  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
+  const { cleaned, headingBody } = extractCleanedAndHeading(rawText);
   if (!cleaned) return { text: "", fromHeading: false, complete: true };
-  const headingMax = options.headingMaxChars ?? 2_400;
-  const inlineMax = options.inlineMaxChars ?? 1_200;
-  const headingBody = findSummaryHeadingBody(cleaned);
+  const headingMax = options.headingMaxChars ?? 2_400, inlineMax = options.inlineMaxChars ?? 1_200;
   if (headingBody) {
     return headingBody.length <= headingMax
       ? { text: headingBody, fromHeading: true, complete: true }
       : { text: trimCleanly(headingBody, headingMax), fromHeading: true, complete: false };
   }
-  if (cleaned.length <= inlineMax) return { text: cleaned, fromHeading: false, complete: true };
-  return { text: "", fromHeading: false, complete: false };
+  return cleaned.length <= inlineMax ? { text: cleaned, fromHeading: false, complete: true } : { text: "", fromHeading: false, complete: false };
 }
 
 export function extractControlPlaneSummary(rawText: string, maxChars = 420): string {
-  const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
-  if (!cleaned) return "";
-  const headingBody = findSummaryHeadingBody(cleaned);
-  if (headingBody) return trimCleanly(headingBody, maxChars);
-  return trimCleanly(cleaned, maxChars);
+  const { cleaned, headingBody } = extractCleanedAndHeading(rawText);
+  return cleaned ? trimCleanly(headingBody ?? cleaned, maxChars) : "";
 }
 
 function unquoteDiffPath(token: string): string {

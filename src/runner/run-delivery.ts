@@ -4,7 +4,7 @@ import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import {
-  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
+  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, filterUserInputEdits, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
@@ -133,15 +133,20 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, o
   const targetDir = workspace.resolveRunTargetDir(run);
   const runInspect = <T>(fn: (dir?: string) => T) => (canPreview ? inspectCandidate(run, fn) : fn());
   return runInspect((candidateDir) => {
-    const preview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { omitPatch: options?.omitPatch, candidateDir }) : null;
-    const projectRelFiles = preview ? workspace.toProjectRelPaths(run, preview.changedFiles) : [];
+    const rawPreview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { omitPatch: options?.omitPatch, candidateDir }) : null;
+    const projectRelFiles = rawPreview ? workspace.toProjectRelPaths(run, rawPreview.changedFiles) : [];
+    const userInputEdits = rawPreview?.inputEdits?.length ? filterUserInputEdits(run.cwd, workspace.toProjectRelPaths(run, rawPreview.inputEdits)) : [];
+    const diffStat = rawPreview && !options?.omitPatch && userInputEdits.length
+      ? [`叠加到未提交的文件，需确认：${userInputEdits.join(", ")}`, rawPreview.diffStat].filter(Boolean).join("\n")
+      : (rawPreview?.diffStat ?? "");
+    const preview = rawPreview
+      ? { changedFiles: projectRelFiles, diffStat, diffPatch: rawPreview.diffPatch, truncated: rawPreview.truncated, ...(userInputEdits.length ? { inputEdits: userInputEdits } : {}) }
+      : null;
     const governance = inspectRunGovernance(run, isProjectTrusted, projectRelFiles, candidateDir);
-    const unrestorableFiles = preview?.changedFiles.length
-      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, preview.changedFiles, workspace.hostGitBaseCommit(run), { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
+    const unrestorableFiles = rawPreview?.changedFiles.length
+      ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, rawPreview.changedFiles, workspace.hostGitBaseCommit(run), { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
       : [];
-    const displayPreview = preview && run.scopeDir
-      ? { ...preview, changedFiles: projectRelFiles, inputEdits: workspace.toProjectRelPaths(run, preview.inputEdits ?? []) } : preview;
-    return { run, preview: displayPreview, governance, unrestorableFiles };
+    return { run, preview, governance, unrestorableFiles };
   });
 }
 export function isValidApprovedTarget(approved: unknown): approved is ApprovedApplyTarget {
@@ -193,7 +198,9 @@ function applyBarrier(run: RunState, approved: ApprovedApplyTarget, isProjectTru
   }
   if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。`;
 }
-function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>) {
+function finalizeApply(
+  run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>, autoApplied: boolean,
+) {
   const { meta, expected, preBackups } = undo;
   let error: string | undefined;
   const written: string[] = [], untouched: string[] = [], unknown: string[] = [];
@@ -205,7 +212,7 @@ function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, appl
       else if (!touched) untouched.push(b.relPath);
       else { b.after = after; written.push(b.relPath); }
     }
-    if (!unknown.length) saveApplyUndoRecord(run.cwd, meta, preBackups.filter((b) => b.after), true);
+    if (!unknown.length) saveApplyUndoRecord(run.cwd, { ...meta, autoApplied: autoApplied && applied.ok }, preBackups.filter((b) => b.after), true);
     if (!applied.ok || unknown.length) {
       const list = (paths: string[]) => workspace.toProjectRelPaths(run, paths).join(", ") || "无";
       error = `写回异常（${applied.error ?? "写后指纹与候选不符"}）。已写：${list(written)}。未写：${list(untouched)}。状态不明：${list(unknown)}。已保留备份，请核对磁盘，切勿重复写回。`;
@@ -268,7 +275,7 @@ export function executeRunApply(
       run.status = "ready_to_apply"; onBeforePatch?.();
       return fail(applied.error ?? "写回失败。");
     }
-    const finalized = finalizeApply(run, undo, applied);
+    const finalized = finalizeApply(run, undo, applied, Boolean(canAutoApply));
     shouldCleanup = finalized.shouldCleanup;
     clearRunCandidate(run);
     run.status = finalized.error ? "apply_failed" : "applied"; run.error = finalized.error; run.appliedFiles = finalized.appliedFiles;

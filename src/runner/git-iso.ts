@@ -4,10 +4,10 @@ import path from "node:path";
 import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import {
-  assertAllowedCowCacheDir, bridgeIgnoredEntries, isAllowedCowCacheDir, isCacheBaseWritable,
+  assertAllowedCowCacheDir, bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir, isCacheBaseWritable,
   loadCowIgnoreGlobs, normalizeInRootSymlink, removeCacheRunDir, resolveCowProjectCacheBase,
 } from "./iso-clone.ts";
-import { listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, type WorktreeHandle } from "./worktree.ts";
+import { listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
 
 export interface GitRunMeta {
   targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
@@ -65,11 +65,7 @@ function sealDirtyGitBaseline(
     const idxPath = runGit(repoRoot, ["rev-parse", "--git-path", "index"]);
     const hostIdx = idxPath.ok ? path.resolve(repoRoot, idxPath.stdout.trim()) : "";
     if (hostIdx && safeLstat(hostIdx)?.isFile()) copyFileSync(hostIdx, path.join(wtMeta, "index"));
-    const add = runGit(stageDir, ["add", "-A"]);
-    if (!add.ok) throw new Error(`建立脏仓基线失败：${add.stderr.trim()}`);
-    const commit = runGit(stageDir, ["-c", "commit.gpgsign=false", "commit", "--no-verify", "--allow-empty", "-m", "omp-rails(base): snapshot"]);
-    if (!commit.ok) throw new Error(`封存脏仓基线失败：${commit.stderr.trim()}`);
-    return runGit(stageDir, ["rev-parse", "HEAD"]).stdout.trim();
+    return sealDirtyBaseCommit(stageDir);
   } finally { safeRemoveTree(stageDir); safeRemoveTree(wtMeta); }
 }
 
@@ -103,8 +99,7 @@ export function initGitRunStore(input: {
   const baseCommit = isDirty
     ? sealDirtyGitBaseline(input.repoRoot, cacheDir, store, input.headSha, input.dirtyInputs?.gitFiles ?? [])
     : input.headSha!;
-  const ompGlobs = loadCowIgnoreGlobs(input.repoRoot, [".ompignore"]);
-  const inputEdits = (input.dirtyInputs?.edits ?? []).filter((f) => !ompGlobs.length || !matchesGlobList(f, ompGlobs));
+  const inputEdits = filterOmpIgnoredPaths(input.repoRoot, input.dirtyInputs?.edits);
   const meta: GitRunMeta = {
     targetRoot: safeRealpath(input.repoRoot), isProjectTrusted: input.isProjectTrusted,
     inputEdits, ...(!isDirty ? { hostBaseCommit: baseCommit } : {}),
