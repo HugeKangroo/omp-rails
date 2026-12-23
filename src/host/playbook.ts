@@ -14,7 +14,7 @@ export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const CORE_MODEL = [
   "## 主会话职责与边界",
   "主会话负责沟通对齐、规划拆解、分派协调与结果交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
-    + "（自动继承 .gitignore 数据与当前未提交改动，自带校验、独立盲审与普通改动自动写回，支持一键撤回）。",
+    + "（继承 .gitignore 与当前未提交改动，自带校验、盲审与普通改动自动写回，可撤回）。",
 ].join("\n");
 
 const RAILS_MODE_GUIDE = [
@@ -29,10 +29,12 @@ const STRICT_MODE_GUIDE = [
 ].join("\n");
 
 const ALIGN_AND_REPORT_GUIDE = [
-  "## 对齐与人话汇报",
+  "## 对齐与自明沟通",
   "- 事实先用 scout/read 查清，绝不问工具能查到的事；清晰可逆任务直接分派；存在真实歧义、多路径取舍或不可逆/受保护风险时，"
-    + "先复述理解的目标、计划、验收标准与事前验尸风险并给推荐项，确认再干（调 ask 前先用人话交代背景与取舍，不人为限题数）。",
-  "- 汇报禁用内部术语（运行中引用 `agent://<id>`），按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（2+ 互斥去向用 ask，自动写回告知可说“撤回刚才的改动”）；"
+    + "先复述理解的目标、计划、验收标准与事前验尸风险再确认。",
+  "- 表达遵守自明性（说人话、去黑话）：让用户单看回复即明背景与后果，禁露内部术语/代号、工具名、源码函数名或配置字段名（运行中引用 `agent://<id>`）；"
+    + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，不人为限题数，纯知会与待拍板分开。",
+  "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（2+ 互斥去向用 ask，自动写回告知可说“撤回刚才的改动”）；"
     + "后台未完只简报进度等唤醒，绝不拿粗读提前下最终结论。",
 ].join("\n");
 
@@ -43,6 +45,19 @@ interface HostPromptPatchRule {
 }
 
 const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
+  {
+    id: "tone",
+    pattern: /^# Tone\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m,
+    replace: () => [
+      "# Tone",
+      "- Plain, self-evident language: clear, complete sentences without filler, cheerleading, or cryptic telegram fragments.",
+      "- Self-evident communication: never assume the user knows internal implementation details; NEVER leak internal jargon, "
+        + "tool/code symbols, config keys, or state fields (e.g. DAG, worktree, commit hash, rigor) — "
+        + "a reader should understand what happened, why it matters, trade-offs, and next steps from your reply alone.",
+      "- Concrete & honest: state verified outcomes, evidence, default assumptions, and unverified gaps plainly; "
+        + "separate pure notices from decisions requiring user input.",
+    ].join("\n"),
+  },
   {
     id: "specialized_dir_read",
     pattern: /^- File\/directory reads: `read` \(directory lists entries\)\.$/m,
@@ -202,7 +217,7 @@ export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | nu
     ALIGN_AND_REPORT_GUIDE,
   ];
   if (specPath) {
-    lines.push("", `项目需求真源：${specPath}（后台步骤与盲审自动核对；主会话仅对齐歧义时简略查阅，变更需求意图须先起草最小 diff 经用户确认）。`);
+    lines.push("", `项目需求真源：${specPath}（后台自动核对；主会话仅对齐歧义时简查，变更意图须先出最小 diff 确认）。`);
   }
   lines.push(PLAYBOOK_CLOSE_TAG);
   return lines.join("\n");

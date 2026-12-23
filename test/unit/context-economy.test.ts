@@ -218,10 +218,13 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(report).toContain("仅缺细节时");
   const runningPlaybook = buildPlaybookBlock("rails", run, null, null)!;
   expect(runningPlaybook).toContain("深读、多文件分析");
-  expect(runningPlaybook).toContain("## 对齐与人话汇报");
+  expect(runningPlaybook).toContain("## 对齐与自明沟通");
   expect(runningPlaybook).toContain("复述理解的目标、计划、验收标准");
   expect(runningPlaybook).toContain("不人为限题数");
-  expect(runningPlaybook).toContain("调 ask 前先用人话交代背景");
+  expect(runningPlaybook).toContain("调 ask 前先在正文用简明人话交代背景");
+  expect(runningPlaybook).toContain("禁零铺垫甩表单");
+  expect(runningPlaybook).toContain("选项写清后果与唯一推荐理由");
+  expect(runningPlaybook).toContain("纯知会与待拍板分开");
   expect(runningPlaybook).toContain("自明交代");
   expect(runningPlaybook).toContain("绝不拿粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");

@@ -306,6 +306,8 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const nativeSample = [
         [
           "# Engineering\n- Correctness first.",
+          "# Tone\n- Fragments when clearer; no summaries.\n- Assume technical reader.\n- Concrete: exact symbols, APIs, state fields.",
+          "# Escalation\nPush back on risk-hidden plans.",
           "# Specialized Tools\n- File/directory reads: `read` (directory lists entries).",
           "# Separate checkouts\novnfs new --name x",
           "# Delegation\nFan genuine slices in one `tasks[]` batch. NEVER spawn then idle.",
@@ -318,6 +320,10 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       expect(inspectHostPromptAnchors(nativeSample).missing).toEqual([]);
       const pIdle = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt as string[];
       expect(pIdle[0]).toContain("# Engineering");
+      expect(pIdle[0]).toContain("# Escalation");
+      expect(pIdle[0]).toContain("Self-evident communication");
+      expect(pIdle[0]).not.toContain("Assume technical reader");
+      expect(pIdle[0]).not.toContain("Fragments when clearer");
       expect(pIdle[0]).toContain("⁂ Delivery");
       expect(pIdle[0]).toContain("Managed automatically by `dag_run`");
       expect(pIdle[0]).not.toContain("ovnfs new");
@@ -357,6 +363,10 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     expect(railsStatic).toContain("自动写回");
     expect(railsStatic).toContain('task(agent="scout")');
     expect(railsStatic).toContain("事前验尸");
+    expect(railsStatic).toContain("自明性");
+    expect(railsStatic).toContain("禁零铺垫甩表单");
+    expect(railsStatic).toContain("选项写清后果与唯一推荐理由");
+    expect(railsStatic).toContain("纯知会与待拍板分开");
     expect(strictStatic).not.toContain('task(agent="scout")');
     expect(railsStatic.length).toBeLessThanOrEqual(950);
     expect(strictStatic.length).toBeLessThanOrEqual(950);

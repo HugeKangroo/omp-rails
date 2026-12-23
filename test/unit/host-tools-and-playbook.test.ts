@@ -159,7 +159,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(specBlock).toContain("Rails 模式");
     expect(specBlock).toContain("agent://<id>");
     expect(specBlock).not.toContain("agentHubId");
-    expect(specBlock).toContain("## 对齐与人话汇报");
+    expect(specBlock).toContain("## 对齐与自明沟通");
     expect(specBlock).toContain("项目需求真源：docs/SPEC.md");
     expect(specBlock).toContain("AGENTS.md/CLAUDE.md/SPEC.md/.omp");
     // State-gated run phase guides inject ONLY when run is active/waiting/ready/failed (including native_prompt dynamic state):
