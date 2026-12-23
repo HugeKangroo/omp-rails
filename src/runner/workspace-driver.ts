@@ -188,15 +188,17 @@ export const isWorkspaceClean = (run: RunState, verifyDir: string, expectedRef?:
   isOvnfsRun(run) ? ovnfsIso.ovnfsIsWorkspaceCleanAt(run.workspaceCacheDir!, verifyDir, expectedRef) : worktrees.isWorktreeCleanAt(verifyDir, expectedRef);
 export const workspaceSnapshotExists = (run: RunState, ref?: string): boolean =>
   Boolean(ref) && (isOvnfsRun(run) ? ovnfsIso.ovnfsSnapshotExists(run.workspaceCacheDir!, ref!) : worktrees.commitExists(gitStoreOf(run), ref!));
-export const listWorkspaceChangedFiles = (run: RunState, baseRef: string, headRef: string): string[] =>
-  isOvnfsRun(run) ? ovnfsIso.ovnfsListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef) : worktrees.listChangedFilesBetween(gitStoreOf(run), baseRef, headRef);
-export function buildWorkspacePreview(run: RunState, baseRef: string, candidateRef: string): worktrees.CandidatePreview {
-  if (isOvnfsRun(run)) return ovnfsIso.ovnfsBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef);
+export const listWorkspaceChangedFiles = (run: RunState, baseRef: string, headRef: string, candidateDir?: string): string[] =>
+  isOvnfsRun(run) ? ovnfsIso.ovnfsListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef, candidateDir) : worktrees.listChangedFilesBetween(gitStoreOf(run), baseRef, headRef);
+export function buildWorkspacePreview(
+  run: RunState, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string },
+): worktrees.CandidatePreview {
+  if (isOvnfsRun(run)) return ovnfsIso.ovnfsBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef, options);
   const inputEdits = gitIso.hasGitRunStore(run.workspaceCacheDir) ? gitIso.readGitRunMeta(run.workspaceCacheDir).inputEdits : undefined;
-  return worktrees.buildCandidatePreview(gitStoreOf(run), baseRef, candidateRef, inputEdits);
+  return worktrees.buildCandidatePreview(gitStoreOf(run), baseRef, candidateRef, inputEdits, options?.omitPatch);
 }
-export function prepareWorkspaceApply(run: RunState, baseRef: string, candidateRef: string): PreparedWorkspaceApply {
-  if (isOvnfsRun(run)) return ovnfsIso.ovnfsPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef);
+export function prepareWorkspaceApply(run: RunState, baseRef: string, candidateRef: string, candidateDir?: string): PreparedWorkspaceApply {
+  if (isOvnfsRun(run)) return ovnfsIso.ovnfsPrepareApply(resolveRunTargetDir(run), run.workspaceCacheDir!, baseRef, candidateRef, candidateDir);
   if (!gitIso.hasGitRunStore(run.workspaceCacheDir)) return worktrees.prepareApplyCandidate(run.cwd, baseRef, candidateRef);
   const meta = gitIso.readGitRunMeta(run.workspaceCacheDir), store = gitIso.gitStorePath(run.workspaceCacheDir!);
   const applied = worktrees.listChangedFilesBetween(store, baseRef, candidateRef);
@@ -230,9 +232,9 @@ export function checkWorkspaceBaselineDrift(run: RunState, changedFiles: readonl
   return null;
 }
 export function applyPreparedWorkspace(
-  run: RunState, prepared: PreparedWorkspaceApply, beforeWrite: (rel: string) => void,
+  run: RunState, prepared: PreparedWorkspaceApply, beforeWrite: (rel: string) => void, candidateDir?: string,
 ): { ok: boolean; touched?: Set<string>; error?: string } {
-  if (prepared.ovnfsApply) return ovnfsIso.ovnfsApplyPrepared(resolveRunTargetDir(run), prepared.ovnfsApply, beforeWrite);
+  if (prepared.ovnfsApply) return ovnfsIso.ovnfsApplyPrepared(resolveRunTargetDir(run), prepared.ovnfsApply, beforeWrite, candidateDir);
   const res = worktrees.applyPreparedPatch(run.cwd, prepared.patch ?? Buffer.alloc(0));
   return res.ok ? { ok: true, touched: new Set(prepared.appliedFiles) } : res;
 }

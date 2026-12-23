@@ -141,7 +141,7 @@ async function handleApplyCommit(
   if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
     return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
   }
-  const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted), changedFiles = preview?.changedFiles ?? [];
+  const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted, { omitPatch: true }), changedFiles = preview?.changedFiles ?? [];
   const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), previewKey, cur, governance, changedFiles, previewTurns);
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });

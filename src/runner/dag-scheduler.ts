@@ -231,10 +231,10 @@ export class DagScheduler {
     return runRef;
   }
 
-  previewApply(isProjectTrusted?: boolean): delivery.ApplyPreviewResult {
+  previewApply(isProjectTrusted?: boolean, options?: { omitPatch?: boolean }): delivery.ApplyPreviewResult {
     this.refreshIdleRun();
     if (!this.run) throw new Error("当前项目没有可预览的任务计划。");
-    return delivery.buildRunApplyPreview(this.run, this.isTrusted(isProjectTrusted));
+    return delivery.buildRunApplyPreview(this.run, this.isTrusted(isProjectTrusted), options);
   }
   applyChanges(isProjectTrusted: boolean | undefined, approved: delivery.ApprovedApplyTarget): { ok: boolean; appliedFiles: string[]; unrestorableFiles?: string[]; error?: string } {
     if (!delivery.isValidApprovedTarget(approved)) return { ok: false, appliedFiles: [], error: "写回已拦截：缺少有效的写回批准对象，禁止未经确认直接写回。" };

@@ -160,10 +160,13 @@ export function commitExists(repoOrGitDir: string, sha: string): boolean {
 export const listChangedFilesBetween = (repoOrGitDir: string, baseCommit: string, headCommit: string): string[] =>
   listGitPaths(repoOrGitDir, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
 
-export function buildCandidatePreview(repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[]): CandidatePreview {
+export function buildCandidatePreview(
+  repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[], omitPatch = false,
+): CandidatePreview {
   const changedFiles = listChangedFilesBetween(repoOrGitDir, baseCommit, candidateCommit);
   const editSet = new Set(inputEdits ?? []);
   const overlapped = changedFiles.filter((file) => editSet.has(file));
+  if (omitPatch) return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat: "", diffPatch: "", truncated: false };
   const rawStat = runGit(repoOrGitDir, ["diff", "--stat", baseCommit, candidateCommit]).stdout.trim();
   const stat = overlapped.length ? [`叠加到未提交的文件，需确认：${overlapped.join(", ")}`, rawStat].filter(Boolean).join("\n") : rawStat;
   const patchRes = runGit(repoOrGitDir, ["diff", baseCommit, candidateCommit]);

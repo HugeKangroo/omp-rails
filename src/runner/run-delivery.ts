@@ -124,15 +124,16 @@ export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { wo
 function inspectRunGovernance(run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], inspectRoot?: string): GovernanceHighlight {
   return inspectChangedGovernance({ cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, changedFiles, inspectRoot, isProjectTrusted });
 }
-export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean): ApplyPreviewResult {
+export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, options?: { omitPatch?: boolean }): ApplyPreviewResult {
   const canPreview = run.status !== "applied" && run.status !== "applying" && run.status !== "cancelled" && run.status !== "apply_failed"
     && (run.isGitRepo || Boolean(run.workspaceCacheDir)) && Boolean(run.baseCommit) && Boolean(run.candidateCommit);
-  const preview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : null;
   if (canPreview && run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) {
     throw new Error(`隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，无法安全预览或写回。`);
   }
   const targetDir = workspace.resolveRunTargetDir(run);
-  return inspectCandidate(run, (candidateDir) => {
+  const runInspect = <T>(fn: (dir?: string) => T) => (canPreview ? inspectCandidate(run, fn) : fn());
+  return runInspect((candidateDir) => {
+    const preview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { omitPatch: options?.omitPatch, candidateDir }) : null;
     const projectRelFiles = preview ? workspace.toProjectRelPaths(run, preview.changedFiles) : [];
     const governance = inspectRunGovernance(run, isProjectTrusted, projectRelFiles, candidateDir);
     const unrestorableFiles = preview?.changedFiles.length
@@ -157,12 +158,10 @@ function sameFiles(left: readonly string[], right: readonly string[]): boolean {
   const exp = [...left].sort(), act = [...right].sort();
   return exp.length === act.length && exp.every((f, i) => f === act[i]);
 }
-function prepareUndo(run: RunState, targetRoot: string, files: readonly string[], approved: ApprovedApplyTarget) {
+function prepareUndo(run: RunState, targetRoot: string, files: readonly string[], approved: ApprovedApplyTarget, candidateDir?: string) {
   const baseCommit = workspace.hostGitBaseCommit(run), cowUndoCapBytes = cowUndoCapForRun(run);
-  const { limited, expected } = inspectCandidate(run, (candidateDir) => ({
-    limited: listUnrestorableUndoFiles(targetRoot, files, baseCommit, { cowUndoCapBytes, candidateDir }),
-    expected: new Map(files.map((rel) => [rel, captureWorkspaceFingerprint(candidateDir!, rel)])),
-  }));
+  const limited = listUnrestorableUndoFiles(targetRoot, files, baseCommit, { cowUndoCapBytes, candidateDir });
+  const expected = new Map(files.map((rel) => [rel, captureWorkspaceFingerprint(candidateDir!, rel)]));
   const unrestorableFiles = workspace.toProjectRelPaths(run, limited);
   if (!sameFiles(approved.unrestorableFiles ?? [], unrestorableFiles)) throw new Error("无法完整撤回的文件清单与确认时不一致，请重新预览并确认。");
   const prevUndoRaw = readUndoRecordRaw(run.cwd);
@@ -207,8 +206,7 @@ function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, appl
       else { b.after = after; written.push(b.relPath); }
     }
     if (!unknown.length) saveApplyUndoRecord(run.cwd, meta, preBackups.filter((b) => b.after), true);
-    if (applied.ok && !unknown.length) workspace.cleanupRunWorkspaces(run, collectRunBranches(run));
-    else {
+    if (!applied.ok || unknown.length) {
       const list = (paths: string[]) => workspace.toProjectRelPaths(run, paths).join(", ") || "无";
       error = `写回异常（${applied.error ?? "写后指纹与候选不符"}）。已写：${list(written)}。未写：${list(untouched)}。状态不明：${list(unknown)}。已保留备份，请核对磁盘，切勿重复写回。`;
     }
@@ -216,13 +214,13 @@ function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, appl
     const detail = err instanceof Error ? err.message : String(err);
     error = `工作区已变更，但写后指纹或清理发生异常（${detail}）。请核对文件与 .omp-rails/last-apply-undo.json，切勿重复写回。`;
   }
-  return { error, appliedFiles: workspace.toProjectRelPaths(run, written) };
+  return { error, appliedFiles: workspace.toProjectRelPaths(run, written), shouldCleanup: !error && applied.ok && !unknown.length };
 }
 function checkPatchApproval(
-  run: RunState, isProjectTrusted: boolean, approved: ApprovedApplyTarget, canAutoApply?: () => boolean,
+  run: RunState, isProjectTrusted: boolean, approved: ApprovedApplyTarget, canAutoApply?: () => boolean, candidateDir?: string,
 ): string | undefined {
   if (canAutoApply && (run.applyMode !== "auto" || !canAutoApply())) return "当前会话不再满足自动写回条件";
-  const current = inspectCandidate(run, (dir) => inspectRunGovernance(run, isProjectTrusted, approved.changedFiles, dir));
+  const current = inspectRunGovernance(run, isProjectTrusted, approved.changedFiles, candidateDir);
   if (sensitiveKey(current) !== approved.sensitiveKey) return "受保护文件或符号链接映射已变化，请重新预览并确认。";
 }
 function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
@@ -239,40 +237,47 @@ export function executeRunApply(
   const blocked = applyBarrier(run, approved, isProjectTrusted);
   if (blocked) return fail(blocked);
   if (run.status === "completed") return { ok: true, appliedFiles: [] };
-  const targetDir = workspace.resolveRunTargetDir(run), files = workspace.listWorkspaceChangedFiles(run, run.baseCommit!, run.candidateCommit!);
-  if (!sameFiles(approved.changedFiles, workspace.toProjectRelPaths(run, files))) return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
-  const scopeErr = checkApplyFileScope(run, targetDir, files, isProjectTrusted);
-  if (scopeErr) return fail(scopeErr);
-  let undo: ReturnType<typeof prepareUndo>;
-  try { undo = prepareUndo(run, targetDir, files, approved); }
-  catch (err) { return fail(`撤回备份失败，未写回任何文件。${err instanceof Error ? err.message : String(err)}`); }
-  const { prevUndoRaw, preBackups, unrestorableFiles, checkOriginal } = undo;
-  run.status = "applying"; run.ownerPid = process.pid;
-  let applied: ReturnType<typeof workspace.applyPreparedWorkspace>;
-  try {
-    onBeforePatch?.();
-    const denied = checkPatchApproval(run, isProjectTrusted, approved, canAutoApply) ?? workspace.gitBaselineDrift(run);
-    if (denied) throw new Error(denied);
-    if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) throw new Error("写回范围已变更。");
-    const prepared = workspace.prepareWorkspaceApply(run, run.baseCommit!, run.candidateCommit!);
-    if (!prepared.ok || !sameFiles(files, prepared.appliedFiles)) throw new Error(prepared.error ?? "候选文件清单已变更。");
-    for (const rel of files) checkOriginal(rel);
-    applied = workspace.applyPreparedWorkspace(run, prepared, (rel) => checkOriginal(rel, true));
-  } catch (err) {
-    applied = { ok: false, touched: new Set(), error: err instanceof Error ? err.message : String(err) };
-  }
-  const untouched = applied.touched ? !applied.touched.size : preBackups.every((b) => fingerprintsEqual(b.pre!, captureWorkspaceFingerprint(targetDir, b.relPath)));
-  if (!applied.ok && untouched) {
-    rollbackPreApplyUndoRecord(run.cwd, prevUndoRaw, preBackups, targetDir);
-    run.status = "ready_to_apply"; onBeforePatch?.();
-    return fail(applied.error ?? "写回失败。");
-  }
-  const { error, appliedFiles } = finalizeApply(run, undo, applied);
-  clearRunCandidate(run);
-  run.status = error ? "apply_failed" : "applied"; run.error = error; run.appliedFiles = appliedFiles;
-  run.autoApplied = undefined; run.summary = formatDeliveryReport(run);
-  return error ? { ok: false, appliedFiles, error }
-    : { ok: true, appliedFiles, ...(unrestorableFiles.length ? { unrestorableFiles } : {}) };
+  const targetDir = workspace.resolveRunTargetDir(run);
+  let shouldCleanup = false;
+  const out = inspectCandidate(run, (candidateDir) => {
+    const files = workspace.listWorkspaceChangedFiles(run, run.baseCommit!, run.candidateCommit!, candidateDir);
+    if (!sameFiles(approved.changedFiles, workspace.toProjectRelPaths(run, files))) return fail("写回已中止：锁内复核发现拟写回文件清单已相对确认时发生变化，已保留最新候选供重新预览与确认。");
+    const scopeErr = checkApplyFileScope(run, targetDir, files, isProjectTrusted);
+    if (scopeErr) return fail(scopeErr);
+    let undo: ReturnType<typeof prepareUndo>;
+    try { undo = prepareUndo(run, targetDir, files, approved, candidateDir); }
+    catch (err) { return fail(`撤回备份失败，未写回任何文件。${err instanceof Error ? err.message : String(err)}`); }
+    const { prevUndoRaw, preBackups, unrestorableFiles, checkOriginal } = undo;
+    run.status = "applying"; run.ownerPid = process.pid;
+    let applied: ReturnType<typeof workspace.applyPreparedWorkspace>;
+    try {
+      onBeforePatch?.();
+      const denied = checkPatchApproval(run, isProjectTrusted, approved, canAutoApply, candidateDir) ?? workspace.gitBaselineDrift(run);
+      if (denied) throw new Error(denied);
+      if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) throw new Error("写回范围已变更。");
+      const prepared = workspace.prepareWorkspaceApply(run, run.baseCommit!, run.candidateCommit!, candidateDir);
+      if (!prepared.ok || !sameFiles(files, prepared.appliedFiles)) throw new Error(prepared.error ?? "候选文件清单已变更。");
+      for (const rel of files) checkOriginal(rel);
+      applied = workspace.applyPreparedWorkspace(run, prepared, (rel) => checkOriginal(rel, true), candidateDir);
+    } catch (err) {
+      applied = { ok: false, touched: new Set(), error: err instanceof Error ? err.message : String(err) };
+    }
+    const untouched = applied.touched ? !applied.touched.size : preBackups.every((b) => fingerprintsEqual(b.pre!, captureWorkspaceFingerprint(targetDir, b.relPath)));
+    if (!applied.ok && untouched) {
+      rollbackPreApplyUndoRecord(run.cwd, prevUndoRaw, preBackups, targetDir);
+      run.status = "ready_to_apply"; onBeforePatch?.();
+      return fail(applied.error ?? "写回失败。");
+    }
+    const finalized = finalizeApply(run, undo, applied);
+    shouldCleanup = finalized.shouldCleanup;
+    clearRunCandidate(run);
+    run.status = finalized.error ? "apply_failed" : "applied"; run.error = finalized.error; run.appliedFiles = finalized.appliedFiles;
+    run.autoApplied = undefined; run.summary = formatDeliveryReport(run);
+    return finalized.error ? { ok: false, appliedFiles: finalized.appliedFiles, error: finalized.error }
+      : { ok: true, appliedFiles: finalized.appliedFiles, ...(unrestorableFiles.length ? { unrestorableFiles } : {}) };
+  });
+  if (shouldCleanup) workspace.cleanupRunWorkspaces(run, collectRunBranches(run));
+  return out;
 }
 function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): string | undefined {
   const writes = passedWriteSteps(run);
@@ -294,7 +299,7 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     if (!isProjectTrusted || !isCurrent()) return hold("当前会话不再满足自动写回条件");
     if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) return hold("候选快照尚未通过现行校验规则复验");
     let previewRes: ApplyPreviewResult;
-    try { previewRes = buildRunApplyPreview(run, isProjectTrusted); }
+    try { previewRes = buildRunApplyPreview(run, isProjectTrusted, { omitPatch: true }); }
     catch (err) { return hold(err instanceof Error ? err.message : String(err)); }
     if (previewRes.preview?.inputEdits?.length) {
       run.applyMode = "confirm";

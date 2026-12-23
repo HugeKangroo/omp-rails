@@ -294,7 +294,7 @@ async function runSingleChildAttempt(
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir);
     const identity = buildChildAgentIdentity(input);
     const method = prepareMethod(input, agentSpec);
-    const stepPromptBlock = buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
+    const stepPromptBlock = await buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,

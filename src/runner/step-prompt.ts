@@ -89,8 +89,8 @@ export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknow
   if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
   return stepBlock;
 }
-export function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
-  const orient = buildProjectOrientation(input.workDir);
+export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {
+  const orient = await buildProjectOrientation(input.workDir);
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
   const decisionRule = input.noContextFiles === true
     ? ""

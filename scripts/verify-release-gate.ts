@@ -347,7 +347,7 @@ async function approvePendingWrite({ send, waitForNext, cwd, events }: ScenarioD
   await send({ type: "prompt", id: "p-apply", message: "确认写回后台改动" });
   await settled;
   const modals = modalRequests(events);
-  assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
+  assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写入本地改动"]]);
   const applied = readRun(cwd);
   assert.equal(applied.status, "applied");
   assert.notEqual(applied.autoApplied, true);
@@ -614,7 +614,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       await send({ type: "prompt", id: "p-apply-named", message: "确认写回本次规范改动" });
       await namedApply;
       const modals = modalRequests(events);
-      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(3).fill(["confirm", "确认写回改动（含受保护规范/配置文件）"]));
+      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(3).fill(["confirm", "确认写入受保护文件"]));
       assert.notEqual(readRun(cwd).autoApplied, true);
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
@@ -647,7 +647,7 @@ async function checkDirtyGitDelivery() {
       execFileSync("git", ["add", "-f", "dist/included.txt"], { cwd });
     },
     onUiRequest(ev) {
-      return { confirmed: ev.method === "confirm" && ev.title === "确认写回后台任务改动" && ev.message.includes("未提交的文件：shared.txt") };
+      return { confirmed: ev.method === "confirm" && ev.title === "确认写入本地改动" && ev.message.includes("未提交的修改上（shared.txt）") };
     },
     onRequest({ messages = [] }) {
       const last = messages.at(-1);
@@ -720,7 +720,7 @@ async function scenario3ParallelMerge(): Promise<void> {
     rigor: "balanced",
     withUI: true,
     onUiRequest(ev) {
-      return { confirmed: ev.method === "confirm" && ev.title === "确认写回后台任务改动" };
+      return { confirmed: ev.method === "confirm" && ev.title === "确认写入本地改动" };
     },
     onRequest(body) {
       const msgs = body.messages ?? [];
@@ -1350,7 +1350,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
     initGit: false,
     withUI: true,
     onUiRequest(ev) {
-      const pdfConsent = pdfPreview.includes("scan.pdf") && ev.title === "确认写回后台任务改动";
+      const pdfConsent = pdfPreview.includes("scan.pdf") && ev.title === "确认写入本地改动";
       return { confirmed: ev.method === "confirm" && pdfConsent };
     },
     onRequest(body) {
@@ -1786,7 +1786,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
           s2,
           waitForState(() => existsSync(path.join(cwd, "part1.txt")) && existsSync(path.join(cwd, "part2.txt")), "recovered part1 & part2 applied"),
         ]);
-        assert.deepEqual(modalRequests(events).map((e) => [e.method, e.title]), [["confirm", "确认写回后台任务改动"]]);
+        assert.deepEqual(modalRequests(events).map((e) => [e.method, e.title]), [["confirm", "确认写入本地改动"]]);
         assert.notEqual(readRun(cwd).autoApplied, true);
         assert.equal(readFileSync(path.join(cwd, "part1.txt"), "utf8"), "part1\n");
         assert.equal(readFileSync(path.join(cwd, "part2.txt"), "utf8"), "part2\n");

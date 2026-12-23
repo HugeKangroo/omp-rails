@@ -559,7 +559,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       confirmAnswer = false;
       const declined = await dagApply.execute("5a", { action: "apply" }, undefined, undefined, interactiveCtx);
       expect(declined.content[0].text).toContain("写回已取消");
-      expect(lastConfirmMessage).toContain("⚠️ 受保护规范/配置文件");
+      expect(lastConfirmMessage).toContain("改到项目规则/配置");
       expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
 
       // 3. Clearing previewedCandidateSig on disk (e.g. candidate replaced) re-arms preview requirement:
@@ -921,7 +921,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ui: { confirm: async (_t: string, body: string) => { confirmBody = body; return false; } },
         });
         expect(applyRes.details?.blocked).toBe(true);
-        expect(confirmBody).toContain("待人工目检/未核验项");
+        expect(confirmBody).toContain("未核验（2 项）");
         expect(confirmBody).toContain("Step lighting check needed");
         expect(confirmBody).toContain("Integrated visual check needed");
       } finally {
@@ -1691,17 +1691,17 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       run, step, "重新跑一次",
     );
     expect(resConfirm.approved).toBe(true);
-    expect(confirmCalls[0]!.body).toContain("触发原因：");
+    expect(confirmCalls[0]!.body).toContain("原因：");
     expect(confirmCalls[0]!.body).toContain("回执缺少目标工单编号证明");
     expect(confirmCalls[0]!.body).toContain("[mcp_ticket] OK: created ticket");
-    expect(confirmCalls[0]!.body).toContain("点确认将重新开放外部/命令工具重做本步骤");
+    expect(confirmCalls[0]!.body).toContain("点 Yes：重新执行");
 
     const resSelect = await verifyHostExternalReconciliation(
       { hasUI: true, ui: { select: async (title: string, choices: string[]) => { selectCalls.push({ title, choices }); return choices[0]; } } },
       run, step, "已核实", false, true,
     );
     expect(resSelect.decision).toBe("confirmed");
-    expect(selectCalls[0]!.title).toContain("触发原因：");
+    expect(selectCalls[0]!.title).toContain("原因：");
     expect(selectCalls[0]!.title).toContain("回执缺少目标工单编号证明");
     expect(selectCalls[0]!.title).toContain("[mcp_ticket] OK: created ticket");
   });

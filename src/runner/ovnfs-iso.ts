@@ -24,7 +24,7 @@ export interface OvnfsRunMeta {
   prefix: string; baseCheckout: string; baseCheckoutPath: string; baseSnap: string;
   isGit: boolean; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string; snapshots: string[];
 }
-export interface OvnfsPreparedApply { cacheDir: string; baseRef: string; candidateRef: string; appliedFiles: string[]; }
+export interface OvnfsPreparedApply { cacheDir: string; baseRef: string; candidateRef: string; appliedFiles: string[]; changes?: OvnfsDiffChange[]; }
 interface OvnfsDiffChange { path: string; status: string; }
 interface OvnfsDiffStat { path: string; added?: number; deleted?: number; binary?: boolean; }
 interface OvnfsDiffReply { from?: string; changes?: OvnfsDiffChange[]; stat?: OvnfsDiffStat[]; patch?: string; }
@@ -117,7 +117,10 @@ function applyScopedChanges(
   for (const ch of changes.filter((c) => c.status === "D").sort((a, b) => b.path.length - a.path.length)) copyEntryAtomic(srcWork, dstRoot, ch.path, "D", apply);
   for (const ch of changes.filter((c) => c.status !== "D")) copyEntryAtomic(srcWork, dstRoot, ch.path, ch.status, apply);
 }
-function withEphemeralCheckout<T>(meta: OvnfsRunMeta, ref: string, tag: string, fn: (co: { coName: string; coRoot: string; workDir: string }) => T): T {
+function withEphemeralCheckout<T>(
+  meta: OvnfsRunMeta, ref: string, tag: string, fn: (co: { coName: string; coRoot: string; workDir: string }) => T, candidateDir?: string,
+): T {
+  if (candidateDir) return fn({ ...resolveCheckoutIdentity(meta, candidateDir), workDir: candidateDir });
   const coName = `${meta.prefix}-i-${tag}-${randomUUID().slice(0, 6)}`;
   const reply = runOvnfsJson<{ checkout: { path: string } }>(meta.binary, ["new", "--from", unwrapOvnfsSnap(ref), "--name", coName]);
   const coRoot = safeRealpath(reply.checkout.path);
@@ -262,19 +265,23 @@ export function ovnfsIsWorkspaceCleanAt(cacheDir: string, verifyDir: string, exp
   const meta = readOvnfsRunMeta(cacheDir);
   return diffScoped(meta, resolveCheckoutIdentity(meta, verifyDir).coName, unwrapOvnfsSnap(expectedRef), false).changes.length === 0;
 }
-export const ovnfsListChangedFilesBetween = (cacheDir: string, baseRef: string, headRef: string): string[] =>
-  withEphemeralCheckout(readOvnfsRunMeta(cacheDir), headRef, "diff", ({ coName }) =>
-    diffScoped(readOvnfsRunMeta(cacheDir), coName, unwrapOvnfsSnap(baseRef), false).changes.map((c) => c.path));
-export function ovnfsBuildPreview(cacheDir: string, baseRef: string, candidateRef: string): CandidatePreview {
+export const ovnfsListChangedFilesBetween = (cacheDir: string, baseRef: string, headRef: string, candidateDir?: string): string[] => {
   const meta = readOvnfsRunMeta(cacheDir);
+  return withEphemeralCheckout(meta, headRef, "diff", ({ coName }) =>
+    diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false).changes.map((c) => c.path), candidateDir);
+};
+export function ovnfsBuildPreview(
+  cacheDir: string, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string },
+): CandidatePreview {
+  const meta = readOvnfsRunMeta(cacheDir), withPreview = !options?.omitPatch;
   return withEphemeralCheckout(meta, candidateRef, "prev", ({ coName }) => {
-    const { changes, stat, patch } = diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false, true);
+    const { changes, stat, patch } = diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false, withPreview);
     const changedFiles = changes.map((c) => c.path), editSet = new Set(meta.inputEdits);
     const overlapped = changedFiles.filter((f) => editSet.has(f));
-    const statLines = stat.map((s) => ` ${s.path} | ${s.binary ? "Bin" : `+${s.added ?? 0} -${s.deleted ?? 0}`}`);
-    const diffStat = [overlapped.length ? `叠加到未提交的文件，需确认：${overlapped.join(", ")}` : "", ...statLines].filter(Boolean).join("\n");
-    return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat, diffPatch: patch, truncated: false };
-  });
+    const statLines = withPreview ? stat.map((s) => ` ${s.path} | ${s.binary ? "Bin" : `+${s.added ?? 0} -${s.deleted ?? 0}`}`) : [];
+    const diffStat = withPreview ? [overlapped.length ? `叠加到未提交的文件，需确认：${overlapped.join(", ")}` : "", ...statLines].filter(Boolean).join("\n") : "";
+    return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat, diffPatch: withPreview ? patch : "", truncated: false };
+  }, options?.candidateDir);
 }
 export function ovnfsCheckBaselineDrift(targetRoot: string, cacheDir: string, files: readonly string[]): string[] {
   const meta = readOvnfsRunMeta(cacheDir), baseDir = baseTargetDirOf(meta);
@@ -284,7 +291,7 @@ export function ovnfsCheckBaselineDrift(targetRoot: string, cacheDir: string, fi
     .sort();
 }
 export function ovnfsPrepareApply(
-  targetRoot: string, cacheDir: string, baseRef: string, candidateRef: string,
+  targetRoot: string, cacheDir: string, baseRef: string, candidateRef: string, candidateDir?: string,
 ): { ok: boolean; appliedFiles: string[]; ovnfsApply?: OvnfsPreparedApply; error?: string } {
   const fail = (error: string) => ({ ok: false, appliedFiles: [] as string[], error });
   if (!ovnfsSnapshotExists(cacheDir, baseRef) || !ovnfsSnapshotExists(cacheDir, candidateRef)) return fail("候选隔离快照已缺失，无法安全写回主目录。");
@@ -293,21 +300,24 @@ export function ovnfsPrepareApply(
     const head = runGit(meta.mountSource, ["rev-parse", "HEAD"]);
     if (!head.ok || head.stdout.trim() !== meta.hostBaseCommit) return fail("当前仓库基线已变更，候选改动仅在旧基线上校验过，已阻止直接写回。");
   }
-  const appliedFiles = ovnfsListChangedFilesBetween(cacheDir, baseRef, candidateRef);
-  if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], ovnfsApply: { cacheDir, baseRef, candidateRef, appliedFiles: [] } };
+  const changes = withEphemeralCheckout(meta, candidateRef, "diff", ({ coName }) =>
+    diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), true).changes, candidateDir);
+  const appliedFiles = changes.map((c) => c.path);
+  if (appliedFiles.length === 0) return { ok: true, appliedFiles: [], ovnfsApply: { cacheDir, baseRef, candidateRef, appliedFiles: [], changes: [] } };
   const drifted = ovnfsCheckBaselineDrift(targetRoot, cacheDir, appliedFiles);
   if (drifted.length > 0) return fail(`工作区原件已变化或与待写回文件重叠（${drifted.join(", ")}），已阻止直接写回。请核对或基于最新文件重跑。`);
-  return { ok: true, appliedFiles, ovnfsApply: { cacheDir, baseRef, candidateRef, appliedFiles } };
+  return { ok: true, appliedFiles, ovnfsApply: { cacheDir, baseRef, candidateRef, appliedFiles, changes } };
 }
 export function ovnfsApplyPrepared(
-  targetRoot: string, prepared: OvnfsPreparedApply, beforeWrite: (rel: string) => void,
+  targetRoot: string, prepared: OvnfsPreparedApply, beforeWrite: (rel: string) => void, candidateDir?: string,
 ): { ok: boolean; touched: Set<string>; error?: string } {
   const touched = new Set<string>();
   try {
     const meta = readOvnfsRunMeta(prepared.cacheDir);
     withEphemeralCheckout(meta, prepared.candidateRef, "apply", ({ coName, workDir }) => {
-      applyScopedChanges(workDir, targetRoot, diffScoped(meta, coName, unwrapOvnfsSnap(prepared.baseRef), true).changes, { beforeWrite, touched });
-    });
+      const changes = prepared.changes ?? diffScoped(meta, coName, unwrapOvnfsSnap(prepared.baseRef), true).changes;
+      applyScopedChanges(workDir, targetRoot, changes, { beforeWrite, touched });
+    }, candidateDir);
     return { ok: true, touched };
   } catch (err) { return { ok: false, touched, error: err instanceof Error ? err.message : String(err) }; }
 }
@@ -342,10 +352,14 @@ export function ovnfsCleanupRun(cacheDir?: string): void {
   if (hasOvnfsRunStore(cacheDir)) {
     const meta = readOvnfsRunMeta(cacheDir);
     if (meta.binary && meta.prefix) {
+      let removedBase = false;
       for (const item of listOvnfsState(meta.binary).checkouts ?? []) {
-        if (typeof item.name === "string" && item.name.startsWith(`${meta.prefix}-`)) ovnfsRmQuiet(meta.binary, item.name);
+        if (typeof item.name === "string" && item.name.startsWith(`${meta.prefix}-`)) {
+          ovnfsRmQuiet(meta.binary, item.name);
+          if (item.name === meta.baseCheckout) removedBase = true;
+        }
       }
-      ovnfsRmQuiet(meta.binary, meta.baseCheckout);
+      if (!removedBase) ovnfsRmQuiet(meta.binary, meta.baseCheckout);
       for (const snap of meta.snapshots) ovnfsDropQuiet(meta.binary, snap);
     }
   }

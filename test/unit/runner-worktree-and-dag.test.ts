@@ -3791,7 +3791,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe defaults kept").passed).toBe(true);
 
     // N9: buildStepSystemPrompt reflects READ-ONLY repair mode when readOnlyRepair=true:
-    const roSys = buildStepSystemPrompt({
+    const roSys = await buildStepSystemPrompt({
       pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, workDir: process.cwd(), repoRoot: process.cwd(),
       isProjectTrusted: true, upstreamSummaries: [], readOnlyRepair: true,
       step: { id: "a", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "running", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0 },

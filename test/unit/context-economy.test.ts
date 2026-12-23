@@ -196,7 +196,7 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
 
   const cwd = makeProject();
   const writeStep = buildDagSteps([{ id: "w", title: "w", goal: "edit", mode: "write" }])[0]!;
-  const sysPrompt = buildStepSystemPrompt({
+  const sysPrompt = await buildStepSystemPrompt({
     pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
     step: writeStep, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
   }, null);

@@ -193,7 +193,7 @@ describe("core/settings, governance & knowledge-audit", () => {
     }
   });
 
-  test("audits AGENTS.md bloat, broken links, .omp/skills and .omp/agents overlap", () => {
+  test("audits AGENTS.md bloat, broken links, .omp/skills and .omp/agents overlap", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-audit-"));
     try {
       writeFileSync(path.join(dir, "AGENTS.md"), "# Map\nSee [missing](docs/nope.md)\n");
@@ -209,7 +209,7 @@ describe("core/settings, governance & knowledge-audit", () => {
       expect(codes).toContain("agent_missing_frontmatter");
       expect(codes).toContain("duplicate_agent_overlap");
 
-      const orient = buildProjectOrientation(dir);
+      const orient = await buildProjectOrientation(dir);
       expect(orient).toContain("AGENTS.md");
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -296,7 +296,7 @@ describe("core/settings, governance & knowledge-audit", () => {
     }
   });
 
-  test("protects SPEC.md / docs/SPEC.md, discovers safely, and emits proactive specHint only when appropriate", () => {
+  test("protects SPEC.md / docs/SPEC.md, discovers safely, and emits proactive specHint only when appropriate", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-"));
     const outside = mkdtempSync(path.join(tmpdir(), "rails-v2-spec-out-"));
     try {
@@ -327,7 +327,7 @@ describe("core/settings, governance & knowledge-audit", () => {
       mkdirSync(path.join(dir, "docs"), { recursive: true });
       writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
       expect(findProjectSpecPath(dir)).toBe("docs/SPEC.md");
-      expect(buildProjectOrientation(dir)).toContain("docs/SPEC.md");
+      expect(await buildProjectOrientation(dir)).toContain("docs/SPEC.md");
 
       const unsynced = inspectChangedGovernance({ cwd: dir, changedFiles: ["src/a.ts"], isProjectTrusted: true });
       expect(unsynced.specHint).toContain("docs/SPEC.md");
@@ -384,7 +384,7 @@ describe("core/settings, governance & knowledge-audit", () => {
         try {
           writeFileSync(path.join(lowerDir, "spec.md"), "# Lowercase Spec\n");
           expect(findProjectSpecPath(lowerDir)).toBe("spec.md");
-          expect(buildProjectOrientation(lowerDir)).toContain("spec.md");
+          expect(await buildProjectOrientation(lowerDir)).toContain("spec.md");
         } finally {
           rmSync(lowerDir, { recursive: true, force: true });
         }
