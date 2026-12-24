@@ -27,19 +27,19 @@ const errText = (err: unknown): string => err instanceof Error ? err.message : S
 const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
-  "Isolated execution & blind-review engine (domain-neutral: code, docs, research, ops, analysis). "
-  + "Main session handles planning, decomposition, and coordination; delegate deep analysis, checks, file edits, and external ops here "
-  + "(inherits native tools, .gitignore data/venvs, uncommitted edits; auto-verifies, blind-reviews, auto-applies ordinary files with 1-click undo). "
-  + "Skip only for pure Q&A, known file/image/report/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or confirmed `direct` mode.\n\n"
+  "Isolated execution & blind-review engine (code, docs, research, ops). "
+  + "Main session handles planning, decomposition, and coordination; delegate deep analysis, checks, edits, and external ops here "
+  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, blind-reviews, auto-applies ordinary files with undo). "
+  + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
   + "# Parallel-First Decomposition\n"
-  + "- Unknown layout? Run read-only `task(agent='scout')` first to map boundaries.\n"
+  + "- Need repo facts to align or split work? Spawn `task(agent='scout')` and end turn (auto-wakeup); if clear, dispatch `dag_run` directly.\n"
   + "- For 2+ independent sub-goals, dimensions, or disjoint outputs, NEVER bundle into 1 step — "
-  + "split into sibling `steps[]` without mutual `dependsOn` so they run in parallel, putting `dependsOn` ONLY on synthesis/verify steps "
-  + "(use `template='swarm_explore'` for competing approaches; reserve bare `goal` for a single focused task).\n"
-  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (let workers read inputs directly; omit `review`/`applyMode` by default).\n"
-  + "- Modes: `write` (isolated edits), `check` (isolated verification, no edits/MCP), `read` (static analysis), "
-  + "`action` (browser/MCP/external ops; defaults retryable=true — set retryable=false ONLY for an irreversible one-time mutation).\n"
-  + "- Lifecycle: outputs land only after verify/apply; never kill running steps via `proc://.../kill`.";
+  + "split into parallel sibling `steps[]` without mutual `dependsOn`, putting `dependsOn` ONLY on synthesis/verify "
+  + "(`template='swarm_explore'` for competing approaches; bare `goal` only for 1 focused task).\n"
+  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (workers read inputs directly; omit `review`/`applyMode`).\n"
+  + "- Modes: `write` (isolated edits), `check` (isolated verify, no edits/MCP), `read` (static analysis), "
+  + "`action` (browser/MCP/external; retryable=true default — set retryable=false ONLY for irreversible one-time mutations).\n"
+  + "- Lifecycle: end turn after dispatch (auto-wakeup); outputs land after verify/apply; never kill via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const cwd = ctx?.cwd ?? process.cwd();
@@ -96,19 +96,16 @@ function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
 }
-function runningWaitGuidance(mode: RailsSettings["mode"] | undefined, forLaunch = false, parallel = false): string {
-  if (mode === "strict_coordinator") {
-    return forLaunch ? "请简报进度并结束本轮等待自动唤醒" : "请简报进度并结束本轮等待自动唤醒，完成前勿提前下最终结论。";
-  }
+function runningWaitGuidance(forLaunch = false, parallel = false): string {
   const head = parallel ? "多步并行已启动" : "后台任务已启动";
   return forLaunch
-    ? `${head}，无需调用 wait，请直接简报${parallel ? "分工" : "进度"}并结束本轮等待自动唤醒（勿轮询 wait 或 status）`
-    : "后台任务运行中，请直接简报进度并结束本轮等待自动唤醒（勿调 wait 或 status 轮询，完成前勿拿粗读提前下最终结论）。";
+    ? `${head}，请简报${parallel ? "分工" : "进度"}并立即结束本轮等待自动唤醒（勿轮询 status）`
+    : "后台任务运行中，请简报进度并结束本轮等待自动唤醒（勿轮询 status，完成前勿拿粗读提前下最终结论）。";
 }
-function nextActionHint(run: RunState, mode?: RailsSettings["mode"]): string {
+function nextActionHint(run: RunState): string {
   const { due } = runProgress(run);
   if (due.length) return `优先转达步骤 ${due.map(s => s.id).join("、")} 尚未问过的问题，已问过的请等待答复。`;
-  return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(mode, false, !isLinearPlan(run.steps)) : "";
+  return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(false, !isLinearPlan(run.steps)) : "";
 }
 function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unknown>, cwd: string, settings: RailsSettings, ctx: any) {
   const opt = parseDagRunOptions(params, cwd);
@@ -169,7 +166,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         if (run.workspaceFallbackNote) ctx?.ui?.notify?.(`⚠️ ${run.workspaceFallbackNote}`, "warning");
         const fallbackLine = run.workspaceFallbackNote ? `\n⚠️ 隔离降级提示：${run.workspaceFallbackNote}` : "";
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(settings.mode, true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。${fallbackLine}\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。${fallbackLine}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {
@@ -193,7 +190,7 @@ function controlResult(ctx: any, settings: RailsSettings, run: RunState, heading
   syncHostStatusUi(ctx, settings.mode, run);
   if (scope && runProgress(run).waiting.some(step => scope.questions.has(questionKey(step)))) {
     heading += "若用户本轮还有明确答复，请逐项转交。未回答的继续等待。";
-  } else heading += nextActionHint(run, settings.mode);
+  } else heading += nextActionHint(run);
   return textResult(`${heading}\n${formatCompactStatus(run)}`, blocked ? { blocked: true } : undefined);
 }
 interface PlanControl {
@@ -250,11 +247,11 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   brief?.consume(out.run.runId);
   return controlResult(ctx, runtime.settings, out.run, out.heading, scope, out.blocked);
 }
-function controlStatus(run: RunState | null, stepId?: string, mode?: RailsSettings["mode"]) {
+function controlStatus(run: RunState | null, stepId?: string) {
   if (!run) return textResult("当前项目没有任务计划。");
   const step = stepId && run.steps.find(s => s.id === stepId);
   if (stepId && !step) return textResult(`未找到步骤 "${stepId}"。请使用步骤 id，省略 stepId 可查看整份计划。`);
-  return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run, mode)].filter(Boolean).join("\n"));
+  return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run)].filter(Boolean).join("\n"));
 }
 
 async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
@@ -318,7 +315,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       const scope = deps.currentReply?.();
       try {
         if (params.stepId != null && !stepId) throw new Error("无效 stepId，未执行操作。");
-        if (action === "status") return controlStatus(scheduler.getRun(), stepId, settings.mode);
+        if (action === "status") return controlStatus(scheduler.getRun(), stepId);
         if (action === "steer") {
           const deliverAs = parseEnumParam(params.deliverAs, ["steer", "followUp"] as const, " deliverAs");
           const res = await scheduler.steerStep(stepId, trimStr(params.message), { deliverAs });

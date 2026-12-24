@@ -96,16 +96,18 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "hi", systemPrompt: "BASE" }, ctx);
 
       for (const keep of [
-        "read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "propose",
+        "read", "learn", "manage_skill", "update_notes", "report_issue", "goal", "propose",
         "custom_readonly_ext", "bash", "task", "dag_run", "dag_apply",
       ]) {
         expect(activeTools).toContain(keep);
       }
-      for (const hide of ["grep", "edit", "write", "ast_edit", "patch", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
+      for (const hide of ["wait", "grep", "edit", "write", "ast_edit", "patch", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_tool"]) {
         expect(activeTools).not.toContain(hide);
       }
 
       const toolCall = handlers.get("tool_call")!;
+      expect(toolCall({ toolName: "wait", input: {} }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "wait", input: {} }, ctx)?.reason).toContain("事件驱动");
       expect(toolCall({ toolName: "manage_skill", input: { action: "delete", name: "old-skill" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "update_notes", input: { note: "ok" } }, ctx)).toBeUndefined();
       expect(toolCall({ toolName: "custom_readonly_ext", input: { q: "info" } }, ctx)).toBeUndefined();

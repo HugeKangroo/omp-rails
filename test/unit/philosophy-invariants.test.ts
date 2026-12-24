@@ -3,7 +3,7 @@
  *
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
  * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
- *   INV-1: OMP-native coordinator role whitelist (assist exposes unlimited concrete-file read, host meta tools, dag_*, local-Git bash, and read-only-agent task(scout), hiding/routing glob/find/grep/ast_grep, directory read, editors, writable-task, eval/lsp/debug/MCP/non-Git bash; strict_coordinator remains strict test boundary hiding task/bash/wait)
+ *   INV-1: OMP-native coordinator role whitelist (assist exposes unlimited concrete-file read, host meta tools, dag_*, local-Git bash, and read-only-agent task(scout), hiding/routing wait, glob/find/grep/ast_grep, directory read, editors, writable-task, eval/lsp/debug/MCP/non-Git bash; strict_coordinator remains strict test boundary hiding task/bash/wait)
  *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
  *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
  *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
@@ -80,14 +80,15 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
       await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "work", systemPrompt: "BASE" }, ctx);
 
-      for (const keep of ["read", "wait", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "task", "dag_run"]) {
+      for (const keep of ["read", "learn", "manage_skill", "update_notes", "report_issue", "goal", "bash", "task", "dag_run"]) {
         expect(getActive()).toContain(keep);
       }
-      for (const hide of ["glob", "find", "grep", "ast_grep", "edit", "write", "ast_edit", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
+      for (const hide of ["wait", "glob", "find", "grep", "ast_grep", "edit", "write", "ast_edit", "eval", "lsp", "debug", "mcp_notion_search", "custom_plugin_exec"]) {
         expect(getActive()).not.toContain(hide);
       }
 
       const call = handlers.get("tool_call")!;
+      expect(call({ toolName: "wait", input: {} }, ctx)?.block).toBe(true);
       expect(call({ toolName: "task", input: { agent: "scout", task: "map src" } }, ctx)).toBeUndefined();
       expect(call({ toolName: "task", input: { context: "map", tasks: [{ agent: "scout", task: "a" }, { agent: "scout", task: "b" }] } }, ctx)).toBeUndefined();
       for (const scoutRouted of [

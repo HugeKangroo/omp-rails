@@ -6,7 +6,7 @@
 > **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查：① 本机是否已安装 `ovnfs`（`which ovnfs` 或 `~/.local/bin/ovnfs`，缺失时说明毫秒级全目录隔离收益并**征求用户确认后再代为执行安装**）；② 用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默下载二进制或覆盖全局配置。
 
 > [!NOTE]
-> `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor` 与 `todo.reminders`，保持主会话为唯一沉淀出口。
+> `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor`、`todo.reminders`、`launch.persist` 与 `launch.ownerNotifications`，保持主会话为唯一沉淀出口且不遗留全局常驻进程。
 
 ---
 
@@ -44,6 +44,9 @@ astGrep:
 doubleEscapeAction: rewind
 interruptMode: wait
 hideThinkingBlock: true
+
+launch:
+  ownerNotifications: false       # 保留 proc:// 后台服务管理，但关闭退出通知自动唤醒闲置/旧会话
 
 # 4) 推荐状态栏（同时可见缓存命中、上下文占比与后台子代理）
 statusLine:

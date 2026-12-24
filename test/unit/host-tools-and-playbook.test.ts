@@ -184,13 +184,14 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
     expect(runningGuide).toContain("当前阶段规程（运行中）");
-    expect(runningGuide).toContain("wait 仅用于只读 scout");
+    expect(runningGuide).toContain("立即结束本轮等待自动唤醒");
+    expect(runningGuide).not.toContain("wait");
     const strictRunningGuide = buildPlaybookBlock("strict_coordinator", {
       runId: "r-run-s", cwd: "/tmp", goal: "g", isGitRepo: true, status: "running",
       steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
-    expect(strictRunningGuide).not.toContain("wait 仅用于只读 scout");
+    expect(strictRunningGuide).toContain("立即结束本轮等待自动唤醒");
 
     // Multi-branch simultaneous waiting_decision anchor lists ALL pending decisions + status line reflects both:
     const multiWaitRun: any = {
@@ -645,16 +646,18 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "assist" } } }));
       await before({ systemPrompt: ["Native"] }, uiCtx);
       expect(activeTools).toContain("custom_ro_tool");
-      expect(activeTools).toContain("wait");
+      expect(activeTools).not.toContain("wait");
       expect(activeTools).toContain("learn");
       expect(activeTools).not.toContain("eval");
       expect(activeTools).toContain("bash");
 
       await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, uiCtx);
+      expect(activeTools).toContain("wait");
       expect(activeTools).toContain("eval");
       expect(activeTools).toContain("bash");
 
       await tools.get("dag_control")!.execute("d2", { action: "layered" }, undefined, undefined, uiCtx);
+      expect(activeTools).not.toContain("wait");
       expect(activeTools).not.toContain("eval");
       expect(activeTools).toContain("bash");
 
@@ -1143,7 +1146,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         expect(flipSameTurn.content[0].text).toContain("已拦截");
         await tools.get("dag_control")!.execute("c-p25-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
-        // 4. strict_coordinator removes native 'wait' from active tools; assist mode cooperates natively with both bare wait({}) and targeted wait({ ids }) without artificial blocks:
+        // 4. Pure event-driven main session: both strict_coordinator and rails/assist hide & block native 'wait' while active runs auto-wake cleanly:
         writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator", rigor: "balanced" } } }));
         await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
         expect(activeTools).not.toContain("wait");
@@ -1156,11 +1159,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           startAgent: () => ({ id: "bg-strict", done: new Promise(() => undefined), cancel: () => undefined }),
         });
         expect(strictSlowRes.content[0].text).toContain("已启动隔离计划");
-        expect(strictSlowRes.content[0].text).toContain("请简报进度并结束本轮");
+        expect(strictSlowRes.content[0].text).toContain("立即结束本轮等待自动唤醒");
         await tools.get("dag_control")!.execute("c-wait-strict-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
         writeFileSync(lockFile, JSON.stringify({ settings: { "omp-rails": { mode: "assist", rigor: "balanced" } } }));
         await beforeStartHook({ reason: "prompt", systemPrompt: "base" }, ctx);
+        expect(activeTools).not.toContain("wait");
         const slowRunRes = await tools.get("dag_run")!.execute("d-wait", {
           goal: "Keep running briefly",
           steps: [{ id: "s1", title: "S1", goal: "S1", mode: "read" }],
@@ -1168,12 +1172,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ...ctx,
           startAgent: () => ({ id: "bg-1", done: new Promise(() => undefined), cancel: () => undefined }),
         });
-        expect(slowRunRes.content[0].text).toContain("无需调用 wait");
+        expect(slowRunRes.content[0].text).toContain("立即结束本轮等待自动唤醒");
         const activeRunId = slowRunRes.details?.runId as string;
         await Promise.resolve();
-        expect(toolCallHook({ toolName: "wait", input: {} }, ctx)).toBeUndefined();
-        expect(toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx)).toBeUndefined();
-        expect(toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx)).toBeUndefined();
+        expect(toolCallHook({ toolName: "wait", input: {} }, ctx)?.block).toBe(true);
+        expect(toolCallHook({ toolName: "wait", input: { ids: [activeRunId] } }, ctx)?.block).toBe(true);
+        expect(toolCallHook({ toolName: "wait", input: { ids: ["bg-1"] } }, ctx)?.block).toBe(true);
         await tools.get("dag_control")!.execute("c-wait-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
         // 5. Lazy workspace cache creation & decoy patch body scanning for protected AGENTS.md:

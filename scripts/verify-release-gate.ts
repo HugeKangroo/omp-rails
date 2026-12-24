@@ -1266,11 +1266,10 @@ async function scenario8StrictCoordinator(): Promise<void> {
         lastSwitchSys = "";
         await send({ type: "prompt", id, message: id });
         await ended;
-        const guided = mode === "rails" || mode === "native_prompt" || mode === "assist";
         assert.equal(mainTools.includes("dag_run"), mode !== "off", id);
         for (const tool of ["write", "edit"]) assert.equal(mainTools.includes(tool), mode === "off", id + " " + tool);
         assert.equal(mainTools.includes("bash"), mode !== "strict_coordinator", id + " bash");
-        if (mode !== "off") assert.equal(mainTools.includes("wait"), guided, id + " wait");
+        if (mode !== "off") assert.equal(mainTools.includes("wait"), false, id + " wait");
         if (mode === "rails" || mode === "assist") {
           assert.ok(lastSwitchSys.includes("<omp-rails-playbook>"), `${id} must inject playbook`);
           assert.ok(lastSwitchSys.includes("Managed automatically by `dag_run`"), `${id} must reconcile native checkout block`);
@@ -1850,7 +1849,8 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         return sseToolCall("c-s11-ag", "write", { path: "AGENTS.md", content: "# Managed Rules\n" });
       }
       if (sys.startsWith("# Task")) return sseText("map-workspace");
-      if (!sys.includes("<omp-rails-playbook>")) {
+      const isMainConv = msgs.some((m) => msgText(m).includes("先改 a.md 和 b.md，再更新 AGENTS.md"));
+      if (!isMainConv) {
         scoutTaskRan = true;
         const payload = { summary: "Workspace mapped", files: [], architecture: "single-folder" };
         if (last?.role === "tool") return sseText(JSON.stringify(payload));
@@ -1858,7 +1858,13 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
           ? sseToolCall("c-s11-scout-yield", "yield", { data: payload })
           : sseText(JSON.stringify(payload));
       }
-      if (isBgWakeup(last)) return sseText("收到后台任务完成通知。");
+      if (isBgWakeup(last)) {
+        if (stepN === 0) {
+          stepN = 1;
+          return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
+        }
+        return sseText("收到后台任务完成通知。");
+      }
       const taskSchema = (body.tools ?? []).find((t: any) => (t?.function?.name ?? t?.name) === "task");
       const isBatchTask = Boolean(taskSchema?.function?.parameters?.properties?.tasks);
       const makeTaskArgs = (agent: string, desc: string) => isBatchTask
@@ -1876,11 +1882,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         }
         if (stepN === -1) {
           stepN = 0;
-          return sseToolCall("m-s11-wait-scout", "wait", {});
-        }
-        if (stepN === 0) {
-          stepN = 1;
-          return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
+          return sseText("已派只读侦察，等待自动唤醒。");
         }
         if (stepN === 1 && txt.includes("已获得用户确认")) {
           if (toolNames.includes("write")) directUnlockedWrite = true;
@@ -1907,6 +1909,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       }
       if (msgText(last ?? {}).includes("先改 a.md 和 b.md，再更新 AGENTS.md")) {
         if (!toolNames.includes("write") && !toolNames.includes("edit") && !toolNames.includes("glob") && !toolNames.includes("grep")
+          && !toolNames.includes("wait")
           && toolNames.includes("read") && toolNames.includes("bash") && toolNames.includes("task") && toolNames.includes("dag_run")) {
           initialLayeredHidWrite = true;
         }

@@ -271,7 +271,7 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
 
   await beforeStart({ reason: "prompt", prompt: "edit app", systemPrompt: "BASE" }, ctx);
   expect(activeTools).toContain("read");
-  expect(activeTools).toContain("wait");
+  expect(activeTools).not.toContain("wait");
   expect(activeTools).toContain("learn");
   expect(activeTools).toContain("bash");
   expect(activeTools).toContain("dag_run");

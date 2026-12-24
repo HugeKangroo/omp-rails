@@ -71,6 +71,7 @@ export function buildIsolatedChildSettings(pi: any, servers?: string[], readSumm
     : {};
   const overrides = {
     ...memOff, ...lspOff, "advisor.enabled": false, "todo.reminders": false,
+    "launch.persist": false, "launch.ownerNotifications": false,
     ...(isolatedWorkspace ? { "workspace.additionalDirectories": [] } : {}),
     ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
     ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),

@@ -99,8 +99,9 @@ export function isGitStageOrCommitCommand(command: unknown): boolean {
 
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
-  if (mode === "strict_coordinator") return toolName !== "wait" && isHostReadOnlyTool(pi, toolName);
   const low = toolName.toLowerCase();
+  if (low === "wait") return false;
+  if (mode === "strict_coordinator") return isHostReadOnlyTool(pi, toolName);
   if (SCOUT_DELEGATED_SEARCH_TOOLS.has(low)) return false;
   if (low === "bash" || low === "task") return true;
   if (isHostReadOnlyTool(pi, toolName) || isHostSessionMetaTool(pi, toolName)) return true;
@@ -320,6 +321,17 @@ function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: st
   return scoutDelegatedBlock(dirRead ? "read 目录列举" : name);
 }
 
+function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
+  if (low === "wait") {
+    return block("L1", "本次 wait 已拦截，未执行。主会话采用事件驱动调度，派发只读 scout 或 dag_run 后直接简报并结束本轮即可，结果完成后会自动唤醒。");
+  }
+  return block(
+    "L1",
+    `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行；`
+      + "若用户明确要求不用后台直连工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
+  );
+}
+
 export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor === "worker") return evaluateWorkerToolPolicy(input);
   if (input.mode === "off") return ALLOW;
@@ -346,12 +358,5 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (searchGate) return searchGate;
   if (input.actor === "recursive" || isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
   if (input.mode === "strict_coordinator") return strictBlock(name);
-  if (!input.directActive) {
-    return block(
-      "L1",
-      `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行；`
-        + "若用户明确要求不用后台直连工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
-    );
-  }
-  return ALLOW;
+  return input.directActive ? ALLOW : hiddenMainToolBlock(name, low);
 }

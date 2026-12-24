@@ -198,6 +198,8 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
       "lsp.diagnosticsOnEdit": false,
       "advisor.enabled": false,
       "todo.reminders": false,
+      "launch.persist": false,
+      "launch.ownerNotifications": false,
       "workspace.additionalDirectories": [],
     });
 
@@ -289,7 +291,8 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
       steps: scheduler.getRun()!.steps.map((s, i) => ({ ...s, status: i === 0 ? "passed" as const : "running" as const })),
     };
     const laneMsg = formatStepLaneDelivery(midRun, midRun.steps[0]!);
-    expect(laneMsg).toContain("无需调用 dag_control(status) 或 wait");
+    expect(laneMsg).toContain("无需调用 dag_control(status)");
+    expect(laneMsg).not.toContain("wait");
   });
 
   test("child worker & blind-review createAgentSession propagate parentAgentId, rootSessionId, displayName, and unique retry agentId for OMP Agent Hub tree view", async () => {

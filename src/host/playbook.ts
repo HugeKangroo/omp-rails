@@ -19,7 +19,7 @@ const CORE_MODEL = [
 
 const RAILS_MODE_GUIDE = [
   "当前为 Rails 模式（异常自动回退原生）：",
-  "- 保留具体文件/图片/报告/skill:// 的 read、只读 task(agent=\"scout\")、元工具与本地 Git（直用原生 bash，勿切 direct）；搜全仓与目录探索交只读 scout，其余默认走 dag_run。",
+  "- 保留具体文件/图片/报告/skill:// 的 read、只读 task(agent=\"scout\")、元工具与本地 Git（直用原生 bash，勿切 direct）；仅需探路对齐或拆并行时派 scout，其余默认走 dag_run，派完即停轮等唤醒。",
   "- 含 2+ 互不依赖子目标/模块/独立产出（不限代码、文档、调研或运维）时，禁打包 1 步或强行串行，须同次 dag_run 拆并行 steps（仅汇总/集成挂 dependsOn）。",
   "- 确需不用后台或直用原生编辑/可写 task 时调 dag_control(action=\"direct\", reason=\"...\") 经用户确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。",
 ].join("\n");
@@ -78,12 +78,12 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
         + "(split 2+ independent tracks into parallel `steps[]`). Brief and end turn for automatic wakeup."
       : [
           "# Delegation",
-          '- Unknown workspace layout or multi-file search: spawn read-only `task(agent="scout")` '
-            + "(parallel batch allowed) instead of browsing directories inline.",
+          '- Scout vs direct `dag_run`: spawn read-only `task(agent="scout")` (parallel batch allowed) ONLY when you need repo facts to align with the user or decide how to split parallel work; '
+            + "if the goal is clear and simply needs reading before editing/checking, dispatch `dag_run` directly in one shot.",
           "- Multi-track work (2+ independent sub-goals, dimensions, or disjoint outputs — code, docs, research, ops): "
             + "split into parallel `dag_run` `steps[]` with `dependsOn` only on synthesis/verification.",
-          "- Reserve `wait` for read-only `scout` recon; after launching `dag_run`, brief the plan and end turn "
-            + "for automatic wakeup (never poll `wait`/`status` or kill running steps via `proc://.../kill`).",
+          "- Pure event-driven dispatch: after launching `task(scout)` or `dag_run`, brief concisely and end your turn immediately — "
+            + "results wake you automatically (never poll status or kill running steps via `proc://.../kill`).",
         ].join("\n")),
   },
   {
@@ -158,7 +158,7 @@ function formatRecentDeliveriesBlock(run: RunState | null): string | null {
   return `近期已完成交付索引（跨话题勿自动继承，按需 read 报告或用 briefTurns 切开）：\n${rows.join("\n")}`;
 }
 
-function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false): string | null {
+function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
   const { waiting, due } = runProgress(run);
   if (run.status === "waiting_decision" || (waiting.length > 0 && (!deferBatch || due.length > 0))) {
     return "当前阶段规程（待拍板）：合并转达未问过的问题（写清影响、选项与推荐项），已问过的勿重复打扰。"
@@ -167,10 +167,8 @@ function formatRunPhaseGuide(run: RunState, mode: RailsMode, deferBatch = false)
       + "缺回执或已核实完成的一次性外部操作不自动重放，仅用户明确要求重跑外部操作时传 allowActionRetry=true。";
   }
   if (run.status === "running" || run.status === "verifying") {
-    const waitRule = mode === "strict_coordinator"
-      ? "简报进展并结束本轮等待自动唤醒，勿用 dag_control(status) 轮询。"
-      : "简报进展并结束本轮等待自动唤醒，勿用 wait 或 dag_control(status) 轮询（wait 仅用于只读 scout；勿用 proc://.../kill 中止步骤）。";
-    return `当前阶段规程（运行中）：${waitRule}后台未完切勿拿主会话粗读提前下最终结论；运行中纠偏用 dag_control(action="steer")，追加下游用 extend。`;
+    return "当前阶段规程（运行中）：简报进展并立即结束本轮等待自动唤醒，勿轮询 dag_control(status) 或用 proc://.../kill 中止步骤；"
+      + '后台未完切勿拿主会话粗读提前下最终结论；运行中纠偏用 dag_control(action="steer")，追加下游用 extend。';
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
@@ -244,7 +242,7 @@ export function buildDynamicRunStateBlock(
   if (recentBlock) sections.push(recentBlock);
   const anchor = formatActiveRunAnchor(run, deferBatch);
   if (anchor) {
-    const phaseGuide = formatRunPhaseGuide(run!, mode, deferBatch);
+    const phaseGuide = formatRunPhaseGuide(run!, deferBatch);
     sections.push(phaseGuide ? `当前状态：${anchor}\n${phaseGuide}` : `当前状态：${anchor}`);
   }
   if (maintenanceHint) {

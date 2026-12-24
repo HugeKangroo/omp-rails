@@ -658,6 +658,8 @@ describe("core/settings, governance & knowledge-audit", () => {
       "memory.futureFlag": false,
       "advisor.enabled": false,
       "todo.reminders": false,
+      "launch.persist": false,
+      "launch.ownerNotifications": false,
     });
 
     let capturedIsolated: Record<string, unknown> | undefined;
@@ -673,6 +675,8 @@ describe("core/settings, governance & knowledge-audit", () => {
       "autolearn.enabled": false,
       "advisor.enabled": false,
       "todo.reminders": false,
+      "launch.persist": false,
+      "launch.ownerNotifications": false,
       "workspace.additionalDirectories": [],
       "read.summarize.enabled": false,
     });
