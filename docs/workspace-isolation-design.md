@@ -2,7 +2,7 @@
 
 > **历史设计提案。** 本页保留引入非 Git 隔离之前的问题、候选设计和当时的实施计划。文中的接口草案、体量预算和性能预期不代表现行承诺。当前行为见[运行架构](architecture.md)，验证方法见[开发指南](development.md)。
 >
-> **当前实现**。具备有效提交且未指定子目录的 Git 项目使用独立工作区。非 Git、空仓和显式指定 `scopeDir` 的任务已支持隔离写入，按文件系统能力选择写时复制或受控复制。普通文件符合条件时自动写回，受保护改动须预览和确认。路由、容量限制、写回与撤回分别见 [workspace-driver](../src/runner/workspace-driver.ts)、[cow-manifest](../src/runner/cow-manifest.ts)、[run-delivery](../src/runner/run-delivery.ts) 和 [fs-diff](../src/runner/fs-diff.ts)。Windows 行为仍需实机验证。
+> **当前实现**。具备有效提交且未指定子目录的 Git 项目使用独立工作区。非 Git、空仓和显式指定 `scopeDir` 的任务已支持隔离写入，按文件系统能力选择写时复制或受控复制。普通文件符合条件时自动写回，受保护改动须预览和确认。路由、隔离、写回与撤回分别见 [workspace-driver](../src/runner/workspace-driver.ts)、[ovnfs-iso](../src/runner/ovnfs-iso.ts)、[run-delivery](../src/runner/run-delivery.ts) 和 [fs-diff](../src/runner/fs-diff.ts)。Windows 行为仍需实机验证。
 
 ---
 

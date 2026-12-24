@@ -1,5 +1,5 @@
 import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
-import { findImmutableViolations, inspectChangedGovernance, resolveEffectiveImmutablePaths, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { collectRunImmutableViolations, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import type { RunState, StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
@@ -31,6 +31,7 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
     verifiedConfigHash: run.verifiedConfigHash, changedFiles: [...(preview?.changedFiles ?? [])], unrestorableFiles, sensitiveKey: sensitiveKey(governance),
   };
 }
+const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
 const cowUndoCapForRun = (run: RunState): number =>
   !workspace.hasHostGitBaseCommit(run) ? (workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
@@ -183,19 +184,25 @@ function prepareUndo(run: RunState, targetRoot: string, files: readonly string[]
   saveApplyUndoRecord(run.cwd, meta, preBackups, false);
   return { prevUndoRaw, preBackups, meta, unrestorableFiles, expected, checkOriginal };
 }
+export function checkCandidateApplyReady(run: RunState, isProjectTrusted: boolean, requireSnapshot = true): string | undefined {
+  if (run.undone) return "已撤回的改动不可再次写回。";
+  if (run.status === "completed") return;
+  if (run.status === "verifying") return "候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。";
+  if (run.status === "apply_failed") return run.error ?? "上次写回过程中断，主目录可能已部分变更，请先核对文件状态，禁止重复写回。";
+  if (run.status !== "ready_to_apply") return `当前计划状态为 ${run.status}，尚未达到可应用状态，请待就绪后重新预览确认。`;
+  if (requireSnapshot) {
+    if (!run.isGitRepo && !run.workspaceCacheDir) return "当前计划未启用隔离工作区，不支持后台候选写回。";
+    if (!run.baseCommit || !run.candidateCommit) return "候选快照尚未完成集成重建，请先执行 resume 恢复并复验后再写回。";
+  }
+  if ((requireSnapshot || run.candidateCommit) && !isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) {
+    return "候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。";
+  }
+}
 function applyBarrier(run: RunState, approved: ApprovedApplyTarget, isProjectTrusted: boolean): string | undefined {
   if (!isValidApprovedTarget(approved)) return "写回已拦截：缺少有效的写回批准对象，禁止未经确认直接写回。";
   if (!matchesApproval(run, approved)) return "写回已中止：锁内复核发现计划版本、基线或候选快照已相对确认时发生变化，已保留最新候选供重新预览与确认。";
-  if (run.undone) return "已撤回的改动不可再次写回。";
-  if (run.status === "completed") return;
-  if (run.status === "verifying") return "候选改动仍在集成校验中，校验完成前不可写回。";
-  if (run.status === "apply_failed") return "上次写回过程中断，主目录可能已部分变更，请先核对文件状态，禁止重复写回。";
-  if (run.status !== "ready_to_apply") return `当前计划状态为 ${run.status}，尚未达到可应用状态。`;
-  if (!run.isGitRepo && !run.workspaceCacheDir) return "当前计划未启用隔离工作区，不支持后台候选写回。";
-  if (!run.baseCommit || !run.candidateCommit) return "候选快照尚未完成集成重建，请先执行 resume 恢复并复验后再写回。";
-  if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) {
-    return "候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。";
-  }
+  const notReady = checkCandidateApplyReady(run, isProjectTrusted, true);
+  if (notReady) return notReady;
   if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。`;
 }
 function finalizeApply(
@@ -218,8 +225,7 @@ function finalizeApply(
       error = `写回异常（${applied.error ?? "写后指纹与候选不符"}）。已写：${list(written)}。未写：${list(untouched)}。状态不明：${list(unknown)}。已保留备份，请核对磁盘，切勿重复写回。`;
     }
   } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    error = `工作区已变更，但写后指纹或清理发生异常（${detail}）。请核对文件与 .omp-rails/last-apply-undo.json，切勿重复写回。`;
+    error = `工作区已变更，但写后指纹或清理发生异常（${errText(err)}）。请核对文件与 .omp-rails/last-apply-undo.json，切勿重复写回。`;
   }
   return { error, appliedFiles: workspace.toProjectRelPaths(run, written), shouldCleanup: !error && applied.ok && !unknown.length };
 }
@@ -231,8 +237,7 @@ function checkPatchApproval(
   if (sensitiveKey(current) !== approved.sensitiveKey) return "受保护文件或符号链接映射已变化，请重新预览并确认。";
 }
 function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
-  const frozen = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths);
-  const violated = findImmutableViolations(workspace.toProjectRelPaths(run, files), frozen, run.scopeDir);
+  const violated = collectRunImmutableViolations(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths, workspace.toProjectRelPaths(run, files), run.scopeDir);
   if (violated.length > 0) return `候选改动包含冻结只读路径（${violated.join(", ")}），已阻止写回工作区。`;
   const escaping = files.filter((f) => parentEscapesWorkspace(targetDir, f));
   if (escaping.length > 0) return `候选改动包含越界或受保护内部路径（${escaping.join(", ")}），已阻止写回工作区。`;
@@ -253,7 +258,7 @@ export function executeRunApply(
     if (scopeErr) return fail(scopeErr);
     let undo: ReturnType<typeof prepareUndo>;
     try { undo = prepareUndo(run, targetDir, files, approved, candidateDir); }
-    catch (err) { return fail(`撤回备份失败，未写回任何文件。${err instanceof Error ? err.message : String(err)}`); }
+    catch (err) { return fail(`撤回备份失败，未写回任何文件。${errText(err)}`); }
     const { prevUndoRaw, preBackups, unrestorableFiles, checkOriginal } = undo;
     run.status = "applying"; run.ownerPid = process.pid;
     let applied: ReturnType<typeof workspace.applyPreparedWorkspace>;
@@ -267,7 +272,7 @@ export function executeRunApply(
       for (const rel of files) checkOriginal(rel);
       applied = workspace.applyPreparedWorkspace(run, prepared, (rel) => checkOriginal(rel, true), candidateDir);
     } catch (err) {
-      applied = { ok: false, touched: new Set(), error: err instanceof Error ? err.message : String(err) };
+      applied = { ok: false, touched: new Set(), error: errText(err) };
     }
     const untouched = applied.touched ? !applied.touched.size : preBackups.every((b) => fingerprintsEqual(b.pre!, captureWorkspaceFingerprint(targetDir, b.relPath)));
     if (!applied.ok && untouched) {
@@ -307,11 +312,8 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) return hold("候选快照尚未通过现行校验规则复验");
     let previewRes: ApplyPreviewResult;
     try { previewRes = buildRunApplyPreview(run, isProjectTrusted, { omitPatch: true }); }
-    catch (err) { return hold(err instanceof Error ? err.message : String(err)); }
-    if (previewRes.preview?.inputEdits?.length) {
-      run.applyMode = "confirm";
-      return hold("候选叠加在未提交的改动上，请先预览并确认");
-    }
+    catch (err) { return hold(errText(err)); }
+    if (previewRes.preview?.inputEdits?.length) { run.applyMode = "confirm"; return hold("候选叠加在未提交的改动上，请先预览并确认"); }
     const changed = previewRes.preview?.changedFiles ?? [], drift = workspace.checkWorkspaceBaselineDrift(run, changed);
     if (drift) return hold(drift);
     if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);

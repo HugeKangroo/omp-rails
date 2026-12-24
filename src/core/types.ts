@@ -1,5 +1,7 @@
 export const RAILS_MODES = ["off", "rails", "native_prompt", "strict_coordinator"] as const;
 export type RailsMode = (typeof RAILS_MODES)[number];
+export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
+export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
 export const isGuidedMode = (mode: RailsMode): boolean => mode === "rails" || mode === "native_prompt";
 export const usesRailsPrompt = (mode: RailsMode): boolean => mode === "rails" || mode === "strict_coordinator";
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;
@@ -28,7 +30,7 @@ export interface StepDecisionRequest {
 }
 interface StepDecisionRecord extends Partial<StepDecisionRequest> { question: string; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
-export interface StepReviewResult { passed: boolean; verdict: string; issues: string[]; unverified?: string[]; }
+export interface StepReviewResult { passed: boolean; revise?: boolean; verdict: string; issues: string[]; unverified?: string[]; }
 export interface StepArtifacts { visual?: string[]; media3d?: string[]; }
 export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;

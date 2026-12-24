@@ -2,20 +2,16 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { hasConflictMarkers } from "../core/paths.ts";
-
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
-
 const GIT_ENV = {
   ...process.env,
   GIT_AUTHOR_NAME: process.env.GIT_AUTHOR_NAME || "omp-rails", GIT_AUTHOR_EMAIL: process.env.GIT_AUTHOR_EMAIL || "omp-rails@local",
   GIT_COMMITTER_NAME: process.env.GIT_COMMITTER_NAME || "omp-rails", GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL || "omp-rails@local",
 };
-
 export function runGit(cwd: string, args: readonly string[]) {
   const res = runGitBuffer(cwd, args);
   return { ...res, stdout: res.stdout.toString("utf8") };
 }
-
 export function runGitBuffer(cwd: string, args: readonly string[], input?: Buffer): { ok: boolean; stdout: Buffer; stderr: string; code: number } {
   const res = spawnSync("git", ["-c", "core.quotePath=false", ...args], { cwd, input, maxBuffer: 32 * 1024 * 1024, env: GIT_ENV });
   return {
@@ -25,9 +21,7 @@ export function runGitBuffer(cwd: string, args: readonly string[], input?: Buffe
     code: typeof res.status === "number" ? res.status : 1,
   };
 }
-
 interface GitRepoInfo { isGit: boolean; root: string; headSha?: string; gitBaseline?: string; }
-
 export function inspectGitRepo(cwd: string, captureRef = false): GitRepoInfo {
   const top = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (!top.ok) return { isGit: false, root: path.resolve(cwd) };
@@ -39,29 +33,27 @@ export function inspectGitRepo(cwd: string, captureRef = false): GitRepoInfo {
   if (!ref.ok && (ref.code !== 1 || !headSha)) throw new Error("无法核实当前 Git 分支，已阻止写回。");
   return { isGit: true, root, headSha, gitBaseline: `${ref.ok ? ref.stdout.trim() : "detached"}:${headSha ?? "unborn"}` };
 }
-
+export function ensureExcludeFileHasRails(excludeFile: string, seedBody?: string): void {
+  mkdirSync(path.dirname(excludeFile), { recursive: true });
+  const existing = seedBody ?? (existsSync(excludeFile) ? readFileSync(excludeFile, "utf8") : "");
+  if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-rails/")) {
+    appendFileSync(excludeFile, `${seedBody !== undefined ? existing : ""}${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-rails/\n`, "utf8");
+  } else if (seedBody !== undefined) {
+    appendFileSync(excludeFile, existing, "utf8");
+  }
+}
 export function ensureWorktreeExcluded(repoRoot: string): void {
   const gitCommon = runGit(repoRoot, ["rev-parse", "--git-common-dir"]);
   if (!gitCommon.ok) return;
-  const excludeFile = path.resolve(repoRoot, gitCommon.stdout.trim(), "info", "exclude");
-  try {
-    mkdirSync(path.dirname(excludeFile), { recursive: true });
-    const existing = existsSync(excludeFile) ? readFileSync(excludeFile, "utf8") : "";
-    if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-rails/")) {
-      appendFileSync(excludeFile, `${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-rails/\n`, "utf8");
-    }
-  } catch (err) { void err; }
+  try { ensureExcludeFileHasRails(path.resolve(repoRoot, gitCommon.stdout.trim(), "info", "exclude")); }
+  catch (err) { void err; }
 }
-
 export interface WorktreeHandle { worktreePath: string; branchName: string; baseCommit: string; stageRoot?: string; }
-
 export function listGitIgnoredRoots(repoRoot: string): string[] {
   const res = runGitBuffer(repoRoot, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
   return res.ok ? res.stdout.toString("utf8").split("\0").filter(Boolean) : [];
 }
-
 export interface MergeResult { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string; }
-
 export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly string[], options: { keepConflicts?: boolean } = {}): MergeResult {
   for (const sha of commits) {
     const res = runGit(worktreePath, ["-c", "commit.gpgsign=false", "merge", "--no-edit", "--no-ff", sha]);
@@ -73,14 +65,12 @@ export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly
   }
   return { ok: true, headSha: runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim(), conflictFiles: [] };
 }
-
 export interface CommitStepResult { commitSha?: string; changedFiles: string[]; isMergeCommit?: boolean; }
 function listGitPaths(cwd: string, command: "diff" | "ls-files" | "status", ...args: string[]): string[] {
   const result = runGitBuffer(cwd, [command, "-z", ...args]);
   if (!result.ok) throw new Error(`git ${command} 无法核验文件清单：${result.stderr.trim()}`);
   return result.stdout.toString("utf8").split("\0").filter(Boolean).sort();
 }
-
 export function readGitBlobAtCommit(repoOrGitDir: string, commitSha: string, relPath: string): Buffer | null {
   if (!commitSha || !relPath) return null;
   const res = runGitBuffer(repoOrGitDir, ["cat-file", "blob", `${commitSha}:${relPath}`]);
@@ -90,10 +80,8 @@ export function gitPathAbsentAtCommit(repoOrGitDir: string, ref: string, rel: st
   const tree = runGitBuffer(repoOrGitDir, ["--literal-pathspecs", "ls-tree", "-z", ref, "--", rel]);
   return tree.ok && tree.stdout.length === 0;
 }
-
 export const listUnmergedConflictPaths = (worktreePath: string): string[] =>
   listGitPaths(worktreePath, "diff", "--name-only", "--diff-filter=U");
-
 export function commitStepChanges(worktreePath: string, stepId: string, title: string, baseCommit?: string): CommitStepResult {
   const add = runGit(worktreePath, ["add", "-A"]);
   if (!add.ok) throw new Error(`Failed to stage step "${stepId}" changes: ${add.stderr.trim()}`);
@@ -111,13 +99,11 @@ export function commitStepChanges(worktreePath: string, stepId: string, title: s
   if (stagedFiles.length === 0 && !hasMergeHead && !isMergeCommit) return { changedFiles: [] };
   return { commitSha: headSha || undefined, changedFiles: stagedFiles, ...(isMergeCommit ? { isMergeCommit: true } : {}) };
 }
-
 function resolveConflictMarkerSize(worktreePath: string, rel: string): number {
   const m = /conflict-marker-size:\s*(\d+)/.exec(runGit(worktreePath, ["check-attr", "conflict-marker-size", "--", rel]).stdout);
   const n = m ? Number(m[1]) : 7;
   return Number.isInteger(n) && n >= 2 && n <= 256 ? n : 7;
 }
-
 export function findUnresolvedConflictFiles(worktreePath: string, files: readonly string[], baseCommit?: string): string[] {
   const candidates = new Set<string>([...files, ...listUnmergedConflictPaths(worktreePath)]);
   if (runGit(worktreePath, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).ok) {
@@ -135,7 +121,6 @@ export function findUnresolvedConflictFiles(worktreePath: string, files: readonl
   }
   return unresolved.sort();
 }
-
 export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string): boolean {
   if (expectedHeadSha) {
     const head = runGit(worktreePath, ["rev-parse", "HEAD"]);
@@ -144,21 +129,16 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
   const st = runGit(worktreePath, ["status", "--porcelain=v1", "-uall"]);
   return st.ok && st.stdout.trim() === "";
 }
-
 const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
-
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
   return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
     .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p || f === p.slice(0, -1) || f.startsWith(p)));
 }
-
 export function commitExists(repoOrGitDir: string, sha: string): boolean {
   return Boolean(sha) && runGit(repoOrGitDir, ["rev-parse", "-q", "--verify", `${sha}^{commit}`]).ok;
 }
-
 export const listChangedFilesBetween = (repoOrGitDir: string, baseCommit: string, headCommit: string): string[] =>
   listGitPaths(repoOrGitDir, "diff", "--name-only", "--no-renames", baseCommit, headCommit);
-
 export function sealDirtyBaseCommit(workDir: string): string {
   const add = runGit(workDir, ["add", "-A"]);
   if (!add.ok) throw new Error(`建立脏仓基线失败：${add.stderr.trim()}`);
@@ -166,7 +146,6 @@ export function sealDirtyBaseCommit(workDir: string): string {
   if (!commit.ok) throw new Error(`封存脏仓基线失败：${commit.stderr.trim()}`);
   return runGit(workDir, ["rev-parse", "HEAD"]).stdout.trim();
 }
-
 export function buildCandidatePreview(
   repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[], omitPatch = false,
 ): CandidatePreview {
@@ -178,12 +157,10 @@ export function buildCandidatePreview(
   const patchRes = runGit(repoOrGitDir, ["diff", baseCommit, candidateCommit]);
   return { changedFiles, ...(overlapped.length ? { inputEdits: overlapped } : {}), diffStat, diffPatch: patchRes.stdout, truncated: !patchRes.ok };
 }
-
 export function listDirtyWorkspacePaths(repoRoot: string, trackedOnly = false): Set<string> {
   const entries = listGitPaths(repoRoot, "status", "--porcelain=v1", "--no-renames", trackedOnly ? "-uno" : "-uall", "--", ".");
   return new Set(entries.map(entry => entry.slice(3)));
 }
-
 export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeRel?: string) {
   const tracked = listDirtyWorkspacePaths(target, true);
   const others = listGitPaths(target, "ls-files", "--others", "--exclude-standard");
@@ -193,9 +170,7 @@ export function pendingGitInputs(target: string, canUseWorktree: boolean, scopeR
   const gitFiles = [...listGitPaths(target, "ls-files", "--cached"), ...others];
   return { gitFiles, edits: [...edits, ...others] };
 }
-
 export interface PreparedApplyCandidate { ok: boolean; appliedFiles: string[]; patch?: Buffer; error?: string; }
-
 export function prepareApplyCandidate(
   repoRoot: string, baseCommit: string, candidateCommit: string,
   options?: { gitStoreDir?: string; hostBaseCommit?: string; driftedFiles?: readonly string[] },
@@ -228,7 +203,6 @@ export function prepareApplyCandidate(
   if (!check.ok) return { ok: false, appliedFiles: [], error: `候选改动无法干净应用到当前工作区（可能基线已漂移）：${check.stderr.trim()}` };
   return { ok: true, appliedFiles, patch: patch.stdout };
 }
-
 export function applyPreparedPatch(repoRoot: string, patch: Buffer): { ok: boolean; error?: string } {
   if (patch.length === 0) return { ok: true };
   const apply = runGitBuffer(repoRoot, ["apply", "--whitespace=nowarn"], patch);

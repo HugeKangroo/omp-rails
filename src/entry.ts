@@ -5,12 +5,12 @@ import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import {
-  evaluateToolPolicy, fallbackReadOnlyAgentNames, HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGitStageOrCommitCommand,
+  evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand,
   isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision,
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
-import { extractAskHumanAnswers } from "./core/tool-observation.ts";
-import { isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
+import { extractAskHumanAnswers, extractContentText } from "./core/tool-observation.ts";
+import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
 import {
   buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, detectHostPromptAnchorDrift,
@@ -22,24 +22,20 @@ import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
-
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
   if (typeof raw === "boolean") return raw;
   if (typeof raw === "function") { try { return raw.call(ctx, cwd) === true; } catch { return false; } }
   return false;
 }
-
 function sameToolSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const setA = new Set(a);
   return setA.size === b.length && b.every((item) => setA.has(item));
 }
-
 function dispatchPolicyDecision(decision: PolicyDecision): { block: true; reason: string } | undefined {
   return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
 }
-
 function createToolSurfaceManager(pi: any) {
   let prior: { cwd: string; mode: RailsSettings["mode"]; baseline: string[]; applied: string[] } | undefined;
   return async (mode: RailsSettings["mode"], keepDeliveryTools: boolean, ctx: any, directActive = false) => {
@@ -61,7 +57,6 @@ function createToolSurfaceManager(pi: any) {
     }
   };
 }
-
 function resolveSessionId(ctx: any): string | undefined {
   const sm = ctx?.sessionManager;
   const file = typeof sm?.getSessionFile === "function" ? sm.getSessionFile() : undefined;
@@ -69,7 +64,6 @@ function resolveSessionId(ctx: any): string | undefined {
   const id = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
   return normalizeSessionId(typeof id === "string" ? id : undefined);
 }
-
 async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
   const waitList: Promise<void>[] = [];
   for (const scheduler of schedulers) {
@@ -81,7 +75,6 @@ async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<v
   try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
-
 function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
   if (!run || !hasHumanInput) return undefined;
   return {
@@ -90,7 +83,6 @@ function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: R
     paused: prior?.runId === run.runId ? new Set(prior.paused) : new Set(),
   };
 }
-
 function createTurnTracker(pi: any) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined, handoff: { cwd: string; runId: string; texts: string[] } | undefined;
@@ -143,7 +135,6 @@ function createTurnTracker(pi: any) {
     },
   };
 }
-
 function createExtensionRuntimeCaches() {
   const schedulers = new Map<string, DagScheduler>();
   const gitRootCache = new Map<string, string>();
@@ -167,7 +158,6 @@ function createExtensionRuntimeCaches() {
   };
   return { schedulers, resolveRepoKey, getScheduler };
 }
-
 async function autoResumeIfInterrupted(
   bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, run: RunState | null,
 ): Promise<RunState | null> {
@@ -180,7 +170,6 @@ async function autoResumeIfInterrupted(
     return resumed;
   } catch (err) { void err; return run; }
 }
-
 function attachInterruptedRetryShortcut(
   bindings: ToolBindingDeps, ctx: any, cwd: string,
   loadSettings: (ctx: any, cwd: string) => RailsSettings,
@@ -199,9 +188,7 @@ function attachInterruptedRetryShortcut(
     },
   );
 }
-
 const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
-
 function registerMainToolHooks(
   pi: any,
   deps: {
@@ -218,6 +205,14 @@ function registerMainToolHooks(
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
+      if (ctx?.agent?.kind !== "sub" && ev?.toolName === "task" && ev?.isError !== true && !deps.isDirectActive()
+        && Array.isArray(ev?.content) && deps.loadSettings(ctx, cwd).mode === "native_prompt") {
+        const det = ev?.details as { async?: unknown; jobId?: unknown; jobs?: unknown[] } | undefined;
+        const isAsync = Boolean(det?.async || det?.jobId || det?.jobs?.length || /(?:jobs|proc|agent):\/\/|\bwait\b|background/i.test(extractContentText(ev.content)));
+        if (isAsync) {
+          return { content: [...ev.content, { type: "text", text: "\n[后台只读侦察已启动：请勿轮询状态，直接简报并结束本轮，完成后会自动唤醒主会话。]" }] };
+        }
+      }
       return;
     }
     const trusted = resolveProjectTrust(ctx, cwd);
@@ -240,7 +235,6 @@ function registerMainToolHooks(
     return undefined;
   });
 }
-
 function createHostPromptDriftTracker() {
   let warned = false, missing: string[] = [];
   return {
@@ -259,7 +253,6 @@ function createHostPromptDriftTracker() {
     },
   };
 }
-
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();

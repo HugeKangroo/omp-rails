@@ -219,12 +219,15 @@ export function filterUserInputEdits(cwd: string, inputEdits: readonly string[])
     return !Object.hasOwn(selfApplied, rel) || !matchesSelfAppliedFingerprint(realRoot, rel, selfApplied[rel]);
   });
 }
+const blobDirOf = (backups: readonly UndoFileBackup[]): string | undefined => {
+  const firstBlob = backups.find((b) => b.blobPath)?.blobPath;
+  return firstBlob ? path.dirname(firstBlob) : undefined;
+};
 export function saveApplyUndoRecord(
   cwd: string, meta: { runId: string; baseCommit?: string; candidateCommit?: string; targetRoot?: string; autoApplied?: boolean },
   preBackups: readonly UndoFileBackup[], finalized: boolean,
 ): void {
-  const prevRecord = parseUndoJson(readUndoRecordRaw(cwd));
-  const firstBlob = preBackups.find((b) => b.blobPath)?.blobPath, undoBlobDir = firstBlob ? path.dirname(firstBlob) : undefined;
+  const prevRecord = parseUndoJson(readUndoRecordRaw(cwd)), undoBlobDir = blobDirOf(preBackups);
   const carried = collectCarryBlobs(prevRecord, undoBlobDir);
   const selfApplied = finalized
     ? computeNextSelfApplied(cwd, prevRecord?.selfApplied, preBackups, meta.targetRoot, meta.autoApplied === true)
@@ -240,9 +243,8 @@ export function saveApplyUndoRecord(
   if (finalized && carried.length > 0) cleanupStaleBlobRefs(cwd, carried, undoBlobDir);
 }
 export function rollbackPreApplyUndoRecord(cwd: string, prevRaw: string | null, failedBackups: readonly UndoFileBackup[], failedTargetRoot?: string): void {
-  const undoFile = path.join(cwd, UNDO_FILE_REL);
+  const undoFile = path.join(cwd, UNDO_FILE_REL), failedDir = blobDirOf(failedBackups);
   if (prevRaw !== null) writeUndoRaw(cwd, prevRaw); else rmSync(undoFile, { force: true });
-  const firstBlob = failedBackups.find((b) => b.blobPath)?.blobPath, failedDir = firstBlob ? path.dirname(firstBlob) : undefined;
   if (!failedDir) return;
   const prevParsed = parseUndoJson(prevRaw);
   const prevKeep = new Set([prevParsed?.undoBlobDir, ...(prevParsed?.prevUndoBlobDirs ?? []).map((r) => r.dir)].filter(Boolean));
@@ -292,16 +294,22 @@ function precheckUndoEntries(rootCwd: string, targetRoot: string, record: ApplyU
   }
   return { safeEntries, skippedFiles, driftedFiles, missingFingerprint, gitBlobs };
 }
-function restoreSingleContentEntry(targetRoot: string, entry: UndoFileBackup, gitBlobs: ReadonlyMap<string, Buffer>): boolean {
+function restoreUndoEntry(targetRoot: string, entry: UndoFileBackup, gitBlobs: ReadonlyMap<string, Buffer>): boolean {
   if (hasSymlinkAncestor(targetRoot, entry.relPath)) return false;
-  const abs = path.join(targetRoot, entry.relPath);
-  const cur = safeLstat(abs);
-  if (cur && (entry.isSymlink || cur.isSymbolicLink() || cur.isDirectory())) rmSync(abs, { force: true, recursive: cur.isDirectory() });
-  mkdirSync(path.dirname(abs), { recursive: true });
-  if (entry.isSymlink && typeof entry.symlinkTarget === "string") {
-    symlinkSync(entry.symlinkTarget, abs);
+  const abs = path.join(targetRoot, entry.relPath), cur = safeLstat(abs);
+  if (!entry.existed) {
+    if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
+    pruneEmptyParents(targetRoot, entry.relPath, entry.keepParentDir);
     return true;
   }
+  if (entry.isDir) {
+    if (cur && !cur.isDirectory()) rmSync(abs, { force: true });
+    mkdirSync(abs, { recursive: true });
+    return true;
+  }
+  if (cur && (entry.isSymlink || cur.isSymbolicLink() || cur.isDirectory())) rmSync(abs, { force: true, recursive: cur.isDirectory() });
+  mkdirSync(path.dirname(abs), { recursive: true });
+  if (entry.isSymlink && typeof entry.symlinkTarget === "string") { symlinkSync(entry.symlinkTarget, abs); return true; }
   if (entry.blobPath) copyFileSync(entry.blobPath, abs, constants.COPYFILE_FICLONE);
   else writeFileSync(abs, entry.restoreFromGitBase ? gitBlobs.get(entry.relPath)! : Buffer.from(entry.contentBase64!, "base64"));
   if (typeof entry.mode === "number") { try { chmodSync(abs, entry.mode); } catch (err) { void err; } }
@@ -328,23 +336,12 @@ export function restoreLastApplyUndo(cwd: string, expectedRunId?: string): Resto
     const list = [...check.skippedFiles].sort().join(", ");
     return failUndo(`撤回已中止：以下文件缺少完整恢复副本（${list}），无法保证完整一键还原。未修改任何文件，恢复材料已保留在 ${UNDO_FILE_REL}。`, check.skippedFiles);
   }
-  const restoredFiles: string[] = [];
-  for (const entry of check.safeEntries.filter((e) => !e.existed).sort((a, b) => b.relPath.length - a.relPath.length)) {
-    if (hasSymlinkAncestor(targetRoot, entry.relPath)) continue;
-    const abs = path.join(targetRoot, entry.relPath), cur = safeLstat(abs);
-    if (cur) rmSync(abs, { force: true, recursive: cur.isDirectory() });
-    pruneEmptyParents(targetRoot, entry.relPath, entry.keepParentDir);
-    restoredFiles.push(entry.relPath);
-  }
-  for (const entry of check.safeEntries.filter((e) => e.existed && e.isDir).sort((a, b) => a.relPath.length - b.relPath.length)) {
-    if (hasSymlinkAncestor(targetRoot, entry.relPath)) continue;
-    const abs = path.join(targetRoot, entry.relPath), cur = safeLstat(abs);
-    if (cur && !cur.isDirectory()) rmSync(abs, { force: true });
-    mkdirSync(abs, { recursive: true }); restoredFiles.push(entry.relPath);
-  }
-  for (const entry of check.safeEntries.filter((e) => e.existed && !e.isDir)) {
-    if (restoreSingleContentEntry(targetRoot, entry, check.gitBlobs)) restoredFiles.push(entry.relPath);
-  }
+  const ordered = [
+    ...check.safeEntries.filter((e) => !e.existed).sort((a, b) => b.relPath.length - a.relPath.length),
+    ...check.safeEntries.filter((e) => e.existed && e.isDir).sort((a, b) => a.relPath.length - b.relPath.length),
+    ...check.safeEntries.filter((e) => e.existed && !e.isDir),
+  ];
+  const restoredFiles = ordered.filter((entry) => restoreUndoEntry(targetRoot, entry, check.gitBlobs)).map((e) => e.relPath);
   const mismatched = check.safeEntries.filter((e) => e.pre && !fingerprintsEqual(captureWorkspaceFingerprint(targetRoot, e.relPath), e.pre)).map((e) => e.relPath);
   if (mismatched.length > 0) return failUndo(`撤回校验未通过：恢复后的文件指纹与写前原件不一致（${mismatched.sort().join(", ")}），已保留 ${UNDO_FILE_REL} 供核对。`, mismatched);
   if (safeBlobDir) safeRemoveTree(safeBlobDir);

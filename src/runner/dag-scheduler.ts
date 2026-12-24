@@ -15,9 +15,7 @@ import { inspectGitRepo } from "./worktree.ts";
 export type { ApprovedApplyTarget } from "./run-delivery.ts";
 export { loadActiveRun, runStateFilePath } from "./run-lock.ts";
 export type { SchedulerRuntime };
-
 const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
-
 export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
 export class DagScheduler {
   private readonly sessionId?: string;
@@ -33,20 +31,19 @@ export class DagScheduler {
 
   constructor(sessionId?: string) { this.sessionId = lock.normalizeSessionId(sessionId); }
   getRun(): RunState | null { return this.run; }
-  hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && (this.run.status === "running" || this.run.status === "verifying" || this.run.status === "applying")); }
+  hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && ["running", "verifying", "applying"].includes(this.run.status)); }
   hydrate(cwd: string): RunState | null {
     if (this.activeTasks.size > 0 && this.run) return this.run;
     const loaded = lock.loadActiveRun(cwd, this.sessionId);
-    this.run = loaded ? store.normalizeHydratedRun(loaded) : null;
-    return this.run;
+    return (this.run = loaded ? store.normalizeHydratedRun(loaded) : null);
   }
   private refreshIdleRun(): void { if (this.activeTasks.size === 0 && this.run) this.hydrate(this.run.cwd); }
   private assertNotOwnedElsewhere(run: RunState, verb: string): void {
     if (this.activeTasks.size === 0 && lock.isActivelyOwnedElsewhere(run)) throw new Error(`当前计划 (${run.runId}) 正由另一执行者运行中，无法在当前窗口${verb}。`);
   }
-  private prepareMutableRun(verb: string, blockCompleted = true): RunState {
+  private prepareMutableRun(verb: string, options: { blockCompleted?: boolean; allowApplyFailed?: boolean } | boolean = true): RunState {
     this.refreshIdleRun();
-    const run = store.assertRunMutable(this.run, verb, blockCompleted);
+    const run = store.assertRunMutable(this.run, verb, options);
     this.assertNotOwnedElsewhere(run, verb);
     return run;
   }
@@ -217,9 +214,7 @@ export class DagScheduler {
   }
 
   async cancelRun(stepId?: string): Promise<RunState> {
-    this.refreshIdleRun();
-    const runRef = store.assertRunMutable(this.run, "取消", { blockCompleted: true, allowApplyFailed: !stepId });
-    this.assertNotOwnedElsewhere(runRef, "取消");
+    const runRef = this.prepareMutableRun("取消", { blockCompleted: true, allowApplyFailed: !stepId });
     const changed = store.markTargetStepsCancelled(runRef, stepId);
     if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; }
     this.abortTargets(changed, !stepId, stepId);

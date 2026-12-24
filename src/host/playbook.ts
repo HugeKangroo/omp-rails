@@ -78,12 +78,12 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
         + "(split 2+ independent tracks into parallel `steps[]`). Brief and end turn for automatic wakeup."
       : [
           "# Delegation",
-          '- Scout vs direct `dag_run`: spawn read-only `task(agent="scout")` (parallel batch allowed) ONLY when you need repo facts to align with the user or decide how to split parallel work; '
-            + "if the goal is clear and simply needs reading before editing/checking, dispatch `dag_run` directly in one shot.",
+          '- Scout vs direct `dag_run`: spawn read-only `task(agent="scout")` (parallel batch allowed) ONLY when you need repo facts to align with the user or decide how to split parallel work — '
+            + "NEVER launch overlapping `scout` + `dag_run` on the same question in one turn; if the goal is clear, dispatch `dag_run` directly in one shot.",
           "- Multi-track work (2+ independent sub-goals, dimensions, or disjoint outputs — code, docs, research, ops): "
             + "split into parallel `dag_run` `steps[]` with `dependsOn` only on synthesis/verification.",
           "- Pure event-driven dispatch: after launching `task(scout)` or `dag_run`, brief concisely and end your turn immediately — "
-            + "results wake you automatically (never poll status or kill running steps via `proc://.../kill`).",
+            + 'results wake you automatically (to abandon a redundant run use `dag_control(action="cancel")`, never `steer` to urge stopping, and never poll status or kill via `proc://.../kill`).',
         ].join("\n")),
   },
   {
@@ -168,7 +168,7 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
   }
   if (run.status === "running" || run.status === "verifying") {
     return "当前阶段规程（运行中）：简报进展并立即结束本轮等待自动唤醒，勿轮询 dag_control(status) 或用 proc://.../kill 中止步骤；"
-      + '后台未完切勿拿主会话粗读提前下最终结论；运行中纠偏用 dag_control(action="steer")，追加下游用 extend。';
+      + '后台未完切勿拿主会话粗读提前下最终结论；改需求用 dag_control(action="steer")（排队用 deliverAs="followUp"），已无需继续欲放弃时调 cancel（禁调 steer 催停），追加下游用 extend。';
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"

@@ -3,11 +3,7 @@ import { collectSensitiveGovernance, findImmutableViolations, loadProjectDocSync
 import { normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths } from "./tool-observation.ts";
-import { isGuidedMode, type RailsMode, type RunState, type StepMode } from "./types.ts";
-
-export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
-export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
-
+import { HARNESS_TOOL_SET, isGuidedMode, type RailsMode, type RunState, type StepMode } from "./types.ts";
 const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
 const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
 const PURE_LOCAL_GIT_SEG_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|-\S+))*\s+[a-z][a-z0-9-]*(?:$|\s)/;
@@ -24,63 +20,46 @@ const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root",
 const ACTIVE_DRIFT_STATUSES = new Set(["running", "verifying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
 const DELIVERY_RUN_STATUSES = new Set([...ACTIVE_DRIFT_STATUSES, "failed"]);
 const SCOUT_DELEGATED_SEARCH_TOOLS = new Set(["glob", "find", "grep", "ast_grep"]);
-
 type PolicyActor = "main" | "recursive" | "worker";
 export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1" | "L2" | "L3"; reason: string };
-
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
   directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean;
   immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>;
 }
 interface AgentDefLike { name?: unknown; source?: unknown; tools?: unknown; }
-
-function readBundledAgents(pi: any): AgentDefLike[] {
-  const raw = pi?.pi?.BUNDLED_AGENTS;
-  const list = typeof raw === "function" ? raw() : raw;
+export function readBundledAgents(pi: any): AgentDefLike[] {
+  const raw = pi?.pi?.BUNDLED_AGENTS, list = typeof raw === "function" ? raw() : raw;
   return Array.isArray(list) ? list as AgentDefLike[] : [];
 }
-
 function isVerifiedReadOnlyAgent(pi: any, agent: AgentDefLike): boolean {
   if (typeof pi?.pi?.isReadOnlyAgent !== "function") return false;
-  try { return Boolean(pi.pi.isReadOnlyAgent(agent)); } catch (err) { void err; return false; }
+  try { return Boolean(pi.pi.isReadOnlyAgent(agent)); } catch { return false; }
 }
-
 function collectReadOnlyNames(pi: any, agents: readonly AgentDefLike[], trusted: boolean): Set<string> {
   const out = new Set<string>();
   for (const raw of agents) {
     const name = typeof raw?.name === "string" ? raw.name.trim().toLowerCase() : "";
-    if (!name || (!trusted && raw.source === "project")) continue;
-    if (isVerifiedReadOnlyAgent(pi, raw)) out.add(name);
+    if (name && (trusted || raw.source !== "project") && isVerifiedReadOnlyAgent(pi, raw)) out.add(name);
   }
   return out;
 }
-
 export function fallbackReadOnlyAgentNames(pi: any): ReadonlySet<string> {
   const bundled = readBundledAgents(pi);
   if (bundled.length) return collectReadOnlyNames(pi, bundled, true);
-  if (typeof pi?.pi?.discoverAgents !== "function" && typeof pi?.pi?.isReadOnlyAgent === "function") return new Set(["scout"]);
-  return new Set();
+  return typeof pi?.pi?.discoverAgents !== "function" && typeof pi?.pi?.isReadOnlyAgent === "function" ? new Set(["scout"]) : new Set();
 }
-
 export async function resolveReadOnlyAgentNames(pi: any, cwd: string, trusted: boolean): Promise<ReadonlySet<string>> {
   if (typeof pi?.pi?.discoverAgents !== "function") return fallbackReadOnlyAgentNames(pi);
   try {
     const discovered = await pi.pi.discoverAgents(cwd);
-    const list: AgentDefLike[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
-    return collectReadOnlyNames(pi, list, trusted);
-  } catch (err) {
-    void err;
-    const bundled = readBundledAgents(pi);
-    return bundled.length ? collectReadOnlyNames(pi, bundled, true) : new Set();
-  }
+    return collectReadOnlyNames(pi, Array.isArray(discovered?.agents) ? discovered.agents : [], trusted);
+  } catch { return collectReadOnlyNames(pi, readBundledAgents(pi), true); }
 }
-
 const ALLOW: PolicyDecision = { action: "allow" };
 const block = (level: "L1" | "L2" | "L3", reason: string): PolicyDecision => ({ action: "block", level, reason });
 const strictBlock = (name: string): PolicyDecision =>
   block("L1", `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`);
-
 export function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
   const raw: string = typeof ev?.input?.command === "string" ? ev.input.command.trim() : "";
@@ -92,11 +71,9 @@ export function isHarnessToolCall(toolName: string, ev: any): boolean {
   const clean = header.replace(/\s+2>(?:&1|\/dev\/null)\b/g, "");
   return Boolean(clean && HARNESS_BASH_CMD_RE.test(clean) && !/[;&<>`$]|\|\|/.test(clean));
 }
-
 export function isGitStageOrCommitCommand(command: unknown): boolean {
   return typeof command === "string" && GIT_STAGE_OR_COMMIT_RE.test(command);
 }
-
 export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): boolean {
   if (!toolName) return false;
   const low = toolName.toLowerCase();
@@ -107,7 +84,6 @@ export function isMainVisibleTool(pi: any, toolName: string, mode: RailsMode): b
   if (isHostReadOnlyTool(pi, toolName) || isHostSessionMetaTool(pi, toolName)) return true;
   return classifyToolCapability(pi, toolName) === "read_only";
 }
-
 export function isPureLocalGitCommand(command: string): boolean {
   const stripped = stripGitHeredocLines(command).trim();
   if (!stripped || /\$\(|`/.test(stripped.replace(/'[^']*'/g, "''"))) return false;
@@ -120,12 +96,10 @@ export function isPureLocalGitCommand(command: string): boolean {
   const segments = unquoted.split(/(?:\n|&&|;)+/).map((seg) => seg.trim()).filter(Boolean);
   return segments.length > 0 && segments.every((seg) => PURE_LOCAL_GIT_SEG_RE.test(seg));
 }
-
 function unquoteToken(raw: string): string {
   const s = raw.trim();
   return (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")) ? s.slice(1, -1) : s;
 }
-
 function stripGitHeredocLines(command: string): string {
   const lines = command.split(/\r?\n/), kept: string[] = [];
   for (let i = 0; i < lines.length; i += 1) {
@@ -139,7 +113,6 @@ function stripGitHeredocLines(command: string): string {
   }
   return kept.join("\n");
 }
-
 function collectSegmentProtectedTargets(trimmed: string, targets: string[]): void {
   const parts = trimmed.match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
   let idx = 0;
@@ -159,7 +132,6 @@ function collectSegmentProtectedTargets(trimmed: string, targets: string[]): voi
     }
   }
 }
-
 function extractBashProtectedTargets(command: string): string[] {
   const targets: string[] = [];
   for (const seg of stripGitHeredocLines(command).split(/(?:\n|&&|\|\||[;|])+/)) {
@@ -168,7 +140,6 @@ function extractBashProtectedTargets(command: string): string[] {
   }
   return targets;
 }
-
 function normalizeRepoTargets(rawPaths: readonly string[], cwd: string, repoRoot: string): string[] {
   const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
   return rawPaths.map((file) => {
@@ -179,7 +150,6 @@ function normalizeRepoTargets(rawPaths: readonly string[], cwd: string, repoRoot
     return parent.escapesWorkspace ? "" : path.posix.join(parent.relPath, path.basename(abs));
   }).filter(Boolean);
 }
-
 function checkProtectedPaths(rawPaths: readonly string[], cwd: string, repoRoot: string, trusted: boolean): PolicyDecision | null {
   const files = normalizeRepoTargets(rawPaths, cwd, repoRoot);
   if (!files.length) return null;
@@ -190,18 +160,18 @@ function checkProtectedPaths(rawPaths: readonly string[], cwd: string, repoRoot:
   if (!sensitive.size) return null;
   return block("L2", `本次修改已拦截，未执行。受保护文件（${[...sensitive].join(", ")}）须由主会话通过 dag_run 隔离修改，预览并经用户确认后写回，勿直接覆写。`);
 }
-
+function serializeToolPathFields(pi: any, name: string, low: string, inp: unknown): string {
+  if ((PATH_INSPECT_TOOLS.has(low) || isHostReadOnlyTool(pi, name)) && inp && typeof inp === "object" && !Array.isArray(inp)) {
+    const fields = PATH_FIELD_KEYS.map((k) => (inp as Record<string, unknown>)[k]).filter((v) => v !== undefined);
+    return fields.length ? JSON.stringify(fields) : "";
+  }
+  return typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
+}
 function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | undefined): PolicyDecision | null {
   if (!run || !DELIVERY_RUN_STATUSES.has(run.status)) return null;
   const name = String(ev?.toolName ?? ""), low = name.toLowerCase();
   if (NON_FS_TOOLS.has(low)) return null;
-  const inp = ev?.input;
-  const raw = (PATH_INSPECT_TOOLS.has(low) || isHostReadOnlyTool(pi, name)) && inp && typeof inp === "object" && !Array.isArray(inp)
-    ? (() => {
-        const fields = PATH_FIELD_KEYS.map((k) => (inp as Record<string, unknown>)[k]).filter((v) => v !== undefined);
-        return fields.length ? JSON.stringify(fields) : "";
-      })()
-    : (typeof inp === "string" ? inp : JSON.stringify(inp ?? ""));
+  const raw = serializeToolPathFields(pi, name, low, ev?.input);
   if (!raw) return null;
   if (INTERNAL_RUN_STATE_RE.test(raw)) {
     return block("L3", "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。");
@@ -212,7 +182,6 @@ function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | u
   if (!INTERNAL_WORKSPACE_RE.test(raw) && !roots.some((dir) => raw.includes(dir))) return null;
   return block("L3", "本次操作已拦截，未执行。禁止主会话直接改写或通过命令复制隔离工作区文件；写回必须经 dag_apply 取得确认。");
 }
-
 function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   const command = typeof input.ev?.input?.command === "string" ? input.ev.input.command : "";
   if (!command.trim()) return ALLOW;
@@ -236,7 +205,6 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   }
   return ALLOW;
 }
-
 function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, patterns?: readonly string[]): PolicyDecision | null {
   if (!patterns?.length || !rawPaths.length) return null;
   const rels = normalizeRepoTargets(rawPaths, cwd, cwd);
@@ -244,7 +212,6 @@ function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, pat
   if (!hits.length) return null;
   return block("L2", `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`);
 }
-
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), cls = classifyToolCapability(input.pi, rawName);
   const stepMode = input.stepMode ?? "write";
@@ -272,7 +239,6 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (!input.readOnlyRepair || (stepMode === "write" && cls !== "external")) return ALLOW;
   return block("L2", `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`);
 }
-
 function isReadOnlyTaskItem(item: unknown, allowed: ReadonlySet<string>): boolean {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
   const rec = item as Record<string, unknown>;
@@ -280,7 +246,6 @@ function isReadOnlyTaskItem(item: unknown, allowed: ReadonlySet<string>): boolea
   const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : "";
   return Boolean(agent && allowed.has(agent));
 }
-
 function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return ALLOW;
   const inp = input.ev?.input;
@@ -297,7 +262,6 @@ function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
       + "改文件、跑测或外部操作请交由 dag_run 隔离执行，或经 dag_control(action=\"direct\", reason=\"...\") 确认切原生。",
   );
 }
-
 function isDirectoryRead(ev: any, cwd: string): boolean {
   const inp = ev?.input && typeof ev.input === "object" && !Array.isArray(ev.input) ? ev.input as Record<string, unknown> : null;
   const raw = typeof inp?.path === "string" ? inp.path : (typeof inp?.file_path === "string" ? inp.file_path : "");
@@ -305,7 +269,6 @@ function isDirectoryRead(ev: any, cwd: string): boolean {
   if (!clean || /^[a-z][a-z\d+.-]*:\/\//i.test(clean)) return false;
   return Boolean(safeLstat(path.resolve(cwd, clean), true)?.isDirectory());
 }
-
 function scoutDelegatedBlock(label: string): PolicyDecision {
   return block(
     "L1",
@@ -313,14 +276,12 @@ function scoutDelegatedBlock(label: string): PolicyDecision {
       + "（已知具体文件路径、图片、报告或 skill:// 可直接用 read）；如需主会话直用搜索工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
   );
 }
-
 function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: string): PolicyDecision | null {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return null;
   const dirRead = low === "read" && isDirectoryRead(input.ev, input.cwd);
   if (!SCOUT_DELEGATED_SEARCH_TOOLS.has(low) && !dirRead) return null;
   return scoutDelegatedBlock(dirRead ? "read 目录列举" : name);
 }
-
 function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
   if (low === "wait") {
     return block("L1", "本次 wait 已拦截，未执行。主会话采用事件驱动调度，派发只读 scout 或 dag_run 后直接简报并结束本轮即可，结果完成后会自动唤醒。");
@@ -331,7 +292,6 @@ function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
       + "若用户明确要求不用后台直连工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
   );
 }
-
 export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor === "worker") return evaluateWorkerToolPolicy(input);
   if (input.mode === "off") return ALLOW;

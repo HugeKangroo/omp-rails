@@ -2,9 +2,7 @@ import path from "node:path";
 import { normalizeRelPath } from "./paths.ts";
 import { extractContentText } from "./tool-observation.ts";
 import type { RecentDeliveryAnchor, RunState } from "./types.ts";
-
 export interface InlineBudgetTracker { readonly totalChars: number; remainingChars: number; }
-
 const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000;
 const MIN_INLINE_BUDGET_CHARS = 16_000;
 const MAX_INLINE_BUDGET_CHARS = 300_000;
@@ -16,21 +14,17 @@ const ANY_HEADING_RE = /^(#{1,3})\s+\S/;
 const REPORT_MARKER_RE = /\n?\[完整报告:\s*[^\]]+\]\s*$/g;
 const DIFF_CHUNK_SPLIT_RE = /^(?=diff --(?:git|cow) )/m;
 const DIFF_HEADER_RE = /^diff --(?:git|cow) ("(?:\\.|[^"\\])*"|\S+) ("(?:\\.|[^"\\])*"|\S+)/;
-
 const positiveNum = (v: unknown): number | undefined => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
-
 function readHostContextWindow(ctx: any): number | undefined {
   if (typeof ctx?.getContextUsage !== "function") return undefined;
   try { return positiveNum(ctx.getContextUsage()?.contextWindow); } catch { return undefined; }
 }
-
 function appendTextToMessage(msg: any, line: string): any {
   const content = msg?.content;
   if (typeof content === "string") return { ...msg, content: content ? `${content}\n${line}` : line };
   if (Array.isArray(content)) return { ...msg, content: [...content, { type: "text", text: `\n${line}` }] };
   return msg;
 }
-
 export function appendTailBlocksToMessages(messages: unknown, additions: readonly string[]): { messages: unknown[] } | undefined {
   if (!Array.isArray(messages) || messages.length === 0 || additions.length === 0) return undefined;
   const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
@@ -45,7 +39,6 @@ export function appendTailBlocksToMessages(messages: unknown, additions: readonl
   if (filtered.length === 0) return undefined;
   return { messages: [...messages.slice(0, -1), appendTextToMessage(last, filtered.join("\n\n"))] };
 }
-
 function trimCleanly(text: string, maxChars: number): string {
   const flat = text.replace(/\r/g, "").trim();
   if (flat.length <= maxChars) return flat;
@@ -53,37 +46,39 @@ function trimCleanly(text: string, maxChars: number): string {
   const cut = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf("。"), slice.lastIndexOf(". "));
   return `${(cut > Math.floor(maxChars * 0.55) ? slice.slice(0, cut + 1) : slice).trimEnd()}…`;
 }
-
 export function resolveModelContextWindow(model?: unknown, hostCtx?: any): number {
   return positiveNum((model as any)?.contextWindow)
     ?? positiveNum(hostCtx?.model?.contextWindow)
     ?? readHostContextWindow(hostCtx)
     ?? DEFAULT_MODEL_CONTEXT_WINDOW;
 }
-
 export function resolveInlineCharBudget(model?: unknown, hostCtx?: any): number {
   const computed = Math.floor(resolveModelContextWindow(model, hostCtx) * INLINE_BUDGET_RATIO * CONSERVATIVE_CHARS_PER_TOKEN);
   return Math.max(MIN_INLINE_BUDGET_CHARS, Math.min(MAX_INLINE_BUDGET_CHARS, computed));
 }
-
 export function createInlineBudget(maxChars = resolveInlineCharBudget()): InlineBudgetTracker {
   const safe = Math.floor(positiveNum(maxChars) ?? resolveInlineCharBudget());
   return { totalChars: safe, remainingChars: safe };
 }
-
 export function tryConsumeInlineBudget(budget: InlineBudgetTracker | undefined, text: string): boolean {
   if (!budget) return true;
   if (text.length > budget.remainingChars) return false;
   budget.remainingChars -= text.length;
   return true;
 }
-
-export function consumeInlineOrForce(budget: InlineBudgetTracker | undefined, text: string, hasDiskCopy: boolean): boolean {
-  if (hasDiskCopy) return tryConsumeInlineBudget(budget, text);
-  if (budget) budget.remainingChars = Math.max(0, budget.remainingChars - text.length);
-  return true;
+export function formatInlineOrOffloadBlock(
+  head: string, body: string | undefined, filePath: string | undefined,
+  budget: InlineBudgetTracker | undefined, offloadNotice: string, showSavedLine = false,
+): string {
+  const fits = Boolean(body) && (filePath
+    ? tryConsumeInlineBudget(budget, body!)
+    : (budget && (budget.remainingChars = Math.max(0, budget.remainingChars - body!.length)), true));
+  if (fits) {
+    const saved = showSavedLine && filePath ? `\nSaved verbatim at ${filePath}.` : "";
+    return `${head}${saved}\n~~~~\n${body}\n~~~~`;
+  }
+  return `${head}\n${offloadNotice}`;
 }
-
 function findSummaryHeadingBody(cleaned: string): string | null {
   const lines = cleaned.split(/\r?\n/);
   for (let i = 0; i < lines.length; i += 1) {
@@ -101,12 +96,10 @@ function findSummaryHeadingBody(cleaned: string): string | null {
   }
   return null;
 }
-
 function extractCleanedAndHeading(rawText: string): { cleaned: string; headingBody: string | null } {
   const cleaned = rawText.replace(REPORT_MARKER_RE, "").trim();
   return { cleaned, headingBody: cleaned ? findSummaryHeadingBody(cleaned) : null };
 }
-
 export function extractSemanticSummarySection(
   rawText: string,
   options: { headingMaxChars?: number; inlineMaxChars?: number } = {},
@@ -121,12 +114,10 @@ export function extractSemanticSummarySection(
   }
   return cleaned.length <= inlineMax ? { text: cleaned, fromHeading: false, complete: true } : { text: "", fromHeading: false, complete: false };
 }
-
 export function extractControlPlaneSummary(rawText: string, maxChars = 420): string {
   const { cleaned, headingBody } = extractCleanedAndHeading(rawText);
   return cleaned ? trimCleanly(headingBody ?? cleaned, maxChars) : "";
 }
-
 function unquoteDiffPath(token: string): string {
   let raw = token;
   if (raw.startsWith('"') && raw.endsWith('"')) {
@@ -134,7 +125,6 @@ function unquoteDiffPath(token: string): string {
   }
   return normalizeRelPath(raw.replace(/^[ab]\//, ""));
 }
-
 function buildTargetPathSet(paths: readonly string[], scopeDir?: string): Set<string> {
   const set = new Set<string>();
   const normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
@@ -146,7 +136,6 @@ function buildTargetPathSet(paths: readonly string[], scopeDir?: string): Set<st
   }
   return set;
 }
-
 export function filterApprovalDiffPatch(diffPatch: string, mustReviewPaths: readonly string[], scopeDir?: string): string {
   const trimmed = diffPatch.trim();
   if (!trimmed || mustReviewPaths.length === 0) return "";
@@ -161,7 +150,6 @@ export function filterApprovalDiffPatch(diffPatch: string, mustReviewPaths: read
   });
   return kept.join("\n\n").trim();
 }
-
 function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null {
   if (!run || run.undone || (run.status !== "completed" && run.status !== "applied")) return null;
   const passed = run.steps.filter((s) => s.status === "passed");
@@ -179,7 +167,6 @@ function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null 
     finishedAt: run.updatedAt,
   };
 }
-
 export function collectRecentDeliveryAnchors(prior: RunState | null, excludeRunId?: string): RecentDeliveryAnchor[] {
   const merged: RecentDeliveryAnchor[] = [];
   const seen = new Set<string>(excludeRunId ? [excludeRunId] : []);

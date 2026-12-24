@@ -1,25 +1,39 @@
-import type { ActionRetry, DeliveryPolicy, JoinPolicy, RunState, RunStatus, StepInput, StepMode, StepState } from "./types.ts";
-
+import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState, type RunStatus, type StepInput, type StepMode, type StepState } from "./types.ts";
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
 const MAX_VERIFY_COMMAND_CHARS = 500;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const STEP_MODES = new Set<StepMode>(["read", "check", "action", "write"]);
-
+const HARNESS_VERIFY_SEG_RE = /^\s*(?:env\s+)?(?:[A-Za-z_]\w*=\S*\s+)*(dag_run|dag_control|dag_apply|project_audit)(?:$|[\s()])/;
 export const isValidVerifyCommand = (command: string): boolean =>
   command.length > 0 && command.length <= MAX_VERIFY_COMMAND_CHARS && !/[\x00\r\n]/.test(command);
-
+export function findHarnessToolInVerifyCommand(command: string): string | null {
+  for (const seg of command.split(/(?:\n|&&|\|\||[;|])+/)) {
+    const hit = HARNESS_VERIFY_SEG_RE.exec(seg)?.[1];
+    if (hit) return hit;
+  }
+  return null;
+}
+export function assertValidVerifyCommands(commands: readonly string[] | undefined, scopeLabel: string): void {
+  for (const cmd of commands ?? []) {
+    if (!isValidVerifyCommand(cmd)) {
+      throw new Error(`${scopeLabel} has an invalid verify command (must be a single line <= ${MAX_VERIFY_COMMAND_CHARS} chars with no newlines; use ';' or a script file).`);
+    }
+    const tool = findHarnessToolInVerifyCommand(cmd);
+    if (tool) {
+      throw new Error(`${scopeLabel} verify command "${cmd}" invokes main-session OMP tool "${tool}" (not a shell command); call ${tool} directly in the main session and keep verify[] strictly to shell commands.`);
+    }
+  }
+}
 export const cleanStringList = (raw: unknown): string[] | undefined => {
   if (!Array.isArray(raw)) return undefined;
   const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
   return out.length > 0 ? out : undefined;
 };
-
 export function stepCommands(step: Pick<StepInput, "verify" | "handoff">) {
   const extra = step.handoff?.verify?.filter(command => !step.verify?.includes(command));
   return extra?.length ? [...(step.verify ?? []), ...new Set(extra)] : step.verify;
 }
-
 function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): StepState {
   if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
   const id = typeof input.id === "string" ? input.id.trim() : "";
@@ -40,7 +54,6 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
-
 function validateStepFields(step: StepState, steps: readonly StepState[]): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);
@@ -56,12 +69,12 @@ function validateStepFields(step: StepState, steps: readonly StepState[]): void 
   if (step.join === "settled" && step.mode !== "read") {
     throw new Error(`Step "${step.id}" uses join="settled", which is only supported on mode="read" synthesis/comparison steps.`);
   }
-  const badCmd = commands.find((cmd) => !isValidVerifyCommand(cmd));
-  if (badCmd !== undefined) {
-    throw new Error(`Step "${step.id}" has an invalid verify command (must be a single line <= ${MAX_VERIFY_COMMAND_CHARS} chars with no newlines; use ';' or a script file).`);
+  assertValidVerifyCommands(commands, `Step "${step.id}"`);
+  const badTool = step.requiredTools?.find((t) => HARNESS_TOOL_SET.has(t.trim()));
+  if (badTool) {
+    throw new Error(`Step "${step.id}" lists main-session OMP tool "${badTool}" in requiredTools; call ${badTool} directly in the main session instead of inside dag_run.`);
   }
 }
-
 function assertAcyclic(steps: readonly StepState[]): void {
   const remaining = new Map(steps.map(s => [s.id, s]));
   while (remaining.size) {
@@ -70,7 +83,6 @@ function assertAcyclic(steps: readonly StepState[]): void {
     for (const step of wave) remaining.delete(step.id);
   }
 }
-
 const ACTIVE_STEP_STATUSES = new Set<string>(["pending", "running", "paused", "waiting_decision"]);
 export const isStepActive = (step: Pick<StepState, "status">): boolean => ACTIVE_STEP_STATUSES.has(step.status);
 export const endedWithoutPassing = (step: StepState) => step.status === "failed" || step.status === "cancelled" || step.status === "skipped";
@@ -81,7 +93,6 @@ export const skippedStepOutcome = (step: StepState, finishedAt: number): Partial
 });
 export const isStepRetryable = (step: Pick<StepState, "mode" | "retryable">): boolean =>
   step.mode === "action" && step.retryable !== false;
-
 export function assertAcyclicAndBounded(steps: readonly StepState[]): void {
   if (steps.length === 0) throw new Error("Plan must contain at least 1 step.");
   if (steps.length > MAX_STEPS_PER_RUN) throw new Error(`Plan has ${steps.length} steps, exceeding max ${MAX_STEPS_PER_RUN}.`);
@@ -94,13 +105,11 @@ export function assertAcyclicAndBounded(steps: readonly StepState[]): void {
   }
   assertAcyclic(steps);
 }
-
 export function buildDagSteps(inputs: readonly StepInput[], retry?: ActionRetry): StepState[] {
   const steps = inputs.map(s => toInitialStepState(s, retry));
   assertAcyclicAndBounded(steps);
   return steps;
 }
-
 export function extendDagSteps(existing: readonly StepState[], additions: readonly StepInput[], retry?: ActionRetry): StepState[] {
   if (additions.length === 0) throw new Error("extend requires at least 1 new step.");
   const existingById = new Map(existing.map((s) => [s.id, s]));
@@ -119,18 +128,15 @@ export function extendDagSteps(existing: readonly StepState[], additions: readon
   assertAcyclicAndBounded(merged);
   return merged;
 }
-
 const dependencies = (step: StepState, byId: ReadonlyMap<string, StepState>) =>
   step.dependsOn.map(id => byId.get(id)).filter((s): s is StepState => Boolean(s));
 const passed = (step: StepState) => step.status === "passed";
-
 export function isStepReady(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   const deps = dependencies(step, byId);
   if (step.status !== "pending" || deps.length !== step.dependsOn.length) return false;
   if (step.join === "settled") return deps.length > 0 && deps.every(d => !isStepActive(d)) && deps.some(passed);
   return deps.every(passed);
 }
-
 export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   if (step.status !== "pending" && step.status !== "paused") return false;
   const deps = dependencies(step, byId);
@@ -138,13 +144,11 @@ export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, S
   if (step.join === "settled") return !deps.some(isStepActive) && !deps.some(passed);
   return !deps.every(dep => passed(dep) || isStepActive(dep));
 }
-
 const indexById = <T extends { id: string }>(steps: readonly T[]): Map<string, T> => new Map(steps.map((s) => [s.id, s]));
 export const findReadySteps = (steps: readonly StepState[]): StepState[] => {
   const byId = indexById(steps);
   return steps.filter((s) => isStepReady(s, byId));
 };
-
 function ancestorDistances<T>(
   startIds: readonly string[], byId: ReadonlyMap<string, T>, parents: (step: T) => readonly string[],
 ): Map<string, number> {
@@ -156,24 +160,20 @@ function ancestorDistances<T>(
   }
   return dist;
 }
-
 export const collectAncestorDistances = (ids: readonly string[], byId: ReadonlyMap<string, StepState>) =>
   ancestorDistances(ids, byId, s => s.dependsOn);
 export const collectAncestorIds = (ids: readonly string[], byId: ReadonlyMap<string, { dependsOn?: readonly string[] }>) =>
   new Set(ancestorDistances(ids, byId, s => s.dependsOn ?? []).keys());
-
 function pruneDominatedSteps(candidates: readonly StepState[], byId: ReadonlyMap<string, StepState>): StepState[] {
   if (candidates.length <= 1) return [...candidates];
   const covered = collectAncestorDistances(candidates.flatMap(s => s.dependsOn), byId);
   return candidates.filter((s) => !covered.has(s.id));
 }
-
 export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
   const relevant = steps.filter((s) => modes.has(s.mode));
   const ancestors = collectAncestorIds(relevant.flatMap((s) => s.dependsOn ?? []), indexById(steps));
   return new Set(relevant.filter((s) => !ancestors.has(s.id)).map((s) => s.id));
 }
-
 export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepState[]): StepState[] {
   const byId = indexById(steps), result: StepState[] = [], seen = new Set<string>();
   const walk = (cur: StepState): void => {
@@ -186,7 +186,6 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   walk(step);
   return pruneDominatedSteps(result, byId);
 }
-
 export function resolveCommonWriteAncestor(
   steps: readonly StepState[], leftSteps: StepState | readonly StepState[], rightStep: StepState,
 ): { ref?: string; ambiguous?: boolean } {
@@ -198,7 +197,6 @@ export function resolveCommonWriteAncestor(
   const top = pruneDominatedSteps(common, byId);
   return top.length > 1 ? { ambiguous: true } : { ref: top[0]?.commitSha };
 }
-
 export function collectTerminalWriteSteps(steps: readonly StepState[]): StepState[] {
   const writes = steps.filter(s => passed(s) && Boolean(s.commitSha));
   const covered = new Set(writes.flatMap(s => collectUpstreamWriteSteps(s, steps)));
@@ -215,7 +213,6 @@ export const winnerLineageIds = (steps: readonly StepState[], winnerId: string):
 export function isAwaitingWinnerSelect(run: Pick<RunState, "steps" | "deliveryPolicy" | "selectedWinnerStepId">): boolean {
   return run.deliveryPolicy === "select" && !run.selectedWinnerStepId && !run.steps.some(isStepActive) && collectTerminalWriteSteps(run.steps).length > 0;
 }
-
 export function isLinearPlan(steps: readonly StepState[]): boolean {
   if (steps.length <= 1) return true;
   const ids = new Set(steps.map(s => s.id));
@@ -223,7 +220,6 @@ export function isLinearPlan(steps: readonly StepState[]): boolean {
   return steps.every(s => s.dependsOn.length <= 1) && parents.every(id => ids.has(id))
     && parents.length === steps.length - 1 && new Set(parents).size === parents.length;
 }
-
 export function projectRunStatus(steps: readonly StepState[], deliveryPolicy?: DeliveryPolicy, selectedWinnerStepId?: string): RunStatus {
   if (steps.some((s) => s.status === "running")) return "running";
   if (steps.some((s) => s.status === "waiting_decision")) return "waiting_decision";

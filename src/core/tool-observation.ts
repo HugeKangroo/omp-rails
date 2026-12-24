@@ -1,19 +1,14 @@
 import { createHash } from "node:crypto";
 import { isHostReadOnlyTool } from "./settings.ts";
 import type { StepMode } from "./types.ts";
-
 export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
-
 interface ToolResultObservationInput {
   toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
 }
 type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
-
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
 const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
-
 interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; approval?: string | { tier?: string }; }
-
 function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | undefined {
   const all = pi?.getAllTools?.();
   if (!Array.isArray(all)) return undefined;
@@ -21,7 +16,6 @@ function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | 
   return all.find((t: HostToolDescriptor) => t?.name === rawName)
     ?? all.find((t: HostToolDescriptor) => typeof t?.name === "string" && t.name.toLowerCase() === low);
 }
-
 export function classifyToolCapability(pi: any, rawName: string): ToolCapabilityClass {
   const low = rawName.trim().toLowerCase();
   if (!low) return "external";
@@ -35,9 +29,9 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";
   return "external";
 }
-
 export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, readOnlyRepair = false): boolean {
-  if (rawName === "manage_skill") return false;
+  const low = rawName.trim().toLowerCase();
+  if (low === "manage_skill" || low === "task") return false;
   const cls = classifyToolCapability(pi, rawName);
   if (cls === "control") return false;
   if (mode === "read") return cls === "read_only";
@@ -45,7 +39,6 @@ export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, re
   if (mode === "action") return readOnlyRepair ? cls === "read_only" : cls !== "local_file_mutate";
   return readOnlyRepair ? cls !== "external" : true;
 }
-
 export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string): boolean {
   if (mode === "read" || mode === "check") return false;
   const low = rawName.trim().toLowerCase();
@@ -54,7 +47,11 @@ export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: st
   if (mode === "write") return cls === "external";
   return cls === "external" || cls === "local_compute";
 }
-
+export function shouldCaptureToolReceipt(pi: any, mode: StepMode, rawName: string): boolean {
+  if (shouldObserveToolSideEffect(pi, mode, rawName)) return true;
+  if (mode !== "check" || rawName.trim().toLowerCase() === "lsp") return false;
+  return classifyToolCapability(pi, rawName) === "local_compute";
+}
 export function extractDirectWritePaths(ev: ToolResultObservationInput): string[] {
   if (!ev?.input || typeof ev.input !== "object") return [];
   const inp = ev.input as Record<string, unknown>;
@@ -79,20 +76,16 @@ export function extractDirectWritePaths(ev: ToolResultObservationInput): string[
   }
   return [...out];
 }
-
 export const cleanToolResultText = (text: string): string =>
   text.replace(/\x1b\[[0-9;:?]*[A-Za-z]/g, "").trim();
-
 export function extractContentText(content: unknown): string {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
   return content.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text).join("\n");
 }
-
 export function isUnexecutedToolResult(details?: Record<string, unknown>): boolean {
   return details?.__synthetic === true || details?.executed === false;
 }
-
 const SECRET_KEY_ALT = "(?:api[_-]?key|(?<![a-z0-9])(?:[a-z0-9]{1,32}[_-])?token|secret|password|passwd|cookie)";
 const RECEIPT_SECRET_RE = new RegExp(`((?:authorization\\s*:\\s*(?:bearer|basic)\\s+|${SECRET_KEY_ALT}\\s*[:=]\\s*["']?))[^\\s"'&,;}{]+`, "gi");
 const RECEIPT_JSON_SECRET_RE = new RegExp(`("${SECRET_KEY_ALT}"\\s*:\\s*")[^"]*(")`, "gi");
@@ -115,7 +108,6 @@ export function sanitizeReceiptText(raw: string, maxChars = 600): string {
   const omitted = Math.max(1, cleaned.length - headLen - tailLen);
   return `${cleaned.slice(0, headLen)}…[已截断 ${omitted} 字符]…${tailLen > 0 ? cleaned.slice(cleaned.length - tailLen) : ""}`;
 }
-
 const CREDENTIAL_KEY = /(?:token|password|passwd|secret|api[_-]?key|signature|authorization|credential)/i;
 export function queryHint(input: any): string {
   if (typeof input?.command === "string") return sanitizeReceiptText(input.command.trim().replace(/\s+/g, " "), 240);
@@ -130,10 +122,9 @@ export function queryHint(input: any): string {
   const extra = Object.keys(input).filter(k => !CREDENTIAL_KEY.test(k) && input[k] !== target).sort();
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
 }
-
 interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
 interface ObservedSideEffectEvent extends ObservedSideEffectPayload {
-  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
+  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; sideEffect?: boolean;
 }
 export interface ToolLifecycleTracker {
   onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
@@ -144,7 +135,7 @@ export interface ToolLifecycleTracker {
 export function createToolLifecycleTracker(
   pi: any, mode: StepMode, emit?: (ev: ObservedSideEffectEvent) => void,
 ): ToolLifecycleTracker {
-  const pending: Array<{ toolName: string; callId?: string }> = [];
+  const pending: Array<{ toolName: string; callId?: string; sideEffect: boolean }> = [];
   let executed = false;
   const take = (toolName: string, callId?: string) => {
     if (callId) {
@@ -158,26 +149,32 @@ export function createToolLifecycleTracker(
   };
   const emitUnexecuted = (toolName: string, callId?: string) => {
     const tracked = take(toolName, callId);
-    if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}) });
+    if (tracked) {
+      emit?.({
+        toolName: tracked.toolName, phase: "unexecuted",
+        ...(tracked.callId ? { callId: tracked.callId } : {}), sideEffect: tracked.sideEffect,
+      });
+    }
   };
   return {
     onStart(toolName, callId) {
-      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
-      pending.push({ toolName, callId });
-      emit?.({ toolName, phase: "start", ...(callId ? { callId } : {}) });
+      if (!shouldCaptureToolReceipt(pi, mode, toolName)) return;
+      const sideEffect = shouldObserveToolSideEffect(pi, mode, toolName);
+      pending.push({ toolName, callId, sideEffect });
+      emit?.({ toolName, phase: "start", ...(callId ? { callId: callId } : {}), sideEffect });
     },
     onResult(toolName, callId, _input, details, build) {
       if (isUnexecutedToolResult(details)) { emitUnexecuted(toolName, callId); return; }
-      if (!shouldObserveToolSideEffect(pi, mode, toolName)) return;
-      take(toolName, callId);
-      executed = true;
-      emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), ...build() });
+      if (!shouldCaptureToolReceipt(pi, mode, toolName)) return;
+      const tracked = take(toolName, callId);
+      const sideEffect = tracked ? tracked.sideEffect : shouldObserveToolSideEffect(pi, mode, toolName);
+      if (sideEffect) executed = true;
+      emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), sideEffect, ...build() });
     },
     onEnd(toolName, callId, isError) { if (isError) emitUnexecuted(toolName, callId); },
-    hadExternalSideEffect: () => executed || pending.length > 0,
+    hadExternalSideEffect: () => executed || pending.some((p) => p.sideEffect),
   };
 }
-
 export function extractAskHumanAnswers(ev: any): string[] {
   if (String(ev?.toolName ?? "").toLowerCase() !== "ask" || ev?.isError === true) return [];
   const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;

@@ -1,6 +1,5 @@
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import path from "node:path";
-
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const compiledGlobCache = new Map<string, Bun.Glob | null>();
@@ -63,7 +62,6 @@ export function normalizeSafeGlobPattern(raw: unknown, cwd: string): string | nu
   const normalized = path.posix.normalize(trimmed);
   return normalized === "." || normalized === "./" ? null : normalized;
 }
-
 export function isProtectedRepoRelPath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath);
   if (!norm || norm.startsWith("/") || /^[a-zA-Z]:\//.test(norm) || norm.includes("\0")) return true;

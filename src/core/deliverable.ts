@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { consumeInlineOrForce, type InlineBudgetTracker } from "./context-economy.ts";
+import { formatInlineOrOffloadBlock, type InlineBudgetTracker } from "./context-economy.ts";
 import { collectAncestorDistances, isStepReady } from "./dag-graph.ts";
 import { normalizeRelPath, readOptionalText, resolveSafeTargetRealpath } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
@@ -60,13 +60,9 @@ export function formatUserBriefSection(
   const fullBody = readOptionalText(userBriefPath) ?? userBrief?.trim();
   if (!fullBody && !userBriefPath) return null;
   const head = "Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):";
-  if (fullBody && consumeInlineOrForce(budget, fullBody, Boolean(userBriefPath))) {
-    const refLine = userBriefPath ? `\nSaved verbatim at ${userBriefPath}.` : "";
-    return `${head}${refLine}\n~~~~\n${fullBody}\n~~~~`;
-  }
   const sizeNote = fullBody ? ` (${fullBody.length} chars)` : "";
-  return `${head}\nFull verbatim user prompt${sizeNote} saved at ${userBriefPath}`
-    + " — exceeds single-prompt inline budget; use `read` to inspect the complete request before acting (do NOT guess omitted details).";
+  const offload = `Full verbatim user prompt${sizeNote} saved at ${userBriefPath} — exceeds single-prompt inline budget; use \`read\` to inspect the complete request before acting (do NOT guess omitted details).`;
+  return formatInlineOrOffloadBlock(head, fullBody, userBriefPath, budget, offload, true);
 }
 
 export function extractMarkdownToc(text: string, maxEntries = 10): string[] {

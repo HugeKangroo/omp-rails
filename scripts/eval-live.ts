@@ -66,6 +66,7 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
   const cacheRatesByTurn = new Map<number, number[]>();
   let stderrText = "";
   let turnNum = 0;
+  let pendingAsyncScouts = 0;
   const startedAt = Date.now();
   const elapsed = () => `${((Date.now() - startedAt) / 1000).toFixed(1)}s`;
   const idle: { resolve: (() => void) | null } = { resolve: null };
@@ -105,6 +106,7 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
             readSizesByTurn.set(turnNum, cur);
           }
           if (name === "bash" && txt.includes("已拦截")) blockedMainBash.push({ turn: turnNum, text: txt.slice(0, 160) });
+          if (name === "task" && !txt.includes("已拦截")) pendingAsyncScouts += 1;
         }
         if (ev.type === "message_end" && ev.message?.role === "assistant") {
           const m = ev.message, u = m.usage ?? {};
@@ -129,6 +131,13 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
           }
         }
         if (ev.type === "agent_end" && idle.resolve) {
+          const hasDag = toolCalls.some((c) => c.name === "dag_run");
+          if (pendingAsyncScouts > 0 && !hasDag) {
+            pendingAsyncScouts = 0;
+            console.log(`  [${label} +${elapsed()}] turn=${turnNum} agent_end (waiting for async scout wakeup...)`);
+            continue;
+          }
+          pendingAsyncScouts = 0;
           console.log(`  [${label} +${elapsed()}] turn=${turnNum} agent_end`);
           const fn = idle.resolve; idle.resolve = null; fn();
         }

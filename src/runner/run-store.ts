@@ -86,9 +86,7 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
     return loaded;
   }
   let dirty = false;
-  for (const s of loaded.steps) {
-    if (s.status === "running") { s.status = "paused"; dirty = true; }
-  }
+  for (const s of loaded.steps) if (s.status === "running") { s.status = "paused"; dirty = true; }
   if (loaded.status === "verifying") { loaded.verifiedCandidateCommit = undefined; loaded.status = "paused"; loaded.interrupted = true; return loaded; }
   if (dirty || loaded.status === "running") {
     const p = projectSafeRunStatus(loaded);
@@ -268,13 +266,10 @@ function stepUnverifiedNotes(step: StepState, skipDeliveryGaps = false): string[
   return risk ? [risk, ...notes] : notes;
 }
 export function collectRunUnverifiedNotes(run: RunState): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
+  const seen = new Set<string>(), out: string[] = [];
   const push = (label: string, note: string) => {
     const key = note.trim().toLowerCase();
-    if (!key || seen.has(key)) return;
-    seen.add(key);
-    out.push(`[${label}] ${note}`);
+    if (key && !seen.has(key)) { seen.add(key); out.push(`[${label}] ${note}`); }
   };
   for (const s of run.steps) for (const note of stepUnverifiedNotes(s, isSupersededPreMergeWrite(run, s))) push(s.title, note);
   for (const item of run.integratedReview?.unverified ?? []) push("集成复核", item);
@@ -312,7 +307,9 @@ function formatAppliedOutcome(run: RunState): string {
   const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
   const unverified = collectRunUnverifiedNotes(run);
   const eyeNote = run.autoApplied && unverified.length ? `（含待目检项，请如实转告用户：${unverified.join("；")}）` : "";
-  return run.autoApplied ? `已自动写回工作区${files}${eyeNote}，可说“撤回刚才的改动”尝试还原。` : `已按确认写回工作区${files}。`;
+  return run.autoApplied
+    ? `已自动写回工作区${files}${eyeNote}（落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需重复发起校验任务；可说“撤回刚才的改动”尝试还原）。`
+    : `已按确认写回工作区${files}。`;
 }
 export function formatDeliveryOutcome(run: RunState): string {
   const sealed = run.candidateCommit ? ` ${SEALED_PREVIEW_NOTICE}` : "";

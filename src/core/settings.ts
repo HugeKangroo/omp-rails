@@ -7,24 +7,18 @@ import {
   RAILS_MODES, RIGOR_MODES,
   type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
 } from "./types.ts";
-
 export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
-
 export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "" };
-
 const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
   balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2 },
   strict: { maxRepairRounds: 3, blindReviewMode: "always", escalateAfterFailures: 1 },
 };
-
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
-
 const MODE_SET = new Set<string>(RAILS_MODES), RIGOR_SET = new Set<string>(RIGOR_MODES);
 const THINKING_SET = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
-
 function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   const envLock = process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim();
   if (envLock) return envLock;
@@ -38,16 +32,13 @@ function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   }
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
-
 const asRecord = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
-
 export function getOmpSettings(raw: any): any {
   try {
     const s = raw && typeof raw === "object" && "pi" in raw ? raw.pi?.settings : raw;
     if (s && typeof s === "object") { void s.getGlobalSettings; return s; }
   } catch { return undefined; }
 }
-
 export function readJsonRecord(filePath: string, onWarning?: (msg: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
   try { return asRecord(JSON.parse(readFileSync(filePath, "utf8"))); }
@@ -56,14 +47,12 @@ export function readJsonRecord(filePath: string, onWarning?: (msg: string) => vo
     return null;
   }
 }
-
 export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: string) => void): {
   validJson: boolean; section: Record<string, unknown> | undefined;
 } {
   const json = readJsonRecord(filePath, onWarning);
   return { validJson: json !== null, section: asRecord(asRecord(json?.settings)?.[PLUGIN_NAME]) ?? undefined };
 }
-
 function collectProjectOverrideFiles(cwd: string): string[] {
   const start = path.resolve(cwd), stopRoots = new Set([path.resolve(homedir()), path.resolve(tmpdir()), path.parse(start).root]);
   const dirs: string[] = [];
@@ -76,7 +65,6 @@ function collectProjectOverrideFiles(cwd: string): string[] {
   }
   return dirs.map((dir) => path.join(dir, ".omp", "plugin-overrides.json"));
 }
-
 function parseModeValue(raw: unknown): RailsMode | undefined {
   if (raw === false || raw === null) return "off";
   if (raw === true) return "rails";
@@ -88,14 +76,12 @@ function parseModeValue(raw: unknown): RailsMode | undefined {
   if (low === "coordinator" || low === "strict") return "strict_coordinator";
   return low === "false" || low === "none" || low === "disabled" ? "off" : undefined;
 }
-
 function parseModelSetting(raw: unknown): string | undefined {
   if (raw === null) return "";
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   return trimmed.toLowerCase() === "inherit" ? "" : trimmed;
 }
-
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const rec = asRecord(raw);
   if (!rec) return;
@@ -107,9 +93,7 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (brainVal !== undefined) target.brainModel = brainVal;
   if (workerVal !== undefined) target.workerModel = workerVal;
 }
-
 interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
-
 export function forEachProjectOverride(
   cwd: string, isProjectTrusted: boolean, label: string,
   onWarning: ((msg: string) => void) | undefined, fn: (file: string, root: string) => void,
@@ -125,16 +109,13 @@ export function forEachProjectOverride(
     fn(file, root);
   }
 }
-
 const settingsCache = new Map<string, { sig: string; value: RailsSettings }>();
-
 function settingsFileSig(files: readonly string[]): string {
   return files.map((f) => {
     const st = statSync(f, { bigint: true, throwIfNoEntry: false });
     return st ? `${f}:${st.mtimeNs}:${st.size}` : `${f}:0`;
   }).join("|");
 }
-
 export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   const lockPath = options.pluginLockPath ?? resolveDefaultPluginLockPath(options.profile);
   const trusted = options.isProjectTrusted === true, useCache = !options.onWarning;
@@ -153,7 +134,6 @@ export function loadRailsSettings(options: LoadSettingsOptions): RailsSettings {
   }
   return effective;
 }
-
 function splitModelThinkingSuffix(spec: string): { base: string; thinking?: string } {
   const trimmed = spec.trim();
   const idx = trimmed.lastIndexOf(":");
@@ -163,7 +143,6 @@ function splitModelThinkingSuffix(spec: string): { base: string; thinking?: stri
   const base = trimmed.slice(0, idx).trim();
   return base ? { base, thinking: suffix } : { base: trimmed };
 }
-
 export function normalizeModelSpec(spec: string | undefined): string | undefined {
   const trimmed = spec?.trim();
   if (!trimmed || trimmed.toLowerCase() === "inherit") return undefined;
@@ -171,15 +150,12 @@ export function normalizeModelSpec(spec: string | undefined): string | undefined
   if (!base || base.toLowerCase() === "inherit") return undefined;
   return thinking ? `${base}:${thinking}` : base;
 }
-
 export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?: string | string[] } | null): string | undefined {
   if (!agentSpec || agentSpec.source === "bundled") return undefined;
   return normalizeModelSpec(Array.isArray(agentSpec.model) ? agentSpec.model[0] : agentSpec.model);
 }
-
 type OmpModelRoles = { getModelRole?: (role: string) => string | undefined };
 type ResolvedModel = { model: unknown; thinking?: string };
-
 export function readOmpModelRole(ompSettings: unknown, role: string): string | undefined {
   const live = getOmpSettings(ompSettings) as OmpModelRoles | undefined;
   const val = typeof live?.getModelRole === "function" ? live.getModelRole(role) : undefined;
@@ -188,7 +164,6 @@ export function readOmpModelRole(ompSettings: unknown, role: string): string | u
 export function resolveRailsRoleModelSpec(ompSettings: OmpModelRoles | undefined, role: string, legacySpec?: string): string | undefined {
   return readOmpModelRole(ompSettings, role) ? `@${role}` : normalizeModelSpec(legacySpec);
 }
-
 export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boolean {
   if (process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC === "1") return false;
   const ompSettings = getOmpSettings(pi);
@@ -213,7 +188,6 @@ export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boo
     return true;
   } catch (err) { void err; return false; }
 }
-
 export function listHostModels(hostCtx: any): any[] {
   const listed = hostCtx?.models?.list?.();
   const reg = hostCtx?.modelRegistry;
@@ -230,9 +204,7 @@ export function listHostModels(hostCtx: any): any[] {
   }
   return [...models.values()];
 }
-
 const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
-
 function lookupRoleEntries(base: string, ompSettings: OmpModelRoles | undefined, seenRoles: ReadonlySet<string>): { role: string; entries: string[] } | null {
   if (seenRoles.size >= 4) return null;
   const role = (base.startsWith("@") ? base.slice(1) : base).toLowerCase();
@@ -240,7 +212,6 @@ function lookupRoleEntries(base: string, ompSettings: OmpModelRoles | undefined,
   const entries = roleVal ? roleVal.split(",").map((s) => s.trim()).filter(Boolean) : [];
   return entries.length ? { role, entries } : null;
 }
-
 function resolveSingleModelEntry(
   rawEntry: string, inheritedThinking: string | undefined, hostCtx: any, models: readonly any[],
   ompSettings: OmpModelRoles | undefined, seenRoles: ReadonlySet<string>,
@@ -267,12 +238,10 @@ function resolveSingleModelEntry(
     ?? findModelBySpec(models, base);
   return resolved != null ? { model: resolved, ...(thinking ? { thinking } : {}) } : null;
 }
-
 export function resolveExplicitModelSpec(spec: string | undefined, hostCtx: any, ompSettings?: OmpModelRoles): ResolvedModel | null {
   const normalized = normalizeModelSpec(spec);
   return normalized ? resolveSingleModelEntry(normalized, undefined, hostCtx, listHostModels(hostCtx), ompSettings, new Set()) : null;
 }
-
 export function resolveModelSpec(spec: string | undefined, hostCtx: any, ompSettings?: OmpModelRoles): ResolvedModel {
   const normalized = normalizeModelSpec(spec);
   if (!normalized) return { model: hostCtx?.model };
@@ -281,12 +250,10 @@ export function resolveModelSpec(spec: string | undefined, hostCtx: any, ompSett
   const { thinking } = splitModelThinkingSuffix(normalized);
   return { model: hostCtx?.model, ...(thinking ? { thinking } : {}) };
 }
-
 export const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
 export const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
   inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, costUsd: a.costUsd + b.costUsd,
 });
-
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   const u = asRecord(raw);
   if (!u) return null;
@@ -297,12 +264,10 @@ export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   if (inputTokens === undefined && outputTokens === undefined) return null;
   return { inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0, outputTokens: Number.isFinite(outputTokens) ? outputTokens! : 0, costUsd: Number.isFinite(costUsd) ? costUsd : 0 };
 }
-
 export function modelSupportsImage(model: unknown): boolean | undefined {
   const input = model && typeof model === "object" ? (model as { input?: unknown }).input : undefined;
   return Array.isArray(input) ? input.some((m) => typeof m === "string" && m.toLowerCase() === "image") : undefined;
 }
-
 export function modelIdentity(model: unknown): string {
   if (!model || typeof model !== "object") return "";
   const m = model as { provider?: unknown; id?: unknown }, id = typeof m.id === "string" ? m.id.trim() : "";
@@ -310,7 +275,6 @@ export function modelIdentity(model: unknown): string {
   const provider = typeof m.provider === "string" ? m.provider.trim() : "";
   return provider ? `${provider}/${id}` : id;
 }
-
 const MODEL_INFRA_ERROR_RE = new RegExp([
   "rate[_\\s-]limit|too many requests|overloaded_error|server_error|internal server error",
   "service[_\\s-]unavailable|bad gateway|gateway timeout|temporarily unavailable",
@@ -322,9 +286,7 @@ const MODEL_INFRA_ERROR_RE = new RegExp([
   "model_not_found|model not found|does not exist or you do not have access",
   "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403|408|429|500|502|503|504|529)\\b",
 ].join("|"), "i");
-
 export const isModelInfraError = (raw?: string): boolean => Boolean(raw && MODEL_INFRA_ERROR_RE.test(raw));
-
 const MODEL_COOLDOWN_MS = 60_000;
 const unavailableModels = new Map<string, number>();
 export function resetModelAvailabilityCache(): void { unavailableModels.clear(); }
@@ -340,7 +302,6 @@ export function markModelUnavailable(id: string): void {
   if (unavailableModels.size >= 32) unavailableModels.clear();
   unavailableModels.set(id, Date.now() + MODEL_COOLDOWN_MS);
 }
-
 const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
 const SESSION_META_TOOLS = new Set([
   "learn", "manage_skill", "context_notes", "new_context", "update_notes",

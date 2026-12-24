@@ -1,13 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
-import { readJsonRecord } from "../core/settings.ts";
+import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import {
-  assertAllowedCowCacheDir, bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir, isCacheBaseWritable,
-  loadCowIgnoreGlobs, normalizeInRootSymlink, removeCacheRunDir, resolveCowProjectCacheBase,
+  bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir,
+  loadCowIgnoreGlobs, normalizeInRootSymlink, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir,
 } from "./iso-clone.ts";
-import { listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
+import { ensureExcludeFileHasRails, listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
 
 export interface GitRunMeta {
   targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
@@ -19,13 +18,9 @@ export const resolveGitStoreDir = (repoRoot: string, cacheDir?: string): string 
   hasGitRunStore(cacheDir) ? gitStorePath(cacheDir!) : repoRoot;
 
 export function readGitRunMeta(cacheDir?: string): GitRunMeta {
-  const rec = cacheDir ? readJsonRecord(gitMetaPath(cacheDir)) as Partial<GitRunMeta> | null : null;
-  return rec && typeof rec.targetRoot === "string"
-    ? {
-        targetRoot: rec.targetRoot, isProjectTrusted: rec.isProjectTrusted !== false,
-        inputEdits: Array.isArray(rec.inputEdits) ? rec.inputEdits.filter((x): x is string => typeof x === "string") : [],
-        ...(typeof rec.hostBaseCommit === "string" ? { hostBaseCommit: rec.hostBaseCommit } : {}),
-      }
+  const base = cacheDir ? parseBaseRunMeta(gitMetaPath(cacheDir)) : null;
+  return base && base.targetRoot
+    ? { targetRoot: base.targetRoot, isProjectTrusted: base.isProjectTrusted, inputEdits: base.inputEdits, ...(base.hostBaseCommit ? { hostBaseCommit: base.hostBaseCommit } : {}) }
     : { targetRoot: "", isProjectTrusted: false, inputEdits: [] };
 }
 
@@ -73,11 +68,7 @@ export function initGitRunStore(input: {
   repoRoot: string; runId: string; headSha?: string; isProjectTrusted: boolean;
   dirtyInputs?: { gitFiles: string[]; edits: string[] };
 }): { baseCommit: string; cacheDir: string } {
-  if (!SAFE_RUN_ID_RE.test(input.runId)) throw new Error(`非法的任务标识 "${input.runId}"，无法建立隔离工作区。`);
-  const cacheBase = resolveCowProjectCacheBase(input.repoRoot);
-  if (!isCacheBaseWritable(cacheBase)) throw new Error(`隔离缓存目录不可写（${cacheBase}），请检查权限或设置 OMP_RAILS_WORKSPACE_CACHE_DIR。`);
-  const cacheDir = path.join(cacheBase, input.runId);
-  assertAllowedCowCacheDir(cacheDir);
+  const cacheDir = prepareRunCacheDir(input.repoRoot, input.runId, true);
   if (existsSync(cacheDir)) safeRemoveTree(cacheDir);
   const store = gitStorePath(cacheDir);
   mkdirSync(store, { recursive: true });
@@ -91,18 +82,15 @@ export function initGitRunStore(input: {
     writeFileSync(path.join(store, "objects", "info", "alternates"), `${hostObjects}\n`, "utf8");
   }
   const hostExclude = path.join(commonDir, "info", "exclude");
-  const excludeBody = existsSync(hostExclude) ? readFileSync(hostExclude, "utf8") : "";
-  mkdirSync(path.join(store, "info"), { recursive: true });
-  const sep = excludeBody && !excludeBody.endsWith("\n") ? "\n" : "";
-  writeFileSync(path.join(store, "info", "exclude"), `${excludeBody}${excludeBody.includes(".omp-rails/") ? "" : `${sep}.omp-rails/\n`}`, "utf8");
+  ensureExcludeFileHasRails(path.join(store, "info", "exclude"), existsSync(hostExclude) ? readFileSync(hostExclude, "utf8") : "");
   const isDirty = Boolean(input.dirtyInputs) || !input.headSha;
   const baseCommit = isDirty
     ? sealDirtyGitBaseline(input.repoRoot, cacheDir, store, input.headSha, input.dirtyInputs?.gitFiles ?? [])
     : input.headSha!;
-  const inputEdits = filterOmpIgnoredPaths(input.repoRoot, input.dirtyInputs?.edits);
   const meta: GitRunMeta = {
     targetRoot: safeRealpath(input.repoRoot), isProjectTrusted: input.isProjectTrusted,
-    inputEdits, ...(!isDirty ? { hostBaseCommit: baseCommit } : {}),
+    inputEdits: filterOmpIgnoredPaths(input.repoRoot, input.dirtyInputs?.edits),
+    ...(!isDirty ? { hostBaseCommit: baseCommit } : {}),
   };
   writeFileAtomic(gitMetaPath(cacheDir), JSON.stringify(meta));
   return { baseCommit, cacheDir };

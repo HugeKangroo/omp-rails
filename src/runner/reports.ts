@@ -10,6 +10,7 @@ const REPORT_DIR = ".omp-rails/reports";
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_FILE_CHARS = 1_200, MAX_INLINE_BRIEF_STATE_CHARS = 16_000, MAX_RETAINED_REPORT_DIRS = 6;
 const SEMANTIC_SUMMARY_MAX_CHARS = 2_400, INLINE_SHORT_REPORT_CHARS = 1_200;
 export const trimSummary = (text: string): string => extractControlPlaneSummary(text, MAX_SUMMARY_CHARS);
+export const safeReportStem = (id: string): string => id.replace(/[^a-zA-Z0-9_-]/g, "_");
 
 function writeReportFile(
   cwd: string, runId: string, relFile: string, content: string, action: string, dedupe = false,
@@ -45,10 +46,9 @@ export function saveStepRepairDraft(
   run: RunState, step: StepState, text: string,
 ): { draftPath?: string; draftToc?: string[]; offloadError?: string } {
   if (!text.trim()) return {};
-  const res = writeReportFile(run.cwd, run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.draft.md`, text, "保存返工草稿");
-  if (!res.path) return { offloadError: res.offloadError };
-  const toc = extractMarkdownToc(text, Infinity);
-  return { draftPath: res.path, ...(toc.length > 0 ? { draftToc: toc } : {}) };
+  const off = offloadMarkdownReport(run.cwd, run.runId, `${safeReportStem(step.id)}.draft`, text, 0, false, Infinity);
+  if (!off.reportPath) return { offloadError: off.offloadError };
+  return { draftPath: off.reportPath, ...(off.reportToc ? { draftToc: off.reportToc } : {}) };
 }
 
 export function removeStepRepairDraft(draftPath?: string): void {
@@ -57,12 +57,12 @@ export function removeStepRepairDraft(draftPath?: string): void {
 }
 
 export function offloadMarkdownReport(
-  cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS,
+  cwd: string, runId: string, fileBase: string, text: string, threshold = MAX_SUMMARY_CHARS, dedupe = false, maxToc?: number,
 ): { reportPath?: string; reportToc?: string[]; offloadError?: string } {
   if (text.length <= threshold) return {};
-  const res = writeReportFile(cwd, runId, `${fileBase}.md`, text, "写入完整报告", true);
+  const res = writeReportFile(cwd, runId, `${fileBase}.md`, text, "写入完整报告", dedupe);
   if (!res.path) return { offloadError: res.offloadError };
-  const toc = extractMarkdownToc(text);
+  const toc = extractMarkdownToc(text, maxToc);
   return { reportPath: res.path, ...(toc.length > 0 ? { reportToc: toc } : {}) };
 }
 
@@ -72,14 +72,14 @@ export function applyUserBrief(run: RunState, humanPrompts?: readonly string[]):
   const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
   const prev = run.userBriefPath && existsSync(run.userBriefPath) ? readFileSync(run.userBriefPath, "utf8").trim() : run.userBrief?.trim();
   const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
-  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_FILE_CHARS);
+  const off = offloadMarkdownReport(run.cwd, run.runId, "_user-brief", combined, MAX_USER_BRIEF_FILE_CHARS, true);
   if (off.offloadError) throw new Error(off.offloadError);
   run.userBriefPath = off.reportPath;
   run.userBrief = combined.length <= MAX_INLINE_BRIEF_STATE_CHARS ? combined : undefined;
 }
 
 export function offloadStepSummary(run: RunState, step: StepState, text: string): { summary: string; offloadError?: string } {
-  const off = offloadMarkdownReport(run.cwd, run.runId, step.id.replace(/[^a-zA-Z0-9_-]/g, "_"), text);
+  const off = offloadMarkdownReport(run.cwd, run.runId, safeReportStem(step.id), text);
   step.reportPath = off.reportPath;
   step.reportToc = off.reportToc;
   const semantic = extractSemanticSummarySection(text, {

@@ -2,9 +2,9 @@ import { filterApprovalDiffPatch } from "../core/context-economy.ts";
 import { isGuidedMode, type RailsSettings, type RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { offloadPreviewPatch } from "../runner/reports.ts";
+import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
-import { collectRunUnverifiedNotes, isCandidateVerified, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
-import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
+import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
   type DirectModeController, type SensitivePreviewRecord,
@@ -135,11 +135,10 @@ async function handleApplyCommit(
   const cur = scheduler.getRun();
   if (!cur) return textResult("写回失败：当前项目没有可应用的任务计划。", { blocked: true });
   if (cur.status === "completed") return textResult("当前计划为只读或零文件改动任务，无需写回工作区。");
-  if (cur.status === "verifying") return textResult("写回已拦截：候选改动仍在集成校验中，校验完成前不可写回，请等待自动唤醒。", { blocked: true });
-  if (cur.status === "apply_failed") return textResult(`写回已拦截：${cur.error ?? "上次写回中断，主目录可能已变更，禁止重复写回。"}`, { blocked: true });
-  if (cur.status !== "ready_to_apply") return textResult(`写回失败：当前计划状态为 ${cur.status}，尚未达到可应用状态，请待就绪后重新预览确认。`, { blocked: true });
-  if (cur.candidateCommit && !isCandidateVerified(cur, computeRunVerifyConfigHash(cur, isTrusted))) {
-    return textResult("写回已拦截：候选快照尚未完成现行版本的集成复验（或项目校验规则已变更），请先执行 resume 复验后再确认写回。", { blocked: true });
+  const notReady = checkCandidateApplyReady(cur, isTrusted, false);
+  if (notReady) {
+    const prefix = cur.status === "verifying" || cur.status === "apply_failed" || cur.status === "ready_to_apply" ? "写回已拦截：" : "写回失败：";
+    return textResult(`${prefix}${notReady}`, { blocked: true });
   }
   const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted, { omitPatch: true }), changedFiles = preview?.changedFiles ?? [];
   const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), previewKey, cur, governance, changedFiles, previewTurns);

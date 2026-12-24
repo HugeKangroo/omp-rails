@@ -1,6 +1,6 @@
 import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
-import { findImmutableViolations, resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
+import { collectRunImmutableViolations } from "../core/doc-governance.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
@@ -127,12 +127,12 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     return { ok: false, reason: "候选快照缺少集成校验所需的基线或快照信息。" };
   }
   const passedWrites = passedWriteSteps(run);
-  const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit), projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
-  const frozen = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, options.isProjectTrusted, run.immutablePaths);
-  const violated = findImmutableViolations(projectChangedFiles, frozen, run.scopeDir);
+  const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
+  const projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
+  const configCwd = run.launchCwd ?? run.cwd;
+  const violated = collectRunImmutableViolations(configCwd, options.isProjectTrusted, run.immutablePaths, projectChangedFiles, run.scopeDir);
   if (violated.length > 0) return { ok: false, reason: `候选改动触及冻结只读路径（${violated.join(", ")}），已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
-  const configCwd = run.launchCwd ?? run.cwd;
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
   const pending = run.pendingIntegratedReview;
   const reuseVerify = Boolean(pending?.verified && pending.commitSha === run.candidateCommit && pending.verifiedConfigHash === verifySnap.hash);

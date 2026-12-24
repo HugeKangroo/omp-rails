@@ -58,7 +58,7 @@ printf '%s\n' "$outdir/cuts.html"
 | 分支与外部操作 | [superseded-action](../test/unit/superseded-action.test.ts) | 缺失或错配回执、超时和部分成功不会随备选分支胜出而消失。依赖动作和自动写回受阻，独立动作继续。冷启动后核实原操作，只恢复受其阻塞的合法下游。 |
 | 重试和恢复 | [evidence-recovery](../test/unit/evidence-recovery.test.ts)、[decision-outcome](../test/unit/decision-outcome.test.ts) | 记录工具调用次数、成功和失败回执、评审收到的原始目标与重启后的权限。补证不能抹掉失败，一次性提交遇错只调用一次。 |
 | 授权和自动写回 | [host-delivery-policy](../test/unit/host-delivery-policy.test.ts)、[apply-governance](../test/unit/apply-governance.test.ts)、[apply-session](../test/unit/apply-session.test.ts) | 比较合格普通文件、显式先看、受保护路径、无 UI 和会话变化。核对主目录文件，不只看状态字段。 |
-| 工作区与撤回 | [runner-native-cow](../test/unit/runner-native-cow.test.ts)、[backup-delivery](../test/unit/backup-delivery.test.ts)、[concurrent-apply](../test/unit/concurrent-apply.test.ts) | 分别核对 Git 与非 Git 路径的基线、备份、写后指纹，以及写回前或撤回前发生编辑时原件是否保留。 |
+| 工作区与撤回 | [runner-ovnfs-and-isolation](../test/unit/runner-ovnfs-and-isolation.test.ts)、[backup-delivery](../test/unit/backup-delivery.test.ts)、[concurrent-apply](../test/unit/concurrent-apply.test.ts) | 分别核对 Git 与非 Git 路径的基线、备份、写后指纹，以及写回前或撤回前发生编辑时原件是否保留。 |
 | 调度和成品复验 | [conflict-recovery](../test/unit/conflict-recovery.test.ts)、[preview-verify-baseline](../test/unit/preview-verify-baseline.test.ts)、[delivery-review-regressions](../test/unit/delivery-review-regressions.test.ts) | 合并后对最终候选重新检查整单要求。发生冲突时，保留原任务目标，验证受阻后继能继续完成。 |
 
 验证 MCP 传递时，可在临时项目启动两个不同名的本地服务，各提供同名的只读工具。确认主会话可见两项，专员通过 `mcp` 只选择其中一项。在 `action` 步骤中将这项工具列入 `requiredTools`，分别检查直接展示和经 Bash 暴露的命令。要求专员能实际调用指定服务并得到可辨认的结果，另一项不出现在可用工具中。仅检查顶层工具名会漏掉可用命令。

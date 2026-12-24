@@ -1,4 +1,4 @@
-import { consumeInlineOrForce, createInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { createInlineBudget, formatInlineOrOffloadBlock, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
@@ -57,7 +57,7 @@ export function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => 
 }
 export interface ExternalSideEffectEvent {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
-  receipt?: string; fullReceipt?: string; isError?: boolean;
+  receipt?: string; fullReceipt?: string; isError?: boolean; sideEffect?: boolean;
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
@@ -112,13 +112,22 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
           : "Isolated write workspace (gitignored local data, .env, and virtualenvs are bridged in). "
             + "Stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; "
             + `keep source code free of redundant narrating comments and report concrete changes, check results, preview/media paths, and unverified scope.${decisionRule}`)));
+  const mediumGuidance = input.step.mode === "write"
+    ? "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. "
+      + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead."
+    : "Your final assistant reply IS the sole deliverable (temporary workspace files are discarded and never delivered; output your complete findings and evidence directly in your final reply). "
+      + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
+  const workflowzHint = input.isProjectTrusted && !input.readOnlyRepair && input.step.mode !== "read"
+    ? "For multi-source or batch subtasks, `eval` supports 1-level parallel primitives (`workpool`, `agent`, `completion`, "
+      + "`judge_batch`, `@tool`) within this step's permissions instead of long serial tool loops. "
+    : "";
+  const selfCheckGuidance = `${workflowzHint}Stopping & pre-handoff self-check: for existence/absence queries, stop once authoritative `
+    + "entrypoints (schemas/configs, registries, primary call sites, docs) close the proof — never spiral into unbounded binary decompilation or tangential sweeps. "
+    + "Before your final reply, verify: (1) direct answer to the user's core question first; (2) every cited path, line, and exit code matches actual tool output; "
+    + "(3) stated scope is accurately qualified (e.g. partial checkout vs full repo); (4) full deliverable lives in this mode's sole valid medium.";
   const blocks = [
     `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
-    modeGuidance,
-    ...(input.step.mode === "read" ? [] : [
-      "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. "
-        + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.",
-    ]),
+    modeGuidance, ...(input.noContextFiles === true ? [] : [mediumGuidance, selfCheckGuidance]),
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
@@ -132,33 +141,30 @@ function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boole
   return latest.issueKeys.some((key) => prev.has(key));
 }
 function formatReceiptPrompt(step: StepState, budget?: InlineBudgetTracker): string | null {
+  if (step.mode === "check") return null;
   const inlineText = readOptionalText(step.receiptPath) ?? step.priorReceipt?.trim();
   if (!inlineText && !step.receiptPath && !step.hadExternalSideEffect) return null;
-  const head = step.hadExternalSideEffect
-    ? "Previous execution output / receipt (one-time external tools ALREADY happened; do NOT repeat external submissions, sends, or creates — revise the report, verify read-only, or call need_decision):"
+  const baseHead = step.hadExternalSideEffect
+    ? "Previous execution output / receipt (one-time external tools ALREADY happened; do NOT repeat external submissions, "
+      + "sends, or creates — revise the report, verify read-only, or call need_decision):"
     : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
-  const logHint = step.receiptPath ? `\nCaptured receipt log (redacted; may be capped on disk): ${step.receiptPath}` : "";
-  if (inlineText && consumeInlineOrForce(budget, inlineText, Boolean(step.receiptPath))) {
-    return `${head}${logHint}\n~~~~\n${inlineText}\n~~~~`;
-  }
-  if (step.receiptPath) {
-    return `${head}${logHint}\nReceipt log (${inlineText?.length ?? 0} chars) exceeds single-prompt inline budget; use \`read\` on ${step.receiptPath} to inspect complete entries.`;
-  }
-  return `${head}\n(no text receipt captured before the earlier attempt ended)`;
+  const head = step.receiptPath ? `${baseHead}\nCaptured receipt log (redacted; may be capped on disk): ${step.receiptPath}` : baseHead;
+  const offload = step.receiptPath
+    ? `Receipt log (${inlineText?.length ?? 0} chars) exceeds single-prompt inline budget; use \`read\` on ${step.receiptPath} to inspect complete entries.`
+    : "(no text receipt captured before the earlier attempt ended)";
+  return formatInlineOrOffloadBlock(head, inlineText, step.receiptPath, budget, offload);
 }
 function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker): string | null {
   const draftPath = step.repair?.draftPath;
   const draftText = readOptionalText(draftPath) ?? step.repair?.draft?.trim();
   if (!draftText && !draftPath) return null;
-  const head = "Previous draft (rejected — preserve all already-accurate sections intact and fix ONLY the rejected items after re-verifying original sources; do NOT rewrite unrelated verified sections from scratch):";
-  if (draftText && consumeInlineOrForce(budget, draftText, Boolean(draftPath))) {
-    const refLine = draftPath ? `\nSaved verbatim at ${draftPath}.` : "";
-    return `${head}${refLine}\n~~~~\n${draftText}\n~~~~`;
-  }
+  const head = "Previous draft (rejected — preserve all already-accurate sections intact and fix ONLY the rejected items "
+    + "after re-verifying original sources; do NOT rewrite unrelated verified sections from scratch):";
   const toc = step.repair?.draftToc?.length ? step.repair.draftToc : (draftText ? extractMarkdownToc(draftText, Infinity) : []);
   const tocLine = toc.length ? `\nOutline (TOC): ${toc.join(" | ")}` : "";
-  return `${head}\nFull previous draft (${draftText?.length ?? 0} chars) saved at ${draftPath}`
-    + ` — exceeds single-prompt inline budget; use \`read\` across the Outline line ranges to inspect and preserve accurate sections.${tocLine}`;
+  const offload = `Full previous draft (${draftText?.length ?? 0} chars) saved at ${draftPath} — exceeds single-prompt inline budget; `
+    + `use \`read\` across the Outline line ranges to inspect and preserve accurate sections.${tocLine}`;
+  return formatInlineOrOffloadBlock(head, draftText, draftPath, budget, offload, true);
 }
 export function assignmentSections(
   input: PlanContext & { step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer"> },
@@ -208,9 +214,7 @@ export function buildStepUserPrompt(
   }
   if (input.step.acceptance?.length) parts.push(`Observable acceptance criteria & constraints (satisfy every item):\n- ${input.step.acceptance.join("\n- ")}`);
   const commands = stepCommands(input.step);
-  if (commands?.length) {
-    parts.push(`Automated checks that will run after this step:\n- ${commands.join("\n- ")}`);
-  }
+  if (commands?.length) parts.push(`Automated checks that will run after this step:\n- ${commands.join("\n- ")}`);
   if (input.step.conflictFiles?.length) {
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
@@ -230,17 +234,27 @@ export function buildStepUserPrompt(
   const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
   return parts.join("\n\n");
 }
-export function buildChildAgentIdentity(input: Pick<ExecuteStepTurnInput, "step" | "hostCtx" | "parentAgentId" | "rootSessionId">): {
-  agentId: string; agentDisplayName: string; parentTaskPrefix: string; parentAgentId?: string; rootSessionId?: string;
-} {
+export function buildDeltaRevisionPrompt(stepMode: StepState["mode"], feedback: string, kind: "verify" | "review" | "steer"): string {
+  const lead = kind === "steer"
+    ? "Updated mid-run guidance arrived — apply it directly in this live session while preserving all unaffected verified work:"
+    : (kind === "verify"
+      ? "Automated verification failed on your current output — fix the exact failure in place without redoing unaffected work:"
+      : "Independent review confirmed your core work holds, with bounded items requiring targeted revision — fix ONLY these items in place without redoing verified exploration:");
+  const medium = stepMode === "write"
+    ? "Apply the minimal required workspace edits, verify locally if needed, and summarize the delta changes."
+    : "Return the COMPLETE, self-contained updated deliverable directly in your final assistant reply "
+      + "(preserving all already-verified sections intact — do NOT reply with only a diff or file pointer).";
+  return `${lead}\n\n${feedback}\n\n${medium}`;
+}
+
+export function buildChildAgentIdentity(input: Pick<ExecuteStepTurnInput, "step" | "hostCtx" | "parentAgentId" | "rootSessionId">) {
   const safeId = input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-");
-  const suffix = input.step.attempt > 1 ? `-a${input.step.attempt}` : "";
-  const agentId = `rails-v2-${safeId}${suffix}`;
+  const agentId = `rails-v2-${safeId}${input.step.attempt > 1 ? `-a${input.step.attempt}` : ""}`;
   const hostAgentId = typeof input.hostCtx?.agent?.id === "string" ? input.hostCtx.agent.id.trim() : "";
   const parentAgentId = input.parentAgentId?.trim() || hostAgentId || undefined;
   let hostSessionId = "";
   try {
-    const raw = typeof input.hostCtx?.sessionManager?.getSessionId === "function" ? input.hostCtx.sessionManager.getSessionId() : "";
+    const raw = input.hostCtx?.sessionManager?.getSessionId?.();
     if (typeof raw === "string") hostSessionId = raw.trim();
   } catch (err) { void err; }
   const rootSessionId = input.rootSessionId?.trim() || hostSessionId || undefined;

@@ -1,4 +1,4 @@
-import { assertAcyclicAndBounded, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
+import { assertAcyclicAndBounded, assertValidVerifyCommands, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, DeliveryPolicy, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
 const EXEC_MODES = new Set(["check", "action", "write"]);
@@ -7,6 +7,7 @@ const WRITE_MODES = new Set(["write"]);
 export function normalizeCustomPlanSteps(
   steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[], deliveryPolicy?: DeliveryPolicy,
 ): StepInput[] {
+  assertValidVerifyCommands(cleanStringList(verify), "Top-level plan");
   if (verify?.length && !steps.some(s => EXEC_MODES.has(s.mode))) {
     throw new Error("顶层 verify 用于实际执行命令，需要 write、check 或 action 步骤。纯只读补查请省略 verify。");
   }

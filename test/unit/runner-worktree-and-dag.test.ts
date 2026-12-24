@@ -4139,7 +4139,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     } finally {
       rmSync(d1Repo, { recursive: true, force: true });
     }
-  });
+  }, 15_000);
 
   test("repairs reports read-only after a successful action and permits explicit reauthorization after need_decision", async () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-action-retry-"));

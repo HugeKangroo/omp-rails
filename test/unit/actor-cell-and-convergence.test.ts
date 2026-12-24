@@ -1,0 +1,551 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import { normalizeCustomPlanSteps } from "../../src/core/templates.ts";
+import railsExtension from "../../src/entry.ts";
+import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
+import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { executeStepTurn } from "../../src/runner/step-executor.ts";
+import { buildStepSystemPrompt } from "../../src/runner/step-prompt.ts";
+
+const roots: string[] = [];
+const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+
+function makeGitOrDirProject(withGit = false): string {
+  const root = mkdtempSync(path.join(tmpdir(), "rails-actor-cell-"));
+  roots.push(root);
+  process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(root, "cache");
+  const cwd = path.join(root, "proj");
+  mkdirSync(cwd, { recursive: true });
+  writeFileSync(path.join(cwd, "app.ts"), "export const keepAwake = false;\n");
+  if (withGit) {
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    Bun.spawnSync(["git", "init"], { cwd, env });
+    Bun.spawnSync(["git", "add", "."], { cwd, env });
+    Bun.spawnSync(["git", "commit", "-m", "init"], { cwd, env });
+  }
+  return cwd;
+}
+
+afterEach(() => {
+  if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+  else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+  for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
+});
+
+describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check contracts", () => {
+  test("parseBlindReviewVerdict recognizes English and Chinese REVISE verdicts and rejects PASS/REVISE contradictions", () => {
+    const en = parseBlindReviewVerdict("VERDICT: REVISE\n- Scope claim says full repo instead of sparse checkout (README.md:12)");
+    expect(en.passed).toBe(false);
+    expect(en.revise).toBe(true);
+    expect(en.issues).toEqual(["Scope claim says full repo instead of sparse checkout (README.md:12)"]);
+
+    const zh = parseBlindReviewVerdict("评审结论：需修订\n- 第 3 节行号应为 app.ts:1");
+    expect(zh.passed).toBe(false);
+    expect(zh.revise).toBe(true);
+
+    const conflict = parseBlindReviewVerdict("VERDICT: PASS\nVERDICT: REVISE\n- Contradiction");
+    expect(conflict.passed).toBe(false);
+    expect(conflict.revise).toBeUndefined();
+    expect(conflict.verdict).toContain("矛盾");
+  });
+
+  test("VERDICT: REVISE keeps Worker and Reviewer sessions warm across delta revision without double-billing usage", async () => {
+    const cwd = makeGitOrDirProject();
+    const scheduler = new DagScheduler();
+    let workerSessions = 0, reviewerSessions = 0, workerDisposes = 0, reviewerDisposes = 0;
+    const workerPrompts: string[] = [], reviewerPrompts: string[] = [];
+    const turnUsage = { inputTokens: 100, outputTokens: 50, costUsd: 0.01 };
+
+    const fakePi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          if (isReview) reviewerSessions += 1; else workerSessions += 1;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read", "need_decision"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async (promptText: string) => {
+                if (isReview) {
+                  reviewerPrompts.push(promptText);
+                  const text = reviewerPrompts.length === 1
+                    ? "VERDICT: REVISE\n- Qualify scope to app.ts:1 instead of claiming whole OS."
+                    : "VERDICT: PASS\nScope qualification verified.";
+                  messages.push({ role: "assistant", stopReason: "stop", content: text, usage: turnUsage });
+                  return;
+                }
+                workerPrompts.push(promptText);
+                const text = workerPrompts.length === 1
+                  ? `## Summary\nInitial finding (${"detail ".repeat(120)}).`
+                  : `## Summary\nScoped finding for app.ts:1 (${"detail ".repeat(120)}).`;
+                messages.push({ role: "assistant", stopReason: "stop", content: text, usage: turnUsage });
+              },
+              dispose: async () => { if (isReview) reviewerDisposes += 1; else workerDisposes += 1; },
+            },
+          };
+        },
+      },
+    };
+
+    scheduler.startRun({
+      cwd, goal: "Check keepAwake",
+      steps: [{ id: "audit", title: "Audit", goal: "Check keepAwake in app.ts", mode: "read", review: true }],
+      runtime: { pi: fakePi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
+    });
+    await scheduler.waitForIdle();
+
+    const run = scheduler.getRun()!;
+    expect(run.status).toBe("completed");
+    expect(workerSessions).toBe(1);
+    expect(reviewerSessions).toBe(1);
+    expect(workerPrompts).toHaveLength(2);
+    expect(reviewerPrompts).toHaveLength(2);
+    expect(workerPrompts[1]).toContain("Independent review confirmed your core work holds");
+    expect(reviewerPrompts[1]).toContain("The worker applied targeted revisions to address your previous VERDICT: REVISE findings");
+    expect(workerDisposes).toBe(1);
+    expect(reviewerDisposes).toBe(1);
+    expect(run.steps[0]!.spentUsd).toBeCloseTo(0.04, 6);
+
+    const reportDir = path.join(cwd, ".omp-rails", "reports", run.runId);
+    const reportFiles = readdirSync(reportDir).filter((f) => f.startsWith("audit"));
+    expect(reportFiles).toEqual(["audit.md"]);
+  });
+
+  test("VERDICT: FAIL or repeated-issue REVISE stagnation cold-restarts both Worker and Reviewer sessions", async () => {
+    const cwd = makeGitOrDirProject();
+    let failWorkerSessions = 0, failReviewerSessions = 0;
+    const failPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          const idx = isReview ? ++failReviewerSessions : ++failWorkerSessions;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                const text = isReview
+                  ? (idx === 1 ? "VERDICT: FAIL\n- Core conclusion contradicts app.ts:1" : "VERDICT: PASS\nFixed.")
+                  : `## Summary\nWorker session ${idx}`;
+                messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const sFail = new DagScheduler();
+    sFail.startRun({
+      cwd, goal: "Cold restart on FAIL",
+      steps: [{ id: "s1", title: "S1", goal: "Check", mode: "read", review: true }],
+      runtime: { pi: failPi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
+    });
+    await sFail.waitForIdle();
+    expect(sFail.getRun()!.status).toBe("completed");
+    expect(failWorkerSessions).toBe(2);
+    expect(failReviewerSessions).toBe(2);
+
+    let stallWorkerSessions = 0, stallReviewerSessions = 0, reviewCount = 0;
+    const stallPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          if (isReview) stallReviewerSessions += 1; else stallWorkerSessions += 1;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                if (isReview) {
+                  reviewCount += 1;
+                  const text = reviewCount <= 2
+                    ? "VERDICT: REVISE\n- Missing exact citation for app.ts:1"
+                    : "VERDICT: PASS\nResolved after cold restart.";
+                  messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+                  return;
+                }
+                messages.push({ role: "assistant", stopReason: "stop", content: `## Summary\nAttempt ${reviewCount + 1}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const sStall = new DagScheduler();
+    sStall.startRun({
+      cwd, goal: "Cold restart on repeated REVISE issue",
+      steps: [{ id: "s2", title: "S2", goal: "Check", mode: "read", review: true }],
+      runtime: { pi: stallPi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "strict" } },
+    });
+    await sStall.waitForIdle();
+    expect(sStall.getRun()!.status).toBe("completed");
+    expect(stallWorkerSessions).toBe(2);
+    expect(stallReviewerSessions).toBe(2);
+
+    const cwdGit = makeGitOrDirProject(true);
+    let escWorkerSessions = 0;
+    const escPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          if (!isReview) escWorkerSessions += 1;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => {
+                const text = isReview
+                  ? (escWorkerSessions === 1 ? "VERDICT: REVISE\n- Add edge probe" : "VERDICT: PASS\nOK.")
+                  : `## Summary\nCheck session ${escWorkerSessions}`;
+                messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const sEsc = new DagScheduler();
+    sEsc.startRun({
+      cwd: cwdGit, goal: "Escalate distinct worker->brain model",
+      steps: [{ id: "s3", title: "S3", goal: "Check", mode: "check", review: true }],
+      runtime: {
+        pi: escPi, hostCtx: { cwd: cwdGit }, isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "strict", workerModel: "m/worker", brainModel: "m/brain" },
+      },
+    });
+    await sEsc.waitForIdle();
+    expect(sEsc.getRun()!.status).toBe("completed");
+    expect(escWorkerSessions).toBe(2);
+  });
+
+  test("steer during blind review aborts stale review immediately and wakes warm Worker, whereas followUp lets active review finish", async () => {
+    const cwd = makeGitOrDirProject();
+    let workerSessions = 0, reviewerSessions = 0, firstReviewAborted = false;
+    const reviewStarted = Promise.withResolvers<void>();
+    const steerPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          const rIdx = isReview ? ++reviewerSessions : ++workerSessions;
+          const messages: any[] = [];
+          let abortWait: (() => void) | undefined;
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              abort: async () => {
+                if (isReview && rIdx === 1) firstReviewAborted = true;
+                abortWait?.();
+              },
+              prompt: async (promptText: string) => {
+                if (isReview && rIdx === 1) {
+                  reviewStarted.resolve();
+                  await new Promise<void>((resolve) => { abortWait = resolve; });
+                  messages.push({ role: "assistant", stopReason: "aborted", content: "" });
+                  return;
+                }
+                if (isReview) {
+                  expect(promptText).toContain("include macOS caffeinate check");
+                  messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nUpdated requirement checked." });
+                  return;
+                }
+                messages.push({ role: "assistant", stopReason: "stop", content: `## Summary\nReply (${promptText.slice(0, 40)})` });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const sSteer = new DagScheduler();
+    sSteer.startRun({
+      cwd, goal: "Steer mid-review",
+      steps: [{ id: "s1", title: "S1", goal: "Check sleep", mode: "read", review: true }],
+      runtime: { pi: steerPi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
+    });
+    await reviewStarted.promise;
+    await sSteer.steerStep("s1", "include macOS caffeinate check", { deliverAs: "steer" });
+    await sSteer.waitForIdle();
+    expect(firstReviewAborted).toBe(true);
+    expect(workerSessions).toBe(1);
+    expect(reviewerSessions).toBe(2);
+    expect(sSteer.getRun()!.status).toBe("completed");
+    expect(sSteer.getRun()!.steps[0]!.attempt).toBe(1);
+
+    let followReviewAborted = false, followWorkerSessions = 0;
+    const followReviewStarted = Promise.withResolvers<void>();
+    const releaseFollowReview = Promise.withResolvers<void>();
+    const followPi = {
+      getAllTools: () => [],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          if (!isReview) followWorkerSessions += 1;
+          const messages: any[] = [];
+          let seenFirst = false;
+          return {
+            session: {
+              messages,
+              getActiveToolNames: () => ["read"],
+              getAllToolNames: () => ["read"],
+              setActiveToolsByName: async () => undefined,
+              abort: async () => { if (isReview) followReviewAborted = true; },
+              prompt: async () => {
+                if (isReview && !seenFirst) {
+                  seenFirst = true;
+                  followReviewStarted.resolve();
+                  await releaseFollowReview.promise;
+                }
+                messages.push({ role: "assistant", stopReason: "stop", content: isReview ? "VERDICT: PASS\nOK." : "## Summary\nDone." });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+    const sFollow = new DagScheduler();
+    sFollow.startRun({
+      cwd, goal: "FollowUp mid-review",
+      steps: [{ id: "s2", title: "S2", goal: "Check", mode: "read", review: true }],
+      runtime: { pi: followPi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
+    });
+    await followReviewStarted.promise;
+    await sFollow.steerStep("s2", "append version note after review", { deliverAs: "followUp" });
+    expect(followReviewAborted).toBe(false);
+    releaseFollowReview.resolve();
+    await sFollow.waitForIdle();
+    expect(followReviewAborted).toBe(false);
+    expect(followWorkerSessions).toBe(1);
+    expect(sFollow.getRun()!.status).toBe("completed");
+  });
+
+  test("mode='check' blocks stranded workspace-only files before blind review and captures deterministic compute receipts without action locks", async () => {
+    const cwd = makeGitOrDirProject(true);
+    let workerTurn = 0, reviewPrompt = "";
+    const checkPi = {
+      getAllTools: () => [{ name: "bash" }, { name: "read" }],
+      pi: {
+        createAgentSession: async (opts: any) => {
+          const isReview = opts.noContextFiles === true;
+          const handlers: Record<string, any> = {};
+          for (const ext of opts.preloadedPreparedExtensions ?? []) ext.factory({ on: (ev: string, fn: any) => { handlers[ev] = fn; } });
+          let sub: ((ev: any) => void) | undefined;
+          const messages: any[] = [];
+          return {
+            session: {
+              messages,
+              subscribe: (fn: (ev: any) => void) => { sub = fn; return () => { sub = undefined; }; },
+              getActiveToolNames: () => ["read", "bash"],
+              getAllToolNames: () => ["read", "bash"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async (promptText: string) => {
+                if (isReview) {
+                  reviewPrompt = promptText;
+                  messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nVerified via deterministic receipt." });
+                  return;
+                }
+                workerTurn += 1;
+                if (workerTurn === 1) {
+                  writeFileSync(path.join(opts.cwd, "stranded-report.md"), "hidden findings");
+                  messages.push({ role: "assistant", stopReason: "stop", content: "## Summary\nSee stranded-report.md for details." });
+                  return;
+                }
+                sub?.({ type: "tool_execution_start", toolName: "bash", toolCallId: "c1", input: { command: "grep -n keepAwake app.ts" } });
+                handlers.tool_result?.({
+                  toolName: "bash", toolCallId: "c1", input: { command: "grep -n keepAwake app.ts" },
+                  content: "1:export const keepAwake = false;", details: { exitCode: 0 }, isError: false,
+                });
+                sub?.({ type: "tool_execution_end", toolName: "bash", toolCallId: "c1", isError: false });
+                messages.push({ role: "assistant", stopReason: "stop", content: "## Summary\nVerified `keepAwake = false` at app.ts:1 (exit 0)." });
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    };
+
+    const scheduler = new DagScheduler();
+    scheduler.startRun({
+      cwd, goal: "Verify keepAwake locally",
+      steps: [{ id: "chk", title: "Check", goal: "Probe keepAwake", mode: "check", review: true }],
+      runtime: { pi: checkPi, hostCtx: { cwd }, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
+    });
+    await scheduler.waitForIdle();
+
+    const run = scheduler.getRun()!;
+    const step = run.steps[0]!;
+    expect(run.status).toBe("completed");
+    expect(workerTurn).toBe(2);
+    expect(step.hadExternalSideEffect).toBeUndefined();
+    expect(step.actionLedger).toBeUndefined();
+    expect(step.receiptPath).toBeTruthy();
+    expect(existsSync(step.receiptPath!)).toBe(true);
+    expect(reviewPrompt).toContain("Captured deterministic command execution receipts");
+    expect(reviewPrompt).toContain("grep -n keepAwake app.ts");
+  });
+
+  test("Layer-2 workflowz capability closure unlocks depth=2 & eval tools only on trusted check/action/write nodes and scopes spawns by step mode", async () => {
+    const cwd = makeGitOrDirProject();
+    const seenSessions: any[] = [];
+    const makePi = () => ({
+      getAllTools: () => [{ name: "read" }, { name: "bash" }, { name: "eval" }],
+      pi: {
+        settings: {},
+        discoverAgents: async () => ({
+          agents: [
+            { name: "scout", source: "bundled", tools: ["read", "grep", "glob"] },
+            { name: "task", source: "bundled", tools: ["read", "bash", "edit", "write"] },
+          ],
+        }),
+        isReadOnlyAgent: (a: any) => Array.isArray(a?.tools) && a.tools.every((t: string) => ["read", "grep", "glob"].includes(t)),
+        createSubagentSettings: (_base: unknown, ov: Record<string, unknown>) => ov,
+        createAgentSession: async (opts: any) => {
+          seenSessions.push(opts);
+          return {
+            session: {
+              messages: [{ role: "assistant", stopReason: "stop", content: "## Summary\nOK." }],
+              getActiveToolNames: () => ["read", "bash", "eval"],
+              getAllToolNames: () => ["read", "bash", "eval", "need_decision"],
+              setActiveToolsByName: async () => undefined,
+              prompt: async () => undefined,
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    });
+
+    const pi = makePi();
+    for (const mode of ["check", "action", "write", "read"] as const) {
+      const [step] = buildDagSteps([{ id: `m-${mode}`, title: mode, goal: "test", mode }]);
+      await executeStepTurn({
+        pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        step: step!, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+      });
+    }
+    const [untrustedStep] = buildDagSteps([{ id: "u-chk", title: "u", goal: "test", mode: "check" }]);
+    await executeStepTurn({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: false,
+      step: untrustedStep!, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    });
+    const [reviewLikeStep] = buildDagSteps([{ id: "rev-chk", title: "r", goal: "test", mode: "check" }]);
+    await executeStepTurn({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true, noContextFiles: true,
+      step: reviewLikeStep!, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    });
+
+    const [chkOpts, actOpts, wrtOpts, rdOpts, untrustedOpts, blindRevOpts] = seenSessions;
+    expect(chkOpts.settings["task.maxRecursionDepth"]).toBe(2);
+    expect(chkOpts.settings["eval.tools.enabled"]).toBe(true);
+    expect(chkOpts.settings["task.isolation.enabled"]).toBe(false);
+    expect(chkOpts.spawns).toBe("scout");
+
+    expect(actOpts.settings["task.maxRecursionDepth"]).toBe(2);
+    expect(actOpts.settings["eval.tools.enabled"]).toBe(true);
+    expect(actOpts.spawns).toBe("scout");
+
+    expect(wrtOpts.settings["task.maxRecursionDepth"]).toBe(2);
+    expect(wrtOpts.settings["eval.tools.enabled"]).toBe(true);
+    expect(wrtOpts.spawns).toBeUndefined();
+
+    expect(rdOpts.settings["task.maxRecursionDepth"]).toBeUndefined();
+    expect(rdOpts.settings["eval.tools.enabled"]).toBeUndefined();
+    expect(rdOpts.spawns).toBe("");
+
+    expect(untrustedOpts.settings["task.maxRecursionDepth"]).toBeUndefined();
+    expect(untrustedOpts.spawns).toBe("");
+
+    expect(blindRevOpts.settings["task.maxRecursionDepth"]).toBeUndefined();
+    expect(blindRevOpts.spawns).toBe("");
+
+    const checkPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+      step: buildDagSteps([{ id: "c", title: "c", goal: "g", mode: "check" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, null);
+    expect(checkPrompt).toContain("workpool");
+    expect(checkPrompt).toContain("Stopping & pre-handoff self-check");
+    const reviewPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true, noContextFiles: true,
+      step: buildDagSteps([{ id: "r", title: "r", goal: "g", mode: "check" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, null);
+    expect(reviewPrompt).not.toContain("workpool");
+    expect(reviewPrompt).not.toContain("Stopping & pre-handoff self-check");
+  });
+
+  test("rejects main-session harness tool names in verify[] and requiredTools[] while guiding native_prompt async task wakeup", () => {
+    expect(() => buildDagSteps([
+      { id: "a", title: "Audit", goal: "Audit docs", mode: "check", verify: ["project_audit"] },
+    ])).toThrow(/invokes main-session OMP tool "project_audit"/);
+    expect(() => buildDagSteps([
+      { id: "b", title: "Fix", goal: "Fix bug", mode: "write", verify: ["bun test && dag_apply"] },
+    ])).toThrow(/invokes main-session OMP tool "dag_apply"/);
+    expect(() => buildDagSteps([
+      { id: "c", title: "Check", goal: "Check", mode: "check", requiredTools: ["project_audit"] },
+    ])).toThrow(/lists main-session OMP tool "project_audit" in requiredTools/);
+    expect(() => normalizeCustomPlanSteps(
+      [{ id: "w1", title: "W1", goal: "g", mode: "write" }, { id: "w2", title: "W2", goal: "g", mode: "write" }],
+      undefined,
+      ["project_audit"],
+    )).toThrow(/Top-level plan verify command "project_audit" invokes main-session OMP tool "project_audit"/);
+    const valid = buildDagSteps([
+      { id: "ok", title: "OK", goal: "Fix", mode: "write", verify: ["bun test"], requiredTools: ["bash", "edit"] },
+    ]);
+    expect(valid[0]!.verify).toEqual(["bun test"]);
+
+    const cwd = makeGitOrDirProject();
+    mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+    writeFileSync(path.join(cwd, ".omp/plugin-overrides.json"), JSON.stringify({
+      settings: { "omp-rails": { mode: "native_prompt" } },
+    }));
+    const handlers = new Map<string, (...args: any[]) => any>();
+    railsExtension({
+      on: (ev: string, fn: (...args: any[]) => any) => handlers.set(ev, fn),
+      registerTool: () => undefined,
+      registerCommand: () => undefined,
+      getActiveTools: () => ["read", "task"],
+      setActiveTools: async () => undefined,
+    });
+    const toolResult = handlers.get("tool_result")!;
+    const asyncOut = toolResult(
+      { toolName: "task", isError: false, details: { async: true }, content: [{ type: "text", text: "Started background job agent://scout-1" }] },
+      { cwd, isProjectTrusted: true },
+    );
+    expect(asyncOut?.content).toHaveLength(2);
+    expect(asyncOut.content[1].text).toContain("请勿轮询状态");
+    const syncOut = toolResult(
+      { toolName: "task", isError: false, content: [{ type: "text", text: "Completed scout summary: 3 files." }] },
+      { cwd, isProjectTrusted: true },
+    );
+    expect(syncOut).toBeUndefined();
+  });
+});

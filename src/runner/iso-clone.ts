@@ -10,6 +10,7 @@ import {
   hasSymlinkAncestor, matchesGlobList, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents,
   readOptionalText, readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree,
 } from "../core/paths.ts";
+import { readJsonRecord } from "../core/settings.ts";
 
 const SKIP_BRIDGE_NAMES = new Set([
   ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
@@ -147,6 +148,28 @@ export function isAllowedCowCacheDir(cacheDir: string): boolean {
 }
 export function assertAllowedCowCacheDir(cacheDir: string): void {
   if (!isAllowedCowCacheDir(cacheDir)) throw new Error(`拒绝访问越界隔离缓存目录：${cacheDir}`);
+}
+export function prepareRunCacheDir(targetRoot: string, runId: string, requireWritable = false): string {
+  if (!SAFE_RUN_ID_RE.test(runId)) throw new Error(`非法的任务标识 "${runId}"，无法建立隔离工作区。`);
+  const cacheBase = resolveCowProjectCacheBase(targetRoot);
+  if (requireWritable && !isCacheBaseWritable(cacheBase)) {
+    throw new Error(`隔离缓存目录不可写（${cacheBase}），请检查权限或设置 OMP_RAILS_WORKSPACE_CACHE_DIR。`);
+  }
+  const cacheDir = path.join(cacheBase, runId);
+  assertAllowedCowCacheDir(cacheDir);
+  return cacheDir;
+}
+export function parseBaseRunMeta(filePath?: string): {
+  raw: Record<string, unknown>; targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
+} | null {
+  const rec = filePath ? readJsonRecord(filePath) : null;
+  if (!rec) return null;
+  const strings = (v: unknown): string[] => Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  return {
+    raw: rec, targetRoot: typeof rec.targetRoot === "string" ? rec.targetRoot : "",
+    isProjectTrusted: rec.isProjectTrusted !== false, inputEdits: strings(rec.inputEdits),
+    ...(typeof rec.hostBaseCommit === "string" ? { hostBaseCommit: rec.hostBaseCommit } : {}),
+  };
 }
 export function isCacheBaseWritable(cacheBase: string): boolean {
   const probe = path.join(cacheBase, `.probe-${process.pid}-${Date.now()}-${randomUUID().slice(0, 4)}`);

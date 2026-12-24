@@ -1,13 +1,11 @@
 import { existsSync, lstatSync, readFileSync, statSync, type Dirent } from "node:fs";
 import path from "node:path";
 import { normalizeRelPath, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
-
 type KnowledgeAuditSeverity = "error" | "warn" | "info";
 type KnowledgeAuditCode =
   | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl" | "doc_oversized"
   | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap"
   | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap";
-
 interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
 interface ExternalSkillSummary { name: string; description: string; source?: string }
 interface KnowledgeAuditOptions {
@@ -15,7 +13,6 @@ interface KnowledgeAuditOptions {
   maxDocLines?: number; maxSkillLines?: number; maxAgentDefLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[];
 }
 interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number; findings: KnowledgeAuditFinding[] }
-
 const STANDARD_ROOT_DOCS = new Set([
   "readme.md", "agents.md", "claude.md", "spec.md", "changelog.md", "changes.md",
   "history.md", "license.md", "contributing.md", "code_of_conduct.md", "security.md", "todo.md",
@@ -30,21 +27,17 @@ const STOPWORDS = new Set([
   "any", "not", "can", "will", "should", "must", "only", "skill", "skills", "project", "guide", "workflow", "tool", "tools", "file", "files",
 ]);
 const MAX_DOC_BYTES = 256 * 1024, MAX_DOCS_SCAN = 60, MAX_SKILLS_SCAN = 50, MAX_LINK_FINDINGS = 40;
-
 function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: string; byteSize: number } | null {
   try {
     const st = statSync(filePath);
     return !st.isFile() ? null : (st.size > maxBytes ? { byteSize: st.size } : { text: readFileSync(filePath, "utf8"), byteSize: st.size });
   } catch { return null; }
 }
-
 const isArchivedSnapshotDoc = (lower: string): boolean =>
   !lower.startsWith("docs/spec/")
   && (/(?:^|\/)(?:archive|adr|adrs|changelog|history)(?:\/|\.md$)/.test(lower) || /(?:^|[-_/])\d{4}-\d{2}-\d{2}(?:[-_.]|\.md$)/.test(lower));
-
 const stripMarkdownCode = (md: string): string => md.replace(/```[\s\S]*?```/g, "").replace(/~~~[\s\S]*?~~~/g, "").replace(/`[^`\n]+`/g, "code");
 const tryDecodeUriComponent = (raw: string): string => { try { return decodeURIComponent(raw); } catch { return raw; } };
-
 function extractRelativeTargets(md: string): Map<string, string> {
   const targets = new Map<string, string>();
   for (const m of stripMarkdownCode(md).matchAll(/(?<!!)\[[^\]]+\]\((<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+["'][^)]*["'])?\)/g)) {
@@ -55,9 +48,7 @@ function extractRelativeTargets(md: string): Map<string, string> {
   }
   return targets;
 }
-
 type DocOrigin = "root" | "docs" | "direct" | "indirect";
-
 function collectLivingDocs(cwd: string) {
   const docs = new Map<string, DocOrigin>();
   const addIfNew = (safe: SafeRealpathResult, origin: DocOrigin): void => {
@@ -87,7 +78,6 @@ function collectLivingDocs(cwd: string) {
   }
   return { docs, addIfNew };
 }
-
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
   const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
   if (!match) return null;
@@ -98,16 +88,13 @@ function parseSkillFrontmatter(text: string): { name: string; description: strin
     return name.trim() && description.trim() ? { name, description } : null;
   } catch { return null; }
 }
-
 function tokenizeSkill(name: string, description: string): Set<string> {
   const raw = `${name} ${description}`.toLowerCase(), tokens = new Set<string>();
   for (const m of raw.matchAll(/[a-z0-9]{3,}/g)) if (!STOPWORDS.has(m[0]!)) tokens.add(m[0]!);
   for (const seq of raw.match(/[\u4e00-\u9fff]{2,}/g) ?? []) for (let i = 0; i < seq.length - 1; i += 1) tokens.add(seq.slice(i, i + 2));
   return tokens;
 }
-
 type PushFindingFn = (severity: KnowledgeAuditSeverity, code: KnowledgeAuditCode, relPath: string, message: string, suggestion?: string) => void;
-
 function checkDefOverlap(a: { name: string; tokens: Set<string> }, b: { name: string; tokens: Set<string> }): string | null {
   if (a.name.toLowerCase() === b.name.toLowerCase()) return "duplicate name";
   let shared = 0;
@@ -116,7 +103,6 @@ function checkDefOverlap(a: { name: string; tokens: Set<string> }, b: { name: st
   const score = shared / (a.tokens.size + b.tokens.size - shared);
   return score >= 0.55 ? `${Math.round(score * 100)}% token overlap` : null;
 }
-
 const DEFINITIONS = {
   skill: {
     missing: "Add concise name and trigger-focused description, or replace with a deterministic script/doc.",
@@ -131,7 +117,6 @@ const DEFINITIONS = {
     file: (e: Dirent) => e.isFile() && e.name.toLowerCase().endsWith(".md") ? e.name : null,
   },
 };
-
 function auditProjectDefinitions(
   cwd: string, kind: keyof typeof DEFINITIONS, maxLines: number, push: PushFindingFn,
   compareExternal?: readonly ExternalSkillSummary[], onFile?: (rel: string, filePath: string, text: string) => void,
@@ -173,7 +158,6 @@ function auditProjectDefinitions(
   }
   return scanned;
 }
-
 function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: number }, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn): void {
   const lower = relDoc.toLowerCase();
   if (lower === "agents.md" || lower === "claude.md") return;
@@ -191,7 +175,6 @@ function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: numb
   const lines = doc.text.split(/\r?\n/).length;
   if (lines > limit) push("warn", "doc_oversized", relDoc, `${relDoc} has ${lines} lines (lean 2-layer budget ${limit}).`, hint);
 }
-
 function resolveDocLinkTarget(cwd: string, docDir: string, cleanTarget: string): { abs: string; safe: SafeRealpathResult } | null {
   const baseAbs = cleanTarget.startsWith("/") ? path.resolve(cwd, `.${cleanTarget}`) : path.resolve(docDir, cleanTarget);
   for (const candidate of [baseAbs, `${baseAbs}.md`, path.join(baseAbs, "index.md"), path.join(baseAbs, "README.md")]) {
@@ -200,7 +183,6 @@ function resolveDocLinkTarget(cwd: string, docDir: string, cleanTarget: string):
   }
   return null;
 }
-
 function auditMarkdownDocs(cwd: string, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn) {
   const { docs, addIfNew } = collectLivingDocs(cwd);
   let broken = 0;
@@ -231,7 +213,6 @@ function auditMarkdownDocs(cwd: string, limits: { spec: number; entry: number; d
   };
   return { checkedDocs: docs.size, onSkill };
 }
-
 export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOptions = {}): KnowledgeAuditReport {
   const maxAgentsLines = options.maxAgentsLines ?? 180, maxAgentsChars = options.maxAgentsChars ?? 14_000;
   const maxSkillLines = options.maxSkillLines ?? 350, maxAgentDefLines = options.maxAgentDefLines ?? 250;
@@ -267,7 +248,6 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const checkedAgents = auditProjectDefinitions(cwd, "agent", maxAgentDefLines, push);
   return { cwd: path.resolve(cwd), checkedDocs, checkedSkills, checkedAgents, findings };
 }
-
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {
   const count = (s: KnowledgeAuditSeverity) => report.findings.filter((f) => f.severity === s).length;
   const lines = [

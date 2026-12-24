@@ -13,14 +13,15 @@ import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
 import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
-import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
-import { executeStepTurn } from "./step-executor.ts";
-import type { ExecuteStepTurnResult, ExternalSideEffectEvent, SteerHandler } from "./step-prompt.ts";
+import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, safeReportStem, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
+import { disposeSessionSlot, executeStepTurn, type StepSessionSlot } from "./step-executor.ts";
+import { buildDeltaRevisionPrompt, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
 import {
   isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,
 } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
+
 function assertActionPrerequisites(run: RunState, step: StepState): void {
   step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
   if (step.blockedByReceipt) throw new Error(`外部操作未启动。请先核对上游 ${step.blockedByReceipt} 的外部回执，勿重复提交。`);
@@ -28,10 +29,7 @@ function assertActionPrerequisites(run: RunState, step: StepState): void {
   if (source) throw new Error(`外部操作未启动。上游 ${source.id} 仍有未核验项。可用 read 只读补查，或用 check 在隔离副本运行本地核验。补查不会自动放行外部操作。`);
 }
 export function prepareStepWorkDir(
-  run: RunState,
-  step: StepState,
-  isProjectTrusted = true,
-  ompSettings?: any,
+  run: RunState, step: StepState, isProjectTrusted = true, ompSettings?: any,
 ): { ok: boolean; workDir: string; error?: string; conflictFiles?: string[] } {
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
@@ -39,9 +37,7 @@ export function prepareStepWorkDir(
   if (step.mode === "read" && (!upstreamWrites.length || skipCompetingMerge)) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
   workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
-  if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) {
-    return { ok: true, workDir: step.worktreePath };
-  }
+  if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) return { ok: true, workDir: step.worktreePath };
   const allowConflicts = step.mode === "write" && step.allowConflictWorktree === true;
   if (allowConflicts && upstreamWrites.length > 2) {
     return { ok: false, workDir: run.cwd, error: "冲突解决步骤一次最多合并 2 个冲突上游分支，请分步合并。" };
@@ -58,9 +54,7 @@ export function prepareStepWorkDir(
       return { ok: false, workDir: run.cwd, error: merged.error, conflictFiles: merged.conflictFiles };
     }
   }
-  step.worktreePath = wt.worktreePath;
-  step.branchName = wt.branchName;
-  step.baseCommit = base;
+  step.worktreePath = wt.worktreePath; step.branchName = wt.branchName; step.baseCommit = base;
   return { ok: true, workDir: wt.worktreePath };
 }
 function splitPriorReceipt(raw: string | undefined) {
@@ -71,13 +65,12 @@ function splitPriorReceipt(raw: string | undefined) {
 function joinStructuredReceipt(tools: string[], summaries: string[]): string {
   while (tools.length > 1 && tools.join("\n").length > 4_400) tools.shift();
   while (summaries.length > 1 && summaries.join("\n").length > 1_200) summaries.shift();
-  const sTrim = summaries.map((l) => (l.length > 1_200 ? `${l.slice(0, 1_200)}…` : l));
-  return [...tools, ...sTrim].join("\n").slice(0, 5_800);
+  return [...tools, ...summaries.map((l) => (l.length > 1_200 ? `${l.slice(0, 1_200)}…` : l))].join("\n").slice(0, 5_800);
 }
 const MAX_RECEIPT_LOG_BYTES = 4 * 1024 * 1024;
 function appendStepReceiptLog(run: RunState, step: StepState, entry: string): void {
   if (!SAFE_RUN_ID_RE.test(run.runId)) return;
-  const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${step.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.receipt.log`);
+  const abs = path.join(run.cwd, ".omp-rails", "reports", run.runId, `${safeReportStem(step.id)}.receipt.log`);
   try {
     const st = safeLstat(abs);
     if (st && st.size >= MAX_RECEIPT_LOG_BYTES) return;
@@ -97,36 +90,41 @@ function popInFlightCall(inFlight: string[], toolName: string, callId?: string):
   inFlight.splice(index, 1);
   return true;
 }
+function formatToolReceiptOutcome(run: RunState, step: StepState, ev: ExternalSideEffectEvent, tag: string): string {
+  const rec = sanitizeReceiptText(ev.receipt || (ev.isError ? "failed" : "completed"), 600);
+  const full = ev.fullReceipt ? redactReceiptText(ev.fullReceipt) : rec;
+  appendStepReceiptLog(run, step, `${ev.isError ? "ERROR" : "OK"} [${ev.toolName}]${tag}: ${full || rec}`);
+  return `[${ev.toolName}] ${ev.isError ? "ERROR: " : ""}${rec}`;
+}
 function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSideEffectEvent, persist: () => void): void {
-  const ledger = step.actionLedger ??= { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 0 };
   const { tools, summaries } = splitPriorReceipt(step.priorReceipt);
   const tag = ev.callId ? ` (${ev.callId})` : "";
+  if (ev.sideEffect === false) {
+    if (ev.phase !== "result") return;
+    tools.push(formatToolReceiptOutcome(run, step, ev, tag));
+    step.priorReceipt = joinStructuredReceipt(tools, summaries);
+    persist();
+    return;
+  }
+  const ledger = step.actionLedger ??= { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 0 };
   const pending = `[${ev.toolName}]${tag} started (outcome unconfirmed)`;
   if (ev.phase === "start") {
     ledger.inFlight.push(ev.callId ? receiptKey(ev.toolName, ev.callId) : `anon:${ev.toolName}:${++ledger.seq}`);
     tools.push(pending);
     appendStepReceiptLog(run, step, `START [${ev.toolName}]${tag}`);
   } else if (!popInFlightCall(ledger.inFlight, ev.toolName, ev.callId)) {
-    if (ev.phase === "result") {
-      ledger.unmatched = true;
-      appendStepReceiptLog(run, step, `UNMATCHED [${ev.toolName}]${tag}`);
-    }
+    if (ev.phase === "result") { ledger.unmatched = true; appendStepReceiptLog(run, step, `UNMATCHED [${ev.toolName}]${tag}`); }
   } else if (ev.phase === "unexecuted") {
     const idx = tools.lastIndexOf(pending);
     if (idx >= 0) tools.splice(idx, 1);
     appendStepReceiptLog(run, step, `UNEXECUTED [${ev.toolName}]${tag}`);
   } else {
     if (!isStepRetryable(step)) step.hadExternalSideEffect = true;
-    if (ev.isError) {
-      ledger.failedCalls.push(ev.callId ? ev.toolName + ":" + ev.callId : ev.toolName);
-    } else ledger.succeededCalls++;
+    if (ev.isError) ledger.failedCalls.push(ev.callId ? `${ev.toolName}:${ev.callId}` : ev.toolName);
+    else ledger.succeededCalls++;
     step.lastExternalFailed = !!ev.isError;
-    const rec = sanitizeReceiptText(ev.receipt || (ev.isError ? "failed" : "completed"), 600);
-    const full = ev.fullReceipt ? redactReceiptText(ev.fullReceipt) : rec;
-    const line = `[${ev.toolName}] ${ev.isError ? "ERROR: " : ""}${rec}`;
-    const idx = tools.indexOf(pending);
+    const line = formatToolReceiptOutcome(run, step, ev, tag), idx = tools.indexOf(pending);
     if (idx >= 0) tools[idx] = line; else tools.push(line);
-    appendStepReceiptLog(run, step, `${ev.isError ? "ERROR" : "OK"} [${ev.toolName}]${tag}: ${full || rec}`);
   }
   step.priorReceipt = joinStructuredReceipt(tools, summaries);
   step.externalOutcomeUnconfirmed = ledger.inFlight.length > 0 || !!ledger.unmatched;
@@ -142,42 +140,35 @@ function preserveActionReceipt(step: StepState, assistantText: string, readOnlyR
 }
 async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
-  readOnlyRepair: boolean,
-  escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
-  onRegisterSteer?: (handler: SteerHandler | null) => void,
+  readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
+  onRegisterSteer?: (handler: SteerHandler | null) => void, workerSlot?: StepSessionSlot, deltaPrompt?: string,
 ): Promise<ExecuteStepTurnResult> {
-  const onExternalSideEffect = step.mode === "action" || step.mode === "write"
-    ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist)
-    : undefined;
-  const changes = changesSince(run, step);
+  const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
   if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const immutablePaths = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.immutablePaths);
   const shared = {
-    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes,
+    step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes: changesSince(run, step),
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}),
-    ...planContext(run),
+    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
     onDirectUserSteer: (text: string) => {
-      try {
-        if (recordStepSteerBrief(run, [step.id], text, { operator: true }, persist)) {
-          lane?.setActivity(`${step.title}: 已同步聚焦会话人工纠偏`);
-        }
-      } catch (err) { void err; }
+      try { if (recordStepSteerBrief(run, [step.id], text, { operator: true }, persist)) lane?.setActivity(`${step.title}: 已同步聚焦会话人工纠偏`); }
+      catch (err) { void err; }
     },
   };
   return runtime.executeTurn
     ? runtime.executeTurn(shared)
-    : executeStepTurn({ ...shared, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, isProjectTrusted: runtime.isProjectTrusted, persist });
+    : executeStepTurn(
+        { ...shared, pi: runtime.pi, hostCtx: runtime.hostCtx, settings: effectiveSettings, isProjectTrusted: runtime.isProjectTrusted, persist },
+        workerSlot, deltaPrompt,
+      );
 }
 function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | undefined {
   if (turn.outcome === "done") return;
   if (turn.outcome === "needs_decision" && turn.decision) return { passed: false, feedback: "", needsDecision: turn.decision };
-  if (turn.truncated) {
-    return { passed: false, feedback: "上一次输出因达到长度上限截断 (stopReason=length)，请直接给出精简完整的最终结论（长细节可分段或落盘）。" };
-  }
+  if (turn.truncated) return { passed: false, feedback: "上一次输出因达到长度上限截断 (stopReason=length)，请直接给出精简完整的最终结论（长细节可分段或落盘）。" };
   if (turn.outcome === "error" && isModelInfraError(turn.error)) {
     return {
       passed: false, infraPaused: true,
@@ -189,8 +180,7 @@ function workerInterruption(turn: ExecuteStepTurnResult): StepGateOutcome | unde
 function summarizeRepairAttempt(step: StepState, assistantText: string, zeroChange?: boolean): string {
   if (step.mode === "write") {
     const files = step.changedFiles.length ? step.changedFiles.slice(0, 5).join(", ") : "none";
-    const failCmd = step.verifyRuns.find((v) => v.exitCode !== 0)?.id;
-    const tag = zeroChange ? "no new edits" : `files=[${files}]`;
+    const failCmd = step.verifyRuns.find((v) => v.exitCode !== 0)?.id, tag = zeroChange ? "no new edits" : `files=[${files}]`;
     return failCmd ? `${tag}, verify failed (${failCmd})` : tag;
   }
   const firstLine = assistantText.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !/^#{1,3}\s*summary$/i.test(l)) ?? "";
@@ -201,8 +191,7 @@ function clearStepRepair(step: StepState): void {
   step.repair = undefined;
 }
 function prepareNextRepairState(
-  run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
-  attempt: number, policy: RigorPolicy,
+  run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string, attempt: number, policy: RigorPolicy,
 ): { settled: boolean; progress: RepairProgressDecision } {
   const issues = extractFeedbackIssues(gate.feedback, gate.issues);
   const history = recordRepairRound(step.repair?.history, issues, { tried: summarizeRepairAttempt(step, assistantText, gate.zeroChange), zeroChange: gate.zeroChange });
@@ -212,6 +201,8 @@ function prepareNextRepairState(
     step.status = "failed"; step.error = `${gate.feedback}${describeRepairStopReason(progress.reason, attempt)}`; step.finishedAt = Date.now();
     return { settled: true, progress };
   }
+  removeStepRepairDraft(step.reportPath);
+  step.reportPath = undefined; step.reportToc = undefined;
   const saved = step.mode !== "write" ? saveStepRepairDraft(run, step, assistantText) : {};
   const draftFields = saved.draftPath
     ? { draftPath: saved.draftPath, ...(saved.draftToc ? { draftToc: saved.draftToc } : {}) }
@@ -223,8 +214,7 @@ function prepareNextRepairState(
   return { settled: false, progress };
 }
 function settleGateOutcome(
-  run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string,
-  attempt: number, policy: RigorPolicy, signal: AbortSignal,
+  run: RunState, step: StepState, gate: StepGateOutcome, assistantText: string, attempt: number, policy: RigorPolicy, signal: AbortSignal,
 ): { settled: boolean; progress?: RepairProgressDecision } {
   if (gate.aborted || isStepAbortedOrStopped(step, signal)) {
     removeStepRepairDraft(step.repair?.draftPath);
@@ -251,50 +241,97 @@ function settleGateOutcome(
   }
   return { settled: true };
 }
-
-function applyQueuedSteersToGate(gate: StepGateOutcome, queued: readonly string[]): { gate: StepGateOutcome; extraRound: boolean } {
+function applyQueuedSteersToGate(gate: StepGateOutcome, queued: readonly string[]): { gate: StepGateOutcome; extraRound: boolean; steerNote?: string } {
   if (!queued.length || gate.aborted || gate.needsDecision || gate.infraPaused || gate.fatal) return { gate, extraRound: false };
   const note = queued.map((q) => `- ${q}`).join("\n");
   return {
-    extraRound: true,
+    extraRound: true, steerNote: note,
     gate: {
-      passed: false, failureKind: "other",
-      feedback: gate.passed
+      passed: false, failureKind: "other", ...(gate.steeredDuringGate ? { steeredDuringGate: true } : {}),
+      feedback: gate.passed || gate.steeredDuringGate
         ? `校验或复核期间收到新的运行中纠偏，请落实最新要求并重新核验：\n${note}`
         : `${gate.feedback}\n\n同时请落实收到的新纠偏：\n${note}`,
     },
   };
 }
-
-async function runFreshWorkerAttempt(
+async function runWorkerAttempt(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, persist: () => void,
   lane: AgentLaneCallbacks | undefined, steerChannel: StepSteerChannel | undefined, preConflictFps: Map<string, FileFingerprint>,
+  workerSlot: StepSessionSlot, deltaPrompt?: string, countAttempt = true,
 ): Promise<{ assistantText: string; gate?: StepGateOutcome }> {
-  step.attempt += 1;
+  if (countAttempt) step.attempt += 1;
+  const prevDraftPath = step.repair?.draftPath;
+  removeStepRepairDraft(step.reportPath);
   step.reportPath = undefined; step.reportToc = undefined; step.artifacts = undefined; step.reviewResult = undefined; step.verifyRuns = []; step.error = undefined;
+  if (step.mode === "check" && !deltaPrompt) { step.priorReceipt = undefined; removeStepRepairDraft(step.receiptPath); step.receiptPath = undefined; }
   if (step.mode === "write") {
     step.verifiedCommitSha = undefined;
     for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
   }
   persist();
-  const turn = await invokeWorkerTurn(
-    run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist, lane, steerChannel?.register,
-  );
+  const turn = await invokeWorkerTurn(run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist, lane, steerChannel?.register, workerSlot, deltaPrompt);
+  if (turn.outcome === "done") removeStepRepairDraft(prevDraftPath);
   step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
   if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
   if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
   if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
   return { assistantText: turn.assistantText, gate: workerInterruption(turn) };
 }
-
-export async function runStepPipeline(input: {
+interface PipelineInput {
   run: RunState; runtime: SchedulerRuntime; step: StepState; workDir: string;
   signal: AbortSignal; lane?: AgentLaneCallbacks; steerChannel?: StepSteerChannel; persist: () => void;
-}): Promise<void> {
+}
+async function executeGateWithSteer(
+  input: PipelineInput, effectiveSettings: RailsSettings, assistantText: string, readOnlyRepair: boolean,
+  baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>,
+  reviewerSlot: StepSessionSlot, reviewDelta: boolean,
+): Promise<StepGateOutcome> {
+  if (isStepAbortedOrStopped(input.step, input.signal)) return { passed: false, aborted: true, feedback: "" };
+  const gateCtrl = new AbortController();
+  const gateSignal = AbortSignal.any([input.signal, gateCtrl.signal]);
+  input.steerChannel?.registerGateAbort?.(() => gateCtrl.abort());
+  try {
+    const review = {
+      ...input, signal: gateSignal, outerSignal: input.signal, effectiveSettings, workerOutput: assistantText,
+      pending: input.step.pendingReview, reviewerSlot, deltaRevision: Boolean(reviewDelta && reviewerSlot.handle),
+    };
+    return input.step.mode === "write"
+      ? await verifyAndReviewWriteStep(review, baselineIgnored, preConflictFps, input.persist)
+      : await verifyAndReviewDeliverableStep(review, readOnlyRepair);
+  } finally { input.steerChannel?.registerGateAbort?.(null); }
+}
+async function selectNextWarmDelta(
+  step: StepState, gate: StepGateOutcome, progress: RepairProgressDecision | undefined,
+  extraRound: boolean, readOnlyRepair: boolean, sameEscalation: boolean,
+  workerSlot: StepSessionSlot, reviewerSlot: StepSessionSlot,
+): Promise<{ prompt: string; reviewDelta: boolean; freeSteer?: boolean } | undefined> {
+  const stalled = gate.zeroChange === true || progress?.repeatedIssues === true;
+  const canWarm = Boolean(workerSlot.handle && !readOnlyRepair && !stalled && sameEscalation
+    && (extraRound || gate.revise || gate.failureKind === "verify"));
+  if (!canWarm) {
+    await Promise.all([disposeSessionSlot(workerSlot), disposeSessionSlot(reviewerSlot)]);
+    return undefined;
+  }
+  const keepReviewer = Boolean(gate.revise && !extraRound && reviewerSlot.handle);
+  if (!keepReviewer) await disposeSessionSlot(reviewerSlot);
+  const kind = extraRound ? "steer" : (gate.failureKind === "verify" ? "verify" : "review");
+  return { prompt: buildDeltaRevisionPrompt(step.mode, gate.feedback, kind), reviewDelta: keepReviewer };
+}
+const hasLiveHandle = (a: StepSessionSlot, b: StepSessionSlot): boolean => Boolean(a.handle || b.handle);
+function applySteerInterruptRound(
+  step: StepState, attempt: number, gate: StepGateOutcome, steerNote: string | undefined,
+  persist: () => void, lane?: AgentLaneCallbacks,
+): { prompt: string; reviewDelta: boolean; freeSteer: true } | undefined {
+  if (!gate.steeredDuringGate || !steerNote) return undefined;
+  step.repair = { ...(step.repair ?? { round: Math.max(0, attempt - 1), history: [] }), feedback: gate.feedback };
+  persist();
+  lane?.setActivity(`${step.title}: 正在落实运行中纠偏`);
+  return { prompt: buildDeltaRevisionPrompt(step.mode, steerNote, "steer"), reviewDelta: false, freeSteer: true };
+}
+export async function runStepPipeline(input: PipelineInput): Promise<void> {
   const { run, runtime, step, workDir, signal, lane, steerChannel, persist } = input;
-  const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor };
-  const policy = getRigorPolicy(run.rigor);
+  const effectiveSettings: RailsSettings = { ...runtime.settings, rigor: run.rigor }, policy = getRigorPolicy(run.rigor);
   let extraSteerRounds = 0;
   const baseHardMax = policy.maxRepairRounds + 1 + CONVERGENCE_GRACE_ROUNDS;
   if (step.mode === "write" && step.baselineIgnoredFiles === undefined) {
@@ -302,32 +339,53 @@ export async function runStepPipeline(input: {
     step.omittedFiles ??= [];
   }
   const baselineIgnored = new Set<string>(step.baselineIgnoredFiles ?? []);
-  for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= baseHardMax + extraSteerRounds; attempt += 1) {
-    const pending = step.pendingReview;
-    const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
-    const preConflictFps = new Map<string, FileFingerprint>();
-    let assistantText: string, gate: StepGateOutcome | undefined;
-    if (pending) {
-      assistantText = pending.output; step.reviewResult = undefined; step.error = undefined;
-    } else {
-      ({ assistantText, gate } = await runFreshWorkerAttempt(
-        run, runtime, effectiveSettings, step, workDir, readOnlyRepair, attempt > policy.escalateAfterFailures,
-        signal, persist, lane, steerChannel, preConflictFps,
-      ));
+  const workerSlot: StepSessionSlot = {}, reviewerSlot: StepSessionSlot = {};
+  let warmDelta: { prompt: string; reviewDelta: boolean; freeSteer?: boolean } | undefined;
+  try {
+    for (let attempt = (step.repair?.round ?? 0) + 1; attempt <= baseHardMax + extraSteerRounds; attempt += 1) {
+      const readOnlyRepair = (step.mode === "action" || step.mode === "write") && requiresReconciliation(step);
+      const escalateModel = attempt > policy.escalateAfterFailures;
+      const preConflictFps = new Map<string, FileFingerprint>();
+      let assistantText: string, gate: StepGateOutcome | undefined;
+      if (step.pendingReview) {
+        assistantText = step.pendingReview.output; step.reviewResult = undefined; step.error = undefined;
+      } else {
+        const useWarm = Boolean(warmDelta && workerSlot.handle && !runtime.executeTurn);
+        if (!useWarm && hasLiveHandle(workerSlot, reviewerSlot)) {
+          await Promise.all([disposeSessionSlot(workerSlot), disposeSessionSlot(reviewerSlot)]);
+        }
+        ({ assistantText, gate } = await runWorkerAttempt(
+          run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist,
+          lane, steerChannel, preConflictFps, workerSlot, useWarm ? warmDelta!.prompt : undefined, !warmDelta?.freeSteer,
+        ));
+      }
+      if (!gate) {
+        gate = await executeGateWithSteer(
+          input, effectiveSettings, assistantText, readOnlyRepair, baselineIgnored,
+          preConflictFps, reviewerSlot, Boolean(warmDelta?.reviewDelta),
+        );
+      }
+      const steered = applyQueuedSteersToGate(gate, steerChannel?.drainQueued() ?? []);
+      gate = steered.gate;
+      if (steered.extraRound) {
+        await disposeSessionSlot(reviewerSlot);
+        if (extraSteerRounds < 2) extraSteerRounds += 1;
+        const fastSteer = applySteerInterruptRound(step, attempt, gate, steered.steerNote, persist, lane);
+        if (fastSteer) { warmDelta = fastSteer; attempt -= 1; continue; }
+      }
+      const outcome = settleGateOutcome(run, step, gate, assistantText, attempt, policy, signal);
+      persist();
+      if (outcome.settled) return;
+      const omp = runtime.pi?.pi?.settings;
+      const nextEscalate = (attempt + 1) > policy.escalateAfterFailures;
+      const sameModel = pickModelSpec({ step, settings: effectiveSettings, escalateModel }, null, omp)
+        === pickModelSpec({ step, settings: effectiveSettings, escalateModel: nextEscalate }, null, omp);
+      warmDelta = await selectNextWarmDelta(step, gate, outcome.progress, steered.extraRound, readOnlyRepair, sameModel, workerSlot, reviewerSlot);
+      const totalRepairs = Math.max(1, (outcome.progress?.maxAttempts ?? policy.maxRepairRounds + 1) - 1);
+      const suffix = warmDelta ? "（保活增量修订）" : (outcome.progress?.converging ? "（收敛中）" : "");
+      lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${totalRepairs} 轮${suffix}`);
     }
-    if (!gate && isStepAbortedOrStopped(step, signal)) gate = { passed: false, aborted: true, feedback: "" };
-    const review = { ...input, effectiveSettings, workerOutput: assistantText, pending };
-    gate ??= step.mode === "write"
-      ? await verifyAndReviewWriteStep(review, baselineIgnored, preConflictFps, persist)
-      : await verifyAndReviewDeliverableStep(review, readOnlyRepair);
-    const steered = applyQueuedSteersToGate(gate, steerChannel?.drainQueued() ?? []);
-    gate = steered.gate;
-    if (steered.extraRound && extraSteerRounds < 2) extraSteerRounds += 1;
-    const outcome = settleGateOutcome(run, step, gate, assistantText, attempt, policy, signal);
-    persist();
-    if (outcome.settled) return;
-    const totalRepairs = Math.max(1, (outcome.progress?.maxAttempts ?? policy.maxRepairRounds + 1) - 1);
-    const suffix = outcome.progress?.converging ? "（收敛中）" : "";
-    lane?.setActivity(`${step.title}: 自动修复第 ${attempt}/${totalRepairs} 轮${suffix}`);
+  } finally {
+    await Promise.all([disposeSessionSlot(workerSlot), disposeSessionSlot(reviewerSlot)]);
   }
 }

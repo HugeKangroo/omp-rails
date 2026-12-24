@@ -32,11 +32,11 @@ const DAG_RUN_DESCRIPTION =
   + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, blind-reviews, auto-applies ordinary files with undo). "
   + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
   + "# Parallel-First Decomposition\n"
-  + "- Need repo facts to align or split work? Spawn `task(agent='scout')` and end turn (auto-wakeup); if clear, dispatch `dag_run` directly.\n"
+  + "- Need repo facts to align or split work? Spawn `task(agent='scout')` and end turn (auto-wakeup; never pair scout + dag_run); if clear, dispatch `dag_run` directly.\n"
   + "- For 2+ independent sub-goals, dimensions, or disjoint outputs, NEVER bundle into 1 step — "
   + "split into parallel sibling `steps[]` without mutual `dependsOn`, putting `dependsOn` ONLY on synthesis/verify "
   + "(`template='swarm_explore'` for competing approaches; bare `goal` only for 1 focused task).\n"
-  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (workers read inputs directly; omit `review`/`applyMode`).\n"
+  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (state outcomes, not fragile shell scripts; workers read inputs directly; omit `review`/`applyMode`).\n"
   + "- Modes: `write` (isolated edits), `check` (isolated verify, no edits/MCP), `read` (static analysis), "
   + "`action` (browser/MCP/external; retryable=true default — set retryable=false ONLY for irreversible one-time mutations).\n"
   + "- Lifecycle: end turn after dispatch (auto-wakeup); outputs land after verify/apply; never kill via `proc://.../kill`.";
@@ -343,7 +343,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
     name: "project_audit", label: "Project Knowledge Audit", approval: "read" as const,
-    description: "Zero-LLM-cost read-only audit of AGENTS.md, SPEC.md & living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene.",
+    description: "Main-session read-only audit of AGENTS.md, SPEC.md & living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene (call directly in main session; zero LLM cost, not a shell command).",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const report = auditProjectKnowledge(deps.resolveRepoRoot(ctx?.cwd ?? process.cwd()));
