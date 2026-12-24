@@ -603,6 +603,25 @@ describe("core/settings, governance & knowledge-audit", () => {
         expect(yml).toContain("My Brain");
         expect(yml).toContain("rails-worker:");
       }
+      const uninitializedSettings = new Proxy({}, {
+        get() { throw new Error("Settings not initialized. Call Settings.init() first."); },
+      });
+      const uninitPi: any = {
+        pi: { settings: uninitializedSettings },
+        on() {},
+        registerTool() {},
+        registerCommand() {},
+      };
+      expect(ensureRailsModelTags(uninitPi, { sync: true })).toBe(false);
+      expect(resolveRailsRoleModelSpec(uninitializedSettings as any, RAILS_BRAIN_ROLE, "@slow")).toBe("@slow");
+      expect(resolveModelSpec("@rails-brain", hostCtx, uninitializedSettings as any)).toEqual({ model: hostCtx.model });
+      const { default: railsExtension } = await import("../../src/entry.ts");
+      expect(() => railsExtension(uninitPi)).not.toThrow();
+      const { formatHostBrainModelHint, formatHostPermissionBaselineHint } = await import("../../src/host/status-ui.ts");
+      expect(formatHostPermissionBaselineHint(uninitPi)).toBeNull();
+      expect(formatHostBrainModelHint(uninitPi)).toBeNull();
+      const { buildIsolatedChildSettings } = await import("../../src/runner/step-executor.ts");
+      expect(buildIsolatedChildSettings(uninitPi)).toBeUndefined();
     } finally {
       if (prevSkip === undefined) delete process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC;
       else process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC = prevSkip;

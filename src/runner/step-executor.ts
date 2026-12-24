@@ -6,7 +6,7 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy } from "../core/policy.ts";
 import {
-  addUsage, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
+  addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
   normalizeModelSpec, normalizeUsageSummary, RAILS_BRAIN_ROLE, resetModelAvailabilityCache, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
 } from "../core/settings.ts";
 import {
@@ -61,8 +61,8 @@ export async function resolveNativeAgentSpec(input: {
 }
 const FALLBACK_MEMORY_OFF: Record<string, unknown> = { "memory.backend": "off", "autolearn.enabled": false };
 export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false): unknown {
-  const base = pi?.pi?.settings;
-  if (!base || typeof base !== "object") return undefined;
+  const base = getOmpSettings(pi);
+  if (!base) return undefined;
   const memOff = pi?.pi?.MEMORY_OFF_SETTINGS && typeof pi.pi.MEMORY_OFF_SETTINGS === "object"
     ? pi.pi.MEMORY_OFF_SETTINGS as Record<string, unknown>
     : FALLBACK_MEMORY_OFF;

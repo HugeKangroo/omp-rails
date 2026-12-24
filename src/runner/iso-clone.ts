@@ -30,8 +30,7 @@ function readOmpSetting(ompSettings: any, key: string): string | undefined {
   try {
     const direct = typeof ompSettings?.get === "function" ? ompSettings.get(key) : undefined;
     if (typeof direct === "string" && direct.trim()) return direct.trim();
-    const global = typeof ompSettings?.getGlobalSettings === "function" ? ompSettings.getGlobalSettings() : undefined;
-    let cur: any = global;
+    let cur: any = typeof ompSettings?.getGlobalSettings === "function" ? ompSettings.getGlobalSettings() : undefined;
     for (const part of key.split(".")) cur = cur && typeof cur === "object" ? cur[part] : undefined;
     return typeof cur === "string" && cur.trim() ? cur.trim() : undefined;
   } catch { return undefined; }

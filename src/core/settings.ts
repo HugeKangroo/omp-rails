@@ -39,12 +39,19 @@ function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
 
+const asRecord = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+
+export function getOmpSettings(raw: any): any {
+  try {
+    const s = raw && typeof raw === "object" && "pi" in raw ? raw.pi?.settings : raw;
+    if (s && typeof s === "object") { void s.getGlobalSettings; return s; }
+  } catch { return undefined; }
+}
+
 export function readJsonRecord(filePath: string, onWarning?: (msg: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(filePath, "utf8"));
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch (err) {
+  try { return asRecord(JSON.parse(readFileSync(filePath, "utf8"))); }
+  catch (err) {
     onWarning?.(`Ignored malformed JSON file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
@@ -54,9 +61,7 @@ export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: s
   validJson: boolean; section: Record<string, unknown> | undefined;
 } {
   const json = readJsonRecord(filePath, onWarning);
-  const raw = (json?.settings as Record<string, unknown> | undefined)?.[PLUGIN_NAME];
-  const section = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
-  return { validJson: json !== null, section };
+  return { validJson: json !== null, section: asRecord(asRecord(json?.settings)?.[PLUGIN_NAME]) ?? undefined };
 }
 
 function collectProjectOverrideFiles(cwd: string): string[] {
@@ -92,8 +97,8 @@ function parseModelSetting(raw: unknown): string | undefined {
 }
 
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
-  const rec = raw as Record<string, unknown>;
+  const rec = asRecord(raw);
+  if (!rec) return;
   if (rec.actionRetry === "auto" || rec.actionRetry === "hold") target.actionRetry = rec.actionRetry;
   const modeVal = parseModeValue(rec.mode);
   if (modeVal !== undefined) target.mode = modeVal;
@@ -175,20 +180,22 @@ export function normalizeCustomAgentModel(agentSpec?: { source?: string; model?:
 type OmpModelRoles = { getModelRole?: (role: string) => string | undefined };
 type ResolvedModel = { model: unknown; thinking?: string };
 
+export function readOmpModelRole(ompSettings: unknown, role: string): string | undefined {
+  const live = getOmpSettings(ompSettings) as OmpModelRoles | undefined;
+  const val = typeof live?.getModelRole === "function" ? live.getModelRole(role) : undefined;
+  return typeof val === "string" && val.trim() ? val.trim() : undefined;
+}
 export function resolveRailsRoleModelSpec(ompSettings: OmpModelRoles | undefined, role: string, legacySpec?: string): string | undefined {
-  const bound = typeof ompSettings?.getModelRole === "function" ? ompSettings.getModelRole(role) : undefined;
-  if (typeof bound === "string" && bound.trim()) return `@${role}`;
-  return normalizeModelSpec(legacySpec);
+  return readOmpModelRole(ompSettings, role) ? `@${role}` : normalizeModelSpec(legacySpec);
 }
 
 export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boolean {
   if (process.env.OMP_RAILS_SKIP_MODEL_TAG_SYNC === "1") return false;
-  const ompSettings = pi?.pi?.settings;
+  const ompSettings = getOmpSettings(pi);
   if (typeof ompSettings?.getGlobalSettings !== "function" || typeof ompSettings?.getAgentDir !== "function") return false;
   const agentDir = ompSettings.getAgentDir();
   if (typeof agentDir !== "string" || !agentDir.trim()) return false;
-  const rawTags = ompSettings.getGlobalSettings()?.modelTags;
-  const existing = rawTags && typeof rawTags === "object" && !Array.isArray(rawTags) ? rawTags as Record<string, unknown> : {};
+  const existing = asRecord(ompSettings.getGlobalSettings()?.modelTags) ?? {};
   const hasBrain = Object.hasOwn(existing, RAILS_BRAIN_ROLE), hasWorker = Object.hasOwn(existing, RAILS_WORKER_ROLE);
   if (hasBrain && hasWorker) return false;
   const merged = {
@@ -201,13 +208,8 @@ export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boo
   const args = ["config", "set", "modelTags", JSON.stringify(merged)];
   const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
   try {
-    if (options?.sync) {
-      spawnSync(bin, args, { env, stdio: "ignore" });
-    } else {
-      const child = spawn(bin, args, { env, stdio: "ignore" });
-      child.on("error", () => undefined);
-      child.unref();
-    }
+    if (options?.sync) spawnSync(bin, args, { env, stdio: "ignore" });
+    else { const child = spawn(bin, args, { env, stdio: "ignore" }); child.on("error", () => undefined); child.unref(); }
     return true;
   } catch (err) { void err; return false; }
 }
@@ -232,12 +234,10 @@ export function listHostModels(hostCtx: any): any[] {
 const findModelBySpec = (models: readonly any[], spec: string): any | undefined => models.find((m) => m && (`${m.provider}/${m.id}` === spec || m.id === spec));
 
 function lookupRoleEntries(base: string, ompSettings: OmpModelRoles | undefined, seenRoles: ReadonlySet<string>): { role: string; entries: string[] } | null {
-  if (typeof ompSettings?.getModelRole !== "function" || seenRoles.size >= 4) return null;
+  if (seenRoles.size >= 4) return null;
   const role = (base.startsWith("@") ? base.slice(1) : base).toLowerCase();
-  if (!role || role.includes("/") || seenRoles.has(role)) return null;
-  const roleVal = ompSettings.getModelRole(role);
-  if (typeof roleVal !== "string" || !roleVal.trim()) return null;
-  const entries = roleVal.split(",").map((s) => s.trim()).filter(Boolean);
+  const roleVal = !role || role.includes("/") || seenRoles.has(role) ? undefined : readOmpModelRole(ompSettings, role);
+  const entries = roleVal ? roleVal.split(",").map((s) => s.trim()).filter(Boolean) : [];
   return entries.length ? { role, entries } : null;
 }
 
@@ -288,11 +288,11 @@ export const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
 });
 
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const u = raw as Record<string, unknown>;
+  const u = asRecord(raw);
+  if (!u) return null;
   const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : (typeof u.input === "number" ? u.input : undefined);
   const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : (typeof u.output === "number" ? u.output : undefined);
-  const costObj = u.cost && typeof u.cost === "object" ? (u.cost as Record<string, unknown>) : null;
+  const costObj = asRecord(u.cost);
   const costUsd = typeof u.costUsd === "number" ? u.costUsd : (typeof costObj?.total === "number" ? costObj.total : (typeof u.cost === "number" ? u.cost : 0));
   if (inputTokens === undefined && outputTokens === undefined) return null;
   return { inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0, outputTokens: Number.isFinite(outputTokens) ? outputTokens! : 0, costUsd: Number.isFinite(costUsd) ? costUsd : 0 };

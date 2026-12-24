@@ -274,7 +274,7 @@ export default function railsExtension(pi: any): void {
     return;
   }
 
-  ensureRailsModelTags(pi);
+  let modelTagsSynced = false;
   const toolSurface = createToolSurfaceManager(pi);
   const turns = createTurnTracker(pi);
   const roAgentsCache = new Map<string, ReadonlySet<string>>();
@@ -318,6 +318,7 @@ export default function railsExtension(pi: any): void {
       if (ctx?.agent?.kind === "sub") return;
       promptDrift.reset();
       unbindRetryKey?.();
+      if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
       const { cwd, settings, run } = await syncSessionSurface(ctx, true);
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);

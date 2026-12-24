@@ -11,7 +11,7 @@
  *   4. Dynamic Append-Only `dag_control(action="extend")` appending a write step after investigate (check) step -> confirmed apply.
  *   5. Child `need_decision` -> preserved worktree -> user reply -> `dag_control(action="answer")` resume -> retain automatic delivery within the original scope.
  *   6. Native persistent `.omp/agents/custom-checker.md` loading + `project_audit` tool.
- *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> `omp plugin link` ->
+ *   7. Clean-room `bun pm pack` tarball -> 0 broken relative Markdown links -> offline `omp plugin install` ->
  *      `omp plugin doctor` (0 errors) -> real OMP boot WITHOUT `-e` auto-discovery + skill visibility.
  *   8. mode="strict_coordinator" hides edit/write/bash in main session while keeping dag_run.
  *   9. Headless `--no-ui` fail-closed apply (V08) + non-Git `ovnfs` isolation (text+binary auto-apply/undo, unverified PDF hold, zero `.git`) & `read`/`check`/`action` R2 single-shot read-only repair + blind review.
@@ -206,8 +206,34 @@ async function runOmpScenario(input: {
         `unpacked tarball must have 0 project_audit errors:\n${auditErrors.map((f) => `  - ${f.path}: ${f.message}`).join("\n")}`,
       );
 
-      const linkRes = spawnSync(ompBin, ["plugin", "link", pkgDir], { cwd, env, encoding: "utf8" });
-      assert.equal(linkRes.status, 0, `omp plugin link failed: ${linkRes.stdout}\n${linkRes.stderr}`);
+      const bareRepo = path.join(home, "omp-rails.git");
+      const gitRun = (gitCwd: string, ...args: string[]) =>
+        execFileSync("git", ["-c", "user.name=test", "-c", "user.email=test@local", "-c", "commit.gpgsign=false", ...args], { cwd: gitCwd, stdio: "pipe" });
+      gitRun(pkgDir, "init", "-q", "-b", "main");
+      gitRun(pkgDir, "add", "-A");
+      gitRun(pkgDir, "commit", "-qm", "pack");
+      gitRun(home, "clone", "--bare", "-q", pkgDir, bareRepo);
+      gitRun(bareRepo, "update-server-info");
+      const gitServer = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req) {
+          const rel = new URL(req.url).pathname.replace(/^\/local\/omp-rails\.git\//, "");
+          const abs = path.join(bareRepo, rel);
+          return existsSync(abs) ? new Response(Bun.file(abs)) : new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const instProc = Bun.spawn([ompBin, "plugin", "install", `http://127.0.0.1:${gitServer.port}/local/omp-rails.git`], {
+          cwd, env, stdout: "pipe", stderr: "pipe",
+        });
+        const [instOut, instErr, instCode] = await Promise.all([
+          new Response(instProc.stdout).text(), new Response(instProc.stderr).text(), instProc.exited,
+        ]);
+        assert.equal(instCode, 0, `omp plugin install failed: ${instOut}\n${instErr}`);
+      } finally {
+        gitServer.stop(true);
+      }
       const doctorRes = spawnSync(ompBin, ["plugin", "doctor"], { cwd, env, encoding: "utf8" });
       assert.equal(doctorRes.status, 0, `omp plugin doctor failed: ${doctorRes.stdout}\n${doctorRes.stderr}`);
       assert.ok(doctorRes.stdout.includes("0 errors"), `omp plugin doctor reported errors:\n${doctorRes.stdout}`);
@@ -1095,7 +1121,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   for (const manualName of ["sharpen", "skill-distill", "doc-sync", "unslop"]) {
     assert.ok(!skillsBlock.includes(`- ${manualName}:`), `manual-only skill "${manualName}" must not leak into <skills>`);
   }
-  console.log("  ✓ Scenario 7: clean-room bun pm pack (0 broken links) -> omp plugin link -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
+  console.log("  ✓ Scenario 7: clean-room bun pm pack (0 broken links) -> offline omp plugin install -> doctor 0 errors -> zero-flag auto-discovery + skill visibility");
 }
 
 async function checkReviewPolicy(mode: "assist" | "strict_coordinator", rigor: "fast" | "balanced" | "strict", reject = false) {
