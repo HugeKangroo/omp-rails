@@ -3,11 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { computeInnerSubagentQuota } from "../../src/core/resource-pool.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import railsExtension from "../../src/entry.ts";
 import { compactMessageForHub, createSubagentBridge } from "../../src/host/subagent-bridge.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { changesSince, planContext } from "../../src/runner/reports.ts";
 import { formatStepLaneDelivery } from "../../src/runner/run-store.ts";
 import { buildIsolatedChildSettings, executeStepTurn } from "../../src/runner/step-executor.ts";
 import type { LaneIncomingMessage, SchedulerRuntime } from "../../src/runner/step-verify.ts";
@@ -461,12 +464,13 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     const run = scheduler.getRun()!;
     expect(run.status).toBe("completed");
     expect(events).toEqual(["prompt_start", "prompt_end", "waitForIdle_start", "waitForIdle_end", "dispose"]);
-    expect(run.userBrief).toContain("[运行中纠偏 · 用户 → s1] keep public exports untouched");
-    expect(run.userBrief).not.toContain("synthetic continuation");
-    expect(run.userBrief).not.toContain("agent reminder");
-    expect(run.userBrief).not.toContain("already recorded");
-    expect(run.userBrief).not.toContain("accidental reviewer user msg");
-    expect(run.userBrief).not.toContain("Task goal:");
+    const s1Notes = run.steps.find((s) => s.id === "s1")?.steerNotes?.join("\n") ?? "";
+    expect(s1Notes).toContain("[运行中纠偏 · 用户 → s1] keep public exports untouched");
+    expect(s1Notes).not.toContain("synthetic continuation");
+    expect(s1Notes).not.toContain("agent reminder");
+    expect(s1Notes).not.toContain("already recorded");
+    expect(s1Notes).not.toContain("accidental reviewer user msg");
+    expect(s1Notes).not.toContain("Task goal:");
     expect(seenReviewBriefs).toHaveLength(1);
     expect(seenReviewBriefs[0]).toContain("keep public exports untouched");
   });
@@ -526,5 +530,67 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     });
     expect(decRes.outcome).toBe("needs_decision");
     expect(waitCalledAfterDecision).toBe(false);
+  });
+
+  test("same-turn multi-plan userBrief sharing, DAG-scoped steerNotes, and active inner lease quota math", async () => {
+    expect(computeInnerSubagentQuota({ totalSubagentPool: 24 }, 2, 10)).toBe(6);
+
+    const cwd = makeProject();
+    const hooks = new Map<string, (...a: any[]) => any>();
+    const tools = new Map<string, any>();
+    railsExtension({
+      registerTool: (t: any) => tools.set(t.name, t),
+      registerCommand: () => undefined,
+      on: (ev: string, fn: any) => hooks.set(ev, fn),
+    });
+    const ctx = {
+      cwd, isProjectTrusted: true, hasUI: true,
+      sessionManager: { getSessionFile: () => "/tmp/s-brief.jsonl", getSessionId: () => "sess-multi-brief" },
+      startAgent: () => ({ id: "bg", done: new Promise(() => undefined) }),
+    };
+    hooks.get("input")!({ source: "rpc", text: "Shared multi-plan constraint X" }, ctx);
+    await hooks.get("before_agent_start")!({ reason: "prompt", prompt: "Shared multi-plan constraint X", systemPrompt: "base" }, ctx);
+    await tools.get("dag_run")!.execute("r1", { goal: "Plan A", steps: [{ id: "pa", title: "PA", goal: "edit a.ts", mode: "read" }] }, undefined, undefined, ctx);
+    await tools.get("dag_run")!.execute("r2", { goal: "Plan B", steps: [{ id: "pb", title: "PB", goal: "read b", mode: "read" }] }, undefined, undefined, ctx);
+    const { loadSessionRuns } = await import("../../src/runner/run-lock.ts");
+    const runs = loadSessionRuns(cwd, "sess-multi-brief");
+    expect(runs).toHaveLength(2);
+    expect(runs[0]!.userBrief).toBe("Shared multi-plan constraint X");
+    expect(runs[1]!.userBrief).toBe("Shared multi-plan constraint X");
+    await tools.get("dag_control")!.execute("c1", { action: "cancel", runId: runs[0]!.runId }, undefined, undefined, ctx);
+    await tools.get("dag_control")!.execute("c2", { action: "cancel", runId: runs[1]!.runId }, undefined, undefined, ctx);
+
+    const s = new DagScheduler();
+    const aStarted = Promise.withResolvers<void>(), bStarted = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    s.startRun({
+      cwd, goal: "Scoped steer",
+      steps: [
+        { id: "a", title: "A", goal: "read a", mode: "read", review: false },
+        { id: "b", title: "B", goal: "read b", mode: "read", review: false },
+        { id: "down", title: "Down", goal: "combine a", mode: "read", dependsOn: ["a"], review: false },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+        executeTurn: async ({ step }) => {
+          if (step.id === "a") { aStarted.resolve(); await release.promise; }
+          if (step.id === "b") { bStarted.resolve(); await release.promise; }
+          return { outcome: "done", assistantText: "ok", usage };
+        },
+      },
+    });
+    await Promise.all([aStarted.promise, bStarted.promise]);
+    await s.steerStep("a", "only for branch a");
+    const run = s.getRun()!;
+    const stepA = run.steps.find((x) => x.id === "a")!;
+    const stepB = run.steps.find((x) => x.id === "b")!;
+    const stepDown = run.steps.find((x) => x.id === "down")!;
+    expect(planContext(run, stepA).userBrief).toContain("only for branch a");
+    expect(planContext(run, stepDown).userBrief).toContain("only for branch a");
+    expect(planContext(run, stepB).userBrief ?? "").not.toContain("only for branch a");
+    expect(changesSince(run, stepB)).toEqual([]);
+    expect(changesSince(run, stepA)).not.toEqual([]);
+    release.resolve();
+    await s.waitForIdle();
   });
 });

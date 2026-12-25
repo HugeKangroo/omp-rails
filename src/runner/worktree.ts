@@ -53,14 +53,18 @@ export function listGitIgnoredRoots(repoRoot: string): string[] {
   const res = runGitBuffer(repoRoot, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]);
   return res.ok ? res.stdout.toString("utf8").split("\0").filter(Boolean) : [];
 }
-export interface MergeResult { ok: boolean; headSha?: string; conflictFiles: string[]; error?: string; }
+export interface MergeResult { ok: boolean; headSha?: string; conflictFiles: string[]; binaryConflict?: boolean; error?: string; }
 export function mergeCommitsIntoWorktree(worktreePath: string, commits: readonly string[], options: { keepConflicts?: boolean } = {}): MergeResult {
   for (const sha of commits) {
     const res = runGit(worktreePath, ["-c", "commit.gpgsign=false", "merge", "--no-edit", "--no-ff", sha]);
     if (!res.ok) {
       const conflictFiles = listUnmergedConflictPaths(worktreePath);
+      const binaryConflict = /CONFLICT \(binary\)|Cannot merge binary files/i.test(`${res.stdout}\n${res.stderr}`);
       if (!options.keepConflicts || conflictFiles.length === 0) runGit(worktreePath, ["merge", "--abort"]);
-      return { ok: false, conflictFiles, error: conflictFiles.length > 0 ? `Merge conflict on ${conflictFiles.join(", ")}` : (res.stderr.trim() || `git merge failed for ${sha}`) };
+      return {
+        ok: false, conflictFiles, ...(binaryConflict ? { binaryConflict: true } : {}),
+        error: conflictFiles.length > 0 ? `Merge conflict on ${conflictFiles.join(", ")}` : (res.stderr.trim() || `git merge failed for ${sha}`),
+      };
     }
   }
   return { ok: true, headSha: runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim(), conflictFiles: [] };

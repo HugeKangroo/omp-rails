@@ -63,7 +63,7 @@ export interface StepState extends StepInput {
   baselineIgnoredFiles?: string[]; omittedFiles?: string[];
   summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
   conflictSources?: ConflictSources; originalDependsOn?: string[]; error?: string; conflictFiles?: string[];
-  decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[];
+  decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[]; steerNotes?: string[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult; allowConflictWorktree?: boolean;
   pendingReview?: PendingReviewState; modelFallbackNote?: string; priorReceipt?: string;
   receiptPath?: string; actionLedger?: ActionCallLedger; blockedByReceipt?: string;

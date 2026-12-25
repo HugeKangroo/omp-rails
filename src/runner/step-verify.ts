@@ -10,7 +10,7 @@ import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, St
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { applyUserBrief, changesSince, offloadStepSummary } from "./reports.ts";
+import { changesSince, offloadStepSummary } from "./reports.ts";
 import type { StepSessionSlot } from "./step-executor.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -36,7 +36,8 @@ export function recordStepSteerBrief(
   const text = rawText.trim();
   if (!text) return "";
   const who = options?.operator ? "用户" : (options?.from?.trim() || "主会话");
-  applyUserBrief(run, [`[运行中纠偏 · ${who} → ${stepIds.join(", ")}] ${text}`]);
+  const note = `[运行中纠偏 · ${who} → ${stepIds.join(", ")}] ${text}`;
+  for (const s of run.steps) if (stepIds.includes(s.id)) s.steerNotes = [...(s.steerNotes ?? []), note];
   persist();
   return text;
 }
@@ -313,10 +314,11 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
     });
     if (failed) return failed;
     if (!pending) step.artifacts = classifyDeliverableArtifacts(verifyDir, step.changedFiles, workerOutput, true);
-    const needReview = Boolean(pending) || (Boolean(runtime.reviewStep || runtime.pi) && shouldTriggerBlindReview({
+    const isAutoFix = Boolean(run.integratedRepairRounds) && step.id.startsWith("integrate-fix-");
+    const needReview = !isAutoFix && (Boolean(pending) || (Boolean(runtime.reviewStep || runtime.pi) && shouldTriggerBlindReview({
       settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir,
       repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, ...getStepReviewTopology(run, step),
-    }));
+    })));
     if (needReview) {
       const reviewDiff = step.baseCommit && step.commitSha ? workspace.buildWorkspacePreview(run, step.baseCommit, step.commitSha) : EMPTY_REVIEW_DIFF;
       const revGate = await runStepBlindReviewGate({ ...sealed, ...reviewDiff, verifiedConfigHash: verifySnap.hash });

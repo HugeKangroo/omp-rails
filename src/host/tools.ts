@@ -4,7 +4,7 @@ import {
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
-import { resolveHostPoolBudget, resolveRunLaneCap } from "../core/resource-pool.ts";
+import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
@@ -36,7 +36,9 @@ const DAG_RUN_DESCRIPTION =
   + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
   + "# Parallel-First Decomposition\n"
   + "- Need repo facts first? Spawn `task(agent='scout')` and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
-  + "- Same goal, 2+ independent tracks/outputs: ONE `dag_run` with parallel `steps[]` (`dependsOn` ONLY on synthesis/verify; `template='swarm_explore'` for competing approaches). "
+  + "- Same goal, 2+ independent write sets/modes: ONE `dag_run` with parallel `steps[]` "
+  + "(put shared API contracts in `context` or a contract step; `dependsOn` only on synthesis/verify; "
+  + "keep single-step read fan-out in inner M subagents; `template='swarm_explore'` for competing tries). "
   + "Same-goal continuation or overlapping active write files -> `dag_control(action='extend'|'steer')`.\n"
   + `- Unrelated task while a plan runs: check state slots (max ${MAX_CONCURRENT_PLANS} plans sharing adaptive outer lanes & inner M quota) & write scopes — launch a separate \`dag_run\` if non-overlapping (pass \`maxConcurrency\` for heavy builds).\n`
   + "- Keep dispatch contracts concise (outcomes, not shell scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` (retryable=false ONLY for one-time irreversible mutations).\n"
@@ -334,7 +336,7 @@ async function executeDagControl(deps: ToolBindingDeps, params: Record<string, u
     if (params.runId != null && !runId) throw new Error("无效 runId，未执行操作。");
     if (params.stepId != null && !stepId) throw new Error("无效 stepId，未执行操作。");
     if (action === "status") {
-      const cap = resolveHostPoolBudget(deps.pi, settings.parallelism, ctx?.model).maxOuterLanes;
+      const cap = resolveRunLaneCap(runtime);
       return controlStatus(resolveHostTarget(deps, cwd, ctx, "status", runId, stepId)?.getRun() ?? null, stepId, pool, runId, cap);
     }
     if (action === "steer" || action === "pause" || action === "cancel") return await runSteerOrLifecycle(deps, ctx, cwd, settings, action, params, scope, runId, stepId);
@@ -374,7 +376,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
 }
 function buildProjectAuditTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>) {
   return {
-    name: "project_audit", label: "Project Knowledge Audit", approval: "read" as const,
+    name: "project_audit", label: "Project Knowledge Audit", loadMode: "essential" as const, approval: "read" as const,
     description: "Main-session read-only audit of AGENTS.md, SPEC.md & living-doc bloat, markdown links, root doc sprawl, .omp/skills, and .omp/agents hygiene (call directly in main session; zero LLM cost, not a shell command).",
     parameters: kit.obj({}, []),
     execute: async (_id: string, _params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {

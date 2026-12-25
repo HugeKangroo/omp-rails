@@ -343,3 +343,48 @@ test("integrated review rejection auto-repairs once without rerunning passed bra
   expect(s2.getRun()!.status).toBe("ready_to_apply");
   expect(ran2).toEqual(["a", "b", "integrate-fix-1", "fix"]);
 });
+
+test("2-way Git text merge conflict auto-repairs via integrate-fix-1 with single-pass review and forwarded reportPaths", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const cwd = project();
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd });
+  const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+  writeFileSync(join(cwd, "shared.txt"), "base\n");
+  execFileSync("git", ["add", "-A"], { cwd, env });
+  execFileSync("git", ["commit", "-qm", "init"], { cwd, env });
+
+  const reviewed: string[] = [];
+  let integrateReports: readonly string[] | undefined;
+  const runtime: SchedulerRuntime = {
+    settings: { ...settings, rigor: "strict" }, isProjectTrusted: true,
+    executeTurn: async ({ step, workDir }) => {
+      if (step.id === "integrate-fix-1") {
+        expect(step.allowConflictWorktree).toBe(true);
+        writeFileSync(join(workDir, "shared.txt"), "alpha+beta\n");
+      } else {
+        writeFileSync(join(workDir, "shared.txt"), `${step.id}\n`);
+      }
+      return { outcome: "done", assistantText: `## Summary\n${step.id} done\n` + "detail ".repeat(120), usage };
+    },
+    reviewStep: async (req) => {
+      reviewed.push(req.step.id);
+      if (req.step.id === "_integrate") integrateReports = req.reportPaths;
+      return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+    },
+  };
+  const s = new DagScheduler();
+  s.startRun({
+    cwd, goal: "resolve 2-way conflict automatically",
+    steps: [
+      { id: "a", title: "A", goal: "edit shared", mode: "write" },
+      { id: "b", title: "B", goal: "edit shared too", mode: "write" },
+    ],
+    runtime,
+  });
+  await s.waitForIdle();
+  expect(s.getRun()!.status).toBe("ready_to_apply");
+  expect(s.getRun()!.integratedRepairRounds).toBe(1);
+  expect(reviewed).not.toContain("integrate-fix-1");
+  expect(reviewed).toContain("_integrate");
+  expect((integrateReports ?? []).length).toBeGreaterThanOrEqual(2);
+});

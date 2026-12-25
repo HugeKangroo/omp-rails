@@ -1,8 +1,9 @@
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
+import { collectAncestorDistances } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
-import { hasSymlinkAncestor, SAFE_RUN_ID_RE, safeLstat, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
+import { hasSymlinkAncestor, readOptionalText, SAFE_RUN_ID_RE, safeLstat, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { RunState, StepState } from "../core/types.ts";
 
@@ -92,20 +93,35 @@ export function offloadStepSummary(run: RunState, step: StepState, text: string)
   return { summary: body, ...(off.offloadError ? { offloadError: off.offloadError } : {}) };
 }
 
-export const briefVersion = (run: RunState): string => run.userBriefPath ?? shortHash(run.userBrief ?? "");
+function collectStepSteerNotes(run: RunState, step?: Pick<StepState, "id" | "dependsOn" | "steerNotes">): string[] {
+  if (!step) return [];
+  const byId = new Map(run.steps.map((s) => [s.id, s]));
+  const dists = [...collectAncestorDistances(step.dependsOn, byId)].sort((a, b) => b[1] - a[1]);
+  const notes = new Set<string>();
+  for (const [id] of dists) for (const n of byId.get(id)?.steerNotes ?? []) notes.add(n);
+  for (const n of (byId.get(step.id)?.steerNotes ?? step.steerNotes ?? [])) notes.add(n);
+  return [...notes];
+}
+export function briefVersion(run: RunState, step?: Pick<StepState, "id" | "dependsOn" | "steerNotes">): string {
+  const base = run.userBriefPath ?? shortHash(run.userBrief ?? "");
+  const notes = collectStepSteerNotes(run, step);
+  return notes.length ? `${base}::${shortHash(notes.join("\n"))}` : base;
+}
 
 export function changesSince(run: RunState, step: StepState): string[] {
-  if (step.basisBrief && step.basisBrief !== briefVersion(run)) {
+  if (step.basisBrief && step.basisBrief !== briefVersion(run, step)) {
     return ["New user input since this attempt. Compare with the original request and keep unaffected work."];
   }
   return [];
 }
 
-export function planContext(run: RunState) {
-  return {
-    runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify,
-    userBrief: run.userBrief, userBriefPath: run.userBriefPath,
-  };
+export function planContext(run: RunState, step?: Pick<StepState, "id" | "dependsOn" | "steerNotes">) {
+  const notes = collectStepSteerNotes(run, step);
+  const base = { runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify };
+  if (!notes.length) return { ...base, userBrief: run.userBrief, userBriefPath: run.userBriefPath };
+  const orig = (run.userBrief ?? readOptionalText(run.userBriefPath) ?? "").trim();
+  const userBrief = [orig, `--- Follow-up user input ---\n${notes.join("\n")}`].filter(Boolean).join("\n\n");
+  return { ...base, userBrief, userBriefPath: undefined };
 }
 
 export function upstreamEvidence(run: RunState, step: StepState) {

@@ -6,6 +6,9 @@ import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths } from "./tool-observation.ts";
 import { HARNESS_TOOL_SET, isGuidedMode, type RailsMode, type RunState, type StepMode } from "./types.ts";
 const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
+const URI_SCHEME_RE = /^[a-z][a-z\d+.-]*:\/\//i;
+const SAFE_WORKER_AGENT_URI_RE = /^agent:\/\/(?!all(?:$|\/|\?)|peers(?:$|\/|\?))\S+$/i;
+const PROC_KILL_URI_RE = /proc:\/\/[^\s"'`]+\/kill\b/i;
 const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
 const PURE_LOCAL_GIT_SEG_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|-\S+))*\s+[a-z][a-z0-9-]*(?:$|\s)/;
 const GIT_STAGE_OR_COMMIT_RE = new RegExp(`${GIT_CMD_PREFIX}(?:add|commit)\\b`);
@@ -181,6 +184,9 @@ function checkInternalIsolationAccess(pi: any, ev: any, runs: readonly RunState[
   if (INTERNAL_RUN_STATE_RE.test(raw)) {
     return block("L3", "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。");
   }
+  if (!isHostReadOnlyTool(pi, name) && PROC_KILL_URI_RE.test(raw)) {
+    return block("L3", "本次操作已拦截，未执行。禁止通过 proc://.../kill 直接强杀后台任务；如需中止请调用 dag_control(action=\"cancel\")。");
+  }
   if (name && isHostReadOnlyTool(pi, name)) return null;
   const roots = guarded.flatMap((run) => [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)])
     .filter((d): d is string => typeof d === "string" && Boolean(d.trim())).map((d) => d.trim());
@@ -224,6 +230,7 @@ function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, pat
 }
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName);
+  if (isHarnessToolCall(rawName, input.ev)) return block("L2", "后台步骤不可递归调用 dag_* 或 project_audit 调度工具。");
   const stepMode = input.stepMode ?? "write";
   if (low === "task") return evaluateWorkerTaskPolicy(input, stepMode);
   if (low === "bash" && typeof input.ev?.input?.command === "string") {
@@ -239,10 +246,14 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
       return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。`);
     }
     const targets = extractDirectWritePaths(input.ev);
-    if (targets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
+    if (targets.some((file) => URI_SCHEME_RE.test(file) && !SAFE_WORKER_AGENT_URI_RE.test(file))) {
+      return block("L2", "隔离步骤写工具仅允许修改当前副本内相对路径文件，禁止写入 ssh://、proc://、local:// 等外部或宿主 URI。");
+    }
+    const fsTargets = targets.filter((file) => !URI_SCHEME_RE.test(file));
+    if (fsTargets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
       return block("L2", "请使用当前副本内的文件路径，交付由主会话处理。");
     }
-    const imm = checkWorkerImmutablePaths(targets, input.cwd, input.immutablePaths);
+    const imm = checkWorkerImmutablePaths(fsTargets, input.cwd, input.immutablePaths);
     if (imm) return imm;
   } else if (stepMode === "check" && cls === "external") {
     return block("L1", `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。`);

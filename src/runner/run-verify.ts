@@ -105,9 +105,11 @@ async function maybeReviewIntegratedCandidate(
   const artifacts = classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true);
   const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
   const hubIds = [...new Set(passedWrites.map((s) => s.agentHubId).filter((id): id is string => Boolean(id)))];
+  const reportPaths = passedWrites.map((s) => s.reportPath).filter((p): p is string => Boolean(p));
   const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {
     step: synthStep, workDir: verifyDir, diffStat: diff.diffStat, diffPatch: diff.diffPatch, truncated: diff.truncated,
     ...(hubIds.length === 1 ? { parentAgentId: hubIds[0] } : {}),
+    ...(reportPaths.length ? { reportPaths } : {}),
     workerOutput: workerOutput || undefined, ...offloaded, artifacts, signal: options.signal,
   });
   if (rev.offloadError) return { ok: false, reason: `集成复核完整差异落盘失败：${rev.offloadError}` };
@@ -122,6 +124,19 @@ async function maybeReviewIntegratedCandidate(
     : { ok: false, repairable: true, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
 }
 
+function resolveReusableIntegratedVerify(
+  run: RunState, candidateCommit: string, hash: string,
+): { reused: boolean; runs: FastVerifyOutcome["ran"]; retriesUsed: number } {
+  const pending = run.pendingIntegratedReview;
+  if (pending?.verified && pending.commitSha === candidateCommit && pending.verifiedConfigHash === hash) {
+    return { reused: true, runs: pending.verifyRuns ?? [], retriesUsed: pending.retriesUsed };
+  }
+  const termWrites = resolveDeliverableWriteSteps(run), only = termWrites.length === 1 ? termWrites[0] : undefined;
+  if (only && only.commitSha === candidateCommit && only.verifiedCommitSha === candidateCommit && only.verifiedConfigHash === hash) {
+    return { reused: true, runs: only.verifyRuns, retriesUsed: 0 };
+  }
+  return { reused: false, runs: [], retriesUsed: 0 };
+}
 export async function verifyIntegratedCandidate(run: RunState, options: IntegratedVerifyOptions): Promise<IntegratedVerifyResult> {
   if (run.status !== "verifying" || (!run.isGitRepo && !run.workspaceCacheDir) || !run.baseCommit || !run.candidateCommit) {
     return { ok: false, reason: "候选快照缺少集成校验所需的基线或快照信息。" };
@@ -134,14 +149,13 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   if (violated.length > 0) return { ok: false, reason: `候选改动触及冻结只读路径（${violated.join(", ")}），已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
-  const pending = run.pendingIntegratedReview;
-  const reuseVerify = Boolean(pending?.verified && pending.commitSha === run.candidateCommit && pending.verifiedConfigHash === verifySnap.hash);
-  const maxReviewAttempts = remainingReviewAttempts(reuseVerify ? pending?.retriesUsed : 0);
+  const cached = resolveReusableIntegratedVerify(run, run.candidateCommit, verifySnap.hash);
+  const maxReviewAttempts = remainingReviewAttempts(cached.retriesUsed);
   const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit);
   const verifyDir = tempWt.worktreePath;
   try {
-    let verifyRuns: FastVerifyOutcome["ran"] = reuseVerify ? (pending?.verifyRuns ?? []) : [];
-    if (!reuseVerify) {
+    let verifyRuns = cached.runs;
+    if (!cached.reused) {
       const res = await executeVerification(options, {
         cwd: verifyDir, configCwd, repoRoot: run.cwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
       }, verifySnap, tempWt.stageRoot, maxExtraRules);
@@ -156,6 +170,31 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, verifyRuns, verifySnap.hash, maxReviewAttempts, options);
     return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash, verifyRuns } : { ...reviewOut, verifyRuns };
   } finally { workspace.removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
+}
+export function trySpawnIntegratedAutoRepair(
+  run: RunState,
+  input: {
+    reason: string; dependsOn: readonly string[]; isProjectTrusted: boolean; ompSettings?: any;
+    reviewResult?: StepReviewResult; verifyRuns?: FastVerifyOutcome["ran"];
+  },
+): boolean {
+  if (run.rigor === "fast" || run.deliveryPolicy === "select" || (run.integratedRepairRounds ?? 0) >= 1 || !input.dependsOn.length) {
+    return false;
+  }
+  const round = (run.integratedRepairRounds ?? 0) + 1, baseId = `integrate-fix-${round}`;
+  const fixId = run.steps.some((s) => s.id === baseId) ? `${baseId}-${Date.now().toString(36)}` : baseId;
+  const stepVerify = integratedVerifyPlan(run, passedWriteSteps(run)).extraCommands.slice(0, 20);
+  workspace.releaseInternalCandidateWorkspace(run);
+  try {
+    appendExtendedSteps(run, [{
+      id: fixId, title: "修复整单复验问题", mode: "write", dependsOn: [...input.dependsOn],
+      ...(stepVerify.length ? { verify: stepVerify } : {}),
+      goal: `修复合并候选后的整单问题，保持前置步骤已完成的业务改动不退化：\n${input.reason}`,
+    }], undefined, undefined, input.isProjectTrusted, input.ompSettings);
+    run.integratedRepairRounds = round; run.integratedReview = input.reviewResult;
+    run.integratedVerifyRuns = input.verifyRuns; run.summary = formatDeliveryReport(run);
+    return true;
+  } catch (err) { void err; return false; }
 }
 export function applyIntegratedVerifyOutcome(
   run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false, ompSettings?: any,
@@ -191,25 +230,10 @@ export function applyIntegratedVerifyOutcome(
     run.integratedVerifyRuns = savedVerify; run.status = "paused"; run.error = check.reason;
   } else {
     const termWrites = resolveDeliverableWriteSteps(run);
-    const canRepair = run.rigor !== "fast" && Boolean(check.repairable) && run.deliveryPolicy !== "select"
-      && (run.integratedRepairRounds ?? 0) < 1 && termWrites.length > 0;
-    if (canRepair) {
-      const round = (run.integratedRepairRounds ?? 0) + 1;
-      const baseId = `integrate-fix-${round}`;
-      const fixId = run.steps.some((s) => s.id === baseId) ? `${baseId}-${Date.now().toString(36)}` : baseId;
-      const extraVerify = integratedVerifyPlan(run, passedWriteSteps(run)).extraCommands;
-      workspace.releaseInternalCandidateWorkspace(run);
-      try {
-        appendExtendedSteps(run, [{
-          id: fixId, title: "修复整单复验问题", mode: "write", dependsOn: termWrites.map((s) => s.id),
-          ...(extraVerify.length ? { verify: extraVerify } : {}),
-          goal: `修复合并候选后的整单复验问题，保持前置步骤已完成的业务改动不退化：\n${check.reason ?? "集成复验未通过"}`,
-        }], undefined, undefined, isProjectTrusted, ompSettings);
-        run.integratedRepairRounds = round; run.integratedReview = check.reviewResult;
-        run.integratedVerifyRuns = savedVerify; run.summary = formatDeliveryReport(run);
-        return;
-      } catch (err) { void err; }
-    }
+    if (check.repairable && trySpawnIntegratedAutoRepair(run, {
+      reason: check.reason ?? "集成复验未通过", dependsOn: termWrites.map((s) => s.id),
+      isProjectTrusted, ompSettings, reviewResult: check.reviewResult, verifyRuns: savedVerify,
+    })) return;
     workspace.releaseInternalCandidateWorkspace(run);
     clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed";
     run.error = `${check.reason ?? "集成复验失败。"}\n（已完成步骤的隔离成果均已保留；请调用 dag_control(action="extend") 追加依赖终点写步骤的补修步骤，无需重开整单。）`;

@@ -176,11 +176,7 @@ export async function promptAndApplyCalibrationUi(input: {
     } catch (err) { void err; }
   }
   const savedLock = persistParallelismSetting(chosen, { pluginLockPath: input.pluginLockPath });
-  let verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: false }).parallelism;
-  if (verified === "calibrate") {
-    persistParallelismSetting(chosen, { pluginLockPath: savedLock });
-    verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: false }).parallelism;
-  }
+  const verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: true }).parallelism;
   const warnNote = verified === "calibrate" ? "（警告：回读仍为 calibrate，请检查全局或项目覆盖配置）" : "";
   const summary = `并发测速完成 [${record.machineSig}${record.modelId ? ` · ${record.modelId}` : ""}]：`
     + `${usedOvnfs ? "ovnfs" : "本机"} [${fmtWaves(localWaves)}] · API [${fmtWaves(apiWaves)}] `

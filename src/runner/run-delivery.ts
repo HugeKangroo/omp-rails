@@ -11,7 +11,7 @@ import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidat
 import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
-  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
+  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, trySpawnIntegratedAutoRepair, verifyIntegratedCandidate,
 } from "./run-verify.ts";
 import type { SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -45,7 +45,7 @@ function enterZeroDiffPlanVerify(run: RunState): void {
   run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.status = "verifying";
 }
 function buildIntegratedCandidate(
-  run: RunState, terminalWrites: readonly StepState[],
+  run: RunState, terminalWrites: readonly StepState[], isProjectTrusted = false, ompSettings?: any,
 ): { commit?: string; branch?: string; worktree?: string } {
   if (terminalWrites.length === 1) {
     const only = terminalWrites[0]!;
@@ -62,7 +62,14 @@ function buildIntegratedCandidate(
   const wt = workspace.createInternalWorkspace(run, "integrate", terminalWrites[0]!.commitSha!);
   const merged = workspace.mergeStepsIntoWorkDir(run, wt.worktreePath, terminalWrites, false);
   if (!merged.ok || !merged.headSha) {
-    workspace.removeWorkspaceHandle(run, wt.worktreePath, wt.branchName); clearRunCandidate(run); run.status = "failed";
+    workspace.removeWorkspaceHandle(run, wt.worktreePath, wt.branchName);
+    run.conflictSources = merged.conflictSources;
+    const src = merged.conflictSources, conflictDeps = src?.merged.length === 1 ? [src.merged[0]!, src.incoming] : [];
+    if (run.isGitRepo && !merged.binaryConflict && merged.conflictFiles.length > 0 && conflictDeps.length === 2) {
+      const reason = `并行改动合并发生文本冲突（${merged.conflictFiles.join(", ")}），请整合两侧有效改动并彻底清除冲突标记。`;
+      if (trySpawnIntegratedAutoRepair(run, { reason, dependsOn: conflictDeps, isProjectTrusted, ompSettings })) return {};
+    }
+    clearRunCandidate(run); run.status = "failed";
     run.conflictSources = merged.conflictSources;
     run.error = merged.conflictFiles.length > 0
       ? `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`
@@ -71,7 +78,7 @@ function buildIntegratedCandidate(
   }
   return { commit: merged.headSha, branch: wt.branchName, worktree: wt.worktreePath };
 }
-export function integrateSettledRun(run: RunState, isProjectTrusted = false): void {
+export function integrateSettledRun(run: RunState, isProjectTrusted = false, ompSettings?: any): void {
   const projected = projectSafeRunStatus(run, "integrate");
   run.status = projected;
   const hasWorkspace = Boolean(run.baseCommit && (run.isGitRepo || run.workspaceCacheDir));
@@ -87,7 +94,7 @@ export function integrateSettledRun(run: RunState, isProjectTrusted = false): vo
       clearRunCandidate(run); run.status = "failed";
       run.error = "候选快照重建失败：部分已完成写步骤的隔离快照已缺失，已阻断写回并保留现场供排查。";
     } else {
-      const cand = buildIntegratedCandidate(run, terminalWrites);
+      const cand = buildIntegratedCandidate(run, terminalWrites, isProjectTrusted, ompSettings);
       if (cand.commit && run.status !== "failed") {
         const fullChanged = run.baseCommit ? workspace.listWorkspaceChangedFiles(run, run.baseCommit, cand.commit) : [];
         if (run.baseCommit && fullChanged.length === 0) {
@@ -340,7 +347,7 @@ export async function finalizeSettledCandidate(
   },
 ): Promise<void> {
   await Promise.resolve();
-  integrateSettledRun(run, deps.isTrusted);
+  integrateSettledRun(run, deps.isTrusted, deps.runtime?.pi?.pi?.settings);
   if (!deps.persist() || !deps.isCurrent()) return;
   if (run.status === "verifying" && run.candidateCommit && deps.runtime) {
     const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();

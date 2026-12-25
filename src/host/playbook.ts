@@ -16,7 +16,7 @@ const CORE_MODEL = "## 主会话职责与边界\n"
   + "（继承 .gitignore 与当前未提交改动，自带校验、盲审与普通改动自动写回，可撤回）。";
 const RAILS_MODE_GUIDE = "当前为 Rails 模式（异常自动回退）：\n"
   + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（直用原生 bash）；探路派 scout，其余默认走 dag_run，派完停轮。\n'
-  + "- 按复杂度、边界与依赖拆解：同目标 2+ 独立产出拆并行 steps（汇总挂 dependsOn），补步/改向用 extend/steer；无关且写集不重叠可并开 dag_run（限 3 计划共享并发池）。\n"
+  + "- 按复杂度、边界与依赖拆解：同目标 2+ 独立写集拆并行 steps（共享接口写进 context，汇总挂 dependsOn），补步/改向用 extend/steer；无关且不重叠可并开（限 3 计划）。\n"
   + '- 需不用后台或直用原生编辑/可写 task 时调 dag_control(action="direct", reason="...") 确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。';
 const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立目标时拆并行 steps，普通改动默认自动写回）。";
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
@@ -62,7 +62,9 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
         + "NEVER omit `agent` or use `task` for edits/checks. Use `scout` only when repo facts are needed to align or map parallel tracks "
         + "(once `scout` returns boundaries, dispatch `dag_run` without re-reading every target file in the main session; never pair overlapping `scout` + `dag_run`).\n"
         + "- Three-way parallel & resource dispatch (by task complexity, directory/file boundaries, and true dependencies): "
-        + "(1) same-goal independent tracks (e.g. frontend + backend) -> ONE `dag_run` with parallel `steps[]` (`dependsOn` ONLY on synthesis/verify); "
+        + "(1) same-goal independent write scopes or modes -> ONE `dag_run` with parallel `steps[]` "
+        + "(inline shared API/type contracts in `context` or add a fast contract step; "
+        + "keep single-deliverable read-only fan-out inside 1 step's inner M subagents; `dependsOn` ONLY on synthesis/verify); "
         + "(2) same-goal continuation, repair, or edits overlapping an active plan's write scope -> `dag_control(action=\"extend\"|\"steer\", runId?)`; "
         + `(3) unrelated task while another plan runs -> check \`<omp-rails-state>\` slots (max ${MAX_CONCURRENT_PLANS} plans sharing adaptive fair-share lanes) & write scopes: `
         + "if a slot is free and write files do not overlap, launch a separate `dag_run` (pass `maxConcurrency: 1|2` for heavy builds/tests; "

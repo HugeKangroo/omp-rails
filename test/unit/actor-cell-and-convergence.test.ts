@@ -559,12 +559,22 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
         "# 2. Hand-off\n- NEVER run builds, tests, linters, formatters or smoke runs unless your assignment says to; the main agent verifies once all subagents land.",
         "# 3. Cleanup\nDelete throwaway scripts.",
         "When committing, use the eval `commit` namespace (d = await commit.draft()).\n",
+        "- NEVER re-audit applied edits or run git to validate them.",
       ].join("\n\n"),
       "<critical>\n- Each response MUST advance the task; completion only stopping condition.\n- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment explicitly instructs it.\n</critical>",
     ];
+    const offOut = reconcileChildSystemPrompt(sampleBase, "off", "write", "STEP_BLOCK", false) as string[];
+    expect(offOut[0]).toBe(sampleBase[0]);
+    expect(offOut[1]).toBe(sampleBase[1]);
+    expect(offOut[2]).toBe("STEP_BLOCK");
+
     const nativeOut = reconcileChildSystemPrompt(sampleBase, "native_prompt", "write", "STEP_BLOCK", false) as string[];
-    expect(nativeOut[0]).toBe(sampleBase[0]);
-    expect(nativeOut[1]).toBe(sampleBase[1]);
+    expect(nativeOut[0]).toContain("# Delegation");
+    expect(nativeOut[0]).toContain("Already inside a dedicated isolated checkout");
+    expect(nativeOut[0]).not.toContain("ovnfs new");
+    expect(nativeOut[0]).toContain("Leave edits uncommitted");
+    expect(nativeOut[0]).not.toContain("NEVER run builds, tests");
+    expect(nativeOut[0]).not.toContain("NEVER re-audit applied edits or run git to validate them.");
     expect(nativeOut[2]).toBe("STEP_BLOCK");
 
     const writeOut = reconcileChildSystemPrompt(sampleBase, "rails", "write", "STEP_BLOCK", false) as string[];
@@ -574,6 +584,7 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(writeOut[0]).toContain("Leave edits uncommitted");
     expect(writeOut[0]).toContain("# 2. Verify & Hand-off");
     expect(writeOut[0]).not.toContain("NEVER run builds, tests");
+    expect(writeOut[0]).not.toContain("NEVER re-audit applied edits or run git to validate them.");
     expect(writeOut[1]).toContain("run a fast targeted check");
 
     const checkOut = reconcileChildSystemPrompt(sampleBase, "rails", "check", "STEP_BLOCK", false) as string[];
@@ -667,7 +678,8 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
       workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
     }, null);
     expect(checkPrompt).toContain("# Intra-Step Parallelism & Workflowz");
-    expect(checkPrompt).toContain("task(context=");
+    expect(checkPrompt).toContain("ONE `task` batch");
+    expect(checkPrompt).toContain("help://eval/agents");
     expect(checkPrompt).toContain("judge_batch");
 
     mkdirSync(path.join(cwd, ".omp"), { recursive: true });

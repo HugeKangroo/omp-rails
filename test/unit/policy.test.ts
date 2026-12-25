@@ -4,13 +4,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
-import { classifyToolCapability } from "../../src/core/tool-observation.ts";
+import { classifyToolCapability, isToolAllowedInMode } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
 import { PLAYBOOK_OPEN_TAG, STATE_OPEN_TAG } from "../../src/host/playbook.ts";
 import { formatHostBrainModelHint, formatHostPermissionBaselineHint } from "../../src/host/status-ui.ts";
 import { attachGitIsoWorkspace, initGitRunStore } from "../../src/runner/git-iso.ts";
 import { initOvnfsRun, ovnfsCleanupRun, resolveOvnfsCommand } from "../../src/runner/ovnfs-iso.ts";
 import { cleanupPriorRunArtifacts, pruneStaleSessionRuns, runStateFilePath } from "../../src/runner/run-store.ts";
+import { clearActiveChildScope, registerActiveChildScope } from "../../src/runner/step-prompt.ts";
 import { inspectGitRepo } from "../../src/runner/worktree.ts";
 
 function runGit(cwd: string, args: string[]): string {
@@ -324,6 +325,33 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       if (harnessHint.action === "block") {
         expect(harnessHint.reason).toContain("直接");
         expect(harnessHint.reason).toContain("project_audit");
+      }
+
+      for (const badUri of ["ssh://prod/etc/conf", "proc://12/kill", "local://out.md", "agent://all", "agent://peers"]) {
+        expect(evalWorker("write", { path: badUri, content: "x" }, "write").action).toBe("block");
+      }
+      expect(evalWorker("write", { path: "agent://rails-v2-w1.0", content: "hi" }, "write").action).toBe("allow");
+      expect(evalWorker("write", { path: "src/ok.ts", content: "x" }, "write").action).toBe("allow");
+
+      for (const hTool of ["dag_run", "dag_control", "dag_apply", "project_audit"]) {
+        expect(isToolAllowedInMode(pi, "write", hTool, false, true)).toBe(false);
+        expect(evalWorker(hTool, {}, "write").action).toBe("block");
+      }
+      expect(evaluateToolPolicy({
+        actor: "main", pi, ev: { toolName: "write", input: { path: "proc://bg/kill", content: "" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails",
+        run: { runId: "r-pk", cwd: dir, goal: "g", isGitRepo: true, status: "running", steps: [], spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1 },
+      }).action).toBe("block");
+
+      const { handlers: gHandlers } = mountExtension(["read", "write"], new Set(["read"]));
+      const gCall = gHandlers.get("tool_call")!;
+      registerActiveChildScope("rails-v2-gc1", { stepMode: "check", workDir: dir, immutablePaths: ["bench/**"], readOnlyRepair: false });
+      try {
+        const gCtx = { cwd: dir, isProjectTrusted: true, agent: { kind: "sub", parentId: "rails-v2-gc1", id: "rails-v2-gc1.sub" } };
+        expect(gCall({ toolName: "write", input: { path: "bench/score.ts", content: "1" } }, gCtx)?.block).toBe(true);
+        expect(gCall({ toolName: "write", input: { path: "src/x.ts", content: "1" } }, gCtx)?.block).toBe(true);
+      } finally {
+        clearActiveChildScope("rails-v2-gc1");
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

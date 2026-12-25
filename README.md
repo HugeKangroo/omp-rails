@@ -71,7 +71,7 @@ omp
 
   你可以按步骤精确控制范围，例如说“只恢复本地分析，先别导出”。若所配可选角色模型（OMP `/model` 中的 `Rails Brain` / `Rails Worker` 或旧版 `brainModel` / `workerModel`）配额耗尽或服务异常，插件会自动回退到当前主会话活跃模型完成执行或独立复核；若连主会话模型也暂时断网或无可用额度，已完成步骤和待复核快照会原地封存为暂停状态，恢复网络或切换可用模型后继续即可直接从断点补审或续跑，不会作废已完成成果。
 
-  并行执行的分支可在 Agent Hub 查看。默认合并模式（`deliveryPolicy="merge"`）发生冲突时保留分支快照和冲突文件清单，解决后还需重新验收。做多方案实验或算法调优时，可按竞优模式（`deliveryPolicy="select"` 或 `swarm_explore` 传 `branchMode="write"`）并行改同一批文件、允许部分失败支路不影响汇总（裁判 `read` 步骤用 `join="settled"`），对比实测后调用 `dag_control(action="select")` 仅晋升唯一冠军并自动丢弃其余分支（也可 `discard` 全部放弃）。内存或算力紧张的任务可通过 `maxConcurrency`（`1..4`）限制并发数；评测脚本、基准数据等需防执行期篡改的路径可通过项目 `.omp/plugin-overrides.json` 或单次 `dag_run(immutablePaths: [...])` 设为冻结只读（调用期与校验前双闸门阻断）。
+  并行执行的分支可在 Agent Hub 查看。默认合并模式（`deliveryPolicy="merge"`）发生冲突时保留分支快照和冲突文件清单，解决后还需重新验收。做多方案实验或算法调优时，可按竞优模式（`deliveryPolicy="select"` 或 `swarm_explore` 传 `branchMode="write"`）并行改同一批文件、允许部分失败支路不影响汇总（裁判 `read` 步骤用 `join="settled"`），对比实测后调用 `dag_control(action="select")` 仅晋升唯一冠军并自动丢弃其余分支（也可 `discard` 全部放弃）。内存或算力紧张的任务可通过 `maxConcurrency`（`1..12`）限制并发数；评测脚本、基准数据等需防执行期篡改的路径可通过项目 `.omp/plugin-overrides.json` 或单次 `dag_run(immutablePaths: [...])` 设为冻结只读（调用期与校验前双闸门阻断）。
 
 - **一次性外部操作与重试**
 

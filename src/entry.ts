@@ -21,8 +21,10 @@ import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncH
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { SessionPlanPool } from "./runner/plan-pool.ts";
+import { isRunActive } from "./runner/run-lock.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
+import { lookupActiveChildScope } from "./runner/step-prompt.ts";
 import { promptAndApplyCalibrationUi } from "./runner/pool-calibrate.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
@@ -139,7 +141,10 @@ function createTurnTracker(pi: any) {
       }
       const prevList = Array.isArray(previous) ? previous : (previous ? [previous] : []);
       const restartPrev = [...prevList].reverse().find((r) => (r.status === "failed" || r.status === "cancelled") && handoffs.has(`${cwd}::${r.runId}`));
-      const saved = restartPrev ? handoffs.get(`${cwd}::${restartPrev.runId}`) : undefined;
+      const siblingPrev = !pending.length && !restartPrev && lastPromptAt > 0
+        ? [...prevList].reverse().find((r) => isRunActive(r) && handoffs.has(`${cwd}::${r.runId}`))
+        : undefined;
+      const saved = (restartPrev ?? siblingPrev) ? handoffs.get(`${cwd}::${(restartPrev ?? siblingPrev)!.runId}`) : undefined;
       const texts = saved ?? pending;
       const humanPrompts = texts.slice(turns === undefined ? 0 : -turns);
       const consume = (runId?: string, dropHandoff?: boolean) => {
@@ -211,13 +216,16 @@ function attachInterruptedRetryShortcut(
 const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
 const isRailsGrandchild = (ctx: any): boolean =>
   [ctx?.agent?.id, ctx?.agent?.parentId].some((v) => typeof v === "string" && v.startsWith("rails-v2-"));
-function guardGrandchildTool(pi: any, ev: any, cwd: string, trusted: boolean): { block: true; reason: string } | undefined {
+function guardGrandchildTool(pi: any, ev: any, ctx: any, cwd: string, trusted: boolean): { block: true; reason: string } | undefined {
   if (isHarnessToolCall(String(ev?.toolName ?? ""), ev)) {
     return { block: true, reason: "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并汇报。" };
   }
-  const immutablePaths = loadProjectImmutablePaths(cwd, trusted);
+  const live = lookupActiveChildScope(ctx);
+  const workDir = live?.workDir ?? cwd;
+  const immutablePaths = live?.immutablePaths ?? loadProjectImmutablePaths(cwd, trusted);
   return dispatchPolicyDecision(evaluateToolPolicy({
-    actor: "worker", pi, ev, cwd, repoRoot: cwd, trusted, mode: "rails", directActive: true, stepMode: "write", immutablePaths,
+    actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted, mode: "rails", directActive: true,
+    stepMode: live?.stepMode ?? "write", readOnlyRepair: live?.readOnlyRepair, immutablePaths, readOnlyAgents: live?.readOnlyAgents,
   }));
 }
 function maybeNativeAsyncTaskHint(ev: any, ctx: any, deps: { isDirectActive: () => boolean; loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings }, cwd: string) {
@@ -242,7 +250,7 @@ function registerMainToolHooks(
       if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getPlanPool(cwd, ctx).listRuns());
       return maybeNativeAsyncTaskHint(ev, ctx, deps, cwd);
     }
-    if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, cwd, trusted);
+    if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, ctx, cwd, trusted);
     const settings = deps.loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     const isSubAgent = ctx?.agent?.kind === "sub";
@@ -288,7 +296,7 @@ export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) {
     pi.on("tool_call", (ev: any, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
-      if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, cwd, trusted);
+      if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, ctx, cwd, trusted);
       const mode = loadSettings(ctx, cwd, trusted).mode;
       return dispatchPolicyDecision(evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true }));
     });

@@ -109,8 +109,13 @@ export function saveCalibrationRecord(record: CalibrationRecord): string {
   calCache = st ? { key: `${file}:${st.mtimeMs}:${st.size}`, record } : null;
   return file;
 }
-export const computeInnerSubagentQuota = (budget: Pick<PoolBudget, "totalSubagentPool">, activeOuterSteps: number): number =>
-  clamp(Math.floor((budget.totalSubagentPool - Math.max(1, Math.floor(activeOuterSteps))) / Math.max(1, Math.floor(activeOuterSteps))), 1, MAX_INNER_SUBAGENTS_CEILING);
+export const computeInnerSubagentQuota = (
+  budget: Pick<PoolBudget, "totalSubagentPool">, activeOuterSteps: number, activeInnerInFlight = 0,
+): number => {
+  const outer = Math.max(1, Math.floor(activeOuterSteps));
+  const avail = Math.max(0, budget.totalSubagentPool - outer - Math.max(0, Math.floor(activeInnerInFlight)));
+  return clamp(Math.floor(avail / outer), 1, MAX_INNER_SUBAGENTS_CEILING);
+};
 export const buildTierPreviewTable = (outer100: number, pool100: number) =>
   POOL_SHARE_OPTIONS.map((share) => {
     const ratio = SHARE_RATIOS[share];

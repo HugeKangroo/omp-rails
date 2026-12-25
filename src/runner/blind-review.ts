@@ -134,7 +134,7 @@ export async function invokeBlindReviewWithBilling(
   }
   const parentAgentId = input.parentAgentId ?? step.agentHubId, rootSessionId = input.rootSessionId ?? run.sessionId;
   const request = {
-    ...planContext(run), ...input, ...(diffPath ? { diffPath } : {}), repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
+    ...planContext(run, step), ...input, ...(diffPath ? { diffPath } : {}), repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
     ...(parentAgentId ? { parentAgentId } : {}), ...(rootSessionId ? { rootSessionId } : {}), upstreamDeliverables: upstreamEvidence(run, step),
   };
   const onUsage = (usage: UsageSummary) => { run.spentUsd += usage.costUsd; step.spentUsd += usage.costUsd; };

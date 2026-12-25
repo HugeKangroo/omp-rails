@@ -7,7 +7,7 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
 import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { extractContentText } from "../core/tool-observation.ts";
-import { usesRailsPrompt, type RailsMode, type RailsSettings, type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary } from "../core/types.ts";
+import { type RailsMode, type RailsSettings, type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
@@ -60,6 +60,37 @@ export interface ExternalSideEffectEvent {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean; sideEffect?: boolean;
 }
+export interface ActiveChildScope {
+  stepMode: StepMode; workDir: string; immutablePaths?: readonly string[];
+  readOnlyRepair: boolean; readOnlyAgents?: ReadonlySet<string>;
+}
+const activeChildScopes = new Map<string, ActiveChildScope>();
+let activeInnerSubagents = 0;
+export const getActiveInnerSubagentCount = (): number => activeInnerSubagents;
+export const registerActiveChildScope = (agentId: string, scope: ActiveChildScope): void => { activeChildScopes.set(agentId, scope); };
+export const clearActiveChildScope = (agentId: string): void => { activeChildScopes.delete(agentId); };
+export function lookupActiveChildScope(ctx: any): ActiveChildScope | undefined {
+  for (const raw of [ctx?.agent?.parentId, ctx?.agent?.id]) {
+    if (typeof raw !== "string" || !raw.startsWith("rails-v2-")) continue;
+    const hit = activeChildScopes.get(raw) ?? activeChildScopes.get(raw.split(".")[0]!);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+export function trackInnerLease(leases: Map<string, number>, key: string, count: number): void {
+  leases.set(key, count); activeInnerSubagents += count;
+}
+export function releaseInnerLease(leases: Map<string, number> | undefined, callId?: string): void {
+  if (!leases?.size) return;
+  const key = callId && leases.has(callId) ? callId : (!callId ? leases.keys().next().value : undefined);
+  if (!key) return;
+  activeInnerSubagents = Math.max(0, activeInnerSubagents - (leases.get(key) ?? 0));
+  leases.delete(key);
+}
+export function drainInnerLeases(leases: Map<string, number>): void {
+  for (const n of leases.values()) activeInnerSubagents = Math.max(0, activeInnerSubagents - n);
+  leases.clear();
+}
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
   isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null; persist?: () => void;
@@ -93,6 +124,7 @@ export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknow
 const CHILD_CHECKOUT_RE = /^# Separate checkouts\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m;
 const CHILD_COMMIT_RE = /^When committing, use the eval `commit` namespace[\s\S]*?(?=\n\n|\n<|$)/m;
 const CHILD_HANDOFF_RE = /^# 2\. Hand-off\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m;
+const CHILD_NO_GIT_VALIDATE_RE = /^- NEVER re-audit applied edits or run git to validate them\.$/m;
 const CHILD_CRITICAL_RE = /<critical>\n- Each response MUST advance the task;[\s\S]*?Changes complete → yield; verification is main agent's job\.[\s\S]*?<\/critical>/;
 const REVIEWER_HANDOFF = "# 2. Independent Verification\n"
   + "- Audit facts, numbers, citations, acceptance criteria, and diffs directly against workspace files; "
@@ -120,15 +152,20 @@ function patchChildBasePart(text: string, stepMode: StepMode, isReviewer: boolea
       + "the harness seals, verifies, reviews, and applies changes."
     : "Do NOT create commits in this step.";
   return text
-    .replace(CHILD_CHECKOUT_RE, "# Separate checkouts\nAlready inside a dedicated isolated checkout; operate on relative paths here and NEVER run `ovnfs` (`new`/`land`/`apply`/`rm`) or `git worktree`.")
+    .replace(
+      CHILD_CHECKOUT_RE,
+      "# Separate checkouts\nAlready inside a dedicated isolated checkout; operate on relative paths here "
+        + "and NEVER run `ovnfs` (`new`/`land`/`apply`/`rm`) or `git worktree`.",
+    )
     .replace(CHILD_COMMIT_RE, commitLine)
     .replace(CHILD_HANDOFF_RE, isReviewer ? REVIEWER_HANDOFF : CHILD_HANDOFF_BY_MODE[stepMode])
+    .replace(CHILD_NO_GIT_VALIDATE_RE, "- Use read-only git inspection (`git diff`/`git log`) only when needed for the task; skip redundant re-reads after clean edits.")
     .replace(CHILD_CRITICAL_RE, critical);
 }
 export function reconcileChildSystemPrompt(
   base: unknown, railsMode: RailsMode, stepMode: StepMode, stepBlock: string, isReviewer = false,
 ): unknown {
-  if (!usesRailsPrompt(railsMode)) return appendStepSystemPrompt(base, stepBlock);
+  if (railsMode === "off") return appendStepSystemPrompt(base, stepBlock);
   const patched = Array.isArray(base)
     ? base.map((part) => (typeof part === "string" ? patchChildBasePart(part, stepMode, isReviewer) : part))
     : (typeof base === "string" ? patchChildBasePart(base, stepMode, isReviewer) : base);
@@ -185,23 +222,19 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
       + HOST_PATH_GUARD;
   const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && input.step.mode !== "read";
   const spawnScope = input.step.mode === "write"
-    ? 'explicit `agent: "scout"` for parallel recon, or omit `agent` for writable slices on disjoint files in this checkout (never set `isolated: true`)'
+    ? 'prefer read-only `agent: "scout"` while this parent session edits shared/barrel files; omit `agent` only for strictly disjoint leaf-file slices (never `isolated: true`)'
     : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
   const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
-    ? `Allocated inner subagent budget for this step: up to **M=${input.innerSubagentQuota}** concurrent subagents (auto-scaled from pool & active outer steps). `
+    ? `Inner subagent budget: up to **M=${input.innerSubagentQuota}** concurrent subagents. `
     : "";
   const workflowzBlock = enableWorkflowz
     ? "# Intra-Step Parallelism & Workflowz\n"
-      + `- ${quotaLine}`
-      + "**Decide by task complexity, directory/module boundaries, and decomposition structure:** for low-complexity lookups, clear causal chains, "
-      + "or tightly-coupled same-file edits, batch `read`/`grep`/`edit`/`bash` directly without subagent overhead.\n"
-      + "- **Complex multi-slice work (2+ non-trivial subsystems/directories, independent investigation angles, or disjoint file-ownership slices):** "
-      + `inline shared contracts in \`context\` and fan out ONE \`task(context="# Goal\\n...\\n# Contract\\n...", `
-      + `tasks=[{agent:"scout", task:"# Target\\n...\\n# Change\\n...\\n# Acceptance\\n...", solutionSpace:"..."}])\` `
-      + `batch (${spawnScope}), then call \`wait\` or finish independent local work — results auto-deliver.\n`
-      + "- **Programmatic fan-out, staged waves, or multi-item judgment (`eval` workflowz):** orchestrate in code instead of serial tool loops — "
-      + 'Py: `hs = [agent(p, agent="scout") for p in prompts]; res = wait(hs)` or `pool = workpool("scout"); pool.push(*items)`; '
-      + 'bulk rubric judgment: `b = judge_batch(states, questions); await b.drain()`; stateless calls: `completion(p, model="@smol").wait()`.'
+      + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
+      + `- For 2+ independent directories, audit angles, or disjoint leaf slices: `
+      + `inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
+      + "- For programmatic waves or bulk rubric scoring via `eval` "
+      + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
+      + "`read` `help://eval/agents` or `help://eval/judge` before first use."
     : "";
   const selfCheckBlock = "# Stopping & pre-handoff self-check\n"
     + "Stopping & pre-handoff self-check: for existence/absence queries, stop once authoritative entrypoints (schemas/configs, registries, primary call sites, docs) close the proof — "

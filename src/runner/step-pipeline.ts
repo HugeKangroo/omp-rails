@@ -16,7 +16,7 @@ import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/ty
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, safeReportStem, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
 import { disposeSessionSlot, executeStepTurn, type StepSessionSlot } from "./step-executor.ts";
-import { buildDeltaRevisionPrompt, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
+import { buildDeltaRevisionPrompt, getActiveInnerSubagentCount, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
 import {
   isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,
@@ -146,14 +146,17 @@ async function invokeWorkerTurn(
   activeOuterLanes = 1,
 ): Promise<ExecuteStepTurnResult> {
   const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
-  if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
+  if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run, step);
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const immutablePaths = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.immutablePaths);
-  const innerSubagentQuota = computeInnerSubagentQuota(resolveHostPoolBudget(runtime.pi, effectiveSettings.parallelism, runtime.hostCtx?.model), activeOuterLanes);
+  const innerSubagentQuota = computeInnerSubagentQuota(
+    resolveHostPoolBudget(runtime.pi, effectiveSettings.parallelism, runtime.hostCtx?.model),
+    activeOuterLanes, getActiveInnerSubagentCount(),
+  );
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes: changesSince(run, step),
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run), innerSubagentQuota,
+    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run, step), innerSubagentQuota,
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
     onDirectUserSteer: (text: string) => {

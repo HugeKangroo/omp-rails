@@ -14,8 +14,9 @@ import {
 import type { StepDecisionRequest, StepMode } from "../core/types.ts";
 import {
   appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildPromptForModel,
-  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, pickModelSpec,
-  reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock,
+  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, clearActiveChildScope,
+  drainInnerLeases, pickModelSpec, reconcileChildSystemPrompt, registerActiveChildScope,
+  releaseInnerLease, resolveChildModelAndThinking, resolveRepairLock, trackInnerLease,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
@@ -32,6 +33,7 @@ export async function disposeSessionSlot(slot?: StepSessionSlot): Promise<void> 
   await cur?.dispose();
 }
 const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
+const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
 let activeChildCreates = 0, savedChildReentryEnv: string | undefined;
 export function isRailsManagedChild(rawPi: any): boolean {
   if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
@@ -128,6 +130,9 @@ export async function applyChildToolScope(
   const declaredRaw = agentSpec?.tools;
   const available = declaredRaw?.length ? declaredRaw.filter(t => allMounted.has(t)) : enabled;
   let scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair, enableWorkflowz));
+  if (!allowDecision && !declaredRaw?.length) {
+    scoped = scoped.filter((name) => !REVIEWER_TRIM_TOOLS.has(name.toLowerCase()) || Boolean(requiredTools?.includes(name)));
+  }
   if (declaredRaw?.length && !scoped.length) {
     if (fallbackOnEmpty) scoped = enabled.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair, enableWorkflowz));
     else throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
@@ -145,7 +150,7 @@ const normalizeCallId = (raw: unknown): string | undefined => typeof raw === "st
 function buildChildModeGuardExtension(
   pi: any, mode: StepMode, workDir: string, readOnlyRepair: boolean,
   onReadPath: (rel: string) => void, tracker: ToolLifecycleTracker, immutablePaths?: readonly string[],
-  isTrusted = false, readOnlyAgents?: ReadonlySet<string>,
+  isTrusted = false, readOnlyAgents?: ReadonlySet<string>, innerLeases?: Map<string, number>,
 ) {
   return (childPi: any) => {
     childPi.on("tool_call", (ev: any) => {
@@ -153,11 +158,17 @@ function buildChildModeGuardExtension(
         actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: isTrusted,
         mode: "rails", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths, readOnlyAgents,
       });
-      return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
+      if (decision.action === "block") return { block: true, reason: decision.reason };
+      if (innerLeases && String(ev?.toolName ?? "").toLowerCase() === "task") {
+        const count = Array.isArray(ev?.input?.tasks) ? Math.max(1, ev.input.tasks.length) : 1;
+        trackInnerLease(innerLeases, normalizeCallId(ev?.toolCallId) ?? `anon-${Date.now()}-${Math.random()}`, count);
+      }
+      return undefined;
     });
     childPi.on("tool_result", (ev: any) => {
       const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
       const rawName = String(ev?.toolName ?? ""), callId = normalizeCallId(ev?.toolCallId);
+      if (rawName.toLowerCase() === "task") releaseInnerLease(innerLeases, callId);
       if (!isUnexecutedToolResult(details) && ev?.isError !== true && rawName.toLowerCase() === "read" && !ev?.input?.rev) {
         const body = extractContentText(ev.content);
         const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
@@ -248,13 +259,23 @@ async function openAndRunAttempt(
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const allowDecision = input.noContextFiles !== true;
+  const identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
   const customTools = allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : [];
+  if (allowDecision) {
+    registerActiveChildScope(identity.agentId, {
+      stepMode: input.step.mode, workDir: input.workDir, immutablePaths: input.immutablePaths,
+      readOnlyRepair: repairLock, readOnlyAgents: roAgents,
+    });
+  }
   const guardExtension = buildChildModeGuardExtension(
-    input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker, input.immutablePaths, input.isProjectTrusted, roAgents,
+    input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker,
+    input.immutablePaths, input.isProjectTrusted, roAgents, innerLeases,
   );
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
+    clearActiveChildScope(identity.agentId);
+    drainInnerLeases(innerLeases);
     await cancelChildOwnerJobs(childSession);
     try { await childSession?.dispose?.(); } catch (err) { void err; }
   };
@@ -269,7 +290,7 @@ async function openAndRunAttempt(
     const stepPromptBlock = await buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
-      cwd: input.workDir, ...buildChildAgentIdentity(input), taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
+      cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
       ...childCapabilities(input.pi, fullOmp, agentSpec, scopeMode, isolatedWorkspace, enableWorkflowz, roAgents, input.innerSubagentQuota),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,

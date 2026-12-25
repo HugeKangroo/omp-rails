@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isHostReadOnlyTool } from "./settings.ts";
-import type { StepMode } from "./types.ts";
+import { HARNESS_TOOL_SET, type StepMode } from "./types.ts";
 export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 interface ToolResultObservationInput {
   toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
@@ -33,7 +33,7 @@ export function isToolAllowedInMode(
   pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false,
 ): boolean {
   const low = rawName.trim().toLowerCase();
-  if (low === "manage_skill") return false;
+  if (low === "manage_skill" || HARNESS_TOOL_SET.has(low)) return false;
   if (low === "task" || low === "wait") return enableWorkflowz && mode !== "read" && !readOnlyRepair;
   const cls = classifyToolCapability(pi, rawName);
   if (cls === "control") return false;
