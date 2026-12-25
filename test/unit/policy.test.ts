@@ -314,7 +314,17 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       })).toBeNull();
       expect(formatHostBrainModelHint({})).toBeNull();
       expect(formatHostBrainModelHint({ pi: { settings: { getModelRole: (r: string) => (r === "advisor" ? "openrouter/deepseek/v4.1:max" : undefined) } } })).toContain("rails-brain");
+      expect(formatHostBrainModelHint({ pi: { settings: { getModelRole: (r: string) => (r === "advisor" ? "openrouter/deepseek/v4.1:max" : undefined) } } }, "openrouter/qwen/qwen3.8-27b")).toBeNull();
       expect(formatHostBrainModelHint({ pi: { settings: { getModelRole: (r: string) => (r === "rails-brain" || r === "advisor" ? "strong" : undefined) } } })).toBeNull();
+      const harnessHint = evaluateToolPolicy({
+        actor: "main", pi, ev: { toolName: "bash", input: { command: "project_audit" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: false,
+      });
+      expect(harnessHint.action).toBe("block");
+      if (harnessHint.action === "block") {
+        expect(harnessHint.reason).toContain("直接");
+        expect(harnessHint.reason).toContain("project_audit");
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -103,7 +103,7 @@ for (const changed of [true, false]) {
       },
     });
     await scheduler.waitForIdle();
-    expect(reviewed).toEqual(["_integrate"]);
+    expect(reviewed).toEqual(changed ? ["_integrate", "_integrate"] : ["_integrate"]);
     expect(scheduler.getRun()?.status).toBe("failed");
     expect(scheduler.getRun()?.integratedReview?.passed).toBe(false);
   });

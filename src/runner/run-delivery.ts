@@ -348,7 +348,7 @@ export async function finalizeSettledCandidate(
     try {
       const check = await verifyIntegratedCandidate(run, { ...deps.runtime, signal: ctrl.signal });
       if (ctrl.signal.aborted || !deps.isCurrent() || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
-      applyIntegratedVerifyOutcome(run, expectedCandidate, check, deps.isTrusted);
+      applyIntegratedVerifyOutcome(run, expectedCandidate, check, deps.isTrusted, deps.runtime?.pi?.pi?.settings);
       if (!deps.persist() || !deps.isCurrent()) return;
     } finally { deps.setVerifyAbort(null); }
   }

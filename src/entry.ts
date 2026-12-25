@@ -9,7 +9,7 @@ import {
   isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision,
 } from "./core/policy.ts";
 import { resolveHostPoolBudget } from "./core/resource-pool.ts";
-import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
+import { ensureRailsModelTags, getOmpSettings, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers, extractContentText } from "./core/tool-observation.ts";
 import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
@@ -364,7 +364,8 @@ export default function railsExtension(pi: any): void {
     turns.beforeAgentStart(ev, ctx, runs);
     if (isRetry) runs = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     promptDrift.observe(settings.mode, ev?.systemPrompt, ctx);
-    const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey));
+    const cap = getOmpSettings(pi) ? resolveHostPoolBudget(pi, settings.parallelism, ctx?.model, { ignoreLoad: true }) : null;
+    const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey), cap);
     const nextPrompt = reconcileHostSystemPrompt(ev?.systemPrompt, settings.mode, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });

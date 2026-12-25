@@ -80,6 +80,7 @@ export interface RunState {
   interrupted?: boolean; modelFallbackNote?: string; workspaceFallbackNote?: string; steps: StepState[];
   spentUsd: number; rigor: RigorMode; createdAt: number; updatedAt: number;
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
+  integratedRepairRounds?: number;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
   deliveryPolicy?: DeliveryPolicy; selectedWinnerStepId?: string; maxConcurrency?: number; immutablePaths?: string[];

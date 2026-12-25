@@ -1,7 +1,6 @@
 import path from "node:path";
 import { classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { notePoolRateLimit, notePoolTurnSuccess } from "../core/resource-pool.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
 import {
@@ -374,8 +373,6 @@ export async function executeStepTurn(
     attempt.res = { ...attempt.res, modelFallbackNote: note };
     if (attempt.handle) attempt.handle.modelFallbackNote = note;
   } else attempt = await maybeFallbackInfraAttempt(input, agentSpec, customPrompt, primaryId, host, attempt);
-  if (attempt.res.outcome === "done") notePoolTurnSuccess();
-  else if (attempt.res.outcome === "error" && /429|rate[_\s-]limit|too many requests|overloaded/i.test(attempt.res.error ?? "")) notePoolRateLimit();
   if (!slot || attempt.res.outcome !== "done") await attempt.handle?.dispose();
   else slot.handle = attempt.handle;
   return attempt.res;

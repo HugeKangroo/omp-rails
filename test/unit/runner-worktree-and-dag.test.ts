@@ -3649,7 +3649,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN3.getRun()!.status).toBe("ready_to_apply");
       sN3.extendRun([{ id: "edit", title: "Edit", goal: "Overwrite a", mode: "write", dependsOn: ["a"], review: false }], n3Rt);
       await sN3.waitForIdle();
-      expect(sN3.getRun()!.status).toBe("failed");
+      expect(sN3.getRun()!.status).toBe("ready_to_apply");
+      expect(sN3.getRun()!.integratedRepairRounds).toBe(1);
       expect(reviewedIds).toContain("_integrate");
       await sN3.discardRun();
     } finally {

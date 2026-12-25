@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os, { homedir } from "node:os";
 import path from "node:path";
-import { MAX_OUTER_LANES_CEILING } from "./dag-graph.ts";
+import { MAX_CONCURRENT_LANES, MAX_OUTER_LANES_CEILING } from "./dag-graph.ts";
 import { getOmpSettings, modelIdentity } from "./settings.ts";
 import type { ParallelismMode } from "./types.ts";
 
@@ -13,7 +13,7 @@ const SHARE_RATIOS: Readonly<Record<PoolSharePct, number>> = { "25%": 0.25, "50%
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
 
 export interface HardwareInput {
-  cpus?: number; totalMemGb?: number; hostMaxConcurrency?: number; providerMaxConcurrency?: number;
+  cpus?: number; totalMemGb?: number; hostMaxConcurrency?: number; providerMaxConcurrency?: number; loadAvg1m?: number;
 }
 export interface AutoPoolBaseline {
   cpus: number; totalMemGb: number; hostCap: number; machineSig: string;
@@ -26,13 +26,28 @@ export interface CalibrationRecord {
 }
 export interface PoolBudget {
   mode: ParallelismMode; effectiveShare: PoolSharePct; source: "auto" | "calibrated" | "override";
-  outer100: number; pool100: number; maxOuterLanes: number; totalSubagentPool: number;
-  throttleFactor: number; loadThrottled: boolean;
+  outer100: number; pool100: number; maxOuterLanes: number; totalSubagentPool: number; loadThrottled: boolean;
 }
-let throttleFactor = 1;
-export const notePoolRateLimit = (): number => (throttleFactor = Math.max(0.25, throttleFactor * 0.5));
-export const notePoolTurnSuccess = (): number => (throttleFactor = Math.min(1, throttleFactor + 0.125));
-export const resetPoolBackpressure = (): void => { throttleFactor = 1; };
+export interface LaneRuntimeLike { pi?: any; settings?: { parallelism?: ParallelismMode }; hostCtx?: { model?: unknown }; }
+const LOAD_CACHE_MS = 5_000, LOAD_HIGH_RATIO = 1.6, LOAD_LOW_RATIO = 1.2;
+let calCache: { key: string; record: CalibrationRecord | null } | null = null;
+let loadState = { throttled: false, sampledAt: 0 };
+export function resetPoolLoadState(): void { loadState = { throttled: false, sampledAt: 0 }; calCache = null; }
+function updateLoadHysteresis(load1m: number, cpus: number): boolean {
+  if (!loadState.throttled && load1m > cpus * LOAD_HIGH_RATIO) loadState.throttled = true;
+  else if (loadState.throttled && load1m < cpus * LOAD_LOW_RATIO) loadState.throttled = false;
+  return loadState.throttled;
+}
+function checkLoadThrottled(cpus: number, input?: HardwareInput): boolean {
+  if (input?.loadAvg1m !== undefined) return updateLoadHysteresis(input.loadAvg1m, cpus);
+  if (input) return false;
+  const now = Date.now();
+  if (now - loadState.sampledAt >= LOAD_CACHE_MS) {
+    loadState.sampledAt = now;
+    return updateLoadHysteresis(os.loadavg()[0]!, cpus);
+  }
+  return loadState.throttled;
+}
 const calibrationPath = () => process.env.OMP_RAILS_CALIBRATION_PATH?.trim() || path.join(homedir(), ".omp", "rails-calibration.json");
 export function readHostConcurrencyCaps(pi: any, modelId?: string): { hostMaxConcurrency?: number; providerMaxConcurrency?: number } {
   const global = getOmpSettings(pi)?.getGlobalSettings?.();
@@ -62,24 +77,36 @@ export function computeAutoPoolBaseline(input?: HardwareInput): AutoPoolBaseline
 }
 export function loadCalibrationRecord(machineSig?: string): CalibrationRecord | null {
   const file = calibrationPath();
-  if (!existsSync(file)) return null;
-  try {
-    const r = JSON.parse(readFileSync(file, "utf8")) as Partial<CalibrationRecord>;
-    if (!r || typeof r.machineSig !== "string" || typeof r.localOuter100 !== "number" || typeof r.apiPool100 !== "number") return null;
-    if (!r.recommendedShare || !POOL_SHARE_OPTIONS.includes(r.recommendedShare) || (machineSig && r.machineSig !== machineSig)) return null;
-    return {
-      machineSig: r.machineSig, modelId: typeof r.modelId === "string" ? r.modelId : "",
-      calibratedAt: typeof r.calibratedAt === "number" ? r.calibratedAt : 0,
-      localOuter100: Math.floor(r.localOuter100), apiPool100: Math.floor(r.apiPool100), recommendedShare: r.recommendedShare,
-      ...(r.waveLatenciesMs && typeof r.waveLatenciesMs === "object" ? { waveLatenciesMs: r.waveLatenciesMs } : {}),
-    };
-  } catch { return null; }
+  const st = statSync(file, { throwIfNoEntry: false });
+  if (!st) { calCache = null; return null; }
+  const key = `${file}:${st.mtimeMs}:${st.size}`;
+  let record: CalibrationRecord | null;
+  if (calCache?.key === key) record = calCache.record;
+  else {
+    record = null;
+    try {
+      const r = JSON.parse(readFileSync(file, "utf8")) as Partial<CalibrationRecord>;
+      if (r && typeof r.machineSig === "string" && typeof r.localOuter100 === "number" && typeof r.apiPool100 === "number"
+        && r.recommendedShare && POOL_SHARE_OPTIONS.includes(r.recommendedShare)) {
+        record = {
+          machineSig: r.machineSig, modelId: typeof r.modelId === "string" ? r.modelId : "",
+          calibratedAt: typeof r.calibratedAt === "number" ? r.calibratedAt : 0,
+          localOuter100: Math.floor(r.localOuter100), apiPool100: Math.floor(r.apiPool100), recommendedShare: r.recommendedShare,
+          ...(r.waveLatenciesMs && typeof r.waveLatenciesMs === "object" ? { waveLatenciesMs: r.waveLatenciesMs } : {}),
+        };
+      }
+    } catch (err) { void err; }
+    calCache = { key, record };
+  }
+  return record && (!machineSig || record.machineSig === machineSig) ? record : null;
 }
 export function saveCalibrationRecord(record: CalibrationRecord): string {
   const file = calibrationPath(), tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(tmpFile, JSON.stringify(record, null, 2) + "\n", "utf8");
   renameSync(tmpFile, file);
+  const st = statSync(file, { throwIfNoEntry: false });
+  calCache = st ? { key: `${file}:${st.mtimeMs}:${st.size}`, record } : null;
   return file;
 }
 export const computeInnerSubagentQuota = (budget: Pick<PoolBudget, "totalSubagentPool">, activeOuterSteps: number): number =>
@@ -97,7 +124,7 @@ export const buildTierPreviewTable = (outer100: number, pool100: number) =>
   });
 export function resolvePoolBudget(input: {
   parallelism?: ParallelismMode; pi?: any; modelId?: string; hardware?: HardwareInput;
-  calibration?: CalibrationRecord | null; ignoreThrottle?: boolean;
+  calibration?: CalibrationRecord | null; ignoreLoad?: boolean;
 } = {}): PoolBudget {
   const mode: ParallelismMode = input.parallelism ?? "auto";
   const auto = computeAutoPoolBaseline({ ...(input.pi ? readHostConcurrencyCaps(input.pi, input.modelId) : {}), ...input.hardware });
@@ -108,12 +135,21 @@ export function resolvePoolBudget(input: {
   const pool100 = modelMatch && rec ? clamp(Math.min(auto.pool100, rec.apiPool100), outer100, MAX_POOL_CEILING) : auto.pool100;
   const isOverride = mode !== "auto" && mode !== "calibrate";
   const effectiveShare: PoolSharePct = isOverride ? mode : (modelMatch && rec ? rec.recommendedShare : auto.defaultAutoShare);
-  const ratio = SHARE_RATIOS[effectiveShare], throttle = input.ignoreThrottle ? 1 : throttleFactor;
-  let maxOuterLanes = clamp(Math.round(outer100 * ratio * throttle), 1, outer100);
-  const totalSubagentPool = clamp(Math.round(pool100 * ratio * throttle), maxOuterLanes, pool100);
-  const loadThrottled = !input.hardware && !input.ignoreThrottle && os.loadavg()[0]! > auto.cpus * 1.6;
+  const ratio = SHARE_RATIOS[effectiveShare];
+  let maxOuterLanes = clamp(Math.round(outer100 * ratio), 1, outer100);
+  const totalSubagentPool = clamp(Math.round(pool100 * ratio), maxOuterLanes, pool100);
+  const loadThrottled = !input.ignoreLoad && checkLoadThrottled(auto.cpus, input.hardware);
   if (loadThrottled) maxOuterLanes = Math.max(1, Math.ceil(maxOuterLanes * 0.5));
-  return { mode, effectiveShare, source: isOverride ? "override" : (modelMatch ? "calibrated" : "auto"), outer100, pool100, maxOuterLanes, totalSubagentPool, throttleFactor: throttle, loadThrottled };
+  return { mode, effectiveShare, source: isOverride ? "override" : (modelMatch ? "calibrated" : "auto"), outer100, pool100, maxOuterLanes, totalSubagentPool, loadThrottled };
 }
-export const resolveHostPoolBudget = (pi: any, parallelism: ParallelismMode | undefined, model: unknown): PoolBudget =>
-  resolvePoolBudget({ parallelism, pi, modelId: modelIdentity(model) });
+export const resolveHostPoolBudget = (
+  pi: any, parallelism: ParallelismMode | undefined, model: unknown, options?: { ignoreLoad?: boolean },
+): PoolBudget => resolvePoolBudget({ parallelism, pi, modelId: modelIdentity(model), ignoreLoad: options?.ignoreLoad });
+export function resolveRunLaneCap(
+  runtime?: LaneRuntimeLike | null, maxConcurrency?: number, options?: { ignoreLoad?: boolean },
+): number {
+  const poolCap = runtime?.pi
+    ? resolveHostPoolBudget(runtime.pi, runtime.settings?.parallelism, runtime.hostCtx?.model, options).maxOuterLanes
+    : MAX_CONCURRENT_LANES;
+  return maxConcurrency ? Math.min(poolCap, Math.max(1, maxConcurrency)) : poolCap;
+}

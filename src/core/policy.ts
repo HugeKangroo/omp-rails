@@ -1,4 +1,5 @@
 import path from "node:path";
+import { findHarnessToolInVerifyCommand } from "./dag-graph.ts";
 import { collectSensitiveGovernance, findImmutableViolations, loadProjectDocSyncRules } from "./doc-governance.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
@@ -192,6 +193,10 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   const prot = checkProtectedPaths(extractBashProtectedTargets(command), input.cwd, input.repoRoot, input.trusted);
   if (prot) return prot;
   if (input.actor === "main" && isGuidedMode(input.mode) && !input.directActive) {
+    const harnessTool = findHarnessToolInVerifyCommand(command);
+    if (harnessTool) {
+      return block("L1", `"${harnessTool}" 是主会话原生工具而非 Shell 命令，请直接在主会话调用 ${harnessTool} 工具，无需经 bash 或 dag_run 执行。`);
+    }
     if (!isPureLocalGitCommand(command)) {
       return block(
         "L1",
@@ -321,17 +326,17 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.mode === "off") return ALLOW;
   const name = String(input.ev?.toolName ?? "");
   if (!name) return ALLOW;
+  const low = name.toLowerCase();
   const harnessCall = isHarnessToolCall(name, input.ev);
   if (input.actor === "main" && !harnessCall) {
     const iso = checkInternalIsolationAccess(input.pi, input.ev, resolvePolicyRuns(input));
     if (iso) return iso;
   }
-  if (harnessCall) {
+  if (harnessCall && !(input.actor === "main" && low === "bash" && isGuidedMode(input.mode) && !input.directActive)) {
     return input.actor === "recursive"
       ? block("L2", "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并向主会话汇报。")
       : ALLOW;
   }
-  const low = name.toLowerCase();
   if (low === "bash") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);
   if (low === "task") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("task") : evaluateMainTaskPolicy(input);
   if (!isHostReadOnlyTool(input.pi, name)) {

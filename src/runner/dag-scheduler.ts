@@ -1,5 +1,5 @@
-import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, MAX_CONCURRENT_LANES, winnerLineageIds } from "../core/dag-graph.ts";
-import { resolveHostPoolBudget } from "../core/resource-pool.ts";
+import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, winnerLineageIds } from "../core/dag-graph.ts";
+import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
 import { errText, type RunState, type StepInput, type StepState } from "../core/types.ts";
@@ -289,8 +289,7 @@ export class DagScheduler {
       const ready = this.readySteps(run);
       if (ready.length) {
         const running = run.steps.filter((s) => s.status === "running").length;
-        const poolCap = this.runtime?.pi ? resolveHostPoolBudget(this.runtime.pi, this.runtime.settings?.parallelism, this.runtime.hostCtx?.model).maxOuterLanes : MAX_CONCURRENT_LANES;
-        const laneCap = run.maxConcurrency ? Math.min(poolCap, Math.max(1, run.maxConcurrency)) : poolCap;
+        const laneCap = resolveRunLaneCap(this.runtime, run.maxConcurrency);
         const availableSlots = this.poolHooks ? this.poolHooks.allocateSlots(run, running, laneCap) : Math.max(0, laneCap - running);
         if (availableSlots === 0) return;
         const linear = this.activeTasks.size === 0 && running === 0 && ready.length === 1 && isLinearPlan(run.steps);
@@ -403,6 +402,14 @@ export class DagScheduler {
       persist: () => this.persist({ background: true }), setVerifyAbort: (ctrl) => { this.verifyAbort = ctrl; },
     });
     this.finalizing = task; this.activeTasks.set(task, { laneKeys: [] }); this.syncLiveOwner();
-    try { await task; } finally { this.activeTasks.delete(task); if (this.finalizing === task) this.finalizing = null; this.syncLiveOwner(); }
+    try {
+      await task;
+      if (this.finalizing === task) this.finalizing = null;
+      if (this.run === run && run.status === "running") void this.kickSchedule(run);
+    } finally {
+      this.activeTasks.delete(task);
+      if (this.finalizing === task) this.finalizing = null;
+      this.syncLiveOwner();
+    }
   }
 }

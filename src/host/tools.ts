@@ -4,7 +4,7 @@ import {
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
-import { resolveHostPoolBudget } from "../core/resource-pool.ts";
+import { resolveHostPoolBudget, resolveRunLaneCap } from "../core/resource-pool.ts";
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
@@ -172,8 +172,9 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         brief?.consume(run.runId);
         if (run.workspaceFallbackNote) ctx?.ui?.notify?.(`⚠️ ${run.workspaceFallbackNote}`, "warning");
         const fallbackLine = run.workspaceFallbackNote ? `\n⚠️ 隔离降级提示：${run.workspaceFallbackNote}` : "";
+        const laneCap = resolveRunLaneCap(runtime, run.maxConcurrency);
         return textResult(
-          `已启动隔离计划（共 ${run.steps.length} 步，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。${fallbackLine}\n${formatCompactStatus(run)}`,
+          `已启动隔离计划（共 ${run.steps.length} 步，并发上限 N=${laneCap}，隔离产出在完成写回前暂存于隔离区）。${runningWaitGuidance(true, !isLinearPlan(run.steps))}；完成前勿读取主目录预期产出、重复调用 dag_run，或拿主会话粗读提前下最终结论。${fallbackLine}\n${formatCompactStatus(run)}`,
           { runId: run.runId, status: run.status, stepCount: run.steps.length },
         );
       } catch (err) {

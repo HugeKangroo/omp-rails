@@ -119,6 +119,7 @@ function normalizeHostPrompt(rawPrompt: unknown): {
     .replace(/\/home\/[^\s"'`)]+/g, "<HOME>")
     .replace(/\/root\/[^\s"'`)]+/g, "<HOME>")
     .replace(/\/private\/var\/[^\s"'`)]+/g, "<TMP>")
+    .replace(/\/var\/folders\/[^\s"'`)]+/g, "<TMP>")
     .replace(/\/tmp\/[^\s"'`)]+/g, "<TMP>")
     .replace(/Today:\s*\d{4}-\d{2}-\d{2}/g, "Today: <DATE>");
 
@@ -409,13 +410,20 @@ for (const t of allRoTools) {
 
 if (missingAnchors.length) drifts.push(`Host prompt reconcile anchors missing (${missingAnchors.join(", ")})`);
 
+let nonStructuralPromptNote: string | null = null;
 if (baseline.normalizedPromptHash !== current.normalizedPromptHash) {
-  drifts.push(`Full systemPrompt changed (hash ${baseline.normalizedPromptHash} -> ${current.normalizedPromptHash})`);
-  drifts.push(...diffLists("Prompt headings", baseline.promptHeadings, current.promptHeadings));
-  drifts.push(...diffLists("Conflict-sensitive lines", baseline.promptConflictLines, current.promptConflictLines));
+  const promptDiffs: string[] = [];
+  promptDiffs.push(...diffLists("Prompt headings", baseline.promptHeadings, current.promptHeadings));
+  promptDiffs.push(...diffLists("Conflict-sensitive lines", baseline.promptConflictLines, current.promptConflictLines));
   const prevCrit = new Set(baseline.criticalBlocks), currCrit = new Set(current.criticalBlocks);
-  for (const b of current.criticalBlocks) if (!prevCrit.has(b)) drifts.push(`  + <critical> added/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
-  for (const b of baseline.criticalBlocks) if (!currCrit.has(b)) drifts.push(`  - <critical> removed/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
+  for (const b of current.criticalBlocks) if (!prevCrit.has(b)) promptDiffs.push(`  + <critical> added/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
+  for (const b of baseline.criticalBlocks) if (!currCrit.has(b)) promptDiffs.push(`  - <critical> removed/changed:\n      ${b.replace(/\n/g, "\n      ")}`);
+  if (promptDiffs.length || missingAnchors.length) {
+    drifts.push(`Full systemPrompt changed (hash ${baseline.normalizedPromptHash} -> ${current.normalizedPromptHash})`);
+    drifts.push(...promptDiffs);
+  } else {
+    nonStructuralPromptNote = `Note: non-structural prompt text hash differs (${baseline.normalizedPromptHash} -> ${current.normalizedPromptHash}); headings, conflict lines, <critical> blocks, and 7/7 anchors match.`;
+  }
 }
 
 if (opts.jsonOut) {
@@ -440,6 +448,7 @@ if (contractFailures.length) {
 }
 
 if (drifts.length === 0) {
+  if (nonStructuralPromptNote) console.log(nonStructuralPromptNote);
   console.log(`Zero drift vs baseline (${baseline.ompVersion}). All host APIs, pi.pi exports, bundled agents, tool classifications, and 7/7 prompt anchors match.`);
   process.exit(0);
 }

@@ -14,6 +14,18 @@ function findOvnfsBin(): string | undefined {
   return existsSync(fallback) ? fallback : undefined;
 }
 const realTmp = realpathSync(tmpdir());
+const initialCheckouts = new Set<string>();
+try {
+  const bin = findOvnfsBin();
+  if (bin) {
+    const listed = spawnSync(bin, ["--color", "never", "--json", "ls"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    if (listed.status === 0 && listed.stdout) {
+      for (const item of JSON.parse(listed.stdout)?.checkouts ?? []) {
+        if (typeof item?.name === "string" && item.name.startsWith("rails-")) initialCheckouts.add(item.name);
+      }
+    }
+  }
+} catch { /* ignore */ }
 async function runBatched(bin: string, cmds: string[][], concurrency = 16): Promise<void> {
   for (let i = 0; i < cmds.length; i += concurrency) {
     await Promise.all(cmds.slice(i, i + concurrency).map(async (args) => {
@@ -34,7 +46,7 @@ async function cleanupTempOvnfs(): Promise<void> {
     const removedCos = new Set<string>();
     const rmCmds: string[][] = [];
     for (const item of parsed?.checkouts ?? []) {
-      if (typeof item?.name === "string" && item.name.startsWith("rails-") && typeof item?.source === "string" && (item.source.startsWith(realTmp) || item.source.startsWith(tmpdir()))) {
+      if (typeof item?.name === "string" && item.name.startsWith("rails-") && !initialCheckouts.has(item.name) && typeof item?.source === "string" && (item.source.startsWith(realTmp) || item.source.startsWith(tmpdir()))) {
         rmCmds.push(["rm", "--force", item.name]);
         removedCos.add(item.name);
       }
@@ -42,7 +54,7 @@ async function cleanupTempOvnfs(): Promise<void> {
     await runBatched(bin, rmCmds);
     const dropCmds: string[][] = [];
     for (const snap of parsed?.snapshots ?? []) {
-      if (typeof snap?.id === "string" && typeof snap?.checkout === "string" && (removedCos.has(snap.checkout) || (snap.orphan && snap.checkout.startsWith("rails-")))) {
+      if (typeof snap?.id === "string" && typeof snap?.checkout === "string" && !initialCheckouts.has(snap.checkout) && (removedCos.has(snap.checkout) || (snap.orphan && snap.checkout.startsWith("rails-")))) {
         dropCmds.push(["drop", "--if-unused", snap.id]);
       }
     }

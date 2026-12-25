@@ -5,12 +5,12 @@ import type { RailsSettings, RunState, StepReviewResult, StepState } from "../co
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
 import { offloadMarkdownReport } from "./reports.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
+import { appendExtendedSteps, clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
 import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 
 export interface IntegratedVerifyResult {
-  ok: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
+  ok: boolean; repairable?: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
   configHash?: string; verifyRuns?: FastVerifyOutcome["ran"];
 }
 export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
@@ -119,7 +119,7 @@ async function maybeReviewIntegratedCandidate(
   }
   return rev.result.passed
     ? { ok: true, reviewResult: rev.result }
-    : { ok: false, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
+    : { ok: false, repairable: true, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
 }
 
 export async function verifyIntegratedCandidate(run: RunState, options: IntegratedVerifyOptions): Promise<IntegratedVerifyResult> {
@@ -150,7 +150,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
       if (!res.ok || dirtyAfterVerify) {
         const reason = dirtyAfterVerify ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
           : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
-        return { ok: false, reason, verifyRuns };
+        return { ok: false, ...(!dirtyAfterVerify ? { repairable: true } : {}), reason, verifyRuns };
       }
     }
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, verifyRuns, verifySnap.hash, maxReviewAttempts, options);
@@ -158,7 +158,7 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   } finally { workspace.removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
 }
 export function applyIntegratedVerifyOutcome(
-  run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false,
+  run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false, ompSettings?: any,
 ): void {
   const savedVerify = check.verifyRuns?.length ? check.verifyRuns : undefined;
   if (check.ok) {
@@ -190,6 +190,26 @@ export function applyIntegratedVerifyOutcome(
     };
     run.integratedVerifyRuns = savedVerify; run.status = "paused"; run.error = check.reason;
   } else {
+    const termWrites = resolveDeliverableWriteSteps(run);
+    const canRepair = run.rigor !== "fast" && Boolean(check.repairable) && run.deliveryPolicy !== "select"
+      && (run.integratedRepairRounds ?? 0) < 1 && termWrites.length > 0;
+    if (canRepair) {
+      const round = (run.integratedRepairRounds ?? 0) + 1;
+      const baseId = `integrate-fix-${round}`;
+      const fixId = run.steps.some((s) => s.id === baseId) ? `${baseId}-${Date.now().toString(36)}` : baseId;
+      const extraVerify = integratedVerifyPlan(run, passedWriteSteps(run)).extraCommands;
+      workspace.releaseInternalCandidateWorkspace(run);
+      try {
+        appendExtendedSteps(run, [{
+          id: fixId, title: "修复整单复验问题", mode: "write", dependsOn: termWrites.map((s) => s.id),
+          ...(extraVerify.length ? { verify: extraVerify } : {}),
+          goal: `修复合并候选后的整单复验问题，保持前置步骤已完成的业务改动不退化：\n${check.reason ?? "集成复验未通过"}`,
+        }], undefined, undefined, isProjectTrusted, ompSettings);
+        run.integratedRepairRounds = round; run.integratedReview = check.reviewResult;
+        run.integratedVerifyRuns = savedVerify; run.summary = formatDeliveryReport(run);
+        return;
+      } catch (err) { void err; }
+    }
     workspace.releaseInternalCandidateWorkspace(run);
     clearRunCandidate(run); run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "failed";
     run.error = `${check.reason ?? "集成复验失败。"}\n（已完成步骤的隔离成果均已保留；请调用 dag_control(action="extend") 追加依赖终点写步骤的补修步骤，无需重开整单。）`;

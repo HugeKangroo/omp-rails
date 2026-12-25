@@ -100,9 +100,12 @@ test("a missing draft blocks the editor even when the author reports success", a
 
 test("legacy write checks remain binding when the final candidate no longer has the draft", async () => {
   const { run, workers } = await runArticle("legacy");
-  expect([...workers.keys()]).toEqual(["prepare", "edit"]);
+  expect([...workers.keys()]).toEqual(["prepare", "edit", "integrate-fix-1"]);
   expect(run.status).toBe("failed");
-  expect(run.error).toContain(hasDraft);
+  const fixStep = run.steps.find((s) => s.id === "integrate-fix-1")!;
+  expect(fixStep.goal).toContain(hasDraft);
+  expect(fixStep.verify).toContain(hasDraft);
+  expect(fixStep.status).toBe("failed");
 });
 
 test("a handoff-only acceptance criterion is reviewed before a downstream reader may rely on it", async () => {

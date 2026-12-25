@@ -6,7 +6,7 @@ import {
   buildTierPreviewTable, computeAutoPoolBaseline, readHostConcurrencyCaps,
   saveCalibrationRecord, type CalibrationRecord, type PoolSharePct,
 } from "../core/resource-pool.ts";
-import { modelIdentity, persistParallelismSetting } from "../core/settings.ts";
+import { loadRailsSettings, modelIdentity, persistParallelismSetting } from "../core/settings.ts";
 import { inspectOvnfsReadiness } from "./ovnfs-iso.ts";
 import { withChildReentryGuard } from "./step-executor.ts";
 
@@ -15,6 +15,9 @@ interface ProbeItem { ok: boolean; ms: number; rateLimited?: boolean; }
 export interface CalibrationOutcome { record: CalibrationRecord; localWaves: WaveStats[]; apiWaves: WaveStats[]; usedOvnfs: boolean; }
 const WAVE_TIMEOUT_MS = 8_000, LOCAL_TIMEOUT_MS = 5_000;
 const RATE_LIMIT_RE = /429|rate[_\s-]limit|too many requests|overloaded/i;
+const CALIBRATION_SYSTEM_PROMPT = "You are an isolated engineering worker calibrating concurrent token throughput.\n"
+  + Array.from({ length: 96 }, (_, i) => `Module-${i + 1}: verify interface contracts, error boundaries, and deterministic outputs before returning.`).join("\n")
+  + "\nReply with exactly: OK";
 
 const pctile = (vals: readonly number[], p: number): number => {
   if (!vals.length) return 0;
@@ -92,7 +95,7 @@ async function runApiProbe(pi: any, hostCtx: any, cwd: string, waves: readonly n
           cwd, model: hostCtx.model, modelRegistry: hostCtx.modelRegistry,
           hasUI: false, autoApprove: true, memoryEnabled: false, noContextFiles: true,
           disableExtensionDiscovery: true, enableMCP: false, enableLsp: false,
-          skills: [], promptTemplates: [], slashCommands: [], tools: [], systemPrompt: "Reply with exactly: OK",
+          skills: [], promptTemplates: [], slashCommands: [], tools: [], systemPrompt: CALIBRATION_SYSTEM_PROMPT,
         }))?.session;
         if (typeof sess?.setActiveToolsByName === "function") await sess.setActiveToolsByName([]);
         await Promise.race([
@@ -162,7 +165,7 @@ export async function promptAndApplyCalibrationUi(input: {
   const ordered = [recTier, ...tiers.filter((t) => t.share !== recTier.share).reverse()];
   const options = [
     ...ordered.map((t) => `${t.share === record.recommendedShare ? "(推荐) " : ""}${t.share} — 外层 N=${t.outerLanes} · 总池 B=${t.totalPool}（单步内层 M=${t.singleStepInner}）`),
-    `auto — 自动跟随测速推荐（当前 ${record.recommendedShare}）并按限流动态收放`,
+    `auto — 自动跟随测速推荐（当前 ${record.recommendedShare}）并按系统负载自适应`,
   ];
   let chosen: "auto" | PoolSharePct = record.recommendedShare;
   if (input.hostCtx?.hasUI === true && typeof ui?.select === "function") {
@@ -172,10 +175,16 @@ export async function promptAndApplyCalibrationUi(input: {
       chosen = text.startsWith("auto") ? "auto" : (match ?? record.recommendedShare);
     } catch (err) { void err; }
   }
-  persistParallelismSetting(chosen, { pluginLockPath: input.pluginLockPath });
+  const savedLock = persistParallelismSetting(chosen, { pluginLockPath: input.pluginLockPath });
+  let verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: false }).parallelism;
+  if (verified === "calibrate") {
+    persistParallelismSetting(chosen, { pluginLockPath: savedLock });
+    verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: false }).parallelism;
+  }
+  const warnNote = verified === "calibrate" ? "（警告：回读仍为 calibrate，请检查全局或项目覆盖配置）" : "";
   const summary = `并发测速完成 [${record.machineSig}${record.modelId ? ` · ${record.modelId}` : ""}]：`
     + `${usedOvnfs ? "ovnfs" : "本机"} [${fmtWaves(localWaves)}] · API [${fmtWaves(apiWaves)}] `
-    + `→ 满载基线 N=${record.localOuter100} / B=${record.apiPool100}，推荐 ${record.recommendedShare} · 已保存 parallelism="${chosen}"`;
+    + `→ 满载基线 N=${record.localOuter100} / B=${record.apiPool100}，推荐 ${record.recommendedShare} · 已保存 parallelism="${chosen}"${warnNote}`;
   try { ui?.notify?.(summary, "info"); } catch (err) { void err; }
   return { chosen, summary };
 }

@@ -1,6 +1,6 @@
 import { isAwaitingWinnerSelect, MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
 import { isPlanSlotOccupied, runProgress, summarizeRunWriteScope } from "../core/deliverable.ts";
-import { resolveHostPoolBudget } from "../core/resource-pool.ts";
+import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import type { RunState } from "../core/types.ts";
 import { DagScheduler, type SchedulerPoolHooks, type SchedulerRuntime, type StartRunInput } from "./dag-scheduler.ts";
 import { restoreLastApplyUndo, type RestoreUndoResult } from "./fs-diff.ts";
@@ -50,10 +50,12 @@ export class SessionPlanPool {
     disambiguateLabel: (stepId, runId) => (this.slots.size > 1 ? `${runId.slice(-6)}-${stepId}` : stepId),
     activeSessionLanes: () => Math.max(1, this.totalRunningSteps()),
   };
-  private currentMaxLanes(): number {
+  private currentMaxLanes(preferred?: DagScheduler | null): number {
+    const prefRt = preferred?.getRuntime?.();
+    if (prefRt?.pi) return resolveRunLaneCap(prefRt);
     for (const slot of this.slots.values()) {
       const rt = slot.getRuntime?.();
-      if (rt?.pi) return resolveHostPoolBudget(rt.pi, rt.settings?.parallelism, rt.hostCtx?.model).maxOuterLanes;
+      if (rt?.pi) return resolveRunLaneCap(rt);
     }
     return MAX_CONCURRENT_LANES;
   }
@@ -64,7 +66,7 @@ export class SessionPlanPool {
     return total;
   }
   private allocateSlots(run: RunState, runningInRun: number, runCap: number): number {
-    const freeLanes = Math.max(0, this.currentMaxLanes() - this.totalRunningSteps());
+    const freeLanes = Math.max(0, this.currentMaxLanes(this.slots.get(run.runId)) - this.totalRunningSteps());
     if (!freeLanes) return 0;
     let otherStarved = 0;
     for (const slot of this.slots.values()) {

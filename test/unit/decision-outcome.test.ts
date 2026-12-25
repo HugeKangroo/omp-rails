@@ -281,7 +281,7 @@ test("single-model infra errors delegate retries to OMP native AgentSession.retr
   expect(quotaPi.getCalls()).toBe(1);
 });
 
-test("integrated review rejection guides caller to extend and repair without rerunning passed branches", async () => {
+test("integrated review rejection auto-repairs once without rerunning passed branches, then guides extend if still failing", async () => {
   const cwd = project(), ran: string[] = [];
   writeFileSync(join(cwd, "a.txt"), "base\n");
   writeFileSync(join(cwd, "b.txt"), "base\n");
@@ -292,7 +292,7 @@ test("integrated review rejection guides caller to extend and repair without rer
       writeFileSync(join(workDir, `${step.id}.txt`), `${step.id}-changed\n`);
       return done;
     },
-    reviewStep: async ({ step }) => (step.dependsOn.includes("fix")
+    reviewStep: async ({ step }) => (step.dependsOn.includes("integrate-fix-1")
       ? { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage }
       : { result: { passed: false, verdict: "VERDICT: FAIL", issues: ["integration mismatch"] }, usage }),
   };
@@ -306,10 +306,40 @@ test("integrated review rejection guides caller to extend and repair without rer
     runtime,
   });
   await s.waitForIdle();
-  expect(s.getRun()!.status).toBe("failed");
-  expect(s.getRun()!.error).toContain('action="extend"');
-  s.extendRun([{ id: "fix", title: "fix", goal: "reconcile a and b", mode: "write", dependsOn: ["a", "b"] }], runtime);
-  await s.waitForIdle();
   expect(s.getRun()!.status).toBe("ready_to_apply");
-  expect(ran).toEqual(["a", "b", "fix"]);
+  expect(s.getRun()!.integratedRepairRounds).toBe(1);
+  expect(ran).toEqual(["a", "b", "integrate-fix-1"]);
+
+  const cwd2 = project(), ran2: string[] = [];
+  writeFileSync(join(cwd2, "a.txt"), "base\n");
+  writeFileSync(join(cwd2, "b.txt"), "base\n");
+  const rt2: SchedulerRuntime = {
+    settings: { ...settings, rigor: "balanced" }, isProjectTrusted: true,
+    executeTurn: async ({ step, workDir }) => {
+      ran2.push(step.id);
+      writeFileSync(join(workDir, `${step.id}.txt`), `${step.id}-changed\n`);
+      return done;
+    },
+    reviewStep: async ({ step }) => (step.dependsOn.includes("fix")
+      ? { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage }
+      : { result: { passed: false, verdict: "VERDICT: FAIL", issues: ["integration mismatch"] }, usage }),
+  };
+  const s2 = new DagScheduler();
+  s2.startRun({
+    cwd: cwd2, goal: "parallel writes fail twice",
+    steps: [
+      { id: "a", title: "a", goal: "edit a", mode: "write" },
+      { id: "b", title: "b", goal: "edit b", mode: "write" },
+    ],
+    runtime: rt2,
+  });
+  await s2.waitForIdle();
+  expect(s2.getRun()!.status).toBe("failed");
+  expect(s2.getRun()!.integratedRepairRounds).toBe(1);
+  expect(s2.getRun()!.error).toContain('action="extend"');
+  expect(ran2).toEqual(["a", "b", "integrate-fix-1"]);
+  s2.extendRun([{ id: "fix", title: "fix", goal: "reconcile a and b", mode: "write", dependsOn: ["integrate-fix-1"] }], rt2);
+  await s2.waitForIdle();
+  expect(s2.getRun()!.status).toBe("ready_to_apply");
+  expect(ran2).toEqual(["a", "b", "integrate-fix-1", "fix"]);
 });

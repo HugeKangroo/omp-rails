@@ -365,7 +365,7 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-7 [Prompt contract & drift guardrail]: locks main-session planner/coordinator identity, single-source split, zero pink-elephant jargon leaks, and strict size budgets", () => {
+  test("INV-7 [Prompt contract & drift guardrail]: locks main-session planner/coordinator identity, single-source split, zero pink-elephant jargon leaks, and strict size budgets", async () => {
     const railsStatic = buildStaticPlaybookBlock("rails", "SPEC.md")!;
     const strictStatic = buildStaticPlaybookBlock("strict_coordinator", "SPEC.md")!;
     expect(buildStaticPlaybookBlock("native_prompt", "SPEC.md")).toBeNull();
@@ -413,6 +413,35 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     ].join("\n");
     for (const banned of ["唤起宿主确认弹窗", "拍板落盘", "回“写回”", "宿主确认框", 'dag_apply(action="git")']) {
       expect(surfaceTexts).not.toContain(banned);
+    }
+
+    const dirCap = mkdtempSync(path.join(tmpdir(), "rails-inv7-cap-"));
+    try {
+      const capHandlers = new Map<string, (...a: any[]) => any>();
+      const capPi = {
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+        on: (ev: string, fn: (...a: any[]) => any) => capHandlers.set(ev, fn),
+        getAllTools: () => [{ name: "read", approval: "read" }, { name: "bash", approval: "exec" }],
+        getActiveTools: () => ["read", "bash"],
+        setActiveTools: () => undefined,
+        pi: {
+          settings: { getGlobalSettings: () => ({ task: { maxConcurrency: 24 } }) },
+          isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read"),
+        },
+      };
+      railsExtension(capPi);
+      const capBefore = capHandlers.get("before_agent_start")!;
+      const capCtx = { cwd: dirCap, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
+      const turn1 = (await capBefore({ reason: "prompt", prompt: "t1", systemPrompt: ["BASE"] }, capCtx))?.systemPrompt as string[];
+      const turn2 = (await capBefore({ reason: "prompt", prompt: "t2", systemPrompt: ["BASE"] }, capCtx))?.systemPrompt as string[];
+      expect(turn1.join("\n")).toContain("并发池基线");
+      expect(turn2).toEqual(turn1);
+      mkdirSync(path.join(dirCap, ".omp"), { recursive: true });
+      writeFileSync(path.join(dirCap, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "native_prompt" } } }));
+      expect(await capBefore({ reason: "prompt", prompt: "t3", systemPrompt: ["NATIVE"] }, capCtx)).toBeUndefined();
+    } finally {
+      rmSync(dirCap, { recursive: true, force: true });
     }
   });
 });

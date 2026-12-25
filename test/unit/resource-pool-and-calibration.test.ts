@@ -4,8 +4,7 @@ import os, { tmpdir } from "node:os";
 import path from "node:path";
 import {
   buildTierPreviewTable, computeAutoPoolBaseline, computeInnerSubagentQuota,
-  loadCalibrationRecord, notePoolRateLimit, notePoolTurnSuccess,
-  resetPoolBackpressure, resolvePoolBudget, saveCalibrationRecord,
+  loadCalibrationRecord, resetPoolLoadState, resolvePoolBudget, resolveRunLaneCap, saveCalibrationRecord,
 } from "../../src/core/resource-pool.ts";
 import { DEFAULT_SETTINGS, loadRailsSettings, persistParallelismSetting } from "../../src/core/settings.ts";
 import { promptAndApplyCalibrationUi } from "../../src/runner/pool-calibrate.ts";
@@ -21,7 +20,7 @@ function makeTmp(prefix: string): string {
 }
 
 afterEach(() => {
-  resetPoolBackpressure();
+  resetPoolLoadState();
   if (prevCal === undefined) delete process.env.OMP_RAILS_CALIBRATION_PATH;
   else process.env.OMP_RAILS_CALIBRATION_PATH = prevCal;
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
@@ -48,7 +47,7 @@ test("auto baseline adapts from workstation vs laptop hardware and honors host/p
   ]);
 });
 
-test("percentage scaling, inverse inner quota M, model-aware calibration, and 429 AIMD backpressure", () => {
+test("percentage scaling, inverse inner quota M, model-aware calibration mtime cache, load hysteresis, and resolveRunLaneCap", () => {
   const dir = makeTmp("rails-cal-store-");
   process.env.OMP_RAILS_CALIBRATION_PATH = path.join(dir, "cal.json");
   const hw = { cpus: 18, totalMemGb: 64, hostMaxConcurrency: 32 };
@@ -77,14 +76,23 @@ test("percentage scaling, inverse inner quota M, model-aware calibration, and 42
   expect(computeInnerSubagentQuota(otherModel, 3)).toBe(7);
   expect(computeInnerSubagentQuota(otherModel, 8)).toBe(2);
 
-  notePoolRateLimit();
-  const throttled = resolvePoolBudget({ parallelism: "100%", modelId: "anthropic/claude-test", hardware: hw });
-  expect(throttled.throttleFactor).toBe(0.5);
-  expect(throttled.maxOuterLanes).toBe(5);
-  expect(throttled.totalSubagentPool).toBe(16);
-  notePoolTurnSuccess();
-  const recovered = resolvePoolBudget({ parallelism: "100%", modelId: "anthropic/claude-test", hardware: hw });
-  expect(recovered.throttleFactor).toBe(0.625);
+  const calFile = process.env.OMP_RAILS_CALIBRATION_PATH;
+  writeFileSync(calFile, JSON.stringify({
+    machineSig: "18c-64g", modelId: "deepseek/deepseek-flash", calibratedAt: Date.now() + 10,
+    localOuter100: 11, apiPool100: 28, recommendedShare: "75%",
+  }) + "\n   ", "utf8");
+  expect(loadCalibrationRecord("18c-64g")?.apiPool100).toBe(28);
+
+  const hystHw = { cpus: 10, totalMemGb: 32, hostMaxConcurrency: 32 };
+  expect(resolvePoolBudget({ parallelism: "100%", hardware: { ...hystHw, loadAvg1m: 17 } }).loadThrottled).toBe(true);
+  expect(resolvePoolBudget({ parallelism: "100%", hardware: { ...hystHw, loadAvg1m: 13 } }).loadThrottled).toBe(true);
+  expect(resolvePoolBudget({ parallelism: "100%", hardware: { ...hystHw, loadAvg1m: 11 } }).loadThrottled).toBe(false);
+  expect(resolvePoolBudget({ parallelism: "100%", hardware: { ...hystHw, loadAvg1m: 20 }, ignoreLoad: true }).loadThrottled).toBe(false);
+
+  const capPi = { pi: { settings: { getGlobalSettings: () => ({ task: { maxConcurrency: 24 } }) } } };
+  expect(resolveRunLaneCap({ pi: capPi, settings: { parallelism: "25%" } })).toBeGreaterThanOrEqual(1);
+  expect(resolveRunLaneCap({ pi: capPi, settings: { parallelism: "100%" } }, 2)).toBe(2);
+  expect(resolveRunLaneCap(undefined, 99)).toBe(4);
 });
 
 test("buildIsolatedChildSettings and step prompt wire live inner M quota cleanly", async () => {

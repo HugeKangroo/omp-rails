@@ -2,7 +2,7 @@ import { extractControlPlaneSummary } from "../core/context-economy.ts";
 import { checkEvidence, countSessionActiveLanes, deliveryGaps, formatDecision, isPlanSlotOccupied, runProgress, stepReviewStatus, summarizeRunWriteScope } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
-import { getOmpSettings, RAILS_BRAIN_ROLE, readOmpModelRole } from "../core/settings.ts";
+import { getOmpSettings, loadRailsSettings, RAILS_BRAIN_ROLE, readOmpModelRole, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
 import { MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS, stepCommands } from "../core/dag-graph.ts";
 import { promptAndApplyCalibrationUi } from "../runner/pool-calibrate.ts";
@@ -208,20 +208,21 @@ export function formatHostPromptAnchorHint(missing?: readonly string[]): string 
   if (!missing?.length) return null;
   return `OMP 宿主提示词漂移提示（只读）：当前 OMP 原生系统提示词未命中 ${missing.join(", ")} 折叠锚点，对应段落已安全降级为原样保留；建议更新 omp-rails 或暂将 mode 切为 native_prompt。`;
 }
-export function formatHostBrainModelHint(pi: any): string | null {
-  if (readOmpModelRole(pi, RAILS_BRAIN_ROLE)) return null;
+export function formatHostBrainModelHint(pi: any, legacyBrainModel?: string): string | null {
+  if (resolveRailsRoleModelSpec(pi, RAILS_BRAIN_ROLE, legacyBrainModel)) return null;
   const stronger = readOmpModelRole(pi, "advisor") ?? readOmpModelRole(pi, "slow");
   if (!stronger) return null;
   return `后台盲审模型提示（只读）：当前已配置强评审/顾问角色（${stronger}），但未绑定 rails-brain；后台独立盲审暂继承主会话活跃模型。建议在 /model 中将 rails-brain 绑定为同级强模型，避免弱模型盲审漏检后再由 advisor 补洞。`;
 }
 export function formatAuditOutput(
-  pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[],
+  pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[], legacyBrainModel?: string,
 ): string {
+  const brain = legacyBrainModel ?? loadRailsSettings({ cwd: process.cwd(), isProjectTrusted: false }).brainModel;
   const parts = [
     formatKnowledgeAuditReport(report),
     formatHostPermissionBaselineHint(pi),
     formatHostOvnfsBaselineHint(pi),
-    formatHostBrainModelHint(pi),
+    formatHostBrainModelHint(pi, brain),
     formatHostPromptAnchorHint(missingPromptAnchors),
   ].filter(Boolean);
   return parts.join("\n\n");
