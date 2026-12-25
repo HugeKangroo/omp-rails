@@ -5,6 +5,7 @@ import { requiresExternalConfirmation, requiresReconciliation } from "../core/re
 import { getOmpSettings, RAILS_BRAIN_ROLE, readOmpModelRole } from "../core/settings.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
 import { MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS, stepCommands } from "../core/dag-graph.ts";
+import { promptAndApplyCalibrationUi } from "../runner/pool-calibrate.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import type { SessionPlanPool } from "../runner/plan-pool.ts";
@@ -17,7 +18,7 @@ const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
 
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
-interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; }
+interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; maxLanes?: number; }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
   if (mode === "off") return {};
   const directLine = isGuidedMode(mode) && opts?.directMode?.active
@@ -85,8 +86,9 @@ export function syncHostPoolStatusUi(
   const visible = runs.filter((r) => !["cancelled", "completed", "applied"].includes(r.status));
   const target = changedRun ?? visible[0] ?? runs[0] ?? null;
   const single = hostStatus(mode, target, opts);
+  const maxLanes = opts?.maxLanes ?? MAX_CONCURRENT_LANES;
   const line = visible.length > 1
-    ? `并行 ${visible.length}/${MAX_CONCURRENT_PLANS} 计划 (车道 ${countSessionActiveLanes(runs)}/${MAX_CONCURRENT_LANES})${single.line ? ` · ${single.line}` : ""}`
+    ? `并行 ${visible.length}/${MAX_CONCURRENT_PLANS} 计划 (车道 ${countSessionActiveLanes(runs)}/${maxLanes})${single.line ? ` · ${single.line}` : ""}`
     : single.line;
   try { ui.setStatus?.(STATUS_KEY, line); } catch (err) { void err; }
   const toast = single.notice ?? single.line;
@@ -224,14 +226,14 @@ export function formatAuditOutput(
   ].filter(Boolean);
   return parts.join("\n\n");
 }
-export function formatPoolHint(runs: readonly RunState[]): string {
+export function formatPoolHint(runs: readonly RunState[], maxLanes = MAX_CONCURRENT_LANES): string {
   const occupied = runs.filter(isPlanSlotOccupied).length, lanes = countSessionActiveLanes(runs);
-  return `slots=${occupied}/${MAX_CONCURRENT_PLANS} activeLanes=${lanes}/${MAX_CONCURRENT_LANES} plans=${runs.length}`;
+  return `slots=${occupied}/${MAX_CONCURRENT_PLANS} activeLanes=${lanes}/${maxLanes} plans=${runs.length}`;
 }
-export function formatCompactStatusAll(runs: readonly RunState[], diagnostic = false): string {
+export function formatCompactStatusAll(runs: readonly RunState[], diagnostic = false, maxLanes = MAX_CONCURRENT_LANES): string {
   if (!runs.length) return "当前会话没有任务计划。";
   if (runs.length === 1) return formatCompactStatus(runs[0]!, diagnostic);
-  return [formatPoolHint(runs), ...runs.map((r) => `[${r.runId}] ${r.goal.slice(0, 48)} (${summarizeRunWriteScope(r)})\n${formatCompactStatus(r, diagnostic)}`)].join("\n\n");
+  return [formatPoolHint(runs, maxLanes), ...runs.map((r) => `[${r.runId}] ${r.goal.slice(0, 48)} (${summarizeRunWriteScope(r)})\n${formatCompactStatus(r, diagnostic)}`)].join("\n\n");
 }
 export function formatReadOnlyDagSummary(runOrRuns: RunState | readonly RunState[] | null): string {
   const runs = Array.isArray(runOrRuns) ? runOrRuns : (runOrRuns ? [runOrRuns] : []);
@@ -258,10 +260,11 @@ export function registerDiagnosticCommands(
       else console.log(text);
     },
   });
-  register("dag", "查看当前会话后台任务进度摘要（只读），或传 `/dag resume` 恢复中断任务",
+  register("dag", "查看当前会话后台任务进度摘要（只读），支持 `/dag resume` 恢复任务或 `/dag calibrate` 测速推荐并发百分比",
     async (args, ctx, cwd) => {
       const sub = args.trim().toLowerCase();
       const pool = getPlanPool?.(cwd, ctx);
+      if (sub === "calibrate") return (await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd })).summary;
       if (sub === "resume" || sub === "continue") {
         const { settings, runtime } = makeRuntime(ctx);
         if (settings.mode === "off") return "后台模式已关闭，无法恢复任务。";

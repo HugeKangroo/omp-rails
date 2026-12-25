@@ -74,7 +74,7 @@ export interface StepTurnRequest extends PlanContext {
   step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   parentAgentId?: string; rootSessionId?: string; immutablePaths?: readonly string[];
   upstreamSummaries: readonly UpstreamDeliverable[];
-  repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; signal?: AbortSignal;
+  repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; innerSubagentQuota?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
   onRegisterSteer?: (handler: SteerHandler | null) => void;
   onDirectUserSteer?: (text: string) => void;
@@ -187,9 +187,13 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
   const spawnScope = input.step.mode === "write"
     ? 'explicit `agent: "scout"` for parallel recon, or omit `agent` for writable slices on disjoint files in this checkout (never set `isolated: true`)'
     : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
+  const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
+    ? `Allocated inner subagent budget for this step: up to **M=${input.innerSubagentQuota}** concurrent subagents (auto-scaled from pool & active outer steps). `
+    : "";
   const workflowzBlock = enableWorkflowz
     ? "# Intra-Step Parallelism & Workflowz\n"
-      + "- **Decide by task complexity, directory/module boundaries, and decomposition structure:** for low-complexity lookups, clear causal chains, "
+      + `- ${quotaLine}`
+      + "**Decide by task complexity, directory/module boundaries, and decomposition structure:** for low-complexity lookups, clear causal chains, "
       + "or tightly-coupled same-file edits, batch `read`/`grep`/`edit`/`bash` directly without subagent overhead.\n"
       + "- **Complex multi-slice work (2+ non-trivial subsystems/directories, independent investigation angles, or disjoint file-ownership slices):** "
       + `inline shared contracts in \`context\` and fan out ONE \`task(context="# Goal\\n...\\n# Contract\\n...", `

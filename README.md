@@ -115,17 +115,18 @@ omp
 
 ## 4. 极简设置与可选诊断命令
 
-在 OMP 的 **`/settings → Plugins → omp-rails`** 设置 3 项全局意图偏好，在 OMP 原生 **`/model`** 选择器中按需为 **`Rails Brain`**（只读分析、独立盲审与升级返修）和 **`Rails Worker`**（文件修改、本地核验与外部操作）绑定模型（插件启动时自动注册这两个原生角色标签，未绑定则自动继承当前主会话活跃模型，无需手改配置；已有的旧版 `brainModel`/`workerModel` 覆盖仍自动向后兼容）。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands`、`docSyncRules`、`requireApproval` 与 `immutablePaths`（执行期冻结只读路径）。
+在 OMP 的 **`/settings → Plugins → omp-rails`** 设置 4 项全局意图偏好，在 OMP 原生 **`/model`** 选择器中按需为 **`Rails Brain`**（只读分析、独立盲审与升级返修）和 **`Rails Worker`**（文件修改、本地核验与外部操作）绑定模型（插件启动时自动注册这两个原生角色标签，未绑定则自动继承当前主会话活跃模型，无需手改配置；已有的旧版 `brainModel`/`workerModel` 覆盖仍自动向后兼容）。可信项目可以通过 `.omp/plugin-overrides.json` 的 `settings["omp-rails"]` 覆盖这些偏好，并声明 `fastVerifyCommands`、`docSyncRules`、`requireApproval` 与 `immutablePaths`（执行期冻结只读路径）。
 
 | 设置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `mode` | `"rails"` | 3 项直白模式：`rails`（默认，兼容旧 `assist`：采用梳理后的 Rails 第一性主提示词消除与原生 OMP 冲突 + `scout` 侦察 + `dag_run` 隔离并行交付、独立盲审与受保护文件护栏，异常自动回退原生并记录 `~/.omp/rails-fallback.jsonl`）；`native_prompt`（100% 保留 OMP 原生系统提示词一字不改 + 启用 `dag_run` 隔离交付、盲审与受保护文件护栏）；`off`（完全关闭，纯原生 OMP）。（内部测试用 `strict_coordinator` 仍可通过项目配置启用。） |
 | `rigor` | `"balanced"` | `fast`、`balanced`、`strict` 分别最多自动返修 1、2、3 轮。`balanced` 强制复核最终交付，中间步骤可按需跳过。`strict` 强制逐步复核。受保护文件始终要审。 |
 | `actionRetry` | `"auto"` | 外部步骤仅收到匹配的失败回执时允许重试。`hold` 遇错暂停。显式的步骤设置优先，修改偏好不会改变已创建的步骤。 |
+| `parallelism` | `"auto"` | 并发资源池百分比：`auto`（自动按本机 CPU/内存与宿主上限算 `100%` 基线，或跟随实测推荐并按限流动态收放）、`25%`/`50%`/`75%`/`100%`（缩放外层重车道 `N` 并动态反比分配节点内层子代理配额 `M`），或 `calibrate`（测速本机隔离与当前模型并发拐点，弹出原生选择器推荐并自动回写百分比）。 |
 
 可选诊断命令（日常无需记忆）：
 - **`Alt+A`**：OMP 原生 Agent Hub（查看每个后台子代理实时输出或单点中止）
-- **`/dag`**：打印当前会话后台任务计划的只读进度摘要；若因退出或中断暂停，重新进入会话后按 **`F5`** 或在对话中说「继续」即可从保留现场无缝恢复（崩溃后以 `omp --restore` 重启会自动接续，不同 OMP 会话各自隔离状态）
+- **`/dag`**：打印当前会话后台任务计划的只读进度摘要；支持 `/dag resume` 恢复暂停/失败任务，以及 `/dag calibrate` 测速并推荐并发百分比；若因退出或中断暂停，重新进入会话后按 **`F5`** 或在对话中说「继续」即可从保留现场无缝恢复（崩溃后以 `omp --restore` 重启会自动接续，不同 OMP 会话各自隔离状态）
 - **`/audit`**：立即执行一次零费用项目知识库只读体检
 - **OMP 宿主推荐配置**：设备迁移或首次搭配使用时，参见 [OMP 推荐配置](docs/omp-recommended-config.md)（含 `mnemopi` 多语言检索、`sharpshooter` 中文短指令阈值与异家族盲审角色分工建议）。
 - **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`sharpen` 动手前只读对齐、`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律），自然对话即可命中。

@@ -1,4 +1,5 @@
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
+import { resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
@@ -84,7 +85,8 @@ export function resolveHostTarget(
 export function syncDepsStatusUi(
   deps: HostBindings, ctx: any, cwd: string, mode: RailsMode, changed?: RunState | null, liveTransition = false,
 ): void {
-  const pool = deps.getPlanPool?.(cwd, ctx), opts = { liveTransition, directMode: deps.directMode?.state() };
+  const pool = deps.getPlanPool?.(cwd, ctx), settings = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd));
+  const opts = { liveTransition, directMode: deps.directMode?.state(), maxLanes: resolveHostPoolBudget((deps as { pi?: any }).pi, settings.parallelism, ctx?.model).maxOuterLanes };
   if (pool) syncHostPoolStatusUi(ctx, mode, pool.listRuns(), opts, changed);
   else syncHostStatusUi(ctx, mode, changed ?? null, opts);
 }

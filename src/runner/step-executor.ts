@@ -1,6 +1,7 @@
 import path from "node:path";
 import { classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
+import { notePoolRateLimit, notePoolTurnSuccess } from "../core/resource-pool.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
 import {
@@ -41,7 +42,7 @@ export function isRailsManagedChild(rawPi: any): boolean {
 export function isRecursiveExtensionReentry(rawPi: any): boolean {
   return isRailsManagedChild(rawPi) || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0);
 }
-async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
+export async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
   if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
   activeChildCreates += 1; process.env[CHILD_REENTRY_ENV] = "1";
   try { return await fn(); } finally {
@@ -70,7 +71,7 @@ export async function resolveNativeAgentSpec(input: {
 }
 const FALLBACK_MEMORY_OFF: Record<string, unknown> = { "memory.backend": "off", "autolearn.enabled": false };
 export function buildIsolatedChildSettings(
-  pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false,
+  pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false, innerMaxConcurrency?: number,
 ): unknown {
   const base = getOmpSettings(pi);
   if (!base) return undefined;
@@ -85,7 +86,10 @@ export function buildIsolatedChildSettings(
     ...(isolatedWorkspace ? { "workspace.additionalDirectories": [] } : {}),
     ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
     ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),
-    ...(enableWorkflowz ? { "task.maxRecursionDepth": 2, "eval.tools.enabled": true, "task.isolation.enabled": false } : {}),
+    ...(enableWorkflowz ? {
+      "task.maxRecursionDepth": 2, "eval.tools.enabled": true, "task.isolation.enabled": false,
+      ...(innerMaxConcurrency && innerMaxConcurrency >= 1 ? { "task.maxConcurrency": Math.floor(innerMaxConcurrency) } : {}),
+    } : {}),
   };
   if (typeof pi?.pi?.createSubagentSettings === "function") { try { return pi.pi.createSubagentSettings(base, overrides); } catch (err) { void err; } }
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
@@ -100,7 +104,7 @@ function resolveScopedSpawns(agent: DiscoveredAgentSpec | null, scopeMode: StepM
 }
 function childCapabilities(
   pi: any, fullOmp: boolean, agent: DiscoveredAgentSpec | null, scopeMode: StepMode,
-  isolatedWorkspace: boolean, enableWorkflowz: boolean, readOnlyAgents?: ReadonlySet<string>,
+  isolatedWorkspace: boolean, enableWorkflowz: boolean, readOnlyAgents?: ReadonlySet<string>, innerMaxConcurrency?: number,
 ) {
   const allowMcp = fullOmp && (scopeMode !== "read" || Boolean(agent?.mcp?.length));
   let servers: string[] | undefined = allowMcp ? agent?.mcp : [];
@@ -108,7 +112,7 @@ function childCapabilities(
     const mounted = new Set((pi.getAllTools() ?? []).map((t: { mcpServerName?: string }) => t?.mcpServerName).filter(Boolean));
     servers = servers ? servers.filter(name => mounted.has(name)) : (mounted.size > 0 ? undefined : []);
   }
-  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize, isolatedWorkspace, enableWorkflowz);
+  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize, isolatedWorkspace, enableWorkflowz, innerMaxConcurrency);
   const enableMCP = servers === undefined || (servers.length > 0 && Boolean(settings));
   return { settings, enableMCP, spawns: resolveScopedSpawns(agent, scopeMode, enableWorkflowz, readOnlyAgents) };
 }
@@ -268,7 +272,7 @@ async function openAndRunAttempt(
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...buildChildAgentIdentity(input), taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
-      ...childCapabilities(input.pi, fullOmp, agentSpec, scopeMode, isolatedWorkspace, enableWorkflowz, roAgents),
+      ...childCapabilities(input.pi, fullOmp, agentSpec, scopeMode, isolatedWorkspace, enableWorkflowz, roAgents, input.innerSubagentQuota),
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
       enableLsp, skills: method.skills, promptTemplates: [], slashCommands: [],
       ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [] }),
@@ -370,6 +374,8 @@ export async function executeStepTurn(
     attempt.res = { ...attempt.res, modelFallbackNote: note };
     if (attempt.handle) attempt.handle.modelFallbackNote = note;
   } else attempt = await maybeFallbackInfraAttempt(input, agentSpec, customPrompt, primaryId, host, attempt);
+  if (attempt.res.outcome === "done") notePoolTurnSuccess();
+  else if (attempt.res.outcome === "error" && /429|rate[_\s-]limit|too many requests|overloaded/i.test(attempt.res.error ?? "")) notePoolRateLimit();
   if (!slot || attempt.res.outcome !== "done") await attempt.handle?.dispose();
   else slot.handle = attempt.handle;
   return attempt.res;

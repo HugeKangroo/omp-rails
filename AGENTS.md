@@ -22,7 +22,7 @@
    - **外部操作**。一次性不可逆外部操作须独立成步并设 `retryable: false`（或 `actionRetry: "hold"`）；此类操作在回执缺失或调用异常时暂停人工核实，不得自动重放已执行的操作。默认可重试查询/探针与本地 `write` 步骤不触发外部重放锁。
 4. **跨节点/跨任务零会话复用，节点内有界热收敛，完整继承 OMP 执行能力。** 跨步骤与跨 Run 绝不复用子会话；单步骤内采用有界 ActorCell（局部 `VERDICT: REVISE` 与实时 `steer` 保活热唤醒做增量修订，遇 `VERDICT: FAIL`、同类问题停滞或模型升级即冷重启 `createAgentSession`）。受信任普通步骤默认继承 OMP 原生 `eval`/浏览器、MCP、LSP、Skills、原生 `toolCallLoopGuard` 与其他已启用扩展，并在 `write`/`check`/`action` 节点内开放受控 1 层原生 `task`/`wait` 与 `eval` `workflowz` 子编排（`task.maxRecursionDepth=2`，异步子任务经 `asyncJobManager` 完整收口，严格服从父节点权限闭包：`check`/`action` 仅可衍生已验证只读专员）；`rails` 模式采纳宿主 `# Delegation` 并按节点模式折叠冲突的子会话 `ovnfs`/`Hand-off` 提示，`native_prompt` 保持宿主底座原封不动。零历史盲审、只读 `read` 与不可信项目保持精简隔离（隐藏 `task`/`wait`；`check` 禁用写文件、MCP、浏览器与扩展发现，仅保留只读与本地计算/检验工具）；所有子步骤强制关闭 `memory`/`autolearn`/`advisor` 保持主会话唯一沉淀出口，严禁递归加载 `omp-rails` 后台调度器；前台每轮最多注入 1 块 `<omp-rails-playbook>`。
 5. **项目知识治理优先脚本与单一真源文档。** `AGENTS.md` 保持瘦地图与触发指针（通过 No-Op Test）；直接或经软链触及 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json` 的改动，以及命中项目自定义 `requireApproval` 规则的改动，一律禁止直接覆写（含原生 `task` 子代理）与自动写回。必须经 `dag_run` 隔离修改后先调用 `dag_apply(action="preview")` 展示差异并说明，再调用 `dag_apply(action="apply")` 唤起宿主确认弹窗由真人确认写回（无 UI 环境自动阻断）。配置了 `immutablePaths`（可信项目覆盖或单次 `dag_run`）的冻结只读路径在后台执行期与 `verify` 前强制禁写。禁止后台或主 Agent 未经同意偷偷持久化野 Skill 或野 Agent。
-6. **面向用户的设置只留极简 3 项意图控件，模型选择归位 OMP 原生 `/model`。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`actionRetry`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门；后台脑/执行模型由插件自动注册 OMP 原生 `modelTags`（`rails-brain` / `rails-worker`），用户在 `/model` 中直接指派，未绑定时兼容旧版 `brainModel`/`workerModel` 并回退继承主会话活跃模型。
+6. **面向用户的设置保持极简 4 项意图控件，模型选择归位 OMP 原生 `/model`。** 以 [package.json](package.json) 的 `omp.settings` 为准（`mode`、`rigor`、`actionRetry`、`parallelism`），新增设置须过[知识与执行治理](docs/knowledge-and-execution-governance.md)三问闸门；`parallelism`（`auto` / `25%` / `50%` / `75%` / `100%` / `calibrate`）按自动/实测满载基线缩放外层重车道 `N` 与反比内层子代理配额 `M_i`，选 `calibrate` 弹出原生选择框推荐并自动回写配置；后台脑/执行模型由插件自动注册 OMP 原生 `modelTags`（`rails-brain` / `rails-worker`），用户在 `/model` 中直接指派，未绑定时兼容旧版 `brainModel`/`workerModel` 并回退继承主会话活跃模型。
 
 ## 2. 开发纪律与投入重心（硬性红线）
 
@@ -39,7 +39,7 @@
 
 - **3 层单向依赖与零循环**：`src/core/` → `src/runner/` → `src/host/` → `src/entry.ts`（`src/` 禁止引入外部 npm 运行时依赖，保持插件包零依赖自包含）。
 - **静态与质量棘轮**：由 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制拦截：
-  - 第二阶段 `src/` 总行数 `<= 10,400` LOC（`10,100` 行复审预警，负责人已批准支持同会话多计划并发池）、单文件 `<= 420` LOC（`>= 380` 行预警）、超长行（`> 200` 字符）`<= 40`、微文件（`< 40` 行）`<= 3`。
+  - 第二阶段 `src/` 总行数 `<= 10,800` LOC（`10,500` 行复审预警，负责人已批准同会话多计划并发池与百分比自适应 `(N, M)` 资源池 + UI 校准）、单文件 `<= 420` LOC（`>= 380` 行预警）、超长行（`> 200` 字符）`<= 40`、微文件（`< 40` 行）`<= 3`。
   - `0` 高压文件（`>= 420` 行）、`0` 巨型函数（`> 100` 行）、高分支函数（`> 25` 分支）`<= 3`、`0` 空 `catch {}`、`0` `src/` 注释（AST 强制拦截，意图靠命名/类型/回归测试表达）、`0` 运行时循环依赖（AST Tarjan SCC）、内置 Skill 总数 `<= 8`（自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）；
   - 禁止在 `src/` 与 `skills/` 中重新引入已废弃的 v1 `enhance_*` 工具名或私有 `@oh-my-pi/*/*` 子路径。
 - **提交前必跑门禁**：

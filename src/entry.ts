@@ -8,6 +8,7 @@ import {
   evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand, isHarnessToolCall,
   isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision,
 } from "./core/policy.ts";
+import { resolveHostPoolBudget } from "./core/resource-pool.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers, extractContentText } from "./core/tool-observation.ts";
 import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
@@ -22,6 +23,7 @@ import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { SessionPlanPool } from "./runner/plan-pool.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
+import { promptAndApplyCalibrationUi } from "./runner/pool-calibrate.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
   const raw = ctx?.isProjectTrusted;
@@ -306,7 +308,7 @@ export default function railsExtension(pi: any): void {
     if (isGuidedMode(settings.mode) && !direct.active) {
       roAgentsCache.set(roKey(cwd, trusted), await resolveReadOnlyAgentNames(pi, cwd, trusted));
     }
-    syncHostPoolStatusUi(ctx, settings.mode, runs, { directMode: direct });
+    syncHostPoolStatusUi(ctx, settings.mode, runs, { directMode: direct, maxLanes: resolveHostPoolBudget(pi, settings.parallelism, ctx?.model).maxOuterLanes });
     await toolSurface(settings.mode, runs.some(runNeedsDeliveryTools), ctx, direct.active);
     return { cwd, repoKey, settings, runs };
   };
@@ -330,6 +332,10 @@ export default function railsExtension(pi: any): void {
       promptDrift.reset(); unbindRetryKey?.();
       if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
       const { cwd, settings, runs } = await syncSessionSurface(ctx, true);
+      if (event === "session_start" && ctx?.hasUI === true && settings.parallelism === "calibrate") {
+        await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd });
+        await syncSessionSurface(ctx, false);
+      }
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     });
@@ -340,15 +346,20 @@ export default function railsExtension(pi: any): void {
   });
   pi.on("context", (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
-    const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
-    if (mode === "off") return undefined;
+    const cwd = ctx?.cwd ?? process.cwd(), settings = loadSettings(ctx, cwd);
+    if (settings.mode === "off") return undefined;
     const pool = getPlanPool(cwd, ctx), runs = pool.listRuns().length ? pool.listRuns() : pool.hydrate(cwd), direct = directMode.state();
-    const state = buildDynamicRunStateBlock(mode, runs, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
+    const poolBudget = runs.length ? resolveHostPoolBudget(pi, settings.parallelism, ctx?.model) : undefined;
+    const state = buildDynamicRunStateBlock(settings.mode, runs, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages), poolBudget);
     return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
     let { cwd, repoKey, settings, runs } = await syncSessionSurface(ctx, false);
+    if (settings.parallelism === "calibrate" && ctx?.hasUI === true) {
+      await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd });
+      ({ cwd, repoKey, settings, runs } = await syncSessionSurface(ctx, false));
+    }
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, runs);
     if (isRetry) runs = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);

@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "description": "Thin code-driven DAG & verification harness for Oh My Pi — native Agent Hub integration, ovnfs-first & Git worktree isolation, deterministic fast-verify, blind review, and project knowledge governance",
   "type": "module",
   "private": true,
@@ -37,6 +37,12 @@
         "values": ["auto", "hold"],
         "default": "auto",
         "description": "Default mode='action' retry policy: auto (retryable queries recover automatically) or hold (pause for human reconciliation)"
+      },
+      "parallelism": {
+        "type": "enum",
+        "values": ["auto", "25%", "50%", "75%", "100%", "calibrate"],
+        "default": "auto",
+        "description": "Adaptive concurrency resource pool scaled as % of auto/calibrated 100% baseline (outer lanes N + inverse inner quota M); pick 'calibrate' to benchmark and recommend a percentage"
       }
     }
   },

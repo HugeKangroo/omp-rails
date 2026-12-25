@@ -1,5 +1,6 @@
 import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
 import { MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
+import { computeInnerSubagentQuota, type PoolBudget } from "../core/resource-pool.ts";
 import { countSessionActiveLanes, formatDecision, isPlanSlotOccupied, runProgress, summarizeRunWriteScope } from "../core/deliverable.ts";
 import { extractContentText } from "../core/tool-observation.ts";
 import { isGuidedMode, usesRailsPrompt, type RailsMode, type RunState } from "../core/types.ts";
@@ -174,11 +175,13 @@ export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | nu
   const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；主会话仅对齐歧义时简查，变更意图须先出最小 diff 确认）。` : "";
   return `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}${specLine}\n${PLAYBOOK_CLOSE_TAG}`;
 }
-function formatVisibleRunsState(runs: readonly RunState[], deferBatch: boolean): string[] {
+function formatVisibleRunsState(runs: readonly RunState[], deferBatch: boolean, poolBudget?: PoolBudget): string[] {
   const visible = runs.filter((r) => !["applied", "cancelled", "completed"].includes(r.status));
   if (!visible.length) return [];
   const occupied = runs.filter(isPlanSlotOccupied).length, lanes = countSessionActiveLanes(runs);
-  const capLine = `后台并发水位：计划槽位 ${occupied}/${MAX_CONCURRENT_PLANS} · 活跃车道 ${lanes}/${MAX_CONCURRENT_LANES}`;
+  const maxLanes = poolBudget?.maxOuterLanes ?? MAX_CONCURRENT_LANES;
+  const innerTag = poolBudget ? ` · 单步内层并发 M=${computeInnerSubagentQuota(poolBudget, Math.max(1, lanes))}` : "";
+  const capLine = `后台并发水位：计划槽位 ${occupied}/${MAX_CONCURRENT_PLANS} · 活跃车道 ${lanes}/${maxLanes}${innerTag}`;
   if (visible.length === 1) {
     const only = visible[0]!, anchor = formatActiveRunAnchor(only, deferBatch);
     if (!anchor) return [];
@@ -197,7 +200,8 @@ function formatVisibleRunsState(runs: readonly RunState[], deferBatch: boolean):
   ];
 }
 export function buildDynamicRunStateBlock(
-  mode: RailsMode, runOrRuns: RunState | readonly RunState[] | null, maintenanceHint?: string | null, directReason?: string | null, deferBatch = false,
+  mode: RailsMode, runOrRuns: RunState | readonly RunState[] | null, maintenanceHint?: string | null,
+  directReason?: string | null, deferBatch = false, poolBudget?: PoolBudget,
 ): string | null {
   if (mode === "off") return null;
   if (isGuidedMode(mode) && directReason) {
@@ -208,7 +212,7 @@ export function buildDynamicRunStateBlock(
   const sections: string[] = [];
   const recentBlock = formatRecentDeliveriesBlock(runs);
   if (recentBlock) sections.push(recentBlock);
-  sections.push(...formatVisibleRunsState(runs, deferBatch));
+  sections.push(...formatVisibleRunsState(runs, deferBatch, poolBudget));
   if (maintenanceHint) {
     sections.push(
       `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），`

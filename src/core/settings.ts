@@ -1,16 +1,19 @@
 import { spawn, spawnSync } from "node:child_process";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import {
-  RAILS_MODES, RIGOR_MODES,
-  type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
+  PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES,
+  type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
 } from "./types.ts";
 export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
-export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "" };
+export const DEFAULT_SETTINGS: RailsSettings = {
+  actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "", parallelism: "auto",
+};
 const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
   balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2 },
@@ -18,8 +21,9 @@ const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
 };
 export const getRigorPolicy = (rigor: RigorMode): RigorPolicy => RIGOR_POLICIES[rigor];
 const MODE_SET = new Set<string>(RAILS_MODES), RIGOR_SET = new Set<string>(RIGOR_MODES);
+const PARALLELISM_SET = new Set<string>(PARALLELISM_MODES);
 const THINKING_SET = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"]);
-function resolveDefaultPluginLockPath(explicitProfile?: string): string {
+export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   const envLock = process.env.OMP_RAILS_PLUGIN_LOCK_PATH?.trim();
   if (envLock) return envLock;
   const profile = (explicitProfile ?? process.env.OMP_PROFILE ?? process.env.PI_PROFILE)?.trim();
@@ -82,6 +86,14 @@ function parseModelSetting(raw: unknown): string | undefined {
   const trimmed = raw.trim();
   return trimmed.toLowerCase() === "inherit" ? "" : trimmed;
 }
+function parseParallelismSetting(raw: unknown): ParallelismMode | undefined {
+  if (raw === 25 || raw === 50 || raw === 75 || raw === 100) return `${raw}%` as ParallelismMode;
+  if (typeof raw !== "string") return undefined;
+  const low = raw.trim().toLowerCase();
+  if (PARALLELISM_SET.has(low)) return low as ParallelismMode;
+  if (low === "25" || low === "50" || low === "75" || low === "100") return `${low}%` as ParallelismMode;
+  return undefined;
+}
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const rec = asRecord(raw);
   if (!rec) return;
@@ -92,6 +104,24 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel);
   if (brainVal !== undefined) target.brainModel = brainVal;
   if (workerVal !== undefined) target.workerModel = workerVal;
+  const parVal = parseParallelismSetting(rec.parallelism);
+  if (parVal !== undefined) target.parallelism = parVal;
+}
+export function persistParallelismSetting(
+  value: Exclude<ParallelismMode, "calibrate">,
+  options?: { pluginLockPath?: string; profile?: string },
+): string {
+  const lockPath = options?.pluginLockPath ?? resolveDefaultPluginLockPath(options?.profile);
+  const existing = readJsonRecord(lockPath) ?? {};
+  const settingsObj = { ...(asRecord(existing.settings) ?? {}) };
+  const section = { ...(asRecord(settingsObj[PLUGIN_NAME]) ?? {}), parallelism: value };
+  settingsObj[PLUGIN_NAME] = section;
+  mkdirSync(path.dirname(lockPath), { recursive: true });
+  const tmpFile = `${lockPath}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmpFile, JSON.stringify({ ...existing, settings: settingsObj }, null, 2) + "\n", "utf8");
+  renameSync(tmpFile, lockPath);
+  settingsCache.clear();
+  return lockPath;
 }
 interface LoadSettingsOptions { cwd: string; isProjectTrusted?: boolean; pluginLockPath?: string; profile?: string; onWarning?: (msg: string) => void; }
 export function forEachProjectOverride(

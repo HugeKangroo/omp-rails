@@ -65,10 +65,10 @@ describe("SessionPlanPool: multi-plan concurrency, fair-share lanes, runId routi
     let activeNow = 0, peakActive = 0;
 
     const makeRuntime = (idPrefix: string) => ({
-      pi: makeReviewPi(),
+      pi: { ...makeReviewPi(), pi: { ...makeReviewPi().pi, settings: { getGlobalSettings: () => ({ task: { maxConcurrency: 4 } }) } } },
       hostCtx: { cwd: repo, hasUI: true },
       isProjectTrusted: true,
-      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
+      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const, parallelism: "100%" as const },
       canAutoApply: () => true,
       executeTurn: async ({ step, workDir }: any) => {
         const key = `${idPrefix}:${step.id}`;

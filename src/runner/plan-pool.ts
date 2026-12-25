@@ -1,5 +1,6 @@
 import { isAwaitingWinnerSelect, MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
 import { isPlanSlotOccupied, runProgress, summarizeRunWriteScope } from "../core/deliverable.ts";
+import { resolveHostPoolBudget } from "../core/resource-pool.ts";
 import type { RunState } from "../core/types.ts";
 import { DagScheduler, type SchedulerPoolHooks, type SchedulerRuntime, type StartRunInput } from "./dag-scheduler.ts";
 import { restoreLastApplyUndo, type RestoreUndoResult } from "./fs-diff.ts";
@@ -47,7 +48,15 @@ export class SessionPlanPool {
     allocateSlots: (run, runningInRun, runCap) => this.allocateSlots(run, runningInRun, runCap),
     onSlotReleased: () => this.scheduleWake(),
     disambiguateLabel: (stepId, runId) => (this.slots.size > 1 ? `${runId.slice(-6)}-${stepId}` : stepId),
+    activeSessionLanes: () => Math.max(1, this.totalRunningSteps()),
   };
+  private currentMaxLanes(): number {
+    for (const slot of this.slots.values()) {
+      const rt = slot.getRuntime?.();
+      if (rt?.pi) return resolveHostPoolBudget(rt.pi, rt.settings?.parallelism, rt.hostCtx?.model).maxOuterLanes;
+    }
+    return MAX_CONCURRENT_LANES;
+  }
   constructor(sessionId?: string) { this.sessionId = normalizeSessionId(sessionId); }
   private totalRunningSteps(): number {
     let total = 0;
@@ -55,7 +64,7 @@ export class SessionPlanPool {
     return total;
   }
   private allocateSlots(run: RunState, runningInRun: number, runCap: number): number {
-    const freeLanes = Math.max(0, MAX_CONCURRENT_LANES - this.totalRunningSteps());
+    const freeLanes = Math.max(0, this.currentMaxLanes() - this.totalRunningSteps());
     if (!freeLanes) return 0;
     let otherStarved = 0;
     for (const slot of this.slots.values()) {
@@ -71,9 +80,10 @@ export class SessionPlanPool {
     this.wakeQueued = true;
     queueMicrotask(() => {
       this.wakeQueued = false;
+      const cap = this.currentMaxLanes();
       const ready = [...this.slots.values()].filter((s) => s.hasReadyWork()).sort((a, b) =>
         ((a.runningStepCount() ? 1 : 0) - (b.runningStepCount() ? 1 : 0)) || ((a.getRun()?.createdAt ?? 0) - (b.getRun()?.createdAt ?? 0)));
-      for (const slot of ready) { if (this.totalRunningSteps() >= MAX_CONCURRENT_LANES) break; slot.wakeSchedule(); }
+      for (const slot of ready) { if (this.totalRunningSteps() >= cap) break; slot.wakeSchedule(); }
     });
   }
   hydrate(cwd: string): RunState[] {

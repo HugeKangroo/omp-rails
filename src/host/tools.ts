@@ -3,7 +3,8 @@ import {
   cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
-import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
+import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
+import { resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
@@ -37,7 +38,7 @@ const DAG_RUN_DESCRIPTION =
   + "- Need repo facts first? Spawn `task(agent='scout')` and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
   + "- Same goal, 2+ independent tracks/outputs: ONE `dag_run` with parallel `steps[]` (`dependsOn` ONLY on synthesis/verify; `template='swarm_explore'` for competing approaches). "
   + "Same-goal continuation or overlapping active write files -> `dag_control(action='extend'|'steer')`.\n"
-  + `- Unrelated task while a plan runs: check state slots (max ${MAX_CONCURRENT_PLANS} plans sharing ${MAX_CONCURRENT_LANES} fair-share lanes) & write scopes — launch a separate \`dag_run\` if non-overlapping (pass \`maxConcurrency=1|2\` for heavy builds).\n`
+  + `- Unrelated task while a plan runs: check state slots (max ${MAX_CONCURRENT_PLANS} plans sharing adaptive outer lanes & inner M quota) & write scopes — launch a separate \`dag_run\` if non-overlapping (pass \`maxConcurrency\` for heavy builds).\n`
   + "- Keep dispatch contracts concise (outcomes, not shell scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` (retryable=false ONLY for one-time irreversible mutations).\n"
   + "- End turn after dispatch (auto-wakeup); never kill via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
@@ -75,8 +76,8 @@ function parseStepsParam(raw: unknown): StepInput[] {
 function parseMaxConcurrency(raw: unknown): number | undefined {
   if (raw == null || raw === "") return undefined;
   const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_CONCURRENT_LANES) {
-    throw new Error(`maxConcurrency 必须是 1-${MAX_CONCURRENT_LANES} 之间的整数（收到 ${String(raw)}）。`);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_OUTER_LANES_CEILING) {
+    throw new Error(`maxConcurrency 必须是 1-${MAX_OUTER_LANES_CEILING} 之间的整数（收到 ${String(raw)}）。`);
   }
   return n;
 }
@@ -147,7 +148,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
       branchMode: option(["read", "check", "action", "write"], "swarm_explore only: branch mode — read (default), check, action, or write (competing hypotheses, auto-enables deliveryPolicy='select')."),
       deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
-      maxConcurrency: kit.num("Optional concurrency cap (1–4, default 4; set 1 or 2 for memory/GPU-heavy builds or experiments)."),
+      maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}, default from parallelism resource pool; set 1 or 2 for memory/GPU-heavy builds).`),
       immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
       retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
       scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),
@@ -258,11 +259,11 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   brief?.consume(out.run.runId);
   return controlResult(deps, ctx, runtime.settings, out.run, out.heading, scope, out.blocked);
 }
-function controlStatus(run: RunState | null, stepId?: string, pool?: SessionPlanPool, runId?: string) {
+function controlStatus(run: RunState | null, stepId?: string, pool?: SessionPlanPool, runId?: string, maxLanes?: number) {
   const all = pool && !runId && !stepId ? pool.listRuns() : [];
   if (all.length > 1) {
     const hints = all.flatMap(r => { const h = nextActionHint(r); return h ? [`[${r.runId}] ${h}`] : []; });
-    return textResult([formatCompactStatusAll(all), ...hints].join("\n"));
+    return textResult([formatCompactStatusAll(all, false, maxLanes), ...hints].join("\n"));
   }
   if (!run) return textResult("当前项目没有任务计划。");
   const step = stepId && run.steps.find(s => s.id === stepId);
@@ -331,7 +332,10 @@ async function executeDagControl(deps: ToolBindingDeps, params: Record<string, u
   try {
     if (params.runId != null && !runId) throw new Error("无效 runId，未执行操作。");
     if (params.stepId != null && !stepId) throw new Error("无效 stepId，未执行操作。");
-    if (action === "status") return controlStatus(resolveHostTarget(deps, cwd, ctx, "status", runId, stepId)?.getRun() ?? null, stepId, pool, runId);
+    if (action === "status") {
+      const cap = resolveHostPoolBudget(deps.pi, settings.parallelism, ctx?.model).maxOuterLanes;
+      return controlStatus(resolveHostTarget(deps, cwd, ctx, "status", runId, stepId)?.getRun() ?? null, stepId, pool, runId, cap);
+    }
     if (action === "steer" || action === "pause" || action === "cancel") return await runSteerOrLifecycle(deps, ctx, cwd, settings, action, params, scope, runId, stepId);
     if (action !== "resume" && action !== "extend" && action !== "select" && action !== "answer") return textResult(`未知 action "${action}"。`);
     const s = resolveHostTarget(deps, cwd, ctx, action === "extend" ? "mutate" : action, runId, stepId);

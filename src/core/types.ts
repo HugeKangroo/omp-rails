@@ -16,8 +16,13 @@ export type JoinPolicy = "all" | "settled";
 export type ApplyMode = "auto" | "confirm";
 type StepStatus = "pending" | "running" | "paused" | "passed" | "failed" | "waiting_decision" | "cancelled" | "skipped";
 export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiting_decision" | "ready_to_apply" | "completed" | "applied" | "apply_failed" | "failed" | "cancelled";
+export const PARALLELISM_MODES = ["auto", "25%", "50%", "75%", "100%", "calibrate"] as const;
+export type ParallelismMode = (typeof PARALLELISM_MODES)[number];
 export type ActionRetry = "auto" | "hold";
-export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; }
+export interface RailsSettings {
+  actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string;
+  parallelism?: ParallelismMode;
+}
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
   id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;

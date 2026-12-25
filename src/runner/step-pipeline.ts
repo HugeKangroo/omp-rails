@@ -9,6 +9,7 @@ import {
   CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
   extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
 } from "../core/repair-policy.ts";
+import { computeInnerSubagentQuota, resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
 import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
@@ -142,15 +143,17 @@ async function invokeWorkerTurn(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, persist: () => void, lane?: AgentLaneCallbacks,
   onRegisterSteer?: (handler: SteerHandler | null) => void, workerSlot?: StepSessionSlot, deltaPrompt?: string,
+  activeOuterLanes = 1,
 ): Promise<ExecuteStepTurnResult> {
   const onExternalSideEffect = step.mode !== "read" ? (ev: ExternalSideEffectEvent) => recordExternalSideEffect(run, step, ev, persist) : undefined;
   if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run);
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const immutablePaths = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.immutablePaths);
+  const innerSubagentQuota = computeInnerSubagentQuota(resolveHostPoolBudget(runtime.pi, effectiveSettings.parallelism, runtime.hostCtx?.model), activeOuterLanes);
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes: changesSince(run, step),
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run),
+    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run), innerSubagentQuota,
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
     onDirectUserSteer: (text: string) => {
@@ -258,7 +261,7 @@ async function runWorkerAttempt(
   run: RunState, runtime: SchedulerRuntime, effectiveSettings: RailsSettings, step: StepState, workDir: string,
   readOnlyRepair: boolean, escalateModel: boolean, signal: AbortSignal, persist: () => void,
   lane: AgentLaneCallbacks | undefined, steerChannel: StepSteerChannel | undefined, preConflictFps: Map<string, FileFingerprint>,
-  workerSlot: StepSessionSlot, deltaPrompt?: string, countAttempt = true,
+  workerSlot: StepSessionSlot, deltaPrompt?: string, countAttempt = true, activeOuterLanes = 1,
 ): Promise<{ assistantText: string; gate?: StepGateOutcome }> {
   if (countAttempt) step.attempt += 1;
   const prevDraftPath = step.repair?.draftPath;
@@ -270,7 +273,9 @@ async function runWorkerAttempt(
     for (const rel of workspace.listWorkspaceUnmergedPaths(run, workDir)) preConflictFps.set(rel, captureWorkspaceFingerprint(workDir, rel));
   }
   persist();
-  const turn = await invokeWorkerTurn(run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist, lane, steerChannel?.register, workerSlot, deltaPrompt);
+  const turn = await invokeWorkerTurn(
+    run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist, lane, steerChannel?.register, workerSlot, deltaPrompt, activeOuterLanes,
+  );
   if (turn.outcome === "done") removeStepRepairDraft(prevDraftPath);
   step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
   if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
@@ -280,7 +285,7 @@ async function runWorkerAttempt(
 }
 interface PipelineInput {
   run: RunState; runtime: SchedulerRuntime; step: StepState; workDir: string;
-  signal: AbortSignal; lane?: AgentLaneCallbacks; steerChannel?: StepSteerChannel; persist: () => void;
+  signal: AbortSignal; lane?: AgentLaneCallbacks; steerChannel?: StepSteerChannel; persist: () => void; activeOuterLanes?: number;
 }
 async function executeGateWithSteer(
   input: PipelineInput, effectiveSettings: RailsSettings, assistantText: string, readOnlyRepair: boolean,
@@ -356,7 +361,7 @@ export async function runStepPipeline(input: PipelineInput): Promise<void> {
         }
         ({ assistantText, gate } = await runWorkerAttempt(
           run, runtime, effectiveSettings, step, workDir, readOnlyRepair, escalateModel, signal, persist,
-          lane, steerChannel, preConflictFps, workerSlot, useWarm ? warmDelta!.prompt : undefined, !warmDelta?.freeSteer,
+          lane, steerChannel, preConflictFps, workerSlot, useWarm ? warmDelta!.prompt : undefined, !warmDelta?.freeSteer, input.activeOuterLanes ?? 1,
         ));
       }
       if (!gate) {

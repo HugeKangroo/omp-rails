@@ -1,4 +1,5 @@
 import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, MAX_CONCURRENT_LANES, winnerLineageIds } from "../core/dag-graph.ts";
+import { resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
 import { errText, type RunState, type StepInput, type StepState } from "../core/types.ts";
@@ -19,6 +20,7 @@ export interface StartRunInput extends store.StartRunInputBase { runtime: Schedu
 export interface SchedulerPoolHooks {
   multiSlot?: boolean; allocateSlots: (run: RunState, runningInRun: number, runCap: number) => number;
   onSlotReleased: () => void; disambiguateLabel?: (stepId: string, runId: string) => string;
+  activeSessionLanes?: () => number;
 }
 export class DagScheduler {
   private readonly sessionId?: string; private readonly poolHooks?: SchedulerPoolHooks;
@@ -31,6 +33,7 @@ export class DagScheduler {
   private finalizing: Promise<void> | null = null; private verifyAbort: AbortController | null = null;
   constructor(sessionId?: string, poolHooks?: SchedulerPoolHooks) { this.sessionId = lock.normalizeSessionId(sessionId); this.poolHooks = poolHooks; }
   getRun(): RunState | null { return this.run; }
+  getRuntime(): SchedulerRuntime | null { return this.runtime; }
   bindRun(run: RunState): void { if (!this.activeTasks.size) this.run = run; }
   runningStepCount(): number { return this.run ? this.run.steps.filter((s) => s.status === "running").length : 0; }
   hasReadyWork(): boolean { return Boolean(this.run?.status === "running" && this.readySteps(this.run).length); }
@@ -286,7 +289,8 @@ export class DagScheduler {
       const ready = this.readySteps(run);
       if (ready.length) {
         const running = run.steps.filter((s) => s.status === "running").length;
-        const laneCap = run.maxConcurrency ? Math.min(MAX_CONCURRENT_LANES, Math.max(1, run.maxConcurrency)) : MAX_CONCURRENT_LANES;
+        const poolCap = this.runtime?.pi ? resolveHostPoolBudget(this.runtime.pi, this.runtime.settings?.parallelism, this.runtime.hostCtx?.model).maxOuterLanes : MAX_CONCURRENT_LANES;
+        const laneCap = run.maxConcurrency ? Math.min(poolCap, Math.max(1, run.maxConcurrency)) : poolCap;
         const availableSlots = this.poolHooks ? this.poolHooks.allocateSlots(run, running, laneCap) : Math.max(0, laneCap - running);
         if (availableSlots === 0) return;
         const linear = this.activeTasks.size === 0 && running === 0 && ready.length === 1 && isLinearPlan(run.steps);
@@ -367,7 +371,11 @@ export class DagScheduler {
       if (!this.persist({ background: true })) return;
       const prep = prepareStepWorkDir(run, step, runtime.isProjectTrusted, runtime.pi?.pi?.settings);
       if (!prep.ok) { step.status = "failed"; step.conflictFiles = prep.conflictFiles; step.error = prep.error; step.finishedAt = Date.now(); this.persist({ background: true }); return; }
-      await runStepPipeline({ run, runtime, step, workDir: prep.workDir, signal, lane, steerChannel: this.steers.forStep(step.id, lane?.setActivity), persist: () => { this.persist({ background: true }); } });
+      const activeOuterLanes = this.poolHooks?.activeSessionLanes?.() ?? Math.max(1, this.runningStepCount());
+      await runStepPipeline({
+        run, runtime, step, workDir: prep.workDir, signal, lane, activeOuterLanes,
+        steerChannel: this.steers.forStep(step.id, lane?.setActivity), persist: () => { this.persist({ background: true }); },
+      });
     } catch (err) {
       if (err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return; }
       const st = step.status as StepState["status"];
