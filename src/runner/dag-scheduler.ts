@@ -15,25 +15,30 @@ import { inspectGitRepo } from "./worktree.ts";
 export type { ApprovedApplyTarget } from "./run-delivery.ts";
 export { loadActiveRun, runStateFilePath } from "./run-lock.ts";
 export type { SchedulerRuntime };
-export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
+export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; priorRuns?: readonly RunState[]; evictRunIds?: readonly string[]; }
+export interface SchedulerPoolHooks {
+  multiSlot?: boolean; allocateSlots: (run: RunState, runningInRun: number, runCap: number) => number;
+  onSlotReleased: () => void; disambiguateLabel?: (stepId: string, runId: string) => string;
+}
 export class DagScheduler {
-  private readonly sessionId?: string;
+  private readonly sessionId?: string; private readonly poolHooks?: SchedulerPoolHooks;
   private run: RunState | null = null;
   private readonly controllers = new Map<string, AbortController>();
   private readonly laneCancels = new Map<string, () => Promise<void> | void>();
   private readonly activeTasks = new Map<Promise<void>, { runningId?: string; laneKeys: readonly string[] }>();
   private readonly steers = new StepSteerRegistry();
-  private runtime: SchedulerRuntime | null = null;
-  private scheduling = false;
-  private finalizing: Promise<void> | null = null;
-  private verifyAbort: AbortController | null = null;
-
-  constructor(sessionId?: string) { this.sessionId = lock.normalizeSessionId(sessionId); }
+  private runtime: SchedulerRuntime | null = null; private scheduling = false;
+  private finalizing: Promise<void> | null = null; private verifyAbort: AbortController | null = null;
+  constructor(sessionId?: string, poolHooks?: SchedulerPoolHooks) { this.sessionId = lock.normalizeSessionId(sessionId); this.poolHooks = poolHooks; }
   getRun(): RunState | null { return this.run; }
+  bindRun(run: RunState): void { if (!this.activeTasks.size) this.run = run; }
+  runningStepCount(): number { return this.run ? this.run.steps.filter((s) => s.status === "running").length : 0; }
+  hasReadyWork(): boolean { return Boolean(this.run?.status === "running" && this.readySteps(this.run).length); }
+  wakeSchedule(): void { if (this.run?.status === "running") void this.kickSchedule(this.run); }
   hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && ["running", "verifying", "applying"].includes(this.run.status)); }
   hydrate(cwd: string): RunState | null {
-    if (this.activeTasks.size > 0 && this.run) return this.run;
-    const loaded = lock.loadActiveRun(cwd, this.sessionId);
+    if (this.activeTasks.size && this.run) return this.run;
+    const loaded = this.poolHooks?.multiSlot && this.run ? lock.loadSessionRunById(cwd, this.run.runId, this.sessionId) : lock.loadActiveRun(cwd, this.sessionId);
     return (this.run = loaded ? store.normalizeHydratedRun(loaded) : null);
   }
   private refreshIdleRun(): void { if (this.activeTasks.size === 0 && this.run) this.hydrate(this.run.cwd); }
@@ -55,11 +60,12 @@ export class DagScheduler {
     for (const [task, info] of this.activeTasks) if (info.runningId === stepId) await Promise.allSettled([task]);
     if (this.run && !this.run.steps.some((s) => s.status === "running")) await this.waitForIdle();
   }
-  private persist(options?: { replaceExisting?: boolean; background?: boolean }): boolean {
+  private persist(options?: { replaceExisting?: boolean; background?: boolean; evictRunIds?: readonly string[] }): boolean {
     if (!this.run) return false;
     if (this.run.applyMode === "auto" && !this.runtime?.canAutoApply?.(this.run)) this.run.applyMode = "confirm";
     this.run.updatedAt = Date.now();
-    try { lock.saveActiveRun(this.run, options); this.runtime?.onStateChange?.(this.run); return true; }
+    const saveOpts = this.poolHooks?.multiSlot ? { ...options, multiSlot: true } : options;
+    try { lock.saveSessionRun(this.run, saveOpts); this.runtime?.onStateChange?.(this.run); return true; }
     catch (err) { if (options?.background && err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return false; } throw err; }
   }
   private isTrusted(override?: boolean): boolean { return override ?? this.runtime?.isProjectTrusted ?? false; }
@@ -69,34 +75,31 @@ export class DagScheduler {
     this.closeLaneHandles(stepId);
   }
   private yieldStaleOwnership(): void {
-    const stale = this.run;
-    this.run = null;
-    for (const controller of this.controllers.values()) controller.abort();
-    this.abortTargets([], true);
-    this.steers.clear();
+    const stale = this.run; this.run = null;
+    for (const c of this.controllers.values()) c.abort();
+    this.abortTargets([], true); this.steers.clear();
     if (stale) lock.LIVE_RUN_OWNERS.delete(stale.runId);
   }
-
   startRun(input: StartRunInput): RunState {
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
-    const needsWorkspace = steps.some(s => s.mode !== "read");
-    const probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
-    if (!probe.canWrite && (needsWorkspace || input.scopeDir?.trim())) {
-      throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
-    }
+    const needsWorkspace = steps.some(s => s.mode !== "read"), probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
+    if (!probe.canWrite && (needsWorkspace || input.scopeDir?.trim())) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     let prior: RunState | null = null;
     const nextRun = lock.withRunLock(probe.root, () => {
-      this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); prior = this.run;
+      if (!this.poolHooks?.multiSlot) { this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); }
+      prior = this.run;
+      const carrySource = this.poolHooks?.multiSlot ? (input.priorRuns?.at(-1) ?? prior) : prior;
       const created = store.createInitialRunState({
-        ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd, isGitRepo: probe.isGitRepo,
-        scopeDir: probe.scopeRel, settings: input.runtime.settings, priorRun: prior,
+        ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd,
+        isGitRepo: probe.isGitRepo, scopeDir: probe.scopeRel, settings: input.runtime.settings, priorRun: carrySource,
       });
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace, input.runtime.isProjectTrusted));
-      try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: true }); }
+      try { this.runtime = input.runtime; this.run = created; this.persist({ replaceExisting: !this.poolHooks?.multiSlot, evictRunIds: input.evictRunIds }); }
       catch (err) { this.run = prior; store.cleanupPriorRunArtifacts(created); throw err; }
       return created;
     }, this.sessionId);
-    store.cleanupAfterRunStart(prior, nextRun);
+    const evicted = this.poolHooks?.multiSlot ? (input.priorRuns ?? []).filter((r) => input.evictRunIds?.includes(r.runId)) : prior;
+    store.cleanupAfterRunStart(evicted, nextRun);
     this.kickSchedule();
     return nextRun;
   }
@@ -117,10 +120,10 @@ export class DagScheduler {
   }
   async answerDecision(stepId: string, answerText: string, runtime?: SchedulerRuntime, options?: store.DecisionAnswerOptions): Promise<RunState> {
     this.refreshIdleRun();
-    const runRef = store.assertRunMutable(this.run, "回答拍板");
-    if (options?.expectedRunId && (runRef.runId !== options.expectedRunId || (options.expectedRevision !== undefined && (runRef.revision ?? 0) !== options.expectedRevision))) {
+    if (options?.expectedRunId && (!this.run || this.run.runId !== options.expectedRunId || (options.expectedRevision !== undefined && (this.run.revision ?? 0) !== options.expectedRevision))) {
       throw new Error("确认期间任务状态或修订已变更，请先查看最新状态。");
     }
+    const runRef = store.assertRunMutable(this.run, "回答拍板");
     this.assertNotOwnedElsewhere(runRef, "回答拍板");
     if (runtime) this.runtime = runtime;
     const trimmed = answerText.trim();
@@ -284,7 +287,7 @@ export class DagScheduler {
       if (ready.length) {
         const running = run.steps.filter((s) => s.status === "running").length;
         const laneCap = run.maxConcurrency ? Math.min(MAX_CONCURRENT_LANES, Math.max(1, run.maxConcurrency)) : MAX_CONCURRENT_LANES;
-        const availableSlots = Math.max(0, laneCap - running);
+        const availableSlots = this.poolHooks ? this.poolHooks.allocateSlots(run, running, laneCap) : Math.max(0, laneCap - running);
         if (availableSlots === 0) return;
         const linear = this.activeTasks.size === 0 && running === 0 && ready.length === 1 && isLinearPlan(run.steps);
         for (const step of ready.slice(0, availableSlots)) {
@@ -319,7 +322,8 @@ export class DagScheduler {
         ?? laneKeys.find((id) => run.steps.some((s) => s.id === id && s.status === "running")),
       (targetId, text, opts) => this.steerStep(targetId, text, opts),
     );
-    this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, linear ? run.runId : first.id, laneWork, laneKeys, onMessage);
+    const hubLabel = linear ? run.runId : (this.poolHooks?.disambiguateLabel?.(first.id, run.runId) ?? first.id);
+    this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, hubLabel, laneWork, laneKeys, onMessage);
   }
 
   private trackLaneTask(
@@ -345,6 +349,7 @@ export class DagScheduler {
       } finally {
         if (cancelFn) for (const k of laneKeys) if (this.laneCancels.get(k) === cancelFn) this.laneCancels.delete(k);
         this.activeTasks.delete(task); this.syncLiveOwner();
+        this.poolHooks?.onSlotReleased();
       }
     })();
     this.activeTasks.set(task, { runningId: laneKeys[0], laneKeys });

@@ -283,18 +283,20 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(activeTools).not.toContain("edit");
   expect(existsSync(logPath)).toBe(false);
 
-  // Business state conflict (existing ready_to_apply run) must NEVER trip automatic fallback:
-  const { saveActiveRun } = await import("../../src/runner/run-lock.ts");
+  // Business state conflict (all 3 concurrent plan slots occupied) must NEVER trip automatic fallback:
+  const { runStateFilePath } = await import("../../src/runner/run-lock.ts");
   const { RUN_SCHEMA_VERSION } = await import("../../src/runner/run-lock.ts");
-  saveActiveRun({
-    schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "run-ready-hold", cwd, launchCwd: cwd,
-    goal: "held", isGitRepo: false, status: "ready_to_apply", candidateCommit: "snap-1",
-    verifiedCandidateCommit: "snap-1", verifiedConfigHash: "h1", spentUsd: 0, rigor: "balanced",
-    createdAt: 1, updatedAt: 1,
-    steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["a.txt"], verifyRuns: [], spentUsd: 0 }],
-  }, { replaceExisting: true });
+  const mkReady = (runId: string, t: number) => ({
+    schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId, cwd, launchCwd: cwd,
+    goal: `held-${t}`, isGitRepo: false, status: "ready_to_apply", candidateCommit: `snap-${t}`,
+    verifiedCandidateCommit: `snap-${t}`, verifiedConfigHash: `h${t}`, spentUsd: 0, rigor: "balanced",
+    createdAt: t, updatedAt: t,
+    steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: [`f${t}.txt`], verifyRuns: [], spentUsd: 0 }],
+  });
+  mkdirSync(path.dirname(runStateFilePath(cwd)), { recursive: true });
+  writeFileSync(runStateFilePath(cwd), JSON.stringify({ ...mkReady("run-ready-1", 1), peerRuns: [mkReady("run-ready-2", 2), mkReady("run-ready-3", 3)] }));
   const conflict = await dagRun.execute("conf1", { goal: "new task" }, undefined, undefined, ctx);
-  expect(conflict.content[0].text).toContain("待确认写回的成果");
+  expect(conflict.content[0].text).toContain("已达上限（3/3");
   expect(conflict.content[0].text).not.toContain("已自动回退到原生执行模式");
   expect(activeTools).not.toContain("edit");
   expect(existsSync(logPath)).toBe(false);

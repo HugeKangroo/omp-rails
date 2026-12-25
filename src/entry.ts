@@ -16,9 +16,10 @@ import {
   buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, detectHostPromptAnchorDrift,
   isWakeupTailMessage, reconcileHostSystemPrompt,
 } from "./host/playbook.ts";
-import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostStatusUi } from "./host/status-ui.ts";
+import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostPoolStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler } from "./runner/dag-scheduler.ts";
+import { SessionPlanPool } from "./runner/plan-pool.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
 import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
@@ -64,31 +65,40 @@ function resolveSessionId(ctx: any): string | undefined {
   const id = typeof sm?.getSessionId === "function" ? sm.getSessionId() : undefined;
   return normalizeSessionId(typeof id === "string" ? id : undefined);
 }
-async function shutdownSchedulers(schedulers: Iterable<DagScheduler>): Promise<void> {
+async function shutdownPools(pools: Iterable<SessionPlanPool>): Promise<void> {
   const waitList: Promise<void>[] = [];
-  for (const scheduler of schedulers) {
-    if (scheduler.hasOwnedActiveRun()) { try { scheduler.pauseRun(undefined, true); } catch (err) { void err; } }
-    waitList.push(scheduler.waitForIdle());
+  for (const pool of pools) {
+    pool.pauseAllInterrupted();
+    waitList.push(pool.waitForIdle());
   }
   if (waitList.length === 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]); }
   finally { if (timer) clearTimeout(timer); }
 }
-function buildReplyScope(run: RunState | null, hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
-  if (!run || !hasHumanInput) return undefined;
+function buildReplyScope(runs: readonly RunState[], hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
+  if (!runs.length || !hasHumanInput) return undefined;
+  const primary = runs[0]!;
+  const questionsByRun = new Map<string, Set<string>>();
+  const pausedByRun = new Map<string, Set<string | undefined>>();
+  for (const r of runs) {
+    questionsByRun.set(r.runId, new Set(runProgress(r).waiting.map(questionKey)));
+    const prevPaused = prior?.pausedByRun?.get(r.runId) ?? (prior?.runId === r.runId ? prior.paused : undefined);
+    pausedByRun.set(r.runId, prevPaused ? new Set(prevPaused) : new Set());
+  }
   return {
-    runId: run.runId,
-    questions: new Set(runProgress(run).waiting.map(questionKey)),
-    paused: prior?.runId === run.runId ? new Set(prior.paused) : new Set(),
+    runId: primary.runId,
+    questions: questionsByRun.get(primary.runId) ?? new Set(),
+    paused: pausedByRun.get(primary.runId) ?? new Set(),
+    questionsByRun, pausedByRun,
   };
 }
 function createTurnTracker(pi: any) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
-  let prompt: { cwd: string; texts: string[] } | undefined, handoff: { cwd: string; runId: string; texts: string[] } | undefined;
+  let prompt: { cwd: string; texts: string[] } | undefined, handoffs = new Map<string, string[]>();
   const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
     if (advanceTurn) turn++;
-    lastPromptAt = 0; handoff = undefined;
+    lastPromptAt = 0; handoffs.clear();
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
     lastPromptAt = Date.now();
@@ -102,41 +112,49 @@ function createTurnTracker(pi: any) {
   const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; };
   pi.on("agent_end", endAgent);
   return {
-    reset() { epoch++; endAgent(); prompt = undefined; handoff = undefined; },
-    beforeAgentStart(ev: any, ctx: any, run: RunState | null) {
-      if (handoff && (handoff.cwd !== ctx?.cwd || handoff.runId !== run?.runId || run.status === "completed" || run.status === "applied")) handoff = undefined;
+    reset() { epoch++; endAgent(); prompt = undefined; handoffs.clear(); },
+    beforeAgentStart(ev: any, ctx: any, runs: readonly RunState[]) {
+      for (const k of [...handoffs.keys()]) if (!k.startsWith(`${ctx?.cwd}::`)) handoffs.delete(k);
+      for (const r of runs) if (r.status === "completed" || r.status === "applied") handoffs.delete(`${ctx?.cwd}::${r.runId}`);
       if (ev?.reason !== "prompt") { lastPromptAt = 0; prompt = undefined; }
       else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
-      reply = buildReplyScope(run, Boolean(lastPromptAt));
+      reply = buildReplyScope(runs, Boolean(lastPromptAt));
     },
-    recordAskReply(answers: readonly string[], cwd = process.cwd(), run: RunState | null = null) {
+    recordAskReply(answers: readonly string[], cwd = process.cwd(), runs: readonly RunState[] = []) {
       const cleaned = answers.map((a) => a.trim()).filter(Boolean);
       if (!cleaned.length) return;
       markHumanTurn(cleaned.join("\n"), cwd, false);
-      reply = buildReplyScope(run, true, reply);
+      reply = buildReplyScope(runs, true, reply);
     },
     currentReply: () => reply,
     isRetryContinuation: (ev: any) => !sawInput && ev?.reason === undefined && ev?.prompt === "",
     getTurnState: () => ({ epoch, turn, lastPromptAt }),
-    currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | null) {
+    currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | readonly RunState[] | null) {
       const pending = prompt?.cwd === cwd ? prompt.texts : [], count = pending.length, turns = params?.briefTurns;
       if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1)) {
         throw new Error("briefTurns 必须为正整数，省略或超出条数时使用全部待交接原话。");
       }
-      const restart = previous && (previous.status === "failed" || previous.status === "cancelled");
-      const texts = restart && handoff?.cwd === cwd && handoff.runId === previous.runId ? handoff.texts : pending;
+      const prevList = Array.isArray(previous) ? previous : (previous ? [previous] : []);
+      const restartPrev = [...prevList].reverse().find((r) => (r.status === "failed" || r.status === "cancelled") && handoffs.has(`${cwd}::${r.runId}`));
+      const saved = restartPrev ? handoffs.get(`${cwd}::${restartPrev.runId}`) : undefined;
+      const texts = saved ?? pending;
       const humanPrompts = texts.slice(turns === undefined ? 0 : -turns);
-      const consume = (runId?: string) => {
+      const consume = (runId?: string, dropHandoff?: boolean) => {
         pending.splice(0, count);
-        if (!runId) handoff = undefined; else if (previous !== undefined) handoff = { cwd, runId, texts: humanPrompts };
+        if (!runId) handoffs.clear();
+        else if (dropHandoff) handoffs.delete(`${cwd}::${runId}`);
+        else if (previous !== undefined) {
+          handoffs.set(`${cwd}::${runId}`, humanPrompts);
+          if (handoffs.size > 8) handoffs.delete(handoffs.keys().next().value!);
+        }
       };
       return { humanPrompts, consume };
     },
   };
 }
 function createExtensionRuntimeCaches() {
-  const schedulers = new Map<string, DagScheduler>();
+  const pools = new Map<string, SessionPlanPool>();
   const gitRootCache = new Map<string, string>();
   const resolveRepoKey = (cwd: string): string => {
     const abs = path.resolve(cwd);
@@ -146,29 +164,28 @@ function createExtensionRuntimeCaches() {
     if (info.isGit) gitRootCache.set(abs, info.root);
     return info.root || abs;
   };
-  const scopeKeyOf = (cwd: string, ctx?: any): string => {
-    const repoKey = resolveRepoKey(cwd), sid = resolveSessionId(ctx);
-    return sid ? `${repoKey}::${sid}` : repoKey;
-  };
-  const getScheduler = (cwd: string, ctx?: any): DagScheduler => {
-    const sid = resolveSessionId(ctx), key = scopeKeyOf(cwd, ctx);
-    let inst = schedulers.get(key);
-    if (!inst) { inst = new DagScheduler(sid); schedulers.set(key, inst); }
+  const scopeKeyOf = (cwd: string, ctx?: any) => { const sid = resolveSessionId(ctx); return sid ? `${resolveRepoKey(cwd)}::${sid}` : resolveRepoKey(cwd); };
+  const getPlanPool = (cwd: string, ctx?: any): SessionPlanPool => {
+    const key = scopeKeyOf(cwd, ctx);
+    let inst = pools.get(key);
+    if (!inst) pools.set(key, inst = new SessionPlanPool(resolveSessionId(ctx)));
     return inst;
   };
-  return { schedulers, resolveRepoKey, getScheduler };
+  const getScheduler = (cwd: string, ctx?: any): DagScheduler =>
+    getPlanPool(cwd, ctx).getScheduler() ?? new DagScheduler(resolveSessionId(ctx));
+  return { pools, resolveRepoKey, getPlanPool, getScheduler };
 }
 async function autoResumeIfInterrupted(
-  bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, run: RunState | null,
-): Promise<RunState | null> {
-  if (!run || run.status !== "paused" || !run.interrupted || settings.mode === "off") return run;
-  const scheduler = bindings.getScheduler(cwd, ctx);
-  if (scheduler.hasOwnedActiveRun()) return run;
+  bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, runs: readonly RunState[],
+): Promise<RunState[]> {
+  if (settings.mode === "off" || !runs.some((r) => r.status === "paused" && r.interrupted)) return [...runs];
+  const pool = bindings.getPlanPool!(cwd, ctx);
   try {
-    const resumed = await scheduler.resumeRun(buildRuntime(bindings, ctx).runtime, true);
-    syncHostStatusUi(ctx, settings.mode, resumed);
-    return resumed;
-  } catch (err) { void err; return run; }
+    await pool.resumeInterrupted(cwd, buildRuntime(bindings, ctx).runtime);
+    const updated = pool.listRuns();
+    syncHostPoolStatusUi(ctx, settings.mode, updated);
+    return updated;
+  } catch (err) { void err; return [...runs]; }
 }
 function attachInterruptedRetryShortcut(
   bindings: ToolBindingDeps, ctx: any, cwd: string,
@@ -177,14 +194,15 @@ function attachInterruptedRetryShortcut(
   return bindInterruptedRetryKey(
     bindings.pi, ctx,
     () => {
-      if (loadSettings(ctx, cwd).mode === "off" || bindings.getScheduler(cwd, ctx).hasOwnedActiveRun()) return false;
-      const cur = bindings.getScheduler(cwd, ctx).hydrate(cwd);
-      return Boolean(cur && cur.status === "paused" && cur.interrupted);
+      if (loadSettings(ctx, cwd).mode === "off") return false;
+      const pool = bindings.getPlanPool!(cwd, ctx);
+      if (pool.hasOwnedActiveRun()) return false;
+      return pool.hydrate(cwd).some((r) => r.status === "paused" && r.interrupted);
     },
     async () => {
       const curSettings = loadSettings(ctx, cwd);
-      const resumed = await autoResumeIfInterrupted(bindings, ctx, cwd, curSettings, bindings.getScheduler(cwd, ctx).hydrate(cwd));
-      if (resumed && resumed.status !== "paused") ctx?.ui?.notify?.("已按 F5 从中断现场恢复后台任务。", "info");
+      const runs = await autoResumeIfInterrupted(bindings, ctx, cwd, curSettings, bindings.getPlanPool!(cwd, ctx).hydrate(cwd));
+      if (runs.some((r) => r.status === "running")) ctx?.ui?.notify?.("已按 F5 从中断现场恢复后台任务。", "info");
     },
   );
 }
@@ -210,7 +228,7 @@ function maybeNativeAsyncTaskHint(ev: any, ctx: any, deps: { isDirectActive: () 
 function registerMainToolHooks(
   pi: any,
   deps: {
-    resolveRepoKey: (cwd: string) => string; getScheduler: (cwd: string, ctx?: any) => DagScheduler;
+    resolveRepoKey: (cwd: string) => string; getPlanPool: (cwd: string, ctx?: any) => SessionPlanPool;
     loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings; turns: ReturnType<typeof createTurnTracker>;
     isDirectActive: () => boolean; getReadOnlyAgents: (cwd: string, trusted: boolean) => ReadonlySet<string>;
   },
@@ -219,18 +237,18 @@ function registerMainToolHooks(
     const cwd = ctx?.cwd ?? process.cwd(), repoRoot = deps.resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
-      if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
+      if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getPlanPool(cwd, ctx).listRuns());
       return maybeNativeAsyncTaskHint(ev, ctx, deps, cwd);
     }
     if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, cwd, trusted);
     const settings = deps.loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     const isSubAgent = ctx?.agent?.kind === "sub";
-    const scheduler = isSubAgent ? null : deps.getScheduler(cwd, ctx);
+    const runs = isSubAgent ? undefined : deps.getPlanPool(cwd, ctx).listRuns();
     const directActive = isSubAgent || deps.isDirectActive();
     const decision = evaluateToolPolicy({
       actor: isSubAgent ? "recursive" : "main", pi, ev, cwd, repoRoot, trusted, mode: settings.mode,
-      directActive, run: scheduler?.getRun(),
+      directActive, runs,
       readOnlyAgents: !directActive ? deps.getReadOnlyAgents(cwd, trusted) : undefined,
     });
     const gated = dispatchPolicyDecision(decision);
@@ -262,7 +280,7 @@ function createHostPromptDriftTracker() {
 }
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
-  const { schedulers, resolveRepoKey, getScheduler } = createExtensionRuntimeCaches();
+  const { pools, resolveRepoKey, getPlanPool, getScheduler } = createExtensionRuntimeCaches();
   const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
   if (isRecursiveExtensionReentry(pi)) {
@@ -284,13 +302,13 @@ export default function railsExtension(pi: any): void {
     if (resetTurn) { turns.reset(); directMode.reset(); roAgentsCache.clear(); }
     const settings = loadSettings(ctx, cwd, trusted);
     if (!isGuidedMode(settings.mode) && directMode.isActive()) directMode.reset();
-    const scheduler = getScheduler(cwd, ctx), run = scheduler.hydrate(cwd), direct = directMode.state();
+    const pool = getPlanPool(cwd, ctx), runs = pool.hydrate(cwd), direct = directMode.state();
     if (isGuidedMode(settings.mode) && !direct.active) {
       roAgentsCache.set(roKey(cwd, trusted), await resolveReadOnlyAgentNames(pi, cwd, trusted));
     }
-    syncHostStatusUi(ctx, settings.mode, run, { directMode: direct });
-    await toolSurface(settings.mode, runNeedsDeliveryTools(run), ctx, direct.active);
-    return { cwd, repoKey, settings, run };
+    syncHostPoolStatusUi(ctx, settings.mode, runs, { directMode: direct });
+    await toolSurface(settings.mode, runs.some(runNeedsDeliveryTools), ctx, direct.active);
+    return { cwd, repoKey, settings, runs };
   };
   directMode = createDirectModeController({
     resolveTrust: resolveProjectTrust, resolveSessionId,
@@ -298,42 +316,42 @@ export default function railsExtension(pi: any): void {
     syncSurface: (ctx) => syncSessionSurface(ctx, false),
   });
   const bindings: ToolBindingDeps = {
-    pi, sessionNonce: crypto.randomUUID(), getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId,
+    pi, sessionNonce: crypto.randomUUID(), getPlanPool, getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId,
     resolveTrust: resolveProjectTrust, loadSettings, directMode,
     getTurnState: turns.getTurnState, currentPrompts: turns.currentPrompts, currentReply: turns.currentReply,
   };
   const promptDrift = createHostPromptDriftTracker();
   registerHarnessTools(bindings);
-  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode, promptDrift.missing);
+  registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode, promptDrift.missing, getPlanPool);
   let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
       if (ctx?.agent?.kind === "sub") return;
       promptDrift.reset(); unbindRetryKey?.();
       if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
-      const { cwd, settings, run } = await syncSessionSurface(ctx, true);
+      const { cwd, settings, runs } = await syncSessionSurface(ctx, true);
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
-      if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
+      if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     });
   }
   registerMainToolHooks(pi, {
-    resolveRepoKey, getScheduler, loadSettings, turns, isDirectActive: () => directMode.isActive(),
+    resolveRepoKey, getPlanPool, loadSettings, turns, isDirectActive: () => directMode.isActive(),
     getReadOnlyAgents: (cwd, trusted) => roAgentsCache.get(roKey(cwd, trusted)) ?? fallbackReadOnlyAgentNames(pi),
   });
   pi.on("context", (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
     const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
     if (mode === "off") return undefined;
-    const scheduler = getScheduler(cwd, ctx), run = scheduler.getRun() ?? scheduler.hydrate(cwd), direct = directMode.state();
-    const state = buildDynamicRunStateBlock(mode, run, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
+    const pool = getPlanPool(cwd, ctx), runs = pool.listRuns().length ? pool.listRuns() : pool.hydrate(cwd), direct = directMode.state();
+    const state = buildDynamicRunStateBlock(mode, runs, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
     return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
-    let { cwd, repoKey, settings, run } = await syncSessionSurface(ctx, false);
+    let { cwd, repoKey, settings, runs } = await syncSessionSurface(ctx, false);
     const isRetry = turns.isRetryContinuation(ev);
-    turns.beforeAgentStart(ev, ctx, run);
-    if (isRetry) run = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, run);
+    turns.beforeAgentStart(ev, ctx, runs);
+    if (isRetry) runs = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     promptDrift.observe(settings.mode, ev?.systemPrompt, ctx);
     const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey));
     const nextPrompt = reconcileHostSystemPrompt(ev?.systemPrompt, settings.mode, block);
@@ -342,7 +360,7 @@ export default function railsExtension(pi: any): void {
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return;
     unbindRetryKey?.(); unbindRetryKey = undefined;
-    syncHostStatusUi(ctx, "off", null);
-    await shutdownSchedulers(schedulers.values());
+    syncHostPoolStatusUi(ctx, "off", []);
+    await shutdownPools(pools.values());
   });
 }

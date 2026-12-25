@@ -24,7 +24,7 @@ type PolicyActor = "main" | "recursive" | "worker";
 export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1" | "L2" | "L3"; reason: string };
 interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
-  directActive?: boolean; run?: RunState | null; stepMode?: StepMode; readOnlyRepair?: boolean;
+  directActive?: boolean; run?: RunState | null; runs?: readonly RunState[]; stepMode?: StepMode; readOnlyRepair?: boolean;
   immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>;
 }
 interface AgentDefLike { name?: unknown; source?: unknown; tools?: unknown; }
@@ -167,8 +167,12 @@ function serializeToolPathFields(pi: any, name: string, low: string, inp: unknow
   }
   return typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
 }
-function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | undefined): PolicyDecision | null {
-  if (!run || !DELIVERY_RUN_STATUSES.has(run.status)) return null;
+function resolvePolicyRuns(input: PolicyEvalInput): readonly RunState[] {
+  return input.runs?.length ? input.runs : (input.run ? [input.run] : []);
+}
+function checkInternalIsolationAccess(pi: any, ev: any, runs: readonly RunState[]): PolicyDecision | null {
+  const guarded = runs.filter((r) => DELIVERY_RUN_STATUSES.has(r.status));
+  if (!guarded.length) return null;
   const name = String(ev?.toolName ?? ""), low = name.toLowerCase();
   if (NON_FS_TOOLS.has(low)) return null;
   const raw = serializeToolPathFields(pi, name, low, ev?.input);
@@ -177,7 +181,7 @@ function checkInternalIsolationAccess(pi: any, ev: any, run: RunState | null | u
     return block("L3", "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。");
   }
   if (name && isHostReadOnlyTool(pi, name)) return null;
-  const roots = [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)]
+  const roots = guarded.flatMap((run) => [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)])
     .filter((d): d is string => typeof d === "string" && Boolean(d.trim())).map((d) => d.trim());
   if (!INTERNAL_WORKSPACE_RE.test(raw) && !roots.some((dir) => raw.includes(dir))) return null;
   return block("L3", "本次操作已拦截，未执行。禁止主会话直接改写或通过命令复制隔离工作区文件；写回必须经 dag_apply 取得确认。");
@@ -197,10 +201,11 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
     }
     if (GIT_REPO_SEARCH_CMD_RE.test(command)) return scoutDelegatedBlock("git 仓内搜索/列举");
   }
-  if (input.actor === "main" && input.run && ACTIVE_DRIFT_STATUSES.has(input.run.status)) {
+  const activeDriftRun = input.actor === "main" ? resolvePolicyRuns(input).find((r) => ACTIVE_DRIFT_STATUSES.has(r.status)) : undefined;
+  if (activeDriftRun) {
     const drift = GIT_DRIFT_CMD_RE.exec(command);
     if (drift) {
-      return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${input.run.runId}，状态 ${input.run.status}），请先完成、写回或放弃该任务后再执行 git ${drift[1]}，避免工作区基线漂移。`);
+      return block("L2", `主仓 Git 操作已阻止：当前存在未收口的后台任务（${activeDriftRun.runId}，状态 ${activeDriftRun.status}），请先完成、写回或放弃该任务后再执行 git ${drift[1]}，避免工作区基线漂移。`);
     }
   }
   return ALLOW;
@@ -318,7 +323,7 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (!name) return ALLOW;
   const harnessCall = isHarnessToolCall(name, input.ev);
   if (input.actor === "main" && !harnessCall) {
-    const iso = checkInternalIsolationAccess(input.pi, input.ev, input.run);
+    const iso = checkInternalIsolationAccess(input.pi, input.ev, resolvePolicyRuns(input));
     if (iso) return iso;
   }
   if (harnessCall) {

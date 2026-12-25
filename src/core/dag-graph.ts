@@ -1,6 +1,7 @@
 import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState, type RunStatus, type StepInput, type StepMode, type StepState } from "./types.ts";
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
+export const MAX_CONCURRENT_PLANS = 3;
 const MAX_VERIFY_COMMAND_CHARS = 500;
 const STEP_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/;
 const STEP_MODES = new Set<StepMode>(["read", "check", "action", "write"]);

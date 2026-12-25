@@ -1,5 +1,6 @@
 import { collectRecentDeliveryAnchors } from "../core/context-economy.ts";
-import { formatDecision, runProgress } from "../core/deliverable.ts";
+import { MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
+import { countSessionActiveLanes, formatDecision, isPlanSlotOccupied, runProgress, summarizeRunWriteScope } from "../core/deliverable.ts";
 import { extractContentText } from "../core/tool-observation.ts";
 import { isGuidedMode, usesRailsPrompt, type RailsMode, type RunState } from "../core/types.ts";
 import { formatDeliveryOutcome } from "../runner/run-store.ts";
@@ -14,7 +15,7 @@ const CORE_MODEL = "## 主会话职责与边界\n"
   + "（继承 .gitignore 与当前未提交改动，自带校验、盲审与普通改动自动写回，可撤回）。";
 const RAILS_MODE_GUIDE = "当前为 Rails 模式（异常自动回退）：\n"
   + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（直用原生 bash）；探路派 scout，其余默认走 dag_run，派完停轮。\n'
-  + "- 按复杂度、目录/文件边界与依赖拆解：含 2+ 互不依赖子目标/子系统/独立产出时，禁打包 1 步或强行串行，须拆并行 steps（仅汇总/集成挂 dependsOn）。\n"
+  + "- 按复杂度、边界与依赖拆解：同目标 2+ 独立产出拆并行 steps（汇总挂 dependsOn），补步/改向用 extend/steer；无关且写集不重叠可并开 dag_run（限 3 计划享 4 道）。\n"
   + '- 需不用后台或直用原生编辑/可写 task 时调 dag_control(action="direct", reason="...") 确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。';
 const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立目标时拆并行 steps，普通改动默认自动写回）。";
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
@@ -59,10 +60,12 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
         + '- Main-session `task` is restricted to explicit read-only `agent: "scout"` (or `"security-reviewer"`) inside `tasks[]` — '
         + "NEVER omit `agent` or use `task` for edits/checks. Use `scout` only when repo facts are needed to align or map parallel tracks "
         + "(once `scout` returns boundaries, dispatch `dag_run` without re-reading every target file in the main session; never pair overlapping `scout` + `dag_run`).\n"
-        + "- Parallel decomposition (by task complexity, directory/file boundaries, and true dependencies): "
-        + "for 2+ independent sub-goals, subsystems/modules, dimensions, or disjoint outputs (code, docs, research, ops), "
-        + "NEVER bundle into 1 mega-step or serialize independent work — split into parallel `dag_run` `steps[]` without mutual `dependsOn` "
-        + "(shared prerequisites first; `dependsOn` ONLY on synthesis/integration/final verify).\n"
+        + "- Three-way parallel & resource dispatch (by task complexity, directory/file boundaries, and true dependencies): "
+        + "(1) same-goal independent tracks (e.g. frontend + backend) -> ONE `dag_run` with parallel `steps[]` (`dependsOn` ONLY on synthesis/verify); "
+        + "(2) same-goal continuation, repair, or edits overlapping an active plan's write scope -> `dag_control(action=\"extend\"|\"steer\", runId?)`; "
+        + `(3) unrelated task while another plan runs -> check \`<omp-rails-state>\` slots (max ${MAX_CONCURRENT_PLANS} plans sharing ${MAX_CONCURRENT_LANES} fair-share lanes) & write scopes: `
+        + "if a slot is free and write files do not overlap, launch a separate `dag_run` (pass `maxConcurrency: 1|2` for heavy builds/tests; "
+        + "never merge multi-module steps into 1 giant step just because lanes are busy; pass explicit `runId` to `dag_control`/`dag_apply` when 2+ plans coexist).\n"
         + '- Pure event-driven dispatch: after launching `task(scout)` or `dag_run`, brief concisely and end your turn immediately for automatic wakeup '
         + '(cancel via `dag_control(action="cancel")`; never poll status or kill via `proc://.../kill`).'),
   },
@@ -92,6 +95,7 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
 ];
 export const HOST_PROMPT_ANCHOR_IDS = HOST_PROMPT_PATCH_RULES.map((r) => r.id);
 
+const toRunList = (raw: RunState | readonly RunState[] | null): RunState[] => Array.isArray(raw) ? [...raw] : (raw ? [raw as RunState] : []);
 const promptStringParts = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string") : (typeof raw === "string" ? [raw] : []);
 export function inspectHostPromptAnchors(existingSystemPrompt: unknown): { matched: string[]; missing: string[] } {
@@ -109,13 +113,14 @@ function patchNativePartForRails(text: string, mode: "rails" | "strict_coordinat
   for (const rule of HOST_PROMPT_PATCH_RULES) if (rule.pattern.test(out)) out = out.replace(rule.pattern, () => rule.replace(mode));
   return out;
 }
-function formatRecentDeliveriesBlock(run: RunState | null): string | null {
-  const anchors = collectRecentDeliveryAnchors(run);
+function formatRecentDeliveriesBlock(runs: readonly RunState[]): string | null {
+  const seen = new Set<string>();
+  const anchors = runs.flatMap((r) => collectRecentDeliveryAnchors(r)).filter((a) => {
+    const k = `${a.runId ?? ""}::${a.goal}`;
+    return seen.has(k) ? false : (seen.add(k), true);
+  }).slice(-4);
   if (!anchors.length) return null;
-  const rows = anchors.map((a) => {
-    const tag = a.status === "applied" ? `已写回${a.appliedCount ? ` ${a.appliedCount} 文件` : ""}` : "已完成";
-    return `- [${tag}] ${a.goal}：${a.summary}${a.reportDir ? ` · 报告目录 ${a.reportDir}` : ""}`;
-  });
+  const rows = anchors.map((a) => `- [${a.status === "applied" ? `已写回${a.appliedCount ? ` ${a.appliedCount} 文件` : ""}` : "已完成"}] ${a.goal}：${a.summary}${a.reportDir ? ` · 报告目录 ${a.reportDir}` : ""}`);
   return `近期已完成交付索引（跨话题勿自动继承，按需 read 报告或用 briefTurns 切开）：\n${rows.join("\n")}`;
 }
 function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
@@ -169,22 +174,41 @@ export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | nu
   const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；主会话仅对齐歧义时简查，变更意图须先出最小 diff 确认）。` : "";
   return `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}${specLine}\n${PLAYBOOK_CLOSE_TAG}`;
 }
+function formatVisibleRunsState(runs: readonly RunState[], deferBatch: boolean): string[] {
+  const visible = runs.filter((r) => !["applied", "cancelled", "completed"].includes(r.status));
+  if (!visible.length) return [];
+  const occupied = runs.filter(isPlanSlotOccupied).length, lanes = countSessionActiveLanes(runs);
+  const capLine = `后台并发水位：计划槽位 ${occupied}/${MAX_CONCURRENT_PLANS} · 活跃车道 ${lanes}/${MAX_CONCURRENT_LANES}`;
+  if (visible.length === 1) {
+    const only = visible[0]!, anchor = formatActiveRunAnchor(only, deferBatch);
+    if (!anchor) return [];
+    const guide = formatRunPhaseGuide(only, deferBatch);
+    const head = `当前状态（${capLine} · ${summarizeRunWriteScope(only)}）：${anchor}`;
+    return [guide ? `${head}\n${guide}` : head];
+  }
+  const rows = visible.map((r) => {
+    const anchor = formatActiveRunAnchor(r, deferBatch) ?? r.status;
+    return `- [${r.runId}] 目标「${r.goal.slice(0, 48)}」（${r.status} · ${summarizeRunWriteScope(r)}）：${anchor.replace(/\n/g, " ")}`;
+  });
+  const guides = [...new Set(visible.map((r) => formatRunPhaseGuide(r, deferBatch)).filter((g): g is string => Boolean(g)))];
+  return [
+    `${capLine}；多计划并存时调用 dag_control / dag_apply 须显式传目标 runId；先完成某个计划时只汇报该计划成果，勿误报其他在跑计划已收工。\n${rows.join("\n")}`,
+    ...guides,
+  ];
+}
 export function buildDynamicRunStateBlock(
-  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, directReason?: string | null, deferBatch = false,
+  mode: RailsMode, runOrRuns: RunState | readonly RunState[] | null, maintenanceHint?: string | null, directReason?: string | null, deferBatch = false,
 ): string | null {
   if (mode === "off") return null;
   if (isGuidedMode(mode) && directReason) {
     return `${STATE_OPEN_TAG}\n当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本、搜索与自测请直接使用原生工具处理并验证，无需走 dag_run；`
       + `受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须通过 dag_run 预览确认；若用户要求恢复隔离执行，调用 dag_control(action="layered")。\n${STATE_CLOSE_TAG}`;
   }
+  const runs = toRunList(runOrRuns);
   const sections: string[] = [];
-  const recentBlock = formatRecentDeliveriesBlock(run);
+  const recentBlock = formatRecentDeliveriesBlock(runs);
   if (recentBlock) sections.push(recentBlock);
-  const anchor = formatActiveRunAnchor(run, deferBatch);
-  if (anchor) {
-    const phaseGuide = formatRunPhaseGuide(run!, deferBatch);
-    sections.push(phaseGuide ? `当前状态：${anchor}\n${phaseGuide}` : `当前状态：${anchor}`);
-  }
+  sections.push(...formatVisibleRunsState(runs, deferBatch));
   if (maintenanceHint) {
     sections.push(
       `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），`

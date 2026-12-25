@@ -1,12 +1,13 @@
 import { extractControlPlaneSummary } from "../core/context-economy.ts";
-import { checkEvidence, deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
+import { checkEvidence, countSessionActiveLanes, deliveryGaps, formatDecision, isPlanSlotOccupied, runProgress, stepReviewStatus, summarizeRunWriteScope } from "../core/deliverable.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../core/knowledge-audit.ts";
 import { requiresExternalConfirmation, requiresReconciliation } from "../core/receipts.ts";
 import { getOmpSettings, RAILS_BRAIN_ROLE, readOmpModelRole } from "../core/settings.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
-import { stepCommands } from "../core/dag-graph.ts";
+import { MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS, stepCommands } from "../core/dag-graph.ts";
 import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
+import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { inspectOvnfsReadiness } from "../runner/ovnfs-iso.ts";
 import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
 
@@ -74,16 +75,28 @@ export function bindInterruptedRetryKey(
 export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) =>
   hostStatus(mode, run, directMode ? { directMode } : undefined).line;
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {
+  syncHostPoolStatusUi(hostCtx, mode, run ? [run] : [], opts, run);
+}
+export function syncHostPoolStatusUi(
+  hostCtx: any, mode: RailsMode, runs: readonly RunState[], opts?: SyncStatusUiOptions, changedRun?: RunState | null,
+): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
-  const { line, sig, level = "info", notice = line } = hostStatus(mode, run, opts);
+  const visible = runs.filter((r) => !["cancelled", "completed", "applied"].includes(r.status));
+  const target = changedRun ?? visible[0] ?? runs[0] ?? null;
+  const single = hostStatus(mode, target, opts);
+  const line = visible.length > 1
+    ? `并行 ${visible.length}/${MAX_CONCURRENT_PLANS} 计划 (车道 ${countSessionActiveLanes(runs)}/${MAX_CONCURRENT_LANES})${single.line ? ` · ${single.line}` : ""}`
+    : single.line;
   try { ui.setStatus?.(STATUS_KEY, line); } catch (err) { void err; }
-  if (!opts?.liveTransition || !run || !sig || !notice || typeof ui.notify !== "function") return;
-  const key = JSON.stringify([run.cwd, run.runId]);
-  if (sig.every(id => NOTIFIED_SIGNATURES.get(key)?.has(id))) return;
+  const toast = single.notice ?? single.line;
+  if (!opts?.liveTransition || !target || !single.sig || !toast || typeof ui.notify !== "function") return;
+  const key = JSON.stringify([target.cwd, target.runId]);
+  if (single.sig.every(id => NOTIFIED_SIGNATURES.get(key)?.has(id))) return;
   if (NOTIFIED_SIGNATURES.size >= 64) NOTIFIED_SIGNATURES.clear();
-  NOTIFIED_SIGNATURES.set(key, new Set(sig));
-  try { ui.notify(notice, level); } catch (err) { void err; }
+  NOTIFIED_SIGNATURES.set(key, new Set(single.sig));
+  const notice = visible.length > 1 || (runs.length > 1 && target.status === "applied") ? `[${target.runId}] ${toast}` : toast;
+  try { ui.notify(notice, single.level ?? "info"); } catch (err) { void err; }
 }
 
 export function needsRetryApproval(step: StepState): boolean {
@@ -211,15 +224,27 @@ export function formatAuditOutput(
   ].filter(Boolean);
   return parts.join("\n\n");
 }
-export function formatReadOnlyDagSummary(run: RunState | null): string {
-  if (!run) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";
-  return `目标: ${run.goal}\n${formatCompactStatus(run, true)}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
+export function formatPoolHint(runs: readonly RunState[]): string {
+  const occupied = runs.filter(isPlanSlotOccupied).length, lanes = countSessionActiveLanes(runs);
+  return `slots=${occupied}/${MAX_CONCURRENT_PLANS} activeLanes=${lanes}/${MAX_CONCURRENT_LANES} plans=${runs.length}`;
+}
+export function formatCompactStatusAll(runs: readonly RunState[], diagnostic = false): string {
+  if (!runs.length) return "当前会话没有任务计划。";
+  if (runs.length === 1) return formatCompactStatus(runs[0]!, diagnostic);
+  return [formatPoolHint(runs), ...runs.map((r) => `[${r.runId}] ${r.goal.slice(0, 48)} (${summarizeRunWriteScope(r)})\n${formatCompactStatus(r, diagnostic)}`)].join("\n\n");
+}
+export function formatReadOnlyDagSummary(runOrRuns: RunState | readonly RunState[] | null): string {
+  const runs = Array.isArray(runOrRuns) ? runOrRuns : (runOrRuns ? [runOrRuns] : []);
+  if (!runs.length) return "当前会话没有任务计划记录。直接用自然语言描述任务即可开始。";
+  const body = runs.length === 1 ? `目标: ${runs[0]!.goal}\n${formatCompactStatus(runs[0]!, true)}` : formatCompactStatusAll(runs, true);
+  return `${body}\n查看各子代理实时日志或单独取消请按 Alt+A 打开原生 Agent Hub。`;
 }
 export function registerDiagnosticCommands(
   pi: any, getScheduler: (cwd: string, ctx?: any) => DagScheduler, resolveRepoRoot: (cwd: string) => string,
   makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime },
   directControl?: { state: () => DirectModeState },
   getMissingPromptAnchors?: () => readonly string[],
+  getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool,
 ): void {
   const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
     description,
@@ -236,16 +261,24 @@ export function registerDiagnosticCommands(
   register("dag", "查看当前会话后台任务进度摘要（只读），或传 `/dag resume` 恢复中断任务",
     async (args, ctx, cwd) => {
       const sub = args.trim().toLowerCase();
-      const scheduler = getScheduler(cwd, ctx);
+      const pool = getPlanPool?.(cwd, ctx);
       if (sub === "resume" || sub === "continue") {
         const { settings, runtime } = makeRuntime(ctx);
         if (settings.mode === "off") return "后台模式已关闭，无法恢复任务。";
+        if (pool) {
+          const resumed = await pool.resumeInterrupted(cwd, runtime, true);
+          const all = pool.listRuns();
+          syncHostPoolStatusUi(ctx, settings.mode, all, { directMode: directControl?.state() });
+          return resumed.length ? `已从保留现场恢复 ${resumed.length} 个后台计划。\n${formatCompactStatusAll(all, true)}` : "当前没有可恢复的暂停或失败计划。";
+        }
+        const scheduler = getScheduler(cwd, ctx);
         scheduler.hydrate(cwd);
         const resumed = await scheduler.resumeRun(runtime, true);
         syncHostStatusUi(ctx, settings.mode, resumed, { directMode: directControl?.state() });
         return `已从保留现场恢复后台任务。\n${formatCompactStatus(resumed, true)}`;
       }
-      const base = formatReadOnlyDagSummary(scheduler.hydrate(cwd));
+      const runs = pool ? pool.hydrate(cwd) : (() => { const r = getScheduler(cwd, ctx).hydrate(cwd); return r ? [r] : []; })();
+      const base = formatReadOnlyDagSummary(runs);
       const direct = directControl?.state();
       return direct?.active ? `${base}\n当前会话处于临时直通状态（在对话中说“恢复隔离”即可切回）。` : base;
     });

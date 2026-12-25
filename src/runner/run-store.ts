@@ -51,8 +51,9 @@ export function cleanupPriorRunArtifacts(prior: RunState | null, keepRecentCompl
   cleanupRunWorkspaces(prior, collectRunBranches(prior));
   cleanupReports(prior, keepRecentCompleted);
 }
-export function cleanupAfterRunStart(prior: RunState | null, next: RunState): void {
-  cleanupPriorRunArtifacts(prior, true);
+export function cleanupAfterRunStart(priors: RunState | readonly RunState[] | null, next: RunState): void {
+  const list = Array.isArray(priors) ? priors : (priors ? [priors] : []);
+  for (const prior of list) cleanupPriorRunArtifacts(prior, true);
   pruneStaleSessionRuns(next.cwd, next.sessionId, (stale) => cleanupPriorRunArtifacts(stale, false));
 }
 export function collectRunBranches(run: RunState): string[] {
@@ -378,7 +379,7 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   return out;
 }
 export function formatDeliveryReport(run: RunState): string {
-  const lines = [`后台步骤 ${runProgress(run).summary}（计划状态 ${run.status}）`];
+  const lines = [`后台计划 ${run.runId}（${run.goal.slice(0, 48)}）· 后台步骤 ${runProgress(run).summary}（计划状态 ${run.status}）`];
   for (const s of run.steps) lines.push(...formatStepReportLines(run, s));
   if (run.integratedVerifyRuns?.length) lines.push(`集成命令退出码：${formatExitCodes(run.integratedVerifyRuns)}`);
   if (run.integratedReview) lines.push(`集成复核：${run.integratedReview.verdict}`);

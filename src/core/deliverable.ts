@@ -27,6 +27,26 @@ export interface UpstreamDeliverable extends Pick<StepState, "id" | "title" | "r
   summary: string; unverified?: string[]; reviewed?: boolean;
   checks?: string[]; changes?: string[];
 }
+const OCCUPIED_PLAN_STATUSES = new Set<RunState["status"]>(["running", "verifying", "applying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
+const WRITE_SCOPE_PATH_RE = /(?:^|[\s"'`(（\[])((?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.*-]+|[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|mjs|cjs|json|md|yml|yaml|py|go|rs|sh|css|html|toml|sql))(?:$|[\s"'`),，。；;）\]])/g;
+export const isPlanSlotOccupied = (run: RunState): boolean => OCCUPIED_PLAN_STATUSES.has(run.status);
+export function countSessionActiveLanes(runs: readonly RunState[]): number {
+  let total = 0;
+  for (const run of runs) total += run.steps.filter((s) => s.status === "running").length + ((run.status === "verifying" || run.status === "applying") ? 1 : 0);
+  return total;
+}
+export function summarizeRunWriteScope(run: RunState): string {
+  const writeSteps = run.steps.filter((s) => s.mode === "write");
+  if (!writeSteps.length) return "只读/核查（不改文件）";
+  const paths = new Set<string>();
+  for (const s of writeSteps) {
+    if (s.changedFiles.length) { for (const f of s.changedFiles) paths.add(f); continue; }
+    for (const m of `${s.title} ${s.goal}`.matchAll(WRITE_SCOPE_PATH_RE)) if (!m[1]!.includes("://")) paths.add(m[1]!);
+  }
+  if (!paths.size) return `写步骤: ${writeSteps.map((s) => s.title).slice(0, 3).join(", ")}`;
+  const list = [...paths];
+  return `写范围: ${list.slice(0, 6).join(", ")}${list.length > 6 ? "…" : ""}`;
+}
 export function runProgress({ steps }: RunState) {
   const byId = new Map(steps.map(s => [s.id, s]));
   const counts = { passed: 0, running: 0, pending: 0, waiting_decision: 0, paused: 0, failed: 0, cancelled: 0, skipped: 0 };

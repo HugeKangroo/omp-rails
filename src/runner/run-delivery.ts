@@ -8,7 +8,7 @@ import {
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
-import { isRunActive, loadActiveRun, withRunLock } from "./run-lock.ts";
+import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
   isAlreadyFullyVerifiedSingleStep, passedWriteSteps, verifyIntegratedCandidate,
@@ -303,7 +303,7 @@ function missingAutoEvidence(run: RunState, changedFiles: readonly string[]): st
 export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, onPersist: () => void, isCurrent: () => boolean): void {
   if (run.applyMode !== "auto" || run.status !== "ready_to_apply" || !run.candidateCommit) return;
   withRunLock(run.cwd, () => {
-    const disk = loadActiveRun(run.cwd, run.sessionId);
+    const disk = loadSessionRunById(run.cwd, run.runId, run.sessionId);
     if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
     if (disk.applyMode !== "auto" || disk.status !== "ready_to_apply" || run.status !== "ready_to_apply") return;
     const hold = (reason: string): void => { run.autoApplyHoldReason = reason; run.summary = formatDeliveryReport(run); onPersist(); };
@@ -356,12 +356,12 @@ export async function finalizeSettledCandidate(
     tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run));
   }
 }
-export function executeRunUndo(run: RunState | null, cwd?: string): RestoreUndoResult {
-  if (isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
+export function executeRunUndo(run: RunState | null, cwd?: string, expectedRunId?: string): RestoreUndoResult {
+  if (!expectedRunId && isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
   const targetRoot = run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
   const delivered = run?.status === "applied" || run?.status === "apply_failed";
-  const res = restoreLastApplyUndo(targetRoot, delivered ? run.runId : undefined);
-  if (res.ok && delivered) {
+  const res = restoreLastApplyUndo(targetRoot, expectedRunId ?? (delivered ? run.runId : undefined));
+  if (res.ok && delivered && (!res.runId || res.runId === run.runId)) {
     Object.assign(run, { status: run.status === "applied" ? "completed" : "cancelled", undone: true, error: undefined, autoApplied: undefined, appliedFiles: undefined });
     run.summary = formatDeliveryReport(run);
   }

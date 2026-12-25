@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
+import { isPlanSlotOccupied } from "../core/deliverable.ts";
 import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeSessionId, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
 import type { RunState } from "../core/types.ts";
@@ -121,56 +123,94 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
   return checkPathIn(parsed.candidateWorktree, legacyPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, legacyPrefix));
 }
 
-function parseValidatedRun(file: string, repoRoot: string, expectedSessionId?: string): RunState | null {
-  try {
-    const parsed = readJsonRecord(file) as RunState | null;
-    if (!parsed || typeof parsed.runId !== "string" || !SAFE_RUN_ID_RE.test(parsed.runId) || !Array.isArray(parsed.steps)) return null;
-    if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repoRoot) || !hasValidPersistedWorkspace(parsed)) return null;
-    const storedSid = normalizeSessionId(parsed.sessionId);
-    if (expectedSessionId) {
-      if (parsed.sessionId !== undefined && storedSid !== expectedSessionId) return null;
-      parsed.sessionId = expectedSessionId;
-    } else if (storedSid) parsed.sessionId = storedSid;
-    parsed.cwd = repoRoot;
-    return parsed;
-  } catch { return null; }
+type PersistedRunEnvelope = RunState & { peerRuns?: RunState[] };
+function validateRunRecord(raw: unknown, repoRoot: string, expectedSessionId?: string): RunState | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { peerRuns: _ignored, ...rest } = raw as PersistedRunEnvelope, parsed = rest as RunState;
+  if (typeof parsed.runId !== "string" || !SAFE_RUN_ID_RE.test(parsed.runId) || !Array.isArray(parsed.steps)) return null;
+  if (typeof parsed.cwd !== "string" || path.resolve(parsed.cwd) !== path.resolve(repoRoot) || !hasValidPersistedWorkspace(parsed)) return null;
+  const storedSid = normalizeSessionId(parsed.sessionId);
+  if (expectedSessionId) { if (parsed.sessionId !== undefined && storedSid !== expectedSessionId) return null; parsed.sessionId = expectedSessionId; }
+  else if (storedSid) parsed.sessionId = storedSid;
+  parsed.cwd = repoRoot;
+  return parsed;
 }
-export function loadActiveRun(cwd: string, sessionId?: string): RunState | null {
+function unpackSessionRuns(raw: unknown, repoRoot: string, expectedSessionId?: string): RunState[] {
+  const primary = validateRunRecord(raw, repoRoot, expectedSessionId);
+  if (!primary) return [];
+  const seen = new Set<string>([primary.runId]), out: RunState[] = [primary], rawPeers = (raw as { peerRuns?: unknown })?.peerRuns;
+  if (Array.isArray(rawPeers)) {
+    for (const item of rawPeers) {
+      const peer = validateRunRecord(item, repoRoot, expectedSessionId);
+      if (peer && !seen.has(peer.runId)) { seen.add(peer.runId); out.push(peer); }
+    }
+  }
+  return out;
+}
+function writeSessionRunList(file: string, runs: readonly RunState[]): void {
+  if (!runs.length) return;
+  const [primary, ...peers] = runs;
+  writeFileAtomic(file, JSON.stringify(peers.length ? { ...primary!, peerRuns: peers } : primary!, null, 2));
+}
+export function loadSessionRuns(cwd: string, sessionId?: string): RunState[] {
   const repo = inspectGitRepo(cwd), sid = normalizeSessionId(sessionId);
-  return parseValidatedRun(runStateFilePath(repo.root, sid), repo.root, sid);
+  try { return unpackSessionRuns(readJsonRecord(runStateFilePath(repo.root, sid)), repo.root, sid); } catch { return []; }
 }
-function withLockedRunFile(run: RunState, fn: (file: string, disk: RunState | null, sid?: string) => void): void {
+export const loadSessionRunById = (cwd: string, runId: string, sessionId?: string): RunState | null =>
+  loadSessionRuns(cwd, sessionId).find((r) => r.runId === runId) ?? null;
+export const loadActiveRun = (cwd: string, sessionId?: string): RunState | null => loadSessionRuns(cwd, sessionId)[0] ?? null;
+function withLockedRunFile(run: RunState, fn: (file: string, disk: PersistedRunEnvelope | null, sid?: string) => void): void {
   const sid = normalizeSessionId(run.sessionId);
   withRunLock(run.cwd, () => {
     const file = runStateFilePath(run.cwd, sid);
-    fn(file, readJsonRecord(file) as RunState | null, sid);
+    fn(file, readJsonRecord(file) as PersistedRunEnvelope | null, sid);
   }, sid);
 }
-export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
+export interface SaveRunOptions { replaceExisting?: boolean; multiSlot?: boolean; evictRunIds?: readonly string[]; }
+export function saveSessionRun(run: RunState, options?: SaveRunOptions): void {
   withLockedRunFile(run, (file, disk, sid) => {
-    if (disk && typeof disk.runId === "string") {
-      if (disk.runId === run.runId && (disk.revision ?? 0) > (run.revision ?? 0)) {
-        throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${disk.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
+    const existing = disk ? unpackSessionRuns(disk, run.cwd, sid) : [];
+    const evict = new Set(options?.evictRunIds ?? []);
+    const matched = existing.find((r) => r.runId === run.runId);
+    const commitRuns = (list: readonly RunState[]) => {
+      run.schemaVersion = RUN_SCHEMA_VERSION; run.revision = (run.revision ?? 0) + 1;
+      if (sid) run.sessionId = sid;
+      writeSessionRunList(file, list);
+    };
+    if (matched) {
+      if ((matched.revision ?? 0) > (run.revision ?? 0)) {
+        throw new StaleRunStateError(`任务状态已由另一会话推进至修订 ${matched.revision}，已阻止旧修订 ${run.revision ?? 0} 覆盖磁盘记录。`);
       }
-      if (disk.runId !== run.runId) {
-        if (!options?.replaceExisting) throw new StaleRunStateError(`当前会话已切换为任务 ${disk.runId}，已阻止旧记录覆盖磁盘状态。`);
-        if ((isRunActive(disk) && isRunOwnerAlive(disk)) || ["ready_to_apply", "applying", "apply_failed"].includes(disk.status)) {
-          throw new StaleRunStateError(`当前会话已启动任务 ${disk.runId} (${disk.status})，已阻止并发覆盖。`);
-        }
+      return commitRuns(existing.map((r) => (r.runId === run.runId ? run : r)));
+    }
+    if (options?.multiSlot) {
+      const kept = existing.filter((r) => !evict.has(r.runId) || (isRunActive(r) && isRunOwnerAlive(r)));
+      if (kept.filter(isPlanSlotOccupied).length >= MAX_CONCURRENT_PLANS) {
+        throw new StaleRunStateError(`当前会话并存的未完结计划已达上限（${MAX_CONCURRENT_PLANS}），已阻止并发启动。`);
+      }
+      return commitRuns([run, ...kept]);
+    }
+    if (disk && typeof disk.runId === "string") {
+      if (!options?.replaceExisting) throw new StaleRunStateError(`当前会话已切换为任务 ${disk.runId}，已阻止旧记录覆盖磁盘状态。`);
+      if ((isRunActive(disk) && isRunOwnerAlive(disk)) || ["ready_to_apply", "applying", "apply_failed"].includes(disk.status)) {
+        throw new StaleRunStateError(`当前会话已启动任务 ${disk.runId} (${disk.status})，已阻止并发覆盖。`);
       }
     }
-    run.schemaVersion = RUN_SCHEMA_VERSION; run.revision = (run.revision ?? 0) + 1;
-    if (sid) run.sessionId = sid;
-    writeFileAtomic(file, JSON.stringify(run, null, 2));
+    commitRuns([run]);
   });
 }
+export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
+  saveSessionRun(run, options);
+}
 export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
-  withLockedRunFile(run, (file, disk) => {
-    if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
+  withLockedRunFile(run, (file, disk, sid) => {
+    const existing = disk ? unpackSessionRuns(disk, run.cwd, sid) : [];
+    const target = existing.find((r) => r.runId === run.runId);
+    if (!target || (target.revision ?? 0) !== (run.revision ?? 0)) return;
     run.previewedCandidateSig = sig;
-    if (disk.previewedCandidateSig === sig) return;
-    disk.previewedCandidateSig = sig;
-    writeFileAtomic(file, JSON.stringify(disk, null, 2));
+    if (target.previewedCandidateSig === sig) return;
+    target.previewedCandidateSig = sig;
+    writeSessionRunList(file, existing);
   });
 }
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
@@ -197,8 +237,11 @@ export function pruneStaleSessionRuns(
   const ttlMs = opts?.ttlMs ?? TERMINAL_SESSION_TTL_MS, now = opts?.now ?? Date.now();
   const currentGitBaseline = readCurrentGitBaseline(repoRoot);
   const liveRunIds = new Set<string>();
-  const legacy = parseValidatedRun(runStateFilePath(repoRoot), repoRoot);
-  if (legacy && (isRunActive(legacy) || legacy.status === "ready_to_apply")) liveRunIds.add(legacy.runId);
+  try {
+    for (const legacy of unpackSessionRuns(readJsonRecord(runStateFilePath(repoRoot)), repoRoot)) {
+      if (isRunActive(legacy) || legacy.status === "ready_to_apply") liveRunIds.add(legacy.runId);
+    }
+  } catch (err) { void err; }
   const candidates: Array<{ file: string; run: RunState; ts: number }> = [];
   let entries: string[];
   try { entries = readdirSync(runsDir); } catch { return 0; }
@@ -206,12 +249,19 @@ export function pruneStaleSessionRuns(
   for (const name of entries) {
     const sid = name.endsWith(".json") ? normalizeSessionId(name.slice(0, -5)) : undefined;
     const file = path.join(runsDir, name);
-    const run = sid && safeLstat(file)?.isFile() ? parseValidatedRun(file, repoRoot, sid) : null;
-    if (!run) continue;
-    if (sid === keepSid || isRunOwnerAlive(run)) { liveRunIds.add(run.runId); continue; }
-    if (isDriftedReadyGitRun(run, currentGitBaseline)) { removeStaleSessionRecord(file, run, onRemove); removed += 1; continue; }
-    if (!TERMINAL_GC_STATUSES.has(run.status) || run.candidateCommit) { liveRunIds.add(run.runId); continue; }
-    candidates.push({ file, run, ts: run.updatedAt || run.createdAt || 0 });
+    let runs: RunState[] = [];
+    if (sid && safeLstat(file)?.isFile()) { try { runs = unpackSessionRuns(readJsonRecord(file), repoRoot, sid); } catch (err) { void err; } }
+    if (!runs.length) continue;
+    if (sid === keepSid || runs.some(isRunOwnerAlive)) { for (const r of runs) liveRunIds.add(r.runId); continue; }
+    if (runs.every((r) => isDriftedReadyGitRun(r, currentGitBaseline))) {
+      for (const r of runs) removeStaleSessionRecord(file, r, onRemove);
+      removed += 1; continue;
+    }
+    if (runs.some((r) => !TERMINAL_GC_STATUSES.has(r.status) || Boolean(r.candidateCommit))) {
+      for (const r of runs) liveRunIds.add(r.runId);
+      continue;
+    }
+    candidates.push({ file, run: runs[0]!, ts: Math.max(...runs.map((r) => r.updatedAt || r.createdAt || 0)) });
   }
   candidates.sort((a, b) => b.ts - a.ts);
   candidates.forEach((item, index) => {

@@ -1,6 +1,7 @@
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
-import { isGuidedMode, type RailsSettings, type RunState } from "../core/types.ts";
+import { isGuidedMode, type RailsMode, type RailsSettings, type RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
+import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
 import { offloadPreviewPatch } from "../runner/reports.ts";
 import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
@@ -9,9 +10,10 @@ import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
   type DirectModeController, type SensitivePreviewRecord,
 } from "./approval.ts";
-import { syncHostStatusUi } from "./status-ui.ts";
+import { syncHostPoolStatusUi, syncHostStatusUi } from "./status-ui.ts";
 
 export interface ApplySchemaKit {
+  str?: (d?: string) => any;
   en: (vals: readonly string[], d?: string) => any;
   obj: (props: Record<string, any>, required: string[]) => any;
 }
@@ -61,14 +63,31 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
 }
 export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
+  getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool;
   resolveSessionId?: (ctx: any) => string | undefined;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
   getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
-  currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | null) => { humanPrompts: string[]; consume: (runId?: string) => void };
+  currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | readonly RunState[] | null) => {
+    humanPrompts: string[]; consume: (runId?: string, dropHandoff?: boolean) => void;
+  };
   directMode?: DirectModeController;
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
+export function resolveHostTarget(
+  deps: HostBindings, cwd: string, ctx: any, kind: PoolTargetKind, runId?: string, stepId?: string,
+): DagScheduler | null {
+  const pool = deps.getPlanPool?.(cwd, ctx);
+  if (pool) return pool.resolveTarget(kind, cwd, runId, stepId);
+  const s = deps.getScheduler(cwd, ctx); s.hydrate(cwd); return s;
+}
+export function syncDepsStatusUi(
+  deps: HostBindings, ctx: any, cwd: string, mode: RailsMode, changed?: RunState | null, liveTransition = false,
+): void {
+  const pool = deps.getPlanPool?.(cwd, ctx), opts = { liveTransition, directMode: deps.directMode?.state() };
+  if (pool) syncHostPoolStatusUi(ctx, mode, pool.listRuns(), opts, changed);
+  else syncHostStatusUi(ctx, mode, changed ?? null, opts);
+}
 
 function collectPreviewVisualPaths(run: RunState): string[] {
   const out = new Set<string>();
@@ -94,11 +113,12 @@ function formatPreviewDiffLines(
   return out;
 }
 function handleApplyPreview(
-  deps: ApplyToolDeps, repoKey: string, scheduler: DagScheduler, isTrusted: boolean,
+  deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean,
   previewTurns: Map<string, SensitivePreviewRecord>,
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
-  const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), repoKey, run, governance, preview?.changedFiles ?? []);
+  const runPreviewKey = `${previewKey}::${run.runId}`;
+  const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), runPreviewKey, run, governance, preview?.changedFiles ?? []);
   if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
   const lines = [deps.formatCompactStatus(run)];
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
@@ -141,7 +161,8 @@ async function handleApplyCommit(
     return textResult(`${prefix}${notReady}`, { blocked: true });
   }
   const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted, { omitPatch: true }), changedFiles = preview?.changedFiles ?? [];
-  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), previewKey, cur, governance, changedFiles, previewTurns);
+  const runPreviewKey = `${previewKey}::${cur.runId}`;
+  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), runPreviewKey, cur, governance, changedFiles, previewTurns);
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
@@ -169,10 +190,10 @@ async function handleApplyCommit(
     + "落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需在主会话重复跑相同校验，回复时勿提内部工具名）。",
   );
 }
-function handleApplyUndo(cwd: string, scheduler: DagScheduler, finish: () => void) {
-  const res = scheduler.undoLastApply(cwd);
+function handleApplyUndo(cwd: string, scheduler: DagScheduler | null, pool: SessionPlanPool | undefined, runId: string | undefined, finish: (undoneRunId?: string) => void) {
+  const res = pool ? pool.undoApply(cwd, runId) : scheduler!.undoLastApply(cwd);
   if (!res.ok) return textResult(`撤回失败：${res.error}`, { driftedFiles: res.driftedFiles, skippedFiles: res.skippedFiles });
-  finish();
+  finish(res.runId);
   const skipNote = res.skippedFiles.length > 0 ? `（跳过超大或越界文件：${formatFileList(res.skippedFiles, 10)}）` : "";
   return textResult(`已撤回最近一次写回，恢复 ${res.restoredFiles.length} 个文件：${formatFileList(res.restoredFiles, 15)}${skipNote}。`);
 }
@@ -192,26 +213,35 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   return {
     name: "dag_apply", label: "Apply Background Changes", loadMode: "essential" as const,
     approval: (args: Record<string, unknown>) => (args?.action === "preview" ? "read" as const : "write" as const),
-    formatApprovalDetails: (args: Record<string, unknown>) => `action=${String(args?.action ?? "")}`,
-    description: "Preview, confirm-apply, undo, or discard isolated dag_run workspace changes.",
-    parameters: kit.obj({ action: kit.en(["preview", "apply", "undo", "discard"]) }, ["action"]),
+    formatApprovalDetails: (args: Record<string, unknown>) => [args?.action && `action=${args.action}`, args?.runId && `runId=${args.runId}`].filter(Boolean).join(" · "),
+    description: "Preview, confirm-apply, undo, or discard isolated dag_run workspace changes (pass runId when 2+ plans coexist).",
+    parameters: kit.obj({
+      action: kit.en(["preview", "apply", "undo", "discard"]),
+      runId: kit.str?.("Optional target runId when 2+ plans coexist in this session.")
+        ?? { type: "string", description: "Optional target runId when 2+ plans coexist in this session." },
+    } as Record<string, any>, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
       const sessionId = deps.resolveSessionId?.(ctx), previewKey = sessionId ? `${repoKey}::${sessionId}` : repoKey;
       const isTrusted = deps.resolveTrust(ctx, cwd), settings = deps.loadSettings(ctx, cwd, isTrusted);
-      const scheduler = deps.getScheduler(cwd, ctx); scheduler.hydrate(cwd);
-      const action = typeof params?.action === "string" ? params.action : "";
+      const action = typeof params?.action === "string" ? params.action : "", pool = deps.getPlanPool?.(cwd, ctx);
+      const runId = typeof params?.runId === "string" && params.runId.trim() ? params.runId.trim() : undefined;
       try {
-        if (action === "preview") return handleApplyPreview(deps, previewKey, scheduler, isTrusted, previewTurns);
         const pending = deps.currentPrompts?.(cwd);
-        const finish = () => {
-          pending?.consume();
-          previewTurns.delete(previewKey);
-          syncHostStatusUi(ctx, settings.mode, scheduler.getRun(), { directMode: deps.directMode?.state() });
+        const makeFinish = (targetId?: string) => (overrideId?: string) => {
+          const rid = overrideId ?? targetId;
+          pending?.consume(rid, true);
+          if (rid) previewTurns.delete(`${previewKey}::${rid}`);
+          syncDepsStatusUi(deps, ctx, cwd, settings.mode, rid ? pool?.getScheduler(rid)?.getRun() : deps.getScheduler(cwd, ctx).getRun());
         };
-        if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, previewKey, scheduler, isTrusted, previewTurns, finish);
-        if (action === "undo") return handleApplyUndo(cwd, scheduler, finish);
-        if (action === "discard") return await handleApplyDiscard(scheduler, finish);
+        if (action === "undo") return handleApplyUndo(cwd, pool ? null : resolveHostTarget(deps, cwd, ctx, "apply", runId), pool, runId, makeFinish(runId));
+        if (action === "preview" || action === "apply" || action === "discard") {
+          const s = resolveHostTarget(deps, cwd, ctx, action, runId);
+          if (!s) return textResult(`当前项目没有可${action === "preview" ? "预览" : action === "apply" ? "应用" : "放弃"}的任务计划。`, action === "apply" ? { blocked: true } : undefined);
+          if (action === "preview") return handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns);
+          if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, previewKey, s, isTrusted, previewTurns, makeFinish(s.getRun()?.runId));
+          return await handleApplyDiscard(s, makeFinish(s.getRun()?.runId));
+        }
         return textResult(`未知 action "${action}"。`);
       } catch (err) { return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`); }
     },

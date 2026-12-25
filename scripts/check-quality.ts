@@ -14,8 +14,8 @@ const srcDir = path.resolve(import.meta.dir, "..", "src");
 const skillsDir = path.resolve(import.meta.dir, "..", "skills");
 
 // Phase 2 allows room for clean domain separation while keeping per-file/fn weight tight and preventing micro-file fragmentation.
-const REVIEW_TOTAL_SRC_LINES = 9_500;
-const MAX_TOTAL_SRC_LINES = 10_000;
+const REVIEW_TOTAL_SRC_LINES = 10_100;
+const MAX_TOTAL_SRC_LINES = 10_400;
 const WARN_HEAVY_FILE_LINES = 380;
 const MAX_HIGH_PRESSURE_FILES = 0;   // files >= 420 lines
 const MIN_COHESIVE_FILE_LINES = 40;

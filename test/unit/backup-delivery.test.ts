@@ -315,6 +315,11 @@ describe("delivery evidence and undo", () => {
 
         expect(new DagScheduler().undoLastApply(cwd).ok).toBe(true);
         expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v1");
+        expect(readUndoRecordRaw(cwd)).not.toBeNull();
+        expect(new DagScheduler().undoLastApply(cwd).ok).toBe(true);
+        expect(readFileSync(join(cwd, "b.txt"), "utf8")).toBe("v0");
+        expect(new DagScheduler().undoLastApply(cwd).ok).toBe(true);
+        expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("v0");
         expect(readUndoRecordRaw(cwd)).toBeNull();
       } finally {
         if (prevEnv === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
