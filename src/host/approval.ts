@@ -80,18 +80,12 @@ function describeApplyConfirmReason(input: HostApplyApprovalInput): string {
 }
 
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
-  const hasSensitive = input.sensitiveFiles.length > 0;
-  const title = hasSensitive ? "确认写入受保护文件" : "确认写入本地改动";
-  const lines = [
-    `原因：${describeApplyConfirmReason(input)}`,
-    `改动（${input.changedFiles.length} 个文件）：${formatFileList(input.changedFiles, 12)}`,
-  ];
+  const hasSensitive = input.sensitiveFiles.length > 0, title = hasSensitive ? "确认写入受保护文件" : "确认写入本地改动";
+  const lines = [`原因：${describeApplyConfirmReason(input)}`, `改动（${input.changedFiles.length} 个文件）：${formatFileList(input.changedFiles, 12)}`];
   if (hasSensitive && input.inputEdits?.length) lines.push(`叠加未提交文件：${formatFileList(input.inputEdits)}`);
   if (input.unverified?.length) lines.push(`未核验（${input.unverified.length} 项）：${formatFileList(input.unverified, 3)}`);
   if (input.unrestorableFiles?.length) lines.push(`⚠️ 不可一键撤回：${input.unrestorableFiles.join(", ")}（请先自行备份）`);
-  lines.push(input.unrestorableFiles?.length
-    ? "点 Yes：写入本地文件（上述文件不可自动撤回）；点 No：保持原样。"
-    : "点 Yes：写入本地文件（可随时说“撤回”还原）；点 No：保持原样。");
+  lines.push(input.unrestorableFiles?.length ? "点 Yes：写入本地文件（上述文件不可自动撤回）；点 No：保持原样。" : "点 Yes：写入本地文件（可随时说“撤回”还原）；点 No：保持原样。");
   return promptHostConfirm(ctx, {
     title, body: lines.join("\n"),
     noUiReason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
@@ -126,22 +120,16 @@ export async function verifyHostExternalReconciliation(
   ctx: any, _run: RunState, step: StepState, _answer: string, allowRetry: boolean, canOfferRetry: boolean,
 ): Promise<HostReconciliationResult> {
   if (ctx?.hasUI !== true || (typeof ctx?.ui?.select !== "function" && typeof ctx?.ui?.confirm !== "function")) {
-    return {
-      decision: "keep_paused",
-      reason: allowRetry
-        ? RETRY_NO_UI_REASON
-        : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。",
-    };
+    const reason = allowRetry
+      ? RETRY_NO_UI_REASON
+      : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。";
+    return { decision: "keep_paused", reason };
   }
-  const optDone = "已确认生效，继续后续步骤（不重跑）";
-  const optRetry = "确认未生效，重新执行（可能重复操作）", optKeep = "先保持暂停", optCancel = "取消本次任务";
+  const optDone = "已确认生效，继续后续步骤（不重跑）", optRetry = "确认未生效，重新执行（可能重复操作）";
+  const optKeep = "先保持暂停", optCancel = "取消本次任务";
   const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
   const detail = actionPauseDetail(step), receiptText = summarizeActionReceipt(step);
-  const title = [
-    `请核实「${step.title}」的外部执行结果`,
-    `原因：为防重复操作已暂停${detail ? `（${detail}）` : ""}`,
-    ...(receiptText ? [`上次记录：${receiptText}`] : []),
-  ].join("\n");
+  const title = `请核实「${step.title}」的外部执行结果\n原因：为防重复操作已暂停${detail ? `（${detail}）` : ""}${receiptText ? `\n上次记录：${receiptText}` : ""}`;
   try {
     if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, step, allowRetry, kept);
     const choices = allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]);
@@ -198,20 +186,15 @@ function appendFallbackLog(input: FallbackLogInput): string | undefined {
     ...(input.sessionId ? { sessionId: input.sessionId } : {}), ...(input.runId ? { runId: input.runId } : {}),
     reason: input.reason.slice(0, 500), ...(stack ? { stack } : {}),
   };
-  try {
-    mkdirSync(path.dirname(logPath), { recursive: true });
-    appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8");
-    return logPath;
-  } catch { return undefined; }
+  try { mkdirSync(path.dirname(logPath), { recursive: true }); appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8"); return logPath; }
+  catch { return undefined; }
 }
 async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
-  const lines = [
-    ...(reason.trim() ? [`原因：${reason.trim().slice(0, 160)}`] : []),
-    "点 Yes：后续普通改动与命令将直接改本地文件，不再隔离也无法一键撤回（项目规则与配置仍需确认）；点 No：保持隔离。",
-    "随时说“恢复隔离”或新开会话即可切回。",
-  ];
+  const body = (reason.trim() ? `原因：${reason.trim().slice(0, 160)}\n` : "")
+    + "点 Yes：后续普通改动与命令将直接改本地文件，不再隔离也无法一键撤回（项目规则与配置仍需确认）；点 No：保持隔离。\n"
+    + "随时说“恢复隔离”或新开会话即可切回。";
   return promptHostConfirm(ctx, {
-    title: "确认关闭隔离，直接修改本地文件", body: lines.join("\n"),
+    title: "确认关闭隔离，直接修改本地文件", body,
     noUiReason: "临时切回原生模式已拦截：当前会话无宿主交互确认界面（无 UI 模式）。",
     cancelReason: "切回原生模式已取消（rejected_by_user）：用户未确认，继续保持隔离执行。",
     errorReason: "切回原生模式已中止：宿主确认交互失败，继续保持隔离执行。",

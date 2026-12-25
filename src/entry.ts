@@ -2,10 +2,10 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { appendTailBlocksToMessages } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
-import { findProjectSpecPath } from "./core/doc-governance.ts";
+import { findProjectSpecPath, loadProjectImmutablePaths } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import {
-  evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand,
+  evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand, isHarnessToolCall,
   isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision,
 } from "./core/policy.ts";
 import { ensureRailsModelTags, loadRailsSettings } from "./core/settings.ts";
@@ -189,33 +189,40 @@ function attachInterruptedRetryShortcut(
   );
 }
 const isRestoreCliLaunch = () => process.argv.some((a) => a === "--restore" || a.startsWith("--restore="));
+const isRailsGrandchild = (ctx: any): boolean =>
+  [ctx?.agent?.id, ctx?.agent?.parentId].some((v) => typeof v === "string" && v.startsWith("rails-v2-"));
+function guardGrandchildTool(pi: any, ev: any, cwd: string, trusted: boolean): { block: true; reason: string } | undefined {
+  if (isHarnessToolCall(String(ev?.toolName ?? ""), ev)) {
+    return { block: true, reason: "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并汇报。" };
+  }
+  const immutablePaths = loadProjectImmutablePaths(cwd, trusted);
+  return dispatchPolicyDecision(evaluateToolPolicy({
+    actor: "worker", pi, ev, cwd, repoRoot: cwd, trusted, mode: "rails", directActive: true, stepMode: "write", immutablePaths,
+  }));
+}
+function maybeNativeAsyncTaskHint(ev: any, ctx: any, deps: { isDirectActive: () => boolean; loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings }, cwd: string) {
+  if (ctx?.agent?.kind === "sub" || ev?.toolName !== "task" || ev?.isError === true || deps.isDirectActive() || !Array.isArray(ev?.content)) return undefined;
+  if (deps.loadSettings(ctx, cwd).mode !== "native_prompt") return undefined;
+  const det = ev?.details as { async?: unknown; jobId?: unknown; jobs?: unknown[] } | undefined;
+  const isAsync = Boolean(det?.async || det?.jobId || det?.jobs?.length || /(?:jobs|proc|agent):\/\/|\bwait\b|background/i.test(extractContentText(ev.content)));
+  return isAsync ? { content: [...ev.content, { type: "text", text: "\n[后台只读侦察已启动：请勿轮询状态，直接简报并结束本轮，完成后会自动唤醒主会话。]" }] } : undefined;
+}
 function registerMainToolHooks(
   pi: any,
   deps: {
-    resolveRepoKey: (cwd: string) => string;
-    getScheduler: (cwd: string, ctx?: any) => DagScheduler;
-    loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings;
-    turns: ReturnType<typeof createTurnTracker>;
-    isDirectActive: () => boolean;
-    getReadOnlyAgents: (cwd: string, trusted: boolean) => ReadonlySet<string>;
+    resolveRepoKey: (cwd: string) => string; getScheduler: (cwd: string, ctx?: any) => DagScheduler;
+    loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings; turns: ReturnType<typeof createTurnTracker>;
+    isDirectActive: () => boolean; getReadOnlyAgents: (cwd: string, trusted: boolean) => ReadonlySet<string>;
   },
 ): void {
   for (const event of ["tool_call", "tool_result"]) pi.on(event, (ev: any, ctx: any) => {
-    const cwd = ctx?.cwd ?? process.cwd(), repoRoot = deps.resolveRepoKey(cwd);
+    const cwd = ctx?.cwd ?? process.cwd(), repoRoot = deps.resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
     if (event === "tool_result") {
       const askAnswers = extractAskHumanAnswers(ev);
       if (askAnswers.length) deps.turns.recordAskReply(askAnswers, cwd, deps.getScheduler(cwd, ctx).getRun());
-      if (ctx?.agent?.kind !== "sub" && ev?.toolName === "task" && ev?.isError !== true && !deps.isDirectActive()
-        && Array.isArray(ev?.content) && deps.loadSettings(ctx, cwd).mode === "native_prompt") {
-        const det = ev?.details as { async?: unknown; jobId?: unknown; jobs?: unknown[] } | undefined;
-        const isAsync = Boolean(det?.async || det?.jobId || det?.jobs?.length || /(?:jobs|proc|agent):\/\/|\bwait\b|background/i.test(extractContentText(ev.content)));
-        if (isAsync) {
-          return { content: [...ev.content, { type: "text", text: "\n[后台只读侦察已启动：请勿轮询状态，直接简报并结束本轮，完成后会自动唤醒主会话。]" }] };
-        }
-      }
-      return;
+      return maybeNativeAsyncTaskHint(ev, ctx, deps, cwd);
     }
-    const trusted = resolveProjectTrust(ctx, cwd);
+    if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, cwd, trusted);
     const settings = deps.loadSettings(ctx, cwd, trusted);
     if (settings.mode === "off") return undefined;
     const isSubAgent = ctx?.agent?.kind === "sub";
@@ -261,27 +268,23 @@ export default function railsExtension(pi: any): void {
   if (isRecursiveExtensionReentry(pi)) {
     pi.on("tool_call", (ev: any, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
+      if (isRailsGrandchild(ctx)) return guardGrandchildTool(pi, ev, cwd, trusted);
       const mode = loadSettings(ctx, cwd, trusted).mode;
       return dispatchPolicyDecision(evaluateToolPolicy({ actor: "recursive", pi, ev, cwd, repoRoot, trusted, mode, directActive: true }));
     });
     return;
   }
-
   let modelTagsSynced = false;
-  const toolSurface = createToolSurfaceManager(pi);
-  const turns = createTurnTracker(pi);
+  const toolSurface = createToolSurfaceManager(pi), turns = createTurnTracker(pi);
   const roAgentsCache = new Map<string, ReadonlySet<string>>();
   const roKey = (cwd: string, trusted: boolean) => `${path.resolve(cwd)}::${trusted ? "1" : "0"}`;
   let directMode!: ReturnType<typeof createDirectModeController>;
-
   const syncSessionSurface = async (ctx: any, resetTurn: boolean) => {
     const cwd = ctx?.cwd ?? process.cwd(), repoKey = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
     if (resetTurn) { turns.reset(); directMode.reset(); roAgentsCache.clear(); }
     const settings = loadSettings(ctx, cwd, trusted);
     if (!isGuidedMode(settings.mode) && directMode.isActive()) directMode.reset();
-    const scheduler = getScheduler(cwd, ctx);
-    const run = scheduler.hydrate(cwd);
-    const direct = directMode.state();
+    const scheduler = getScheduler(cwd, ctx), run = scheduler.hydrate(cwd), direct = directMode.state();
     if (isGuidedMode(settings.mode) && !direct.active) {
       roAgentsCache.set(roKey(cwd, trusted), await resolveReadOnlyAgentNames(pi, cwd, trusted));
     }
@@ -290,12 +293,10 @@ export default function railsExtension(pi: any): void {
     return { cwd, repoKey, settings, run };
   };
   directMode = createDirectModeController({
-    resolveTrust: resolveProjectTrust,
-    resolveSessionId,
+    resolveTrust: resolveProjectTrust, resolveSessionId,
     loadMode: (ctx, cwd, trusted) => loadSettings(ctx, cwd, trusted).mode,
     syncSurface: (ctx) => syncSessionSurface(ctx, false),
   });
-
   const bindings: ToolBindingDeps = {
     pi, sessionNonce: crypto.randomUUID(), getScheduler, resolveRepoRoot: resolveRepoKey, resolveSessionId,
     resolveTrust: resolveProjectTrust, loadSettings, directMode,
@@ -304,13 +305,11 @@ export default function railsExtension(pi: any): void {
   const promptDrift = createHostPromptDriftTracker();
   registerHarnessTools(bindings);
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode, promptDrift.missing);
-
   let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
       if (ctx?.agent?.kind === "sub") return;
-      promptDrift.reset();
-      unbindRetryKey?.();
+      promptDrift.reset(); unbindRetryKey?.();
       if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
       const { cwd, settings, run } = await syncSessionSurface(ctx, true);
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
@@ -321,18 +320,14 @@ export default function railsExtension(pi: any): void {
     resolveRepoKey, getScheduler, loadSettings, turns, isDirectActive: () => directMode.isActive(),
     getReadOnlyAgents: (cwd, trusted) => roAgentsCache.get(roKey(cwd, trusted)) ?? fallbackReadOnlyAgentNames(pi),
   });
-
   pi.on("context", (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
     const cwd = ctx?.cwd ?? process.cwd(), mode = loadSettings(ctx, cwd).mode;
     if (mode === "off") return undefined;
-    const scheduler = getScheduler(cwd, ctx);
-    const run = scheduler.getRun() ?? scheduler.hydrate(cwd);
-    const direct = directMode.state();
+    const scheduler = getScheduler(cwd, ctx), run = scheduler.getRun() ?? scheduler.hydrate(cwd), direct = directMode.state();
     const state = buildDynamicRunStateBlock(mode, run, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages));
     return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
-
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
     let { cwd, repoKey, settings, run } = await syncSessionSurface(ctx, false);
@@ -344,7 +339,6 @@ export default function railsExtension(pi: any): void {
     const nextPrompt = reconcileHostSystemPrompt(ev?.systemPrompt, settings.mode, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });
-
   pi.on("session_shutdown", async (_ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return;
     unbindRetryKey?.(); unbindRetryKey = undefined;

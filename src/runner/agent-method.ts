@@ -1,4 +1,7 @@
-import type { DiscoveredAgentSpec, ExecuteStepTurnInput } from "./step-prompt.ts";
+import { addUsage, normalizeUsageSummary, ZERO_USAGE } from "../core/settings.ts";
+import { extractContentText } from "../core/tool-observation.ts";
+import type { StepDecisionRequest, UsageSummary } from "../core/types.ts";
+import type { DiscoveredAgentSpec, ExecuteStepTurnInput, ExecuteStepTurnResult } from "./step-prompt.ts";
 
 interface NativeSkill { name: string; filePath: string; hide?: boolean; }
 
@@ -65,4 +68,58 @@ export function outputMismatch(pi: any, outputSchema: unknown, text: string): st
   })?.structuredOutput;
   if (result?.status === "valid") return;
   return `请按专员 output 修正 JSON 字段与类型。\n${result?.error ?? "未通过 OMP 结构校验。"}`;
+}
+function sumSessionUsage(messages: readonly any[]): UsageSummary {
+  let total = ZERO_USAGE;
+  for (const m of messages) if (m?.role === "assistant") { const u = normalizeUsageSummary(m.usage); if (u) total = addUsage(total, u); }
+  return total;
+}
+const TODO_HOUSEKEEPING_TOOLS = new Set(["todo", "todo_write"]);
+function recoverPreTodoCompletedText(messages: readonly any[], lastIdx: number, finalText: string): string {
+  if (messages[lastIdx]?.stopReason !== "stop") return finalText;
+  let sawTodo = false, sawOtherTool = false;
+  for (let i = lastIdx - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+      for (const b of msg.content) {
+        if (b?.type !== "toolCall" || typeof b.name !== "string") continue;
+        if (TODO_HOUSEKEEPING_TOOLS.has(b.name.toLowerCase())) sawTodo = true; else sawOtherTool = true;
+      }
+    }
+    if (msg?.role === "assistant" && msg.stopReason === "stop") {
+      const prevText = extractContentText(msg.content).trim();
+      if (sawTodo && prevText && (!sawOtherTool ? prevText.length > finalText.length : prevText.length > finalText.length * 2)) return prevText;
+      break;
+    }
+  }
+  return finalText;
+}
+export function classifyTurnOutcome(
+  messages: readonly any[],
+  flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
+): ExecuteStepTurnResult {
+  const usage = sumSessionUsage(messages);
+  let lastAssistant, lastAssistantIdx = -1, unanswered = false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    if (message?.role === "assistant") { lastAssistant = message; lastAssistantIdx = i; break; }
+    if (message?.role === "toolResult" || message?.role === "tool") unanswered = true;
+  }
+  const rawFinalText = extractContentText(lastAssistant?.content).trim();
+  const finalText = lastAssistantIdx >= 0 ? recoverPreTodoCompletedText(messages, lastAssistantIdx, rawFinalText) : rawFinalText;
+  const assistantText = unanswered || lastAssistant?.stopReason === "toolUse" ? "" : finalText;
+  const meta = { ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}), ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}) };
+  if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
+  if (flags.decision) return { outcome: "needs_decision", assistantText: finalText, decision: flags.decision, usage, ...meta };
+  if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
+  if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
+  if (lastAssistant?.stopReason === "error") {
+    const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim() ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
+    return { outcome: "error", assistantText, error: errMsg, usage, ...meta };
+  }
+  if (lastAssistant?.stopReason === "length") {
+    return { outcome: "error", truncated: true, assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
+  }
+  if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
+  return { outcome: "done", assistantText, usage, ...meta };
 }

@@ -1,25 +1,25 @@
 import path from "node:path";
-import { prepareMethod } from "./agent-method.ts";
-import { resolveInlineCharBudget } from "../core/context-economy.ts";
+import { classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { requiresReconciliation } from "../core/receipts.ts";
 import { resolveSafeTargetRealpath } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
 import {
   addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
-  normalizeModelSpec, normalizeUsageSummary, RAILS_BRAIN_ROLE, resetModelAvailabilityCache, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
+  resetModelAvailabilityCache, ZERO_USAGE,
 } from "../core/settings.ts";
 import {
   createToolLifecycleTracker, extractContentText, isToolAllowedInMode,
   isUnexecutedToolResult, queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker,
 } from "../core/tool-observation.ts";
-import type { StepDecisionRequest, StepMode, UsageSummary } from "../core/types.ts";
+import type { StepDecisionRequest, StepMode } from "../core/types.ts";
 import {
-  appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, pickModelSpec,
+  appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildPromptForModel,
+  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, pickModelSpec,
+  reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
-export { appendStepSystemPrompt, buildStepUserPrompt, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
+export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 interface StepSessionHandle {
   readonly readOnlyRepair: boolean; modelFallbackNote?: string;
   promptTurn: (promptText: string, hooks: ExecuteStepTurnInput) => Promise<ExecuteStepTurnResult>;
@@ -36,7 +36,7 @@ let activeChildCreates = 0, savedChildReentryEnv: string | undefined;
 export function isRailsManagedChild(rawPi: any): boolean {
   if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
   const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
-  return agentId.startsWith("rails-v2-");
+  return agentId.startsWith("rails-v2-") && !agentId.includes(".");
 }
 export function isRecursiveExtensionReentry(rawPi: any): boolean {
   return isRailsManagedChild(rawPi) || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0);
@@ -112,14 +112,9 @@ function childCapabilities(
   const enableMCP = servers === undefined || (servers.length > 0 && Boolean(settings));
   return { settings, enableMCP, spawns: resolveScopedSpawns(agent, scopeMode, enableWorkflowz, readOnlyAgents) };
 }
-function sumSessionUsage(messages: readonly any[]): UsageSummary {
-  let total = ZERO_USAGE;
-  for (const m of messages) if (m?.role === "assistant") { const u = normalizeUsageSummary(m.usage); if (u) total = addUsage(total, u); }
-  return total;
-}
 export async function applyChildToolScope(
   childSession: any, pi: any, mode: StepMode, agentSpec: DiscoveredAgentSpec | null, allowDecision = mode !== "read", fallbackOnEmpty = false,
-  requiredTools?: readonly string[], readOnlyRepair = false,
+  requiredTools?: readonly string[], readOnlyRepair = false, enableWorkflowz = false,
 ): Promise<string[] | null> {
   if (typeof childSession?.getActiveToolNames !== "function" || typeof childSession?.setActiveToolsByName !== "function") {
     if (requiredTools?.length) throw new Error(`宿主无法核对必要工具 ${requiredTools.join(", ")}。`);
@@ -129,9 +124,9 @@ export async function applyChildToolScope(
   const enabled = enabledTools(), allMounted = new Set<string>(childSession.getAllToolNames?.() ?? enabled);
   const declaredRaw = agentSpec?.tools;
   const available = declaredRaw?.length ? declaredRaw.filter(t => allMounted.has(t)) : enabled;
-  let scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair));
+  let scoped = available.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair, enableWorkflowz));
   if (declaredRaw?.length && !scoped.length) {
-    if (fallbackOnEmpty) scoped = enabled.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair));
+    if (fallbackOnEmpty) scoped = enabled.filter(name => isToolAllowedInMode(pi, mode, name, readOnlyRepair, enableWorkflowz));
     else throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
   }
   if (allowDecision && allMounted.has("need_decision") && !scoped.includes("need_decision")) scoped.push("need_decision");
@@ -147,12 +142,13 @@ const normalizeCallId = (raw: unknown): string | undefined => typeof raw === "st
 function buildChildModeGuardExtension(
   pi: any, mode: StepMode, workDir: string, readOnlyRepair: boolean,
   onReadPath: (rel: string) => void, tracker: ToolLifecycleTracker, immutablePaths?: readonly string[],
+  isTrusted = false, readOnlyAgents?: ReadonlySet<string>,
 ) {
   return (childPi: any) => {
     childPi.on("tool_call", (ev: any) => {
       const decision = evaluateToolPolicy({
-        actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: false,
-        mode: "rails", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths,
+        actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: isTrusted,
+        mode: "rails", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths, readOnlyAgents,
       });
       return decision.action === "block" ? { block: true, reason: decision.reason } : undefined;
     });
@@ -178,60 +174,6 @@ function buildChildModeGuardExtension(
     });
   };
 }
-const TODO_HOUSEKEEPING_TOOLS = new Set(["todo", "todo_write"]);
-function recoverPreTodoCompletedText(messages: readonly any[], lastIdx: number, finalText: string): string {
-  if (messages[lastIdx]?.stopReason !== "stop") return finalText;
-  let sawTodo = false, sawOtherTool = false;
-  for (let i = lastIdx - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-      for (const b of msg.content) {
-        if (b?.type !== "toolCall" || typeof b.name !== "string") continue;
-        if (TODO_HOUSEKEEPING_TOOLS.has(b.name.toLowerCase())) sawTodo = true; else sawOtherTool = true;
-      }
-    }
-    if (msg?.role === "assistant" && msg.stopReason === "stop") {
-      const prevText = extractContentText(msg.content).trim();
-      if (sawTodo && prevText && (!sawOtherTool ? prevText.length > finalText.length : prevText.length > finalText.length * 2)) return prevText;
-      break;
-    }
-  }
-  return finalText;
-}
-export function classifyTurnOutcome(
-  messages: readonly any[],
-  flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean; thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean },
-): ExecuteStepTurnResult {
-  const usage = sumSessionUsage(messages);
-  let lastAssistant, lastAssistantIdx = -1, unanswered = false;
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message?.role === "assistant") { lastAssistant = message; lastAssistantIdx = i; break; }
-    if (message?.role === "toolResult" || message?.role === "tool") unanswered = true;
-  }
-  const rawFinalText = extractContentText(lastAssistant?.content).trim();
-  const finalText = lastAssistantIdx >= 0 ? recoverPreTodoCompletedText(messages, lastAssistantIdx, rawFinalText) : rawFinalText;
-  const assistantText = unanswered || lastAssistant?.stopReason === "toolUse" ? "" : finalText;
-  const meta = { ...(flags.readPaths !== undefined ? { readPaths: flags.readPaths } : {}), ...(flags.hadExternalSideEffect ? { hadExternalSideEffect: true } : {}) };
-  if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
-  if (flags.decision) return { outcome: "needs_decision", assistantText: finalText, decision: flags.decision, usage, ...meta };
-  if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
-  if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
-  if (lastAssistant?.stopReason === "error") {
-    const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim() ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
-    return { outcome: "error", assistantText, error: errMsg, usage, ...meta };
-  }
-  if (lastAssistant?.stopReason === "length") {
-    return { outcome: "error", truncated: true, assistantText, error: "模型输出因达到长度上限截断 (stopReason=length)，结果不完整，已拒绝判定通过。", usage, ...meta };
-  }
-  if (lastAssistant?.stopReason === "aborted") return { outcome: "aborted", assistantText, usage, ...meta };
-  return { outcome: "done", assistantText, usage, ...meta };
-}
-function resolveRepairLock(input: ExecuteStepTurnInput) {
-  const repairLock = (input.step.mode === "action" || input.step.mode === "write") && (input.readOnlyRepair === true || requiresReconciliation(input.step));
-  const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
-  return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode };
-}
 function subscribeChildSession(
   childSession: any, stepTitle: string, tracker: ToolLifecycleTracker, initialPrompt: string,
   onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void, onDirectUserSteer?: (text: string) => void,
@@ -255,33 +197,38 @@ function subscribeChildSession(
     }
   });
 }
-function waitForChildIdle(childSession: any, signal?: AbortSignal): Promise<void> {
-  if (typeof childSession?.waitForIdle !== "function" || signal?.aborted) return Promise.resolve();
-  if (!signal) return Promise.resolve(childSession.waitForIdle()).then(() => undefined);
+function waitWithAbort(promise: Promise<unknown>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise.then(() => undefined);
+  if (signal.aborted) return Promise.resolve();
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => resolve();
     signal.addEventListener("abort", onAbort, { once: true });
-    Promise.resolve(childSession.waitForIdle()).then(
+    promise.then(
       () => { signal.removeEventListener("abort", onAbort); resolve(); },
       (err) => { signal.removeEventListener("abort", onAbort); if (signal.aborted) resolve(); else reject(err); },
     );
   });
 }
-function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
-  const omp = input.pi?.pi?.settings, { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec, omp), input.hostCtx, omp);
-  const escalated = input.escalateModel && resolveRailsRoleModelSpec(omp, RAILS_BRAIN_ROLE, input.settings.brainModel);
-  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !escalated);
-  let hostThinking: string | undefined;
-  try {
-    const raw = input.pi?.getThinkingLevel?.();
-    if (typeof raw === "string" && raw.trim()) hostThinking = raw.trim();
-  } catch (err) { void err; }
-  return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? hostThinking, hostThinking };
+async function cancelChildOwnerJobs(childSession: any): Promise<void> {
+  const ownerId = childSession?.getAgentId?.(), ajm = childSession?.asyncJobManager;
+  if (ownerId && typeof ajm?.cancelAndReapOwnerJobs === "function") {
+    try { await ajm.cancelAndReapOwnerJobs(ownerId); } catch (err) { void err; }
+  }
 }
-function buildPromptForModel(input: ExecuteStepTurnInput, model: unknown, customPrompt?: string): string {
-  if (customPrompt !== undefined) return customPrompt;
-  const { effectiveInput } = resolveRepairLock(input);
-  return buildStepUserPrompt({ ...effectiveInput, inlineBudget: effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx) });
+export async function settleChildSession(childSession: any, signal?: AbortSignal, shouldStop?: () => boolean): Promise<void> {
+  while (!signal?.aborted && !shouldStop?.()) {
+    if (typeof childSession?.waitForIdle === "function") {
+      await waitWithAbort(Promise.resolve(childSession.waitForIdle()), signal);
+    }
+    if (signal?.aborted || shouldStop?.()) break;
+    const ownerId = childSession?.getAgentId?.(), ajm = childSession?.asyncJobManager;
+    if (ownerId && ajm?.getRunningJobs?.({ ownerId })?.length && typeof ajm.waitForOwnerJobs === "function") {
+      await waitWithAbort(Promise.resolve(ajm.waitForOwnerJobs(ownerId)), signal);
+      continue;
+    }
+    if (typeof childSession?.drainAsyncJobDeliveriesForAcp === "function" && await childSession.drainAsyncJobDeliveriesForAcp()) continue;
+    break;
+  }
 }
 async function openAndRunAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined, customPrompt?: string,
@@ -289,14 +236,25 @@ async function openAndRunAttempt(
   let decision: StepDecisionRequest | undefined, childSession: any = null, disposed = false, turnCount = 0;
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
+  const enableWorkflowz = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "read" && !repairLock;
+  const roAgents = enableWorkflowz && scopeMode !== "write"
+    ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted)
+    : undefined;
   const wantsLsp = scopeMode === "write" || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp")) || Boolean(input.step.requiredTools?.includes("lsp"));
   const enableLsp = wantsLsp && (fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp")));
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const allowDecision = input.noContextFiles !== true;
   const customTools = allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : [];
-  const guardExtension = buildChildModeGuardExtension(input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker, input.immutablePaths);
-  const dispose = async (): Promise<void> => { if (!disposed) { disposed = true; try { await childSession?.dispose?.(); } catch (err) { void err; } } };
+  const guardExtension = buildChildModeGuardExtension(
+    input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker, input.immutablePaths, input.isProjectTrusted, roAgents,
+  );
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    await cancelChildOwnerJobs(childSession);
+    try { await childSession?.dispose?.(); } catch (err) { void err; }
+  };
   const classifySlice = (sliceFrom: number, externalAborted: boolean, thrownErr?: unknown): ExecuteStepTurnResult => {
     const all = Array.isArray(childSession?.messages) ? childSession.messages : [];
     return classifyTurnOutcome(sliceFrom > 0 && all.length > sliceFrom ? all.slice(sliceFrom) : all, {
@@ -307,10 +265,6 @@ async function openAndRunAttempt(
     const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir), method = prepareMethod(input, agentSpec);
     const stepPromptBlock = await buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
-    const enableWorkflowz = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "read" && !repairLock;
-    const roAgents = enableWorkflowz && scopeMode !== "write"
-      ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted)
-      : undefined;
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...buildChildAgentIdentity(input), taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -318,12 +272,16 @@ async function openAndRunAttempt(
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
       enableLsp, skills: method.skills, promptTemplates: [], slashCommands: [],
       ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [] }),
-      systemPrompt: (base: unknown) => appendStepSystemPrompt(base, stepPromptBlock), customTools,
+      systemPrompt: (base: unknown) =>
+        reconcileChildSystemPrompt(base, effectiveInput.settings.mode, effectiveInput.step.mode, stepPromptBlock, effectiveInput.noContextFiles === true),
+      customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
     childSession = created.session;
     if (!input.signal?.aborted) {
-      await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock);
+      await applyChildToolScope(
+        childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock, enableWorkflowz,
+      );
       await method.load?.(childSession);
     }
     if (input.signal?.aborted) { const res = classifySlice(0, true); await dispose(); return { res }; }
@@ -353,7 +311,8 @@ async function openAndRunAttempt(
       try {
         hooks.onActivity?.(`${input.step.title}: 运行中`);
         await childSession.prompt(promptText);
-        if (!decision && !hooks.signal?.aborted) await waitForChildIdle(childSession, hooks.signal);
+        await settleChildSession(childSession, hooks.signal, () => Boolean(decision));
+        if (decision || hooks.signal?.aborted) await cancelChildOwnerJobs(childSession);
         return classifySlice(sliceFrom, Boolean(hooks.signal?.aborted));
       } catch (err) { return classifySlice(sliceFrom, Boolean(hooks.signal?.aborted), err); }
       finally { hooks.onRegisterSteer?.(null); unsubscribe?.(); hooks.signal?.removeEventListener("abort", safeAbortChild); }

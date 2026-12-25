@@ -2,6 +2,7 @@ export const RAILS_MODES = ["off", "rails", "native_prompt", "strict_coordinator
 export type RailsMode = (typeof RAILS_MODES)[number];
 export const HARNESS_TOOL_NAMES = ["dag_run", "dag_control", "dag_apply", "project_audit"] as const;
 export const HARNESS_TOOL_SET = new Set<string>(HARNESS_TOOL_NAMES);
+export const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 export const isGuidedMode = (mode: RailsMode): boolean => mode === "rails" || mode === "native_prompt";
 export const usesRailsPrompt = (mode: RailsMode): boolean => mode === "rails" || mode === "strict_coordinator";
 export const RIGOR_MODES = ["fast", "balanced", "strict"] as const;

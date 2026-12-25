@@ -3,13 +3,15 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { normalizeCustomPlanSteps } from "../../src/core/templates.ts";
+import { isToolAllowedInMode, shouldObserveToolSideEffect } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
 import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
-import { executeStepTurn } from "../../src/runner/step-executor.ts";
-import { buildStepSystemPrompt } from "../../src/runner/step-prompt.ts";
+import { applyChildToolScope, executeStepTurn, settleChildSession } from "../../src/runner/step-executor.ts";
+import { buildStepSystemPrompt, reconcileChildSystemPrompt } from "../../src/runner/step-prompt.ts";
 
 const roots: string[] = [];
 const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
@@ -547,5 +549,146 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
       { cwd, isProjectTrusted: true },
     );
     expect(syncOut).toBeUndefined();
+  });
+
+  test("reconciles child system prompts by mode, unlocks Layer-2 task/wait with side-effect exemption, enforces worker task closure, and drains async child jobs", async () => {
+    const sampleBase = [
+      [
+        "# Separate checkouts\nMUST use ovnfs new --name x",
+        "# Delegation\nFan genuine slices in one `tasks[]` batch.",
+        "# 2. Hand-off\n- NEVER run builds, tests, linters, formatters or smoke runs unless your assignment says to; the main agent verifies once all subagents land.",
+        "# 3. Cleanup\nDelete throwaway scripts.",
+        "When committing, use the eval `commit` namespace (d = await commit.draft()).\n",
+      ].join("\n\n"),
+      "<critical>\n- Each response MUST advance the task; completion only stopping condition.\n- Changes complete → yield; verification is main agent's job. NEVER run it yourself unless your assignment explicitly instructs it.\n</critical>",
+    ];
+    const nativeOut = reconcileChildSystemPrompt(sampleBase, "native_prompt", "write", "STEP_BLOCK", false) as string[];
+    expect(nativeOut[0]).toBe(sampleBase[0]);
+    expect(nativeOut[1]).toBe(sampleBase[1]);
+    expect(nativeOut[2]).toBe("STEP_BLOCK");
+
+    const writeOut = reconcileChildSystemPrompt(sampleBase, "rails", "write", "STEP_BLOCK", false) as string[];
+    expect(writeOut[0]).toContain("# Delegation");
+    expect(writeOut[0]).toContain("Already inside a dedicated isolated checkout");
+    expect(writeOut[0]).not.toContain("ovnfs new");
+    expect(writeOut[0]).toContain("Leave edits uncommitted");
+    expect(writeOut[0]).toContain("# 2. Verify & Hand-off");
+    expect(writeOut[0]).not.toContain("NEVER run builds, tests");
+    expect(writeOut[1]).toContain("run a fast targeted check");
+
+    const checkOut = reconcileChildSystemPrompt(sampleBase, "rails", "check", "STEP_BLOCK", false) as string[];
+    expect(checkOut[0]).toContain("Do NOT create commits in this step.");
+    expect(checkOut[0]).toContain("without modifying deliverable files");
+    expect(checkOut[1]).toContain("Yield cleanly once this step's goal and evidence are complete.");
+
+    const reviewOut = reconcileChildSystemPrompt(sampleBase, "rails", "check", "STEP_BLOCK", true) as string[];
+    expect(reviewOut[0]).toContain("# 2. Independent Verification");
+    expect(reviewOut[0]).toContain("VERDICT: REVISE");
+
+    const pi = {
+      getAllTools: () => [
+        { name: "read", sourceInfo: { source: "builtin" } },
+        { name: "bash", sourceInfo: { source: "builtin" } },
+        { name: "eval", sourceInfo: { source: "builtin" } },
+        { name: "task", sourceInfo: { source: "builtin" } },
+        { name: "wait", sourceInfo: { source: "builtin" } },
+        { name: "write", sourceInfo: { source: "builtin" } },
+      ],
+      pi: {
+        isReadOnlyAgent: (a: any) => Array.isArray(a?.tools) && a.tools.every((t: string) => ["read", "wait"].includes(t)),
+        READ_ONLY_TOOL_NAMES: new Set(["read", "wait"]),
+      },
+    };
+    expect(isToolAllowedInMode(pi, "check", "task", false, false)).toBe(false);
+    expect(isToolAllowedInMode(pi, "check", "task", false, true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "check", "wait", false, true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "action", "task", false, true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "write", "task", false, true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "read", "task", false, true)).toBe(false);
+    expect(isToolAllowedInMode(pi, "write", "task", true, true)).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "task")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "write", "task")).toBe(false);
+    expect(shouldObserveToolSideEffect(pi, "action", "wait")).toBe(false);
+
+    let applied: string[] = [];
+    const sess = {
+      getActiveToolNames: () => ["read", "bash", "eval", "task", "wait", "write"],
+      getAllToolNames: () => ["read", "bash", "eval", "task", "wait", "write", "need_decision"],
+      setActiveToolsByName: async (names: string[]) => { applied = names; },
+    };
+    await applyChildToolScope(sess, pi, "check", null, true, false, undefined, false, true);
+    expect(applied).toContain("task");
+    expect(applied).toContain("wait");
+    expect(applied).not.toContain("write");
+    await applyChildToolScope(sess, pi, "check", null, false, false, undefined, false, false);
+    expect(applied).not.toContain("task");
+    expect(applied).not.toContain("wait");
+
+    const cwd = makeGitOrDirProject();
+    const roAgents = new Set(["scout"]);
+    expect(evaluateToolPolicy({
+      actor: "worker", pi, ev: { toolName: "task", input: { tasks: [{ agent: "scout", task: "scan" }] } },
+      cwd, repoRoot: cwd, trusted: true, mode: "rails", directActive: true, stepMode: "check", readOnlyAgents: roAgents,
+    }).action).toBe("allow");
+    expect(evaluateToolPolicy({
+      actor: "worker", pi, ev: { toolName: "task", input: { tasks: [{ task: "missing agent" }] } },
+      cwd, repoRoot: cwd, trusted: true, mode: "rails", directActive: true, stepMode: "check", readOnlyAgents: roAgents,
+    }).action).toBe("block");
+    expect(evaluateToolPolicy({
+      actor: "worker", pi, ev: { toolName: "task", input: { tasks: [{ agent: "task", task: "write" }] } },
+      cwd, repoRoot: cwd, trusted: true, mode: "rails", directActive: true, stepMode: "action", readOnlyAgents: roAgents,
+    }).action).toBe("block");
+    expect(evaluateToolPolicy({
+      actor: "worker", pi, ev: { toolName: "task", input: { tasks: [{ agent: "scout", task: "iso", isolated: true }] } },
+      cwd, repoRoot: cwd, trusted: true, mode: "rails", directActive: true, stepMode: "write",
+    }).action).toBe("block");
+    expect(evaluateToolPolicy({
+      actor: "worker", pi, ev: { toolName: "task", input: { tasks: [{ agent: "task", task: "slice" }] } },
+      cwd, repoRoot: cwd, trusted: true, mode: "rails", directActive: true, stepMode: "write",
+    }).action).toBe("allow");
+
+    let idleCalls = 0, running = true, waitCalls = 0, drainCalls = 0;
+    await settleChildSession({
+      getAgentId: () => "rails-v2-c1",
+      waitForIdle: async () => { idleCalls += 1; },
+      asyncJobManager: {
+        getRunningJobs: () => (running ? [{ id: "j1" }] : []),
+        waitForOwnerJobs: async () => { waitCalls += 1; running = false; },
+      },
+      drainAsyncJobDeliveriesForAcp: async () => { drainCalls += 1; return drainCalls === 1; },
+    });
+    expect(waitCalls).toBe(1);
+    expect(drainCalls).toBe(2);
+    expect(idleCalls).toBe(3);
+
+    const checkPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+      step: buildDagSteps([{ id: "c", title: "c", goal: "g", mode: "check" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, null);
+    expect(checkPrompt).toContain("# Intra-Step Parallelism & Workflowz");
+    expect(checkPrompt).toContain("task(context=");
+    expect(checkPrompt).toContain("judge_batch");
+
+    mkdirSync(path.join(cwd, ".omp"), { recursive: true });
+    writeFileSync(path.join(cwd, ".omp/plugin-overrides.json"), JSON.stringify({
+      settings: { "omp-rails": { immutablePaths: ["frozen/**"] } },
+    }));
+    const grandchildHandlers = new Map<string, (...args: any[]) => any>();
+    railsExtension({
+      ...pi,
+      taskDepth: 2,
+      on: (ev: string, fn: (...args: any[]) => any) => grandchildHandlers.set(ev, fn),
+      registerTool: () => undefined,
+      registerCommand: () => undefined,
+    });
+    const onGrandchildCall = grandchildHandlers.get("tool_call")!;
+    const grandchildCtx = { cwd, isProjectTrusted: true, agent: { kind: "sub", id: "rails-v2-w1.SubA", parentId: "rails-v2-w1" } };
+    expect(onGrandchildCall({ toolName: "edit", input: { path: "AGENTS.md" } }, grandchildCtx)).toBeUndefined();
+    expect(onGrandchildCall({ toolName: "edit", input: { path: "app.ts" } }, grandchildCtx)).toBeUndefined();
+    expect(onGrandchildCall({ toolName: "dag_run", input: {} }, grandchildCtx)?.block).toBe(true);
+    expect(onGrandchildCall({ toolName: "bash", input: { command: "git push origin main" } }, grandchildCtx)?.block).toBe(true);
+    expect(onGrandchildCall({ toolName: "write", input: { path: path.join(cwd, "..", "escape.txt") } }, grandchildCtx)?.block).toBe(true);
+    expect(onGrandchildCall({ toolName: "edit", input: { path: "frozen/bench.ts" } }, grandchildCtx)?.block).toBe(true);
   });
 });

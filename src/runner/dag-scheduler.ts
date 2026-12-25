@@ -1,7 +1,7 @@
 import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, MAX_CONCURRENT_LANES, winnerLineageIds } from "../core/dag-graph.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
-import type { RunState, StepInput, StepState } from "../core/types.ts";
+import { errText, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { RestoreUndoResult } from "./fs-diff.ts";
 import { applyUserBrief } from "./reports.ts";
 import * as delivery from "./run-delivery.ts";
@@ -15,7 +15,6 @@ import { inspectGitRepo } from "./worktree.ts";
 export type { ApprovedApplyTarget } from "./run-delivery.ts";
 export { loadActiveRun, runStateFilePath } from "./run-lock.ts";
 export type { SchedulerRuntime };
-const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
 export interface StartRunInput extends store.StartRunInputBase { runtime: SchedulerRuntime; }
 export class DagScheduler {
   private readonly sessionId?: string;

@@ -545,21 +545,23 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       assert.equal(confirmCalls, 0);
       assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
       assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
-      for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "task", "memory_edit"]) {
+      for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "memory_edit"]) {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
       }
+      assert.ok(childToolNames.includes("task"), "trusted child write session must expose Layer-2 task");
       for (const probeTool of ["bash", "eval"]) {
         assert.ok(reviewToolNames.includes(probeTool), `write blind review must expose isolated local probe tool ${probeTool}`);
       }
-      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "dag_run", "need_decision", "manage_skill", "learn"]) {
+      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "wait", "dag_run", "need_decision", "manage_skill", "learn"]) {
         assert.ok(!reviewToolNames.includes(mut), `write blind review must exclude ${mut}`);
       }
       assert.ok(childSysPrompt.includes("Every turn costs seconds") && childSysPrompt.includes("# Tool Inventory"), "child write session must inherit OMP native system prompt");
+      assert.ok(childSysPrompt.includes("# Delegation") && childSysPrompt.includes("# 2. Verify & Hand-off"), "rails child write session must adopt OMP # Delegation and reconcile # 2. Hand-off");
       assert.ok(childSysPrompt.includes("need_decision"), "child write system prompt must expose need_decision");
       const reviewInv = reviewSysPrompt.match(/# Tool Inventory\n([^\n]+)/)?.[1] ?? "";
       assert.ok(reviewSysPrompt.includes("Every turn costs seconds"), "blind review must inherit OMP native system prompt");
       assert.ok(!reviewSysPrompt.includes("<repo-rules>"), "zero-history blind review (noContextFiles=true) must not inject AGENTS.md repo rules");
-      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "dag_run", "need_decision", "manage_skill", "learn"]) {
+      for (const mut of ["edit", "write", "ast_edit", "browser", "fetch", "task", "wait", "dag_run", "need_decision", "manage_skill", "learn"]) {
         assert.ok(!reviewInv.split(/[,\s]+/).includes(mut), `blind review # Tool Inventory must exclude ${mut}`);
       }
       assert.equal(reviewProbeSawOk, true, "write blind review must execute real bash falsification probe against sealed snapshot");
@@ -2376,7 +2378,8 @@ async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
       assert.equal(checkToolNames.includes("read"), true, `check must keep read, got: ${checkToolNames.join(",")}`);
       assert.equal(checkToolNames.includes("bash"), true, `check must keep bash, got: ${checkToolNames.join(",")}`);
       assert.equal(checkToolNames.includes("eval"), true, `check must keep eval, got: ${checkToolNames.join(",")}`);
-      for (const forbidden of ["write", "edit", "ast_edit", "browser", "fetch", "task", "dag_run"]) {
+      assert.equal(checkToolNames.includes("task"), true, `trusted check must expose read-only-scoped task, got: ${checkToolNames.join(",")}`);
+      for (const forbidden of ["write", "edit", "ast_edit", "browser", "fetch", "dag_run"]) {
         assert.equal(checkToolNames.includes(forbidden), false, `check must hide ${forbidden}, got: ${checkToolNames.join(",")}`);
       }
       assert.equal(existsSync(path.join(cwd, "deliverable.txt")), false, "main workspace must remain untouched before apply");

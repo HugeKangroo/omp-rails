@@ -213,9 +213,10 @@ function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, pat
   return block("L2", `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`);
 }
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
-  const rawName = String(input.ev?.toolName ?? ""), cls = classifyToolCapability(input.pi, rawName);
+  const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName);
   const stepMode = input.stepMode ?? "write";
-  if (rawName.toLowerCase() === "bash" && typeof input.ev?.input?.command === "string") {
+  if (low === "task") return evaluateWorkerTaskPolicy(input, stepMode);
+  if (low === "bash" && typeof input.ev?.input?.command === "string") {
     if ((stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
       return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
     }
@@ -239,22 +240,40 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (!input.readOnlyRepair || (stepMode === "write" && cls !== "external")) return ALLOW;
   return block("L2", `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`);
 }
-function isReadOnlyTaskItem(item: unknown, allowed: ReadonlySet<string>): boolean {
+function parseTaskDispatch(inp: unknown): { items: unknown[]; hasIsolated: boolean; hasCustomTools: boolean } | null {
+  if (!inp || typeof inp !== "object" || Array.isArray(inp)) return null;
+  const rec = inp as Record<string, unknown>;
+  const items = rec.tasks !== undefined ? (Array.isArray(rec.tasks) ? rec.tasks : []) : [rec];
+  const hasIsolated = rec.isolated === true || items.some((x: any) => x?.isolated === true);
+  const hasCustomTools = (Array.isArray(rec.tools) && rec.tools.length > 0) || items.some((x: any) => Array.isArray(x?.tools) && x.tools.length > 0);
+  return { items, hasIsolated, hasCustomTools };
+}
+function isAllowedTaskAgent(item: unknown, allowed: ReadonlySet<string>): boolean {
   if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const rec = item as Record<string, unknown>;
-  if (rec.isolated === true || (Array.isArray(rec.tools) && rec.tools.length > 0)) return false;
-  const agent = typeof rec.agent === "string" ? rec.agent.trim().toLowerCase() : "";
+  const agent = typeof (item as Record<string, unknown>).agent === "string" ? (item as Record<string, string>).agent!.trim().toLowerCase() : "";
   return Boolean(agent && allowed.has(agent));
+}
+function evaluateWorkerTaskPolicy(input: PolicyEvalInput, stepMode: StepMode): PolicyDecision {
+  if (!input.trusted || stepMode === "read" || input.readOnlyRepair) {
+    return block("L1", "当前步骤为只读或补证锁定模式，已阻止派生子代理 task。");
+  }
+  const parsed = parseTaskDispatch(input.ev?.input);
+  if (!parsed || !parsed.items.length) return block("L1", "task 参数无效，请提供非空任务项。");
+  if (parsed.hasIsolated) return block("L1", "当前步骤已处于独立隔离工作区内，子 task 请勿传 isolated=true，直接共享当前步骤副本。");
+  if (stepMode === "check" || stepMode === "action") {
+    const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
+    if (parsed.hasCustomTools || !parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
+      return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），子 task 的 tasks[] 每项须显式指定只读专员（如 agent: "scout"）且禁传自定义 tools。`);
+    }
+  }
+  return ALLOW;
 }
 function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return ALLOW;
-  const inp = input.ev?.input;
+  const parsed = parseTaskDispatch(input.ev?.input);
   const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
-  if (inp && typeof inp === "object" && !Array.isArray(inp)) {
-    const rec = inp as Record<string, unknown>;
-    const topBlocked = rec.isolated === true || (Array.isArray(rec.tools) && rec.tools.length > 0);
-    const items = rec.tasks !== undefined ? (Array.isArray(rec.tasks) ? rec.tasks : []) : [rec];
-    if (!topBlocked && items.length > 0 && items.every((item) => isReadOnlyTaskItem(item, allowed))) return ALLOW;
+  if (parsed && parsed.items.length > 0 && !parsed.hasIsolated && !parsed.hasCustomTools && parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
+    return ALLOW;
   }
   return block(
     "L1",

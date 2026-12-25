@@ -1,7 +1,7 @@
 import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
 import { collectRunImmutableViolations, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
-import type { RunState, StepState } from "../core/types.ts";
+import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import {
   capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, filterUserInputEdits, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
@@ -31,7 +31,6 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
     verifiedConfigHash: run.verifiedConfigHash, changedFiles: [...(preview?.changedFiles ?? [])], unrestorableFiles, sensitiveKey: sensitiveKey(governance),
   };
 }
-const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
 const cowUndoCapForRun = (run: RunState): number =>
   !workspace.hasHostGitBaseCommit(run) ? (workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {

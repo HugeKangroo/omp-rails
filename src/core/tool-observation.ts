@@ -29,9 +29,12 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";
   return "external";
 }
-export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, readOnlyRepair = false): boolean {
+export function isToolAllowedInMode(
+  pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false,
+): boolean {
   const low = rawName.trim().toLowerCase();
-  if (low === "manage_skill" || low === "task") return false;
+  if (low === "manage_skill") return false;
+  if (low === "task" || low === "wait") return enableWorkflowz && mode !== "read" && !readOnlyRepair;
   const cls = classifyToolCapability(pi, rawName);
   if (cls === "control") return false;
   if (mode === "read") return cls === "read_only";
@@ -42,7 +45,7 @@ export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, re
 export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string): boolean {
   if (mode === "read" || mode === "check") return false;
   const low = rawName.trim().toLowerCase();
-  if (low === "lsp") return false;
+  if (low === "lsp" || low === "task" || low === "wait") return false;
   const cls = classifyToolCapability(pi, rawName);
   if (mode === "write") return cls === "external";
   return cls === "external" || cls === "local_compute";

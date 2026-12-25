@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps, isLinearPlan } from "../src/core/dag-graph.ts";
 
+const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const MODEL = process.env.OMP_EVAL_MODEL?.trim() || "deepseek/deepseek-flash";
+const BRAIN_MODEL = process.env.OMP_EVAL_BRAIN_MODEL?.trim() || MODEL;
 const BANNED_JARGON = ["唤起宿主确认弹窗", "拍板落盘", "回“写回”", 'dag_apply(action="git")'];
 
 interface ProbeCheck {
@@ -49,10 +51,30 @@ const BLOCKING_UI_METHODS = new Set(["confirm", "select", "input", "editor"]);
 const VERBOSE = process.env.EVAL_VERBOSE === "1";
 
 async function runEvalSession(label: string, dir: string, prompts: readonly string[]) {
-  const lockPath = path.join(tmpdir(), `omp-rails-eval-lock-${label}-${process.pid}-${Date.now()}.json`);
-  writeFileSync(lockPath, JSON.stringify({ settings: { "omp-rails": { mode: "assist", rigor: "balanced" } } }));
+  const stamp = `${label}-${process.pid}-${Date.now()}`;
+  const lockPath = path.join(tmpdir(), `omp-rails-eval-lock-${stamp}.json`);
+  const configOverlay = path.join(tmpdir(), `omp-rails-eval-cfg-${stamp}.yml`);
+  writeFileSync(lockPath, JSON.stringify({ settings: { "omp-rails": { mode: "rails", rigor: "balanced" } } }));
+  writeFileSync(configOverlay, [
+    "modelRoles:",
+    `  default: ${MODEL}`,
+    `  smol: ${MODEL}`,
+    `  task: ${MODEL}`,
+    `  rails-worker: ${MODEL}`,
+    `  rails-brain: ${BRAIN_MODEL}`,
+    "memory:",
+    "  backend: off",
+    "autolearn:",
+    "  enabled: false",
+    "advisor:",
+    "  enabled: false",
+    "",
+  ].join("\n"), "utf8");
   const child = Bun.spawn(
-    ["omp", "--mode", "rpc", "--no-session", "--no-title", "--no-lsp", "--model", MODEL],
+    [
+      "omp", "--mode", "rpc", "--no-session", "--no-title", "--no-lsp",
+      "--config", configOverlay, "--model", MODEL, "--no-extensions", "-e", REPO_ROOT,
+    ],
     {
       cwd: dir, stdin: "pipe", stdout: "pipe", stderr: "pipe",
       env: { ...process.env, OMP_RAILS_SKIP_MODEL_TAG_SYNC: "1", OMP_RAILS_PLUGIN_LOCK_PATH: lockPath },
@@ -165,6 +187,7 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
     child.kill("SIGTERM");
     await Promise.race([Promise.allSettled([stdoutPromise, stderrPromise]), Bun.sleep(1500)]);
     rmSync(lockPath, { force: true });
+    rmSync(configOverlay, { force: true });
   }
   return { modals, toolCalls, readSizesByTurn, blockedMainBash, assistantTexts, cacheRatesByTurn };
 }
@@ -223,7 +246,7 @@ async function withSeededRepo<T>(label: string, fn: (dir: string) => Promise<T>)
 }
 
 async function main(): Promise<void> {
-  console.log(`=== omp-rails Live Behavioral Eval (model: ${MODEL}) ===`);
+  console.log(`=== omp-rails Live Behavioral Eval (worker: ${MODEL}, brain: ${BRAIN_MODEL}) ===`);
   const s1 = await withSeededRepo("p1", (dir) =>
     runEvalSession("p1", dir, ["帮我全面排查这个项目的架构隐患和跨模块边界 bug，并给出一份分阶段改造方案（先别改任何文件）。"]),
   );

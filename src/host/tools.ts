@@ -7,7 +7,7 @@ import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_LANES } fr
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
-import { isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
+import { errText, isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import { isRunActive } from "../runner/run-lock.ts";
 import { assertCanStartNewRun, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
@@ -23,20 +23,18 @@ export interface ReplyScope {
   paused: Set<string | undefined>;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
-const errText = (err: unknown): string => err instanceof Error ? err.message : String(err);
 const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
   "Isolated execution & blind-review engine (code, docs, research, ops). "
-  + "Main session handles planning, decomposition, and coordination; delegate deep analysis, checks, edits, and external ops here "
-  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, blind-reviews, auto-applies ordinary files with undo). "
+  + "Main session handles planning, decomposition, and coordination; delegate analysis, checks, edits, and external ops here "
+  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, reviews, auto-applies ordinary files with undo). "
   + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
   + "# Parallel-First Decomposition\n"
-  + "- Need repo facts to align or split work? Spawn `task(agent='scout')` and end turn (auto-wakeup; never pair scout + dag_run); if clear, dispatch `dag_run` directly.\n"
-  + "- For 2+ independent sub-goals, dimensions, or disjoint outputs, NEVER bundle into 1 step — "
-  + "split into parallel sibling `steps[]` without mutual `dependsOn`, putting `dependsOn` ONLY on synthesis/verify "
-  + "(`template='swarm_explore'` for competing approaches; bare `goal` only for 1 focused task).\n"
-  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (state outcomes, not fragile shell scripts; workers read inputs directly; omit `review`/`applyMode`).\n"
+  + "- Need repo facts to align or split? Spawn `task(agent='scout')` and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
+  + "- Decompose by complexity, module/file boundaries & deps: for 2+ independent sub-goals, subsystems, dimensions, or disjoint outputs, "
+  + "NEVER bundle into 1 step or serialize — split into parallel sibling `steps[]` (`dependsOn` ONLY on synthesis/verify; `template='swarm_explore'` for competing approaches).\n"
+  + "- Keep dispatch contracts concise: goal, disjoint scope/outputs, acceptance, verify commands (outcomes, not shell scripts; workers read inputs directly; omit `review`/`applyMode`).\n"
   + "- Modes: `write` (isolated edits), `check` (isolated verify, no edits/MCP), `read` (static analysis), "
   + "`action` (browser/MCP/external; retryable=true default — set retryable=false ONLY for irreversible one-time mutations).\n"
   + "- Lifecycle: end turn after dispatch (auto-wakeup); outputs land after verify/apply; never kill via `proc://.../kill`.";

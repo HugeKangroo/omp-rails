@@ -1,12 +1,13 @@
-import { createInlineBudget, formatInlineOrOffloadBlock, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { readOptionalText } from "../core/paths.ts";
+import { requiresReconciliation } from "../core/receipts.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
-import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveRailsRoleModelSpec } from "../core/settings.ts";
+import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { extractContentText } from "../core/tool-observation.ts";
-import type { RailsSettings, RepairRoundRecord, StepDecisionRequest, StepState, UsageSummary } from "../core/types.ts";
+import { usesRailsPrompt, type RailsMode, type RailsSettings, type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary } from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
@@ -89,6 +90,82 @@ export function appendStepSystemPrompt(base: unknown, stepBlock: string): unknow
   if (typeof base === "string" && base.trim()) return `${base.trimEnd()}\n\n${stepBlock}`;
   return stepBlock;
 }
+const CHILD_CHECKOUT_RE = /^# Separate checkouts\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m;
+const CHILD_COMMIT_RE = /^When committing, use the eval `commit` namespace[\s\S]*?(?=\n\n|\n<|$)/m;
+const CHILD_HANDOFF_RE = /^# 2\. Hand-off\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m;
+const CHILD_CRITICAL_RE = /<critical>\n- Each response MUST advance the task;[\s\S]*?Changes complete → yield; verification is main agent's job\.[\s\S]*?<\/critical>/;
+const REVIEWER_HANDOFF = "# 2. Independent Verification\n"
+  + "- Audit facts, numbers, citations, acceptance criteria, and diffs directly against workspace files; "
+  + "run fast (<5s) non-mutating probes (`bash`/`eval`/`lsp`) only when static evidence leaves an edge case unproven.\n"
+  + "- Output strictly `VERDICT: PASS`, `VERDICT: REVISE`, or `VERDICT: FAIL`.";
+const CHILD_HANDOFF_BY_MODE: Record<StepMode, string> = {
+  write: "# 2. Verify & Hand-off\n"
+    + "- Work statically while edits are in flight; after your last edit, run the fastest targeted test/check covering changed behavior and named edge cases "
+    + "(skip full slow suites when a scoped test answers it; configured harness `verify` commands also run after you yield).\n"
+    + "- Fix root causes including directly affected callers/assertions; keep new tests deterministic and bug-falsifying.",
+  check: "# 2. Verify & Hand-off\n- Run targeted local checks, probes, or recomputations in this isolated snapshot; "
+    + "cite exact commands, exit codes, and observed outputs without modifying deliverable files.",
+  action: "# 2. Hand-off\n- Ground every claim in observed tool outputs/files without modifying local workspace files; report unverified gaps plainly.",
+  read: "# 2. Hand-off\n- Ground every claim in observed tool outputs/files without modifying local workspace files; report unverified gaps plainly.",
+};
+function patchChildBasePart(text: string, stepMode: StepMode, isReviewer: boolean): string {
+  const isWriter = stepMode === "write" && !isReviewer;
+  const criticalTail = isWriter
+    ? "- After your last edit on executable code, run a fast targeted check covering the change and report its actual result in your `## Summary`."
+    : "- Yield cleanly once this step's goal and evidence are complete.";
+  const critical = "<critical>\n- Each response MUST advance this step; default to informed action without asking for facts tools/repo can find.\n"
+    + `${criticalTail}\n</critical>`;
+  const commitLine = isWriter
+    ? "Leave edits uncommitted in this isolated checkout (do NOT run `commit.draft()` or `git commit` unless explicitly requested); "
+      + "the harness seals, verifies, reviews, and applies changes."
+    : "Do NOT create commits in this step.";
+  return text
+    .replace(CHILD_CHECKOUT_RE, "# Separate checkouts\nAlready inside a dedicated isolated checkout; operate on relative paths here and NEVER run `ovnfs` (`new`/`land`/`apply`/`rm`) or `git worktree`.")
+    .replace(CHILD_COMMIT_RE, commitLine)
+    .replace(CHILD_HANDOFF_RE, isReviewer ? REVIEWER_HANDOFF : CHILD_HANDOFF_BY_MODE[stepMode])
+    .replace(CHILD_CRITICAL_RE, critical);
+}
+export function reconcileChildSystemPrompt(
+  base: unknown, railsMode: RailsMode, stepMode: StepMode, stepBlock: string, isReviewer = false,
+): unknown {
+  if (!usesRailsPrompt(railsMode)) return appendStepSystemPrompt(base, stepBlock);
+  const patched = Array.isArray(base)
+    ? base.map((part) => (typeof part === "string" ? patchChildBasePart(part, stepMode, isReviewer) : part))
+    : (typeof base === "string" ? patchChildBasePart(base, stepMode, isReviewer) : base);
+  return appendStepSystemPrompt(patched, stepBlock);
+}
+export function resolveRepairLock(input: ExecuteStepTurnInput) {
+  const repairLock = (input.step.mode === "action" || input.step.mode === "write") && (input.readOnlyRepair === true || requiresReconciliation(input.step));
+  const effectiveInput = repairLock && !input.readOnlyRepair ? { ...input, readOnlyRepair: true } : input;
+  return { effectiveInput, repairLock, scopeMode: (repairLock && input.step.mode === "action" ? "read" : input.step.mode) as StepMode };
+}
+export function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
+  const omp = input.pi?.pi?.settings, { model, thinking } = resolveModelSpec(pickModelSpec(input, agentSpec, omp), input.hostCtx, omp);
+  const escalated = input.escalateModel && resolveRailsRoleModelSpec(omp, RAILS_BRAIN_ROLE, input.settings.brainModel);
+  const usedAgentModel = Boolean(agentSpec && agentSpec.source !== "bundled" && !normalizeModelSpec(input.step.model) && !escalated);
+  let hostThinking: string | undefined;
+  try {
+    const raw = input.pi?.getThinkingLevel?.();
+    if (typeof raw === "string" && raw.trim()) hostThinking = raw.trim();
+  } catch (err) { void err; }
+  return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? hostThinking, hostThinking };
+}
+export function buildPromptForModel(input: ExecuteStepTurnInput, model: unknown, customPrompt?: string): string {
+  if (customPrompt !== undefined) return customPrompt;
+  const { effectiveInput } = resolveRepairLock(input);
+  return buildStepUserPrompt({ ...effectiveInput, inlineBudget: effectiveInput.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx) });
+}
+const STEP_MODE_GUIDANCE: Record<StepMode, string> = {
+  read: "Stay strictly read-only. Cite observed files/lines/sources and flag unverified gaps instead of guessing.",
+  check: "Isolated local verification/recomputation step (gitignored local data, .env, and virtualenvs are bridged in; no file edits or external/MCP tools). "
+    + "Cite exact commands, exit codes, and observed outputs.",
+  action: "External action step (browser/MCP/LSP/commands; do not edit local workspace files). "
+    + "Never repeat a one-time submission after a timeout — check its status first and keep redacted target evidence.",
+  write: "Isolated write workspace (gitignored local data, .env, and virtualenvs are bridged in). "
+    + "Stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; "
+    + "keep source code free of redundant narrating comments and report concrete changes, check results, preview/media paths, and unverified scope.",
+};
+const HOST_PATH_GUARD = "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
 export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {
   const orient = await buildProjectOrientation(input.workDir);
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
@@ -101,33 +178,34 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
   const modeGuidance = input.readOnlyRepair
     ? "You are in READ-ONLY repair/reconciliation mode because a one-time external side-effecting tool ALREADY ran in an earlier attempt. "
       + "Non-read-only external tools have been removed; do NOT claim a new external mutation — revise the report from the captured receipt, verify read-only, or call `need_decision`."
-    : (input.step.mode === "read"
-      ? `Stay strictly read-only. Cite observed files/lines/sources and flag unverified gaps instead of guessing.${decisionRule}`
-      : (input.step.mode === "check"
-        ? "Isolated local verification/recomputation step (gitignored local data, .env, and virtualenvs are bridged in; no file edits or external/MCP tools). "
-          + `Cite exact commands, exit codes, and observed outputs.${decisionRule}`
-        : (input.step.mode === "action"
-          ? "External action step (browser/MCP/LSP/commands; do not edit local workspace files). "
-            + `Never repeat a one-time submission after a timeout — check its status first and keep redacted target evidence.${decisionRule}`
-          : "Isolated write workspace (gitignored local data, .env, and virtualenvs are bridged in). "
-            + "Stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; "
-            + `keep source code free of redundant narrating comments and report concrete changes, check results, preview/media paths, and unverified scope.${decisionRule}`)));
+    : `${STEP_MODE_GUIDANCE[input.step.mode]}${decisionRule}`;
   const mediumGuidance = input.step.mode === "write"
-    ? "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. "
-      + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead."
+    ? `Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. ${HOST_PATH_GUARD}`
     : "Your final assistant reply IS the sole deliverable (temporary workspace files are discarded and never delivered; output your complete findings and evidence directly in your final reply). "
-      + "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
-  const workflowzHint = input.isProjectTrusted && !input.readOnlyRepair && input.step.mode !== "read"
-    ? "For multi-source or batch subtasks, `eval` supports 1-level parallel primitives (`workpool`, `agent`, `completion`, "
-      + "`judge_batch`, `@tool`) within this step's permissions instead of long serial tool loops. "
+      + HOST_PATH_GUARD;
+  const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && input.step.mode !== "read";
+  const spawnScope = input.step.mode === "write"
+    ? 'explicit `agent: "scout"` for parallel recon, or omit `agent` for writable slices on disjoint files in this checkout (never set `isolated: true`)'
+    : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
+  const workflowzBlock = enableWorkflowz
+    ? "# Intra-Step Parallelism & Workflowz\n"
+      + "- **Decide by task complexity, directory/module boundaries, and decomposition structure:** for low-complexity lookups, clear causal chains, "
+      + "or tightly-coupled same-file edits, batch `read`/`grep`/`edit`/`bash` directly without subagent overhead.\n"
+      + "- **Complex multi-slice work (2+ non-trivial subsystems/directories, independent investigation angles, or disjoint file-ownership slices):** "
+      + `inline shared contracts in \`context\` and fan out ONE \`task(context="# Goal\\n...\\n# Contract\\n...", `
+      + `tasks=[{agent:"scout", task:"# Target\\n...\\n# Change\\n...\\n# Acceptance\\n...", solutionSpace:"..."}])\` `
+      + `batch (${spawnScope}), then call \`wait\` or finish independent local work — results auto-deliver.\n`
+      + "- **Programmatic fan-out, staged waves, or multi-item judgment (`eval` workflowz):** orchestrate in code instead of serial tool loops — "
+      + 'Py: `hs = [agent(p, agent="scout") for p in prompts]; res = wait(hs)` or `pool = workpool("scout"); pool.push(*items)`; '
+      + 'bulk rubric judgment: `b = judge_batch(states, questions); await b.drain()`; stateless calls: `completion(p, model="@smol").wait()`.'
     : "";
-  const selfCheckGuidance = `${workflowzHint}Stopping & pre-handoff self-check: for existence/absence queries, stop once authoritative `
-    + "entrypoints (schemas/configs, registries, primary call sites, docs) close the proof — never spiral into unbounded binary decompilation or tangential sweeps. "
-    + "Before your final reply, verify: (1) direct answer to the user's core question first; (2) every cited path, line, and exit code matches actual tool output; "
-    + "(3) stated scope is accurately qualified (e.g. partial checkout vs full repo); (4) full deliverable lives in this mode's sole valid medium.";
+  const selfCheckBlock = "# Stopping & pre-handoff self-check\n"
+    + "Stopping & pre-handoff self-check: for existence/absence queries, stop once authoritative entrypoints (schemas/configs, registries, primary call sites, docs) close the proof — "
+    + "never spiral into unbounded binary decompilation or tangential sweeps. Before your final reply, verify: (1) direct answer to the user's core question first; "
+    + "(2) every cited path, line, and exit code matches actual tool output; (3) stated scope is accurately qualified; (4) full deliverable lives in this mode's sole valid medium.";
   const blocks = [
-    `You are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.`,
-    modeGuidance, ...(input.noContextFiles === true ? [] : [mediumGuidance, selfCheckGuidance]),
+    `# Step Execution Contract\nYou are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.\n\n${modeGuidance}`,
+    ...(input.noContextFiles === true ? [] : [mediumGuidance, ...(workflowzBlock ? [workflowzBlock] : []), selfCheckBlock]),
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
@@ -234,17 +312,17 @@ export function buildStepUserPrompt(
   const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
   return parts.join("\n\n");
 }
+const DELTA_LEAD = {
+  steer: "Updated mid-run guidance arrived — apply it directly in this live session while preserving all unaffected verified work:",
+  verify: "Automated verification failed on your current output — fix the exact failure in place without redoing unaffected work:",
+  review: "Independent review confirmed your core work holds, with bounded items requiring targeted revision — fix ONLY these items in place without redoing verified exploration:",
+};
 export function buildDeltaRevisionPrompt(stepMode: StepState["mode"], feedback: string, kind: "verify" | "review" | "steer"): string {
-  const lead = kind === "steer"
-    ? "Updated mid-run guidance arrived — apply it directly in this live session while preserving all unaffected verified work:"
-    : (kind === "verify"
-      ? "Automated verification failed on your current output — fix the exact failure in place without redoing unaffected work:"
-      : "Independent review confirmed your core work holds, with bounded items requiring targeted revision — fix ONLY these items in place without redoing verified exploration:");
   const medium = stepMode === "write"
     ? "Apply the minimal required workspace edits, verify locally if needed, and summarize the delta changes."
     : "Return the COMPLETE, self-contained updated deliverable directly in your final assistant reply "
       + "(preserving all already-verified sections intact — do NOT reply with only a diff or file pointer).";
-  return `${lead}\n\n${feedback}\n\n${medium}`;
+  return `${DELTA_LEAD[kind]}\n\n${feedback}\n\n${medium}`;
 }
 
 export function buildChildAgentIdentity(input: Pick<ExecuteStepTurnInput, "step" | "hostCtx" | "parentAgentId" | "rootSessionId">) {
