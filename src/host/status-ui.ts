@@ -30,7 +30,7 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
     if (!run.autoApplied || !opts?.liveTransition) return { line };
     const unverifiedCount = collectRunUnverifiedNotes(run).length;
     const eyeHint = unverifiedCount ? `（含 ${unverifiedCount} 项待目检）` : "";
-    return { line, sig: ["auto_applied"], notice: `后台任务已完成并安全写回 ${run.appliedFiles?.length ?? 0} 个文件${eyeHint}，可说「撤回刚才的改动」尝试还原。` };
+    return { line, sig: ["auto_applied"], notice: `后台任务已完成并写回 ${run.appliedFiles?.length ?? 0} 个文件${eyeHint}。` };
   }
   const { summary, waiting, due } = runProgress(run);
   if (run.status === "apply_failed") return { sig: ["apply_failed"], level: "error", line: `写回中断 · ${summary} · 请核对工作区或回复撤回` };

@@ -36,7 +36,7 @@
 凡不属于以下 4 项的新增代码，默认视为越界：
 
 1. **零历史独立盲审与确定性 `fastVerify` 闭环**：在干净封存快照中执行机械校验、反例证伪核查与收敛感知返修（弥补 OMP `advisor` 共享主上下文的盲区）。
-2. **受保护治理文件硬边界与预览确认**：对 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json` 及项目 `requireApproval`（含软链）禁止直写，强制经 `dag_run` 隔离修改 → `dag_apply(preview)` 差异核对 → 宿主确认写回（弥补 `tools.restrictedFolders` 仅支持目录且阻断只读的缺口）。
+2. **受保护治理文件硬边界与分层确认**：对 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json` 及项目 `requireApproval`（含软链）禁止直写，强制经 `dag_run` 隔离修改与独立盲审（弥补 `tools.restrictedFolders` 仅支持目录且阻断只读的缺口）；其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、自定义 `requireApproval: true`、软链别名与未声明夹带的规范改动须经 `dag_apply(preview -> apply(summary))` 弹窗确认，其余明确计划改动经盲审后自动写回并清晰披露规则变化。
 3. **写前指纹备份、基线漂移阻断与一键撤回**：写回前完整备份原件指纹、写后校验一致性、活跃任务期间保护内部状态与主仓基线、随时支持一键安全撤回。
 4. **一次性不可逆外部操作防重放账本**：对 `mode="action"` 且 `retryable: false` 的不可逆外部变更追踪三态生命周期，回执缺失或异常时锁定只读补证并交由人工核实，绝不自动重放。
 

@@ -613,3 +613,62 @@ test("strict coordinator keeps a direct clarification and hands off the original
   expect(state().userBrief).toBe(`[1] ${request}\n\n[2] 比较最新两版，交给后台核查`);
   expect(state().rigor).toBe("strict");
 });
+
+test("Option B: unattended failed resume succeeds once per human turn, blocks retry #2 and same-turn dag_run bypass, and keeps safety redlines locked", async () => {
+  const { checkUnattendedFailedResume, formatDeliveryReport } = await import("../../src/runner/run-store.ts");
+  const seedFailed = (runId = "run-fail-b", extraRun: Record<string, unknown> = {}, step2Override: Record<string, unknown> = {}) => {
+    const base = { ...step, dependsOn: [], join: "all", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+    mkdirSync(join(cwd, ".omp-rails"), { recursive: true });
+    writeFileSync(runStateFilePath(cwd), JSON.stringify({
+      schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId, cwd, goal: "模板交付", isGitRepo: false,
+      status: "failed", spentUsd: 0.02, rigor: "fast", createdAt: 1, updatedAt: 100,
+      steps: [
+        { ...base, id: "s1", status: "passed" },
+        { ...base, id: "s2", status: "failed", error: "transient error", ...step2Override },
+      ],
+      ...extraRun,
+    }));
+  };
+  const closeableHost = () => {
+    const c = () => {
+      let doneRes!: () => void;
+      return {
+        cwd, isProjectTrusted: true, hasUI: true,
+        startAgent: () => ({ id: "bg", done: new Promise<void>((r) => { doneRes = r; }), close: () => doneRes() }),
+      };
+    };
+    return c;
+  };
+  const host = closeableHost();
+
+  seedFailed("run-fail-1");
+  await prompt("创建两份模板");
+  await hooks.get("agent_end")!({}, host());
+  await hooks.get("before_agent_start")!({ reason: "async", prompt: "<advisory>retry failed step</advisory>" }, host());
+  const firstResume = await call("dag_control", { action: "resume", stepId: "s2" }, host());
+  expect(firstResume).toContain("已从保留现场恢复");
+  expect(state().autoResumedTurn).toBe(1);
+  expect(state().steps.map((s: any) => s.status)).toEqual(["passed", "running"]);
+  await call("dag_control", { action: "cancel" }, host());
+
+  seedFailed("run-fail-2", { autoResumedTurn: 1 });
+  expect(formatDeliveryReport(state())).toContain("已自动重试 1 次仍未通过");
+  expect(await call("dag_control", { action: "resume", runId: "run-fail-2", stepId: "s2" }, host())).toContain("已自动重试过 1 次仍未通过");
+  expect(await call("dag_run", plan, host())).toContain("自动重试 1 次后仍失败");
+
+  await prompt("继续重试一次");
+  const humanResume = await call("dag_control", { action: "resume", runId: "run-fail-2", stepId: "s2" }, host());
+  expect(humanResume).toContain("已从保留现场恢复");
+  expect(state().autoResumedTurn).toBeUndefined();
+  await call("dag_control", { action: "cancel" }, host());
+
+  await hooks.get("agent_end")!({}, host());
+  await hooks.get("before_agent_start")!({ reason: "async", prompt: "<advisory>check</advisory>" }, host());
+  seedFailed("run-paused", { status: "paused" }, { status: "paused" });
+  expect(await call("dag_control", { action: "resume", runId: "run-paused", stepId: "s2" }, host())).toContain("已拦截");
+  seedFailed("run-wait", { status: "waiting_decision" }, { status: "waiting_decision", decision: { question: "确认?", askedAt: 1 } });
+  expect(await call("dag_control", { action: "resume", runId: "run-wait", stepId: "s2" }, host())).toContain("已拦截");
+  seedFailed("run-ext", {}, { mode: "action", retryable: false, hadExternalSideEffect: true, actionLedger: { inFlight: [], failedCalls: ["api:1"], succeededCalls: 0, seq: 1 } });
+  expect(checkUnattendedFailedResume(state(), "s2")).toBe("deny");
+  expect(await call("dag_control", { action: "resume", runId: "run-ext", stepId: "s2" }, host())).toContain("已拦截");
+});

@@ -12,10 +12,19 @@ const VALID_OVNFS_SNAP_RE = /^ovnfs-s\d+$/;
 const TRUSTED_VENV_RULES = ["local .venv", "local .tox", "local .nox"];
 const SECRET_HIDDEN_RULES = ["hidden .env", "hidden .env.*", "hidden *.env", "hidden *.pem", "hidden *.key"];
 const ascPath = (a: { path: string }, b: { path: string }): number => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-const coSlug = (raw: string): string => {
-  const low = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 28) || "x";
-  return low === raw ? low : `${low}-${new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 4)}`;
-};
+const OVNFS_MAX_CO_LEN = 60;
+const shortHash4 = (raw: string): string => new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 4);
+export function coSlug(raw: string, max = 16): string {
+  const low = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
+  if (low && low === raw && low.length <= max) return low;
+  const head = (low || "x").slice(0, Math.max(1, max - 5)).replace(/-+$/g, "") || "x";
+  return `${head}-${shortHash4(raw)}`;
+}
+export function buildOvnfsCheckoutName(prefix: string, middle: string, rawId?: string): string {
+  const tag = randomUUID().slice(0, 6), fixed = `${prefix}-${middle}-`, budget = OVNFS_MAX_CO_LEN - fixed.length - 7;
+  if (!rawId) return `${fixed}${tag}`.slice(0, OVNFS_MAX_CO_LEN);
+  return budget >= 6 ? `${fixed}${coSlug(rawId, budget)}-${tag}` : `${fixed}${shortHash4(rawId)}-${tag}`;
+}
 export interface OvnfsRunMeta {
   binary: string; targetRoot: string; mountSource: string; mountDir: string; mountScopeRel?: string;
   prefix: string; baseCheckout: string; baseCheckoutPath: string; baseSnap: string;
@@ -25,10 +34,7 @@ export interface OvnfsPreparedApply { cacheDir: string; baseRef: string; candida
 interface OvnfsDiffChange { path: string; status: string; }
 interface OvnfsDiffStat { path: string; added?: number; deleted?: number; binary?: boolean; }
 interface OvnfsDiffReply { from?: string; changes?: OvnfsDiffChange[]; stat?: OvnfsDiffStat[]; patch?: string; }
-interface OvnfsListReply {
-  checkouts?: Array<{ name?: string }>;
-  snapshots?: Array<{ id?: string; checkout?: string; orphan?: boolean }>;
-}
+interface OvnfsListReply { checkouts?: Array<{ name?: string }>; snapshots?: Array<{ id?: string; checkout?: string; orphan?: boolean }>; }
 const EMPTY_META: OvnfsRunMeta = {
   binary: "", targetRoot: "", mountSource: "", mountDir: "", prefix: "", baseCheckout: "",
   baseCheckoutPath: "", baseSnap: "", isGit: false, isProjectTrusted: false, inputEdits: [], snapshots: [],
@@ -120,7 +126,7 @@ function withEphemeralCheckout<T>(
   meta: OvnfsRunMeta, ref: string, tag: string, fn: (co: { coName: string; coRoot: string; workDir: string }) => T, candidateDir?: string,
 ): T {
   if (candidateDir) return fn({ ...resolveCheckoutIdentity(meta, candidateDir), workDir: candidateDir });
-  const coName = `${meta.prefix}-i-${tag}-${randomUUID().slice(0, 6)}`;
+  const coName = buildOvnfsCheckoutName(meta.prefix, "i", tag);
   const reply = runOvnfsJson<{ checkout: { path: string } }>(meta.binary, ["new", "--from", unwrapOvnfsSnap(ref), "--name", coName]);
   const coRoot = safeRealpath(reply.checkout.path);
   const workDir = meta.mountScopeRel ? path.join(coRoot, meta.mountScopeRel) : coRoot;
@@ -134,7 +140,7 @@ export function initOvnfsRun(input: {
   const realTarget = safeRealpath(input.targetRoot);
   const cacheDir = prepareRunCacheDir(realTarget, input.runId);
   mkdirSync(cacheDir, { recursive: true });
-  const prefix = `rails-${projHashOf(realTarget)}-${input.runId.toLowerCase()}`, baseCheckout = `${prefix}-base-${randomUUID().slice(0, 6)}`;
+  const prefix = `rails-${projHashOf(realTarget)}-${coSlug(input.runId, 16)}`, baseCheckout = buildOvnfsCheckoutName(prefix, "base");
   const ruleArgs = buildOvnfsRules(realTarget, input.isProjectTrusted).flatMap((r) => ["--rule", r]);
   const created = runOvnfsJson<{ checkout: { path: string; git?: boolean }; capture?: { root?: string } }>(
     input.binary, ["new", realTarget, "--name", baseCheckout, ...ruleArgs],
@@ -163,8 +169,7 @@ export function ovnfsCreateWorkspace(input: {
 }): WorktreeHandle {
   const meta = loadCheckedOvnfsMeta(input.cacheDir);
   if (!meta.binary) throw new Error("ovnfs 隔离元数据缺失，无法创建工作区。");
-  const safeId = coSlug(input.id), tag = randomUUID().slice(0, 6);
-  const coName = input.kind === "step" ? `${meta.prefix}-s-${safeId}-${tag}` : `${meta.prefix}-i-${input.kind}-${safeId}-${tag}`;
+  const coName = buildOvnfsCheckoutName(meta.prefix, input.kind === "step" ? "s" : `i-${input.kind}`, input.id);
   const targetSnap = unwrapOvnfsSnap(input.baseRef);
   const directSnap = targetSnap === meta.baseSnap || (input.kind === "clean" && (input.id === "preview" || input.id === "artifact"));
   const coRoot = safeRealpath(
@@ -359,7 +364,7 @@ export function ovnfsCleanupRun(cacheDir?: string): void {
 export function pruneOrphanOvnfsCheckouts(targetRoot: string, keepRunIds: ReadonlySet<string>, ompSettings?: any): number {
   const binary = resolveOvnfsCommand(ompSettings);
   if (!binary) return 0;
-  const pfx = `rails-${projHashOf(targetRoot)}-`, keep = [...keepRunIds].map((id) => `${id.toLowerCase()}-`);
+  const pfx = `rails-${projHashOf(targetRoot)}-`, keep = [...keepRunIds].flatMap((id) => [`${coSlug(id, 16)}-`, `${id.toLowerCase()}-`]);
   const listed = listOvnfsState(binary);
   let removed = 0;
   for (const item of listed.checkouts ?? []) {
@@ -379,6 +384,6 @@ export function isAllowedOvnfsWorkPath(cacheDir: string, workPath: string, runId
   }
   const segs = path.normalize(workPath).split(path.sep);
   if (segs.includes("..")) return false;
-  const tag = runId ? `-${runId.toLowerCase()}-` : "-";
-  return segs.some((seg) => /^rails-[a-f0-9]{8}-[a-z0-9][a-z0-9_-]*$/.test(seg) && seg.includes(tag));
+  const tags = runId ? [`-${coSlug(runId, 16)}-`, `-${runId.toLowerCase()}-`] : ["-"];
+  return segs.some((seg) => /^rails-[a-f0-9]{8}-[a-z0-9][a-z0-9._-]*$/.test(seg) && tags.some((t) => seg.includes(t)));
 }

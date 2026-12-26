@@ -615,7 +615,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone"),
       ]);
 
-      // Even naming AGENTS.md and requesting automatic delivery cannot bypass a fresh preview and confirmation.
+      // Planned AGENTS.md update with mandatory blind review auto-applies cleanly without an extra modal.
       const authStartSettled = waitForNext((e) => e.type === "session_settled", "named AGENTS.md start settled");
       await send({ type: "prompt", id: "p-start-auth", message: "请更新 AGENTS.md 并写入 result.txt" });
       await Promise.all([
@@ -624,29 +624,15 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.runId !== readyState.runId && st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("AGENTS.md");
-        }, "named AGENTS.md held"),
+          return st.runId !== readyState.runId && st.status === "applied" && st.autoApplied === true;
+        }, "planned AGENTS.md auto-applied"),
       ]);
-      assert.equal(readRun(cwd).applyMode, "auto");
-      assert.equal(confirmCalls, 2, "naming protected files must not prompt before preview");
-      assert.equal(existsSync(path.join(cwd, "result.txt")), false);
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
-
-      previewText = "";
-      const namedPreview = waitForNext((e) => e.type === "session_settled", "named preview settled");
-      await send({ type: "prompt", id: "p-prev-named", message: "预览本次规范改动" });
-      await namedPreview;
-      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "named AGENTS.md must still trigger a warning");
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
-      const namedApply = waitForNext((e) => e.type === "session_settled", "named apply settled");
-      await send({ type: "prompt", id: "p-apply-named", message: "确认写回本次规范改动" });
-      await namedApply;
-      const modals = modalRequests(events);
-      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(3).fill(["confirm", "确认写入受保护文件"]));
-      assert.notEqual(readRun(cwd).autoApplied, true);
+      assert.equal(confirmCalls, 2, "planned AGENTS.md must auto-apply without extra modal");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
       assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak into applied workspace");
+      const modals = modalRequests(events);
+      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(2).fill(["confirm", "确认写入受保护文件"]));
 
       const namedUndoSettled = waitForNext((e) => e.type === "session_settled", "named undo settled");
       await send({ type: "prompt", id: "p-undo-named", message: "撤回本次规范改动" });
@@ -656,7 +642,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       ]);
     },
   });
-  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + protected file hold/confirm (A01) + drift-safe undo (D02), including named AGENTS.md");
+  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + unplanned AGENTS.md hold/confirm (A01) + planned AGENTS.md auto-apply + drift-safe undo (D02)");
 }
 
 async function checkDirtyGitDelivery() {
@@ -1927,8 +1913,8 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
         s1,
         waitForState(() => {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
-          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "ready_to_apply";
-        }, "protected AGENTS.md pivoted to dag_run ready_to_apply"),
+          return existsSync(p) && JSON.parse(readFileSync(p, "utf8")).status === "applied";
+        }, "protected AGENTS.md pivoted to dag_run and auto-applied"),
       ]);
       assert.equal(initialLayeredHidWrite, true, "Route A assist must hide write/edit while keeping bash, task & dag_run visible");
       assert.equal(writableTaskBlocked, true, "Route A assist must block writable native task calls and route to dag_run");
@@ -1937,9 +1923,10 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       assert.equal(protectedWriteBlocked, true, "direct mode must STILL hard-block protected-file write in assist mode");
       assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed after direct unlock");
       assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed after direct unlock");
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "blocked protected file must NOT be written directly to host before apply");
+      assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Managed Rules\n", "planned AGENTS.md auto-applied after mandatory blind review");
       const st = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
       assert.equal(st.workspaceDriver, "ovnfs", "pivoted non-Git dag_run must execute via ovnfs driver");
+      assert.equal(st.autoApplied, true, "planned AGENTS.md must auto-apply after blind review");
       assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
@@ -2436,6 +2423,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
   let checkStepVerifiedBoth = false;
   let blockedUnpreviewedSpecApply = false;
   let confirmModals = 0;
+  let lastConfirmMessage = "";
   let selectModals = 0;
   let retryableActionAttempts = 0;
   let oneShotExecutions = 0;
@@ -2467,6 +2455,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
     onUiRequest(ev) {
       if (ev.method === "confirm") {
         confirmModals += 1;
+        lastConfirmMessage = String(ev.message ?? "");
         return { confirmed: true };
       }
       if (ev.method === "select") {
@@ -2512,6 +2501,9 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         }
         if (all.includes("Update SPEC.md v2")) {
           return sseText("VERDICT: PASS\nSPEC.md v2 matches empty-input rule.");
+        }
+        if (all.includes("Update .omp/plugin-overrides.json")) {
+          return sseText("VERDICT: PASS\nOverrides config JSON verified.");
         }
         if (all.includes("Retryable status ping")) {
           return all.includes("STATUS_PING_OK")
@@ -2566,6 +2558,13 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
             content: "# Telemetry Aggregation Spec v2\n- Count records per service.\n- Empty record list returns EMPTY_OK.\n",
           });
         }
+        if (all.includes("Update .omp/plugin-overrides.json")) {
+          if (last?.role === "tool") return sseText("Updated .omp/plugin-overrides.json.");
+          return sseToolCall("s16-ov-w", "write", {
+            path: ".omp/plugin-overrides.json",
+            content: JSON.stringify({ settings: { "omp-rails": { rigor: "strict" } } }, null, 2) + "\n",
+          });
+        }
         if (all.includes("Retryable status ping")) {
           if (last?.role === "tool") return sseText(`Ping attempt ${retryableActionAttempts} finished.`);
           retryableActionAttempts += 1;
@@ -2591,7 +2590,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         if (txt.includes("写回已拦截")) blockedUnpreviewedSpecApply = true;
         if (sameTurnApplyAfterPreview) {
           sameTurnApplyAfterPreview = false;
-          return sseToolCall("m-s16-spec-apply-sameturn", "dag_apply", { action: "apply" });
+          return sseToolCall("m-s16-spec-apply-sameturn", "dag_apply", { action: "apply", summary: "写入严格模式项目配置覆盖" });
         }
         return sseText("已执行。");
       }
@@ -2622,8 +2621,14 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           steps: [{ id: "spec", title: "Spec v2", goal: "Update SPEC.md v2", mode: "write" }],
         });
       }
-      if (prompt.includes("跳过预览直接写回 SPEC")) return sseToolCall("m-s16-spec-unprev", "dag_apply", { action: "apply" });
-      if (prompt.includes("预览并确认写回 SPEC")) {
+      if (prompt.includes("第3b步：更新 .omp/plugin-overrides.json")) {
+        return sseToolCall("m-s16-ov", "dag_run", {
+          goal: "Update .omp/plugin-overrides.json",
+          steps: [{ id: "ov", title: "Overrides", goal: "Update .omp/plugin-overrides.json", mode: "write" }],
+        });
+      }
+      if (prompt.includes("跳过预览直接写回配置")) return sseToolCall("m-s16-spec-unprev", "dag_apply", { action: "apply" });
+      if (prompt.includes("预览并确认写回配置")) {
         sameTurnApplyAfterPreview = true;
         return sseToolCall("m-s16-spec-prev", "dag_apply", { action: "preview" });
       }
@@ -2685,31 +2690,46 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         waitForState(() => !existsSync(path.join(cwd, "metric_engine.sh")) && !existsSync(path.join(cwd, "metrics_summary.md")), "s16 undo restored workspace"),
       ]);
 
-      // Stage 3: Protected SPEC.md under strict rigor -> held -> unpreviewed apply blocked -> A3 same-turn preview -> apply via host confirm
-      const s3 = waitForNext((e) => e.type === "session_settled", "s16 spec held settled");
+      // Stage 3: Planned SPEC.md under strict rigor -> blind-reviewed & auto-applied (0 modals)
+      const s3 = waitForNext((e) => e.type === "session_settled", "s16 spec auto-applied settled");
       await send({ type: "prompt", id: "p-s16-3", message: "第3步：更新 SPEC.md" });
       await Promise.all([
         s3,
         waitForState(() => {
           const st = readRun(cwd);
-          return st.goal === "Update SPEC.md v2" && st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("SPEC.md");
-        }, "s16 SPEC.md held for confirmation"),
+          return st.goal === "Update SPEC.md v2" && st.status === "applied" && st.autoApplied === true;
+        }, "s16 planned SPEC.md auto-applied"),
       ]);
-      assert.ok(readFileSync(path.join(cwd, "SPEC.md"), "utf8").includes("v1"), "SPEC.md must remain v1 before preview & confirm");
+      assert.ok(readFileSync(path.join(cwd, "SPEC.md"), "utf8").includes("v2"), "planned SPEC.md v2 must auto-apply after strict blind review");
+      assert.equal(confirmModals, 0, "planned SPEC.md must not open a confirm modal");
 
-      const s3Block = waitForNext((e) => e.type === "session_settled", "s16 unpreviewed spec blocked");
-      await send({ type: "prompt", id: "p-s16-3b", message: "跳过预览直接写回 SPEC" });
+      // Stage 3b: Hard-protected .omp/plugin-overrides.json -> held -> unpreviewed apply blocked -> preview -> apply(summary) modal
+      const s3o = waitForNext((e) => e.type === "session_settled", "s16 overrides held settled");
+      await send({ type: "prompt", id: "p-s16-3o", message: "第3b步：更新 .omp/plugin-overrides.json" });
+      await Promise.all([
+        s3o,
+        waitForState(() => {
+          const st = readRun(cwd);
+          return st.goal === "Update .omp/plugin-overrides.json" && st.status === "ready_to_apply"
+            && st.autoApplyHoldReason?.includes(".omp/plugin-overrides.json");
+        }, "s16 overrides held for confirmation"),
+      ]);
+      assert.equal(existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), false, "overrides must not exist before confirm");
+
+      const s3Block = waitForNext((e) => e.type === "session_settled", "s16 unpreviewed overrides blocked");
+      await send({ type: "prompt", id: "p-s16-3b", message: "跳过预览直接写回配置" });
       await s3Block;
-      assert.equal(blockedUnpreviewedSpecApply, true, "unpreviewed apply on SPEC.md must be blocked");
+      assert.equal(blockedUnpreviewedSpecApply, true, "unpreviewed apply on .omp/plugin-overrides.json must be blocked");
       assert.equal(confirmModals, 0);
 
       const s3Apply = waitForNext((e) => e.type === "session_settled", "s16 preview+apply settled");
-      await send({ type: "prompt", id: "p-s16-3c", message: "预览并确认写回 SPEC" });
+      await send({ type: "prompt", id: "p-s16-3c", message: "预览并确认写回配置" });
       await Promise.all([
         s3Apply,
-        waitForState(() => readFileSync(path.join(cwd, "SPEC.md"), "utf8").includes("v2"), "s16 SPEC.md v2 applied"),
+        waitForState(() => existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), "s16 overrides applied"),
       ]);
-      assert.equal(confirmModals, 1, "A3 same-turn preview -> apply on SPEC.md must invoke exactly 1 host confirm modal");
+      assert.equal(confirmModals, 1, "A3 same-turn preview -> apply on .omp/plugin-overrides.json must invoke exactly 1 host confirm modal");
+      assert.ok(lastConfirmMessage.includes("变更要点：\n写入严格模式项目配置覆盖"), "confirm modal must display passed plain-language summary");
 
       // Stage 4: Strict mode="action" retryable transient recovery vs retryable:false one-shot reconciliation via host select
       const s4 = waitForNext((e) => e.type === "session_settled", "s16 action waiting_decision settled");

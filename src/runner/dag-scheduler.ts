@@ -160,7 +160,7 @@ export class DagScheduler {
     run.interrupted = !stepId && interrupted && run.status === "paused" ? true : undefined;
     this.persist(); return run;
   }
-  async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[]): Promise<RunState> {
+  async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[], autoResumedTurn?: number | null): Promise<RunState> {
     const run = this.prepareMutableRun("恢复");
     if (runtime) this.runtime = runtime;
     if (!stepId && isAwaitingWinnerSelect(run)) {
@@ -182,6 +182,7 @@ export class DagScheduler {
     applyUserBrief(run, humanPrompts);
     ready.forEach(store.resumeStep);
     if (stepId) restoreSkippedDependents(run.steps, new Set([stepId]), "paused");
+    if (autoResumedTurn !== undefined) run.autoResumedTurn = autoResumedTurn ?? undefined;
     run.ownerPid = process.pid; run.error = undefined; run.interrupted = undefined; run.status = "running";
     if (!ready.length && !hasReadyPending) await this.finalizeIfSettled();
     else { this.persist(); this.kickSchedule(); }

@@ -1,7 +1,9 @@
 import path from "node:path";
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { checkEvidence, extractMarkdownToc, type UpstreamDeliverable } from "../core/deliverable.ts";
-import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
+import {
+  collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules,
+} from "../core/doc-governance.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
 import {
   addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
@@ -220,9 +222,17 @@ function appendReceiptReviewSection(
   }
   sections.push(lines.join("\n"));
 }
+function touchesRuleOrSpecDoc(step: { changedFiles?: readonly string[] }, diffPatch?: string): boolean {
+  if (step.changedFiles?.some(isRuleOrSpecDocPath)) return true;
+  if (!diffPatch) return false;
+  for (const m of diffPatch.matchAll(/^diff --(?:git|cow) a\/(\S+)/gm)) {
+    if (m[1] && isRuleOrSpecDocPath(m[1])) return true;
+  }
+  return false;
+}
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
-    & Partial<Pick<StepState, "mode" | "retryable" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
+    & Partial<Pick<StepState, "mode" | "retryable" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
   visionCapable?: boolean; specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
@@ -238,6 +248,14 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   if (input.specPath) {
     const extra = input.localSpecPath ? ` (local scope spec also present: ${input.localSpecPath} — \`read\` both)` : "";
     sections.push(`Project intent spec: ${input.specPath}${extra} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`);
+  }
+  if (touchesRuleOrSpecDoc(input.step, input.diffPatch)) {
+    sections.push(
+      "Governance & spec integrity: this diff modifies AGENTS.md, CLAUDE.md, or SPEC docs. Cross-check every added or changed rule, "
+        + "constraint, and default against the verbatim User request and Confirmed human decisions — REVISE or FAIL if it silently bakes "
+        + "unconfirmed open design forks into binding hard rules instead of marking them [待确认] / open questions "
+        + "(factual status updates of verified repo work are allowed).",
+    );
   }
   if (input.step.acceptance?.length) {
     sections.push(`Acceptance criteria (verify every item against the deliverable and workspace files; FAIL if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`);

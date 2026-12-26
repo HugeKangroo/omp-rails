@@ -3,10 +3,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveCommonWriteAncestor } from "../core/dag-graph.ts";
-import {
-  hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, resolveSafeScopeDir,
-  SAFE_RUN_ID_RE, safeLstat, safeRealpath,
-} from "../core/paths.ts";
+import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath } from "../core/paths.ts";
 import type { ConflictSources, RunState, StepState, WorkspaceDriverKind } from "../core/types.ts";
 import * as gitIso from "./git-iso.ts";
 import { isCacheBaseWritable, resolveCowProjectCacheBase, resolveWorkspaceTargetRoot } from "./iso-clone.ts";
@@ -30,8 +27,7 @@ export const hostGitBaseCommit = (run: Pick<RunState, "isGitRepo" | "workspaceDr
   if (!gitIso.hasGitRunStore(run.workspaceCacheDir)) return /^[a-f0-9]{40}$/.test(run.baseCommit) ? run.baseCommit : undefined;
   return gitIso.readGitRunMeta(run.workspaceCacheDir).hostBaseCommit;
 };
-export const hasHostGitBaseCommit = (run: Pick<RunState, "isGitRepo" | "workspaceDriver" | "workspaceCacheDir" | "baseCommit">): boolean =>
-  Boolean(hostGitBaseCommit(run));
+export const hasHostGitBaseCommit = (run: Parameters<typeof hostGitBaseCommit>[0]): boolean => Boolean(hostGitBaseCommit(run));
 export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): string =>
   run.scopeDir ? path.join(run.cwd, run.scopeDir) : run.cwd;
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>
@@ -120,10 +116,9 @@ export function ensureRunWorkspaceBaseline(run: RunState, isProjectTrusted = tru
   Object.assign(run, initializeRunWorkspace(probe, run.runId, true, isProjectTrusted));
   for (const s of run.steps) if (s.worktreePath && !existsSync(s.worktreePath)) s.worktreePath = undefined;
 }
-export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): worktrees.WorktreeHandle =>
-  isOvnfsRun(run)
-    ? ovnfsIso.ovnfsCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
-    : gitIso.attachGitIsoWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseCommit: baseRef });
+export const createStepWorkspace = (run: RunState, stepId: string, baseRef: string): worktrees.WorktreeHandle => isOvnfsRun(run)
+  ? ovnfsIso.ovnfsCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseRef })
+  : gitIso.attachGitIsoWorkspace({ cacheDir: run.workspaceCacheDir!, kind: "step", id: stepId, baseCommit: baseRef });
 function extractLegacyGitCandidate(repoRoot: string, baseRef: string): worktrees.WorktreeHandle {
   const dir = mkdtempSync(path.join(tmpdir(), "rails-legacy-prev-"));
   const idx = `${dir}.index`, gitDir = path.join(repoRoot, ".git"), env = { ...process.env, GIT_INDEX_FILE: idx };
@@ -141,12 +136,9 @@ export const createInternalWorkspace = (
     : (gitIso.hasGitRunStore(run.workspaceCacheDir)
       ? gitIso.attachGitIsoWorkspace({ cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseCommit: baseRef, skipFullClone: tag === "preview" })
       : extractLegacyGitCandidate(run.cwd, baseRef));
-export const mergeWorkspaceSnapshots = (
-  run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean },
-): worktrees.MergeResult =>
-  isOvnfsRun(run)
-    ? ovnfsIso.ovnfsMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options)
-    : worktrees.mergeCommitsIntoWorktree(workDir, parentRefs, options);
+export const mergeWorkspaceSnapshots = (run: RunState, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options?: { keepConflicts?: boolean }): worktrees.MergeResult => isOvnfsRun(run)
+  ? ovnfsIso.ovnfsMergeSnapshots(run.workspaceCacheDir!, workDir, commonBaseRef, parentRefs, options)
+  : worktrees.mergeCommitsIntoWorktree(workDir, parentRefs, options);
 export function mergeStepsIntoWorkDir(
   run: RunState, workDir: string, branchSteps: readonly StepState[], keepConflicts = false,
 ): worktrees.MergeResult & { conflictSources?: ConflictSources } {
@@ -170,16 +162,12 @@ export function mergeStepsIntoWorkDir(
   }
   return { ok: true, headSha, conflictFiles: [] };
 }
-export const sealWorkspaceStep = (
-  run: RunState, workDir: string, stepId: string, title: string, baseRef?: string, isMerge = false, prevRef?: string,
-): worktrees.CommitStepResult =>
-  isOvnfsRun(run)
-    ? ovnfsIso.ovnfsSealStepChanges(run.workspaceCacheDir!, workDir, stepId, title, baseRef ?? run.baseCommit!, isMerge, prevRef)
-    : worktrees.commitStepChanges(workDir, stepId, title, baseRef);
-export const findWorkspaceConflicts = (run: RunState, workDir: string, files: readonly string[], baseRef?: string): string[] =>
-  isOvnfsRun(run)
-    ? ovnfsIso.ovnfsFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef)
-    : worktrees.findUnresolvedConflictFiles(workDir, files, baseRef);
+export const sealWorkspaceStep = (run: RunState, workDir: string, stepId: string, title: string, baseRef?: string, isMerge = false, prevRef?: string): worktrees.CommitStepResult => isOvnfsRun(run)
+  ? ovnfsIso.ovnfsSealStepChanges(run.workspaceCacheDir!, workDir, stepId, title, baseRef ?? run.baseCommit!, isMerge, prevRef)
+  : worktrees.commitStepChanges(workDir, stepId, title, baseRef);
+export const findWorkspaceConflicts = (run: RunState, workDir: string, files: readonly string[], baseRef?: string): string[] => isOvnfsRun(run)
+  ? ovnfsIso.ovnfsFindUnresolvedConflicts(run.workspaceCacheDir!, workDir, files, baseRef)
+  : worktrees.findUnresolvedConflictFiles(workDir, files, baseRef);
 export const listWorkspaceUnmergedPaths = (run: RunState, workDir: string): string[] =>
   isOvnfsRun(run) ? ovnfsIso.ovnfsListUnmergedPaths(run.workspaceCacheDir!, workDir) : worktrees.listUnmergedConflictPaths(workDir);
 export const listWorkspaceIgnoredFiles = (run: RunState, workDir: string): string[] =>

@@ -373,7 +373,7 @@ describe("F6-F11 delivery & review regressions", () => {
     expect(notices).toHaveLength(4);
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", autoAppliedRun, { liveTransition: true });
     expect(notices).toHaveLength(5);
-    expect(notices[4]!.msg).toContain("安全写回");
+    expect(notices[4]!.msg).toContain("后台任务已完成并写回 2 个文件");
     syncHostStatusUi({ ui: makeUi(), cwd: "/tmp/f9-dedup" }, "rails", autoAppliedRun, { liveTransition: true });
     expect(notices).toHaveLength(5);
   });

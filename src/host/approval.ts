@@ -10,7 +10,7 @@ import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 interface HostApplyApprovalInput extends SensitiveScope {
-  repoKey: string; run: RunState; changedFiles: readonly string[];
+  repoKey: string; run: RunState; changedFiles: readonly string[]; summary?: string;
   docDriftSummary?: string; inputEdits?: readonly string[]; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 interface HostApplyApprovalResult { approved: boolean; reason?: string; }
@@ -79,13 +79,18 @@ function describeApplyConfirmReason(input: HostApplyApprovalInput): string {
   return input.run.autoApplyHoldReason || "本次设为手动确认后写入";
 }
 
+function cleanApprovalSummary(raw?: string): string {
+  return raw ? raw.trim().replace(/\n{3,}/g, "\n\n").slice(0, 900) : "";
+}
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   const hasSensitive = input.sensitiveFiles.length > 0, title = hasSensitive ? "确认写入受保护文件" : "确认写入本地改动";
   const lines = [`原因：${describeApplyConfirmReason(input)}`, `改动（${input.changedFiles.length} 个文件）：${formatFileList(input.changedFiles, 12)}`];
+  const summary = cleanApprovalSummary(input.summary);
+  if (summary) lines.push(`变更要点：\n${summary}`);
   if (hasSensitive && input.inputEdits?.length) lines.push(`叠加未提交文件：${formatFileList(input.inputEdits)}`);
   if (input.unverified?.length) lines.push(`未核验（${input.unverified.length} 项）：${formatFileList(input.unverified, 3)}`);
   if (input.unrestorableFiles?.length) lines.push(`⚠️ 不可一键撤回：${input.unrestorableFiles.join(", ")}（请先自行备份）`);
-  lines.push(input.unrestorableFiles?.length ? "点 Yes：写入本地文件（上述文件不可自动撤回）；点 No：保持原样。" : "点 Yes：写入本地文件（可随时说“撤回”还原）；点 No：保持原样。");
+  lines.push(input.unrestorableFiles?.length ? "点 Yes：写入本地文件（上述文件不可自动撤回）；点 No：保持原样。" : "点 Yes：写入本地文件；点 No：保持原样。");
   return promptHostConfirm(ctx, {
     title, body: lines.join("\n"),
     noUiReason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"

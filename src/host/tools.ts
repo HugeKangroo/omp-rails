@@ -12,7 +12,7 @@ import { errText, isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunStat
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { isRunActive } from "../runner/run-lock.ts";
-import { assertCanStartNewRun, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
+import { assertCanStartNewRun, checkUnattendedFailedResume, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
 import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
@@ -21,10 +21,8 @@ import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
 import { buildDagApplyTool, buildStepSchema, makeSchemaKit, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
-  runId: string; questions: Set<string>; answering?: boolean;
-  paused: Set<string | undefined>;
-  questionsByRun?: Map<string, Set<string>>;
-  pausedByRun?: Map<string, Set<string | undefined>>;
+  runId: string; questions: Set<string>; answering?: boolean; paused: Set<string | undefined>;
+  questionsByRun?: Map<string, Set<string>>; pausedByRun?: Map<string, Set<string | undefined>>;
 }
 export interface ToolBindingDeps extends HostBindings { pi: any; sessionNonce?: string; currentReply?: () => ReplyScope | undefined; }
 const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() : "";
@@ -32,7 +30,7 @@ const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6),
 const DAG_RUN_DESCRIPTION =
   "Isolated execution & blind-review engine (code, docs, research, ops). "
   + "Main session handles planning, decomposition, and coordination; delegate analysis, checks, edits, and external ops here "
-  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, reviews, auto-applies ordinary files with undo). "
+  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, reviews, auto-applies verified edits). "
   + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
   + "# Parallel-First Decomposition\n"
   + "- Need repo facts first? Spawn `task(agent='scout')` and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
@@ -120,12 +118,19 @@ function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unkno
     ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy)
     : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
   buildDagSteps(steps, settings.actionRetry);
-  const pool = deps.getPlanPool?.(cwd, ctx);
+  const pool = deps.getPlanPool?.(cwd, ctx), turnState = deps.getTurnState?.();
+  const unattended = Boolean(deps.currentReply && !deps.currentReply() && !turnState?.lastPromptAt);
+  const currentTurn = turnState?.turn ?? -1;
+  const isSameTurnExhausted = (r: RunState | null | undefined) =>
+    Boolean(unattended && r?.status === "failed" && r.autoResumedTurn !== undefined && r.autoResumedTurn === currentTurn);
+  const exhaustedMsg = (id: string) => `启动已拦截：计划 ${id} 自动重试 1 次后仍失败，请先向用户汇报原因并等待指示，勿自动重开新计划。`;
   if (pool) {
-    const runs = pool.hydrate(cwd);
+    const runs = pool.hydrate(cwd), exhausted = runs.find(isSameTurnExhausted);
+    if (exhausted) return { blockedResult: textResult(exhaustedMsg(exhausted.runId), { blocked: true }) };
     return { opt: { ...opt, deliveryPolicy }, template, steps, pool, brief: deps.currentPrompts?.(cwd, params, runs) };
   }
   const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
+  if (isSameTurnExhausted(existing)) return { blockedResult: textResult(exhaustedMsg(existing!.runId), { blocked: true }) };
   assertCanStartNewRun(existing);
   return { opt: { ...opt, deliveryPolicy }, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
 }
@@ -144,7 +149,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),
       applyMode: option(["auto", "confirm"],
-        "Optional: omit/'auto' (default, auto-applies verified ordinary files with 1-click undo; protected files & uncommitted overlays auto-enforce confirm) or 'confirm' ONLY when user asks to preview first."),
+        "Optional: omit/'auto' (default, auto-applies verified edits including planned AGENTS.md/SPEC.md/.omp/skills; "
+        + "overrides, unplanned rule edits & dirty overlays auto-hold) or 'confirm' ONLY when user explicitly asks to preview before writing."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
@@ -193,12 +199,12 @@ const scopeQuestions = (scope: ReplyScope, runId: string): Set<string> | undefin
   scope.questionsByRun ? scope.questionsByRun.get(runId) : (scope.runId === runId ? scope.questions : undefined);
 const scopePaused = (scope: ReplyScope, runId: string): Set<string | undefined> | undefined =>
   scope.pausedByRun ? scope.pausedByRun.get(runId) : (scope.runId === runId ? scope.paused : undefined);
+const hasHumanRunScope = (scope: ReplyScope | undefined, runId: string): boolean =>
+  Boolean(scope && (scopePaused(scope, runId) || scopeQuestions(scope, runId) || scope.runId === runId));
 function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepState, lastPromptAt?: number) {
   if (target.decision && lastPromptAt !== undefined && target.decision.askedAt > lastPromptAt) return "请先向用户转述最新问题，等待下一轮答复。";
   if (!scope) return;
-  if (!scopeQuestions(scope, run.runId)?.has(questionKey(target))) {
-    return "问题已变化，请核对当前仍需用户决定的事项。";
-  }
+  if (!scopeQuestions(scope, run.runId)?.has(questionKey(target))) return "问题已变化，请核对当前仍需用户决定的事项。";
 }
 function controlResult(
   deps: ToolBindingDeps, ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false,
@@ -210,7 +216,7 @@ function controlResult(
 }
 interface PlanControl {
   scheduler: DagScheduler; runtime: SchedulerRuntime; params: Record<string, unknown>; stepId?: string;
-  scope?: ReplyScope; brief?: ReturnType<NonNullable<HostBindings["currentPrompts"]>>;
+  scope?: ReplyScope; brief?: ReturnType<NonNullable<HostBindings["currentPrompts"]>>; pool?: SessionPlanPool;
 }
 async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
@@ -246,7 +252,6 @@ async function answerWaitingStep(
   if (!waiting && scope) scopeQuestions(scope, curRun.runId)?.delete(priorKey);
   return { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
 }
-
 async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   const { scheduler, runtime, params, stepId, scope, brief } = req, ctx = runtime.hostCtx, ans = trimStr(params?.answer);
   if (!ans) return textResult("错误：action='answer' 必须提供用户的明确回复 answer。");
@@ -259,6 +264,7 @@ async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   if (params.applyMode === "confirm") runtime.canAutoApply = undefined;
   const out = await answerWaitingStep(req, curRun, waitTarget, ans, brief?.humanPrompts);
   if ("direct" in out) return out.direct;
+  out.run.autoResumedTurn = undefined;
   brief?.consume(out.run.runId);
   return controlResult(deps, ctx, runtime.settings, out.run, out.heading, scope, out.blocked);
 }
@@ -273,27 +279,37 @@ function controlStatus(run: RunState | null, stepId?: string, pool?: SessionPlan
   if (stepId && !step) return textResult(`未找到步骤 "${stepId}"。请使用步骤 id，省略 stepId 可查看整份计划。`);
   return textResult([step ? formatStepDetail(run, step) : formatCompactStatus(run), nextActionHint(run)].filter(Boolean).join("\n"));
 }
-
-async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief }: PlanControl) {
+function checkResumeTurnGate(
+  deps: ToolBindingDeps, cur: RunState | null, params: Record<string, unknown>, stepId: string | undefined, scope: ReplyScope | undefined, pool?: SessionPlanPool,
+): { blocked?: string; autoResumedTurn?: number | null } {
+  const humanScope = cur ? hasHumanRunScope(scope, cur.runId) : false;
+  if (deps.currentReply && !cur?.interrupted && !humanScope) {
+    const blockedWait = !params.runId && pool?.listRuns().some((r) => r.status === "waiting_decision" || r.status === "running");
+    const unattended = blockedWait ? "deny" : checkUnattendedFailedResume(cur, stepId);
+    if (unattended === "exhausted") return { blocked: "恢复已拦截：当前失败计划已自动重试过 1 次仍未通过，请向用户如实汇报失败原因并等待指示（勿自动重开新 dag_run）。" };
+    if (unattended !== "allow") return { blocked: "恢复已拦截：需要用户明确要求继续当前任务。" };
+    return { autoResumedTurn: deps.getTurnState?.().turn ?? -1 };
+  }
+  const paused = cur && scope ? scopePaused(scope, cur.runId) : undefined;
+  return paused?.size && (!stepId || paused.has(undefined) || paused.has(stepId))
+    ? { blocked: "恢复已拦截：本轮已要求暂停。其余工作请指定 stepId 单独恢复。" }
+    : { autoResumedTurn: humanScope ? null : undefined };
+}
+async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params, stepId, scope, brief, pool }: PlanControl) {
   let run: RunState, heading: string;
   if (params.action === "select") {
     if (!stepId) throw new Error('action="select" 必须指定胜出分支的 stepId。');
     run = await scheduler.selectWinner(stepId, runtime, brief?.humanPrompts);
     heading = `已选定胜出分支 ${run.selectedWinnerStepId ?? stepId} 并淘汰其余分支。`;
   } else if (params.action === "resume") {
-    const cur = scheduler.getRun();
-    if (deps.currentReply && !cur?.interrupted && (!scope || !cur || (!scopePaused(scope, cur.runId) && !scopeQuestions(scope, cur.runId) && scope.runId !== cur.runId))) {
-      return textResult("恢复已拦截：需要用户明确要求继续当前任务。", { blocked: true });
-    }
-    const paused = cur && scope ? scopePaused(scope, cur.runId) : undefined;
-    if (paused?.size && (!stepId || paused.has(undefined) || paused.has(stepId))) {
-      return textResult("恢复已拦截：本轮已要求暂停。其余工作请指定 stepId 单独恢复。", { blocked: true });
-    }
-    run = await scheduler.resumeRun(runtime, true, stepId, brief?.humanPrompts);
+    const gate = checkResumeTurnGate(deps, scheduler.getRun(), params, stepId, scope, pool);
+    if (gate.blocked) return textResult(gate.blocked, { blocked: true });
+    run = await scheduler.resumeRun(runtime, true, stepId, brief?.humanPrompts, gate.autoResumedTurn);
     heading = "已从保留现场恢复。";
   } else {
-    const steps = parseStepsParam(params.steps);
+    const steps = parseStepsParam(params.steps), cur = scheduler.getRun();
     if (params.applyMode != null && params.applyMode !== "confirm") return textResult("追加时只允许收紧为 confirm。");
+    if (cur && hasHumanRunScope(scope, cur.runId)) cur.autoResumedTurn = undefined;
     run = scheduler.extendRun(steps, runtime, params.applyMode === "confirm" ? "confirm" : undefined, brief?.humanPrompts);
     heading = `已追加 ${steps.length} 个下游步骤。`;
   }
@@ -343,7 +359,7 @@ async function executeDagControl(deps: ToolBindingDeps, params: Record<string, u
     if (action !== "resume" && action !== "extend" && action !== "select" && action !== "answer") return textResult(`未知 action "${action}"。`);
     const s = resolveHostTarget(deps, cwd, ctx, action === "extend" ? "mutate" : action, runId, stepId);
     if (!s) return textResult("当前项目没有任务计划。");
-    const request: PlanControl = { scheduler: s, runtime, params, stepId, scope, brief: deps.currentPrompts?.(cwd, params) };
+    const request: PlanControl = { scheduler: s, runtime, params, stepId, scope, brief: deps.currentPrompts?.(cwd, params), pool };
     if (action !== "answer") return await continuePlan(deps, request);
     if (scope?.answering) return textResult("请等待上一条答复处理完成后，再分别转交其余答复。", { blocked: true });
     if (scope) scope.answering = true;

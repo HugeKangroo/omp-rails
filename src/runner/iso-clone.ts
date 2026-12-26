@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
-  chmodSync, constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync,
+  chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readlinkSync,
   renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -16,9 +16,7 @@ const SKIP_BRIDGE_NAMES = new Set([
   ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
   ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage",
 ]);
-const SMALL_BRIDGE_FILE_BYTES = 16 * 1024 * 1024;
-const MAX_BRIDGE_ENTRIES = 4_096;
-const MAX_BRIDGE_DIR_CHILDREN = 2_048;
+const SMALL_BRIDGE_FILE_BYTES = 16 * 1024 * 1024, MAX_BRIDGE_ENTRIES = 4_096, MAX_BRIDGE_DIR_CHILDREN = 2_048;
 export const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;
 
 export interface WorkspaceBridgeOptions { stripSecrets?: boolean; }
@@ -54,10 +52,7 @@ export function inspectOvnfsReadiness(ompSettings?: any): OvnfsReadiness {
   const onPath = configuredPath ? null : Bun.which("ovnfs");
   const candidates: Array<{ bin: string; viaFallback: boolean }> = configuredPath
     ? [{ bin: configuredPath, viaFallback: false }]
-    : [
-        ...(onPath ? [{ bin: onPath, viaFallback: false }] : []),
-        ...(fallback && existsSync(fallback) && fallback !== onPath ? [{ bin: fallback, viaFallback: true }] : []),
-      ];
+    : [...(onPath ? [{ bin: onPath, viaFallback: false }] : []), ...(fallback && existsSync(fallback) && fallback !== onPath ? [{ bin: fallback, viaFallback: true }] : [])];
   let broken: { bin: string; reason: string } | undefined;
   for (const c of candidates) {
     const p = probeOvnfsBin(c.bin);
@@ -85,17 +80,14 @@ export function copyEntryAtomic(
     apply?.touched.add(rel);
     return;
   }
-  const st = lstatSync(src);
+  const st = safeLstat(src)!;
   mkdirSync(path.dirname(dst), { recursive: true });
   const tmp = `${dst}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
   try {
     if (st.isSymbolicLink()) symlinkSync(normalizeInRootSymlink(srcRoot, rel, readlinkSync(src)), tmp);
-    else {
-      copyFileSync(src, tmp, constants.COPYFILE_FICLONE);
-      chmodSync(tmp, st.mode & 0o777);
-    }
+    else { copyFileSync(src, tmp, constants.COPYFILE_FICLONE); chmodSync(tmp, st.mode & 0o777); }
     apply?.beforeWrite(rel);
-    if (lstatSync(dst, { throwIfNoEntry: false })?.isDirectory()) {
+    if (safeLstat(dst)?.isDirectory()) {
       if (apply) rmdirSync(dst); else rmSync(dst, { recursive: true });
       apply?.touched.add(rel);
     }
@@ -113,7 +105,7 @@ export function resolveWorkspaceTargetRoot(cwd: string, scopeDir?: string): { ok
     if (resolved.escapesWorkspace || !resolved.relPath || resolved.relPath === ".") {
       return { ok: false, error: `scopeDir "${scopeDir}" 越界或无效，必须指向当前目录内部的真实子目录。` };
     }
-    if (!lstatSync(resolved.resolvedPath, { throwIfNoEntry: false })?.isDirectory()) return { ok: false, error: `scopeDir "${scopeDir}" 不存在或不是目录。` };
+    if (!safeLstat(resolved.resolvedPath)?.isDirectory()) return { ok: false, error: `scopeDir "${scopeDir}" 不存在或不是目录。` };
     target = resolved.resolvedPath; scopeRel = resolved.relPath;
   }
   const realTarget = safeRealpath(target), realHome = safeRealpath(homedir());
@@ -244,9 +236,7 @@ export function removeCacheRunDir(cacheDir?: string): void {
   if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return;
   const parent = path.dirname(safeRealpath(cacheDir));
   safeRemoveTree(cacheDir);
-  try {
-    if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent);
-  } catch (err) { void err; }
+  try { if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent); } catch (err) { void err; }
 }
 export function pruneOrphanCacheDirs(targetRoot: string, keepRunIds: ReadonlySet<string>): number {
   const base = resolveCowProjectCacheBase(targetRoot);

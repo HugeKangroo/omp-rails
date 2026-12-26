@@ -1,6 +1,6 @@
 import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
-import { collectRunImmutableViolations, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
-import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
+import { collectAutoApplyApprovalHolds, collectRunImmutableViolations, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { parentEscapesWorkspace, readOptionalText, resolveSafeScopeDir } from "../core/paths.ts";
 import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import {
@@ -255,12 +255,25 @@ function finalizeApply(
   }
   return { error, appliedFiles: workspace.toProjectRelPaths(run, written), shouldCleanup: !error && applied.ok && !unknown.length };
 }
+function collectRunApprovalHolds(
+  run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight,
+): string[] {
+  const brief = (run.userBrief ?? readOptionalText(run.userBriefPath) ?? "").trim();
+  return collectAutoApplyApprovalHolds({
+    cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot: candidateDir,
+    changedFiles, isProjectTrusted, governance, planTexts: brief ? [brief] : [],
+    writeStepTexts: passedWriteSteps(run).map((s) => `${s.title}\n${s.goal}`),
+  });
+}
 function checkPatchApproval(
   run: RunState, isProjectTrusted: boolean, approved: ApprovedApplyTarget, canAutoApply?: () => boolean, candidateDir?: string,
 ): string | undefined {
   if (canAutoApply && (run.applyMode !== "auto" || !canAutoApply())) return "当前会话不再满足自动写回条件";
   const current = inspectRunGovernance(run, isProjectTrusted, approved.changedFiles, candidateDir);
   if (sensitiveKey(current) !== approved.sensitiveKey) return "受保护文件或符号链接映射已变化，请重新预览并确认。";
+  if (canAutoApply && collectRunApprovalHolds(run, isProjectTrusted, approved.changedFiles, candidateDir, current).length > 0) {
+    return "受保护文件审批规则已变化，请重新预览并确认。";
+  }
 }
 function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
   const violated = collectRunImmutableViolations(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths, workspace.toProjectRelPaths(run, files), run.scopeDir);
@@ -343,9 +356,8 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     const changed = previewRes.preview?.changedFiles ?? [], drift = workspace.checkWorkspaceBaselineDrift(run, changed);
     if (drift) return hold(drift);
     if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);
-    const { sensitiveFiles, sensitiveLinks = [] } = previewRes.governance;
-    const blocked = new Set([...sensitiveFiles, ...sensitiveLinks]);
-    if (blocked.size) return hold(`改动触及受保护规范/配置文件（${[...blocked].join(", ")}），需人工确认`);
+    const holds = collectRunApprovalHolds(run, isProjectTrusted, changed, undefined, previewRes.governance);
+    if (holds.length) return hold(`改动触及需确认的受保护配置或未声明规范文件（${holds.join(", ")}），需人工确认`);
     if (!changed.length) return hold("缺少可预览的文件改动");
     const reason = missingAutoEvidence(run, changed);
     if (reason) return hold(reason);

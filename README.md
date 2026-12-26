@@ -28,7 +28,7 @@ omp
 
 - `rails` 作为交互式 OMP 的衍生与加强，**尊重并直接运行在你的 OMP 原生权限与配置之上**（通用命令准入、危险命令拦截与 `git push` 审批均统一由 OMP 原生 `tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor` 接管）；主会话保留无次数/字数截断的具体文件 `read`（支持具体文件、图片预览、报告与 `skill://`/`proc://`）、只读专员窄口 `task`（如内置 `scout`，经 `discoverAgents` + `isReadOnlyAgent` 机械校验并禁 `isolated`/自定义 `tools`）、宿主元工具与本地 Git `bash`，将全仓搜索工具（`glob`/`find`/`grep`/`ast_grep`）与目录列举 `read(目录)` 归口至只读 `scout` 侦察汇总，并隐藏或拦截直接落盘写工具（`write`/`edit`/`ast_edit`/`patch`、可写 `task`、`eval`、`lsp`/`debug`/MCP 与非 Git 命令），引导改写、多路独立任务并行编排（不限于代码，含文档/调研/运维/分析）与深度交付走 `dag_run` 拿隔离、独立盲审与备份一键撤回，同时在全模式守住受保护治理文件、活跃任务基线漂移与一次性外部防重放四条核心红线。`strict_coordinator` 保持严格全隐藏，作为测试与护栏验证接口。
 - **隔离后端默认首选 `ovnfs`（完整功能前置依赖，对齐 OMP `isolation.backend: auto` 与 `ovnfs.path`）**：安装 `ovnfs` 后，无论干净/脏/无提交的 Git 仓、非 Git 目录还是 `scopeDir` 子目录，均以毫秒级写时复制虚拟 checkout 隔离，原生自带 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules`（`.ompignore` 与不可信项目秘钥通过 `hidden` 规则隐藏），且这些忽略项不会混入候选交付差异。未安装 `ovnfs` 时，整仓 Git 自动回退到外部私有裸仓 + detached worktree + 轻量环境桥接；非 Git 目录与 `scopeDir` 写步骤会提示安装 `ovnfs` 或先 `git init`（纯只读步骤不受影响）。**若已安装或配置了 `ovnfs` 但二进制损坏或守护进程启动失败，系统不会静默掩盖**：Git 仓临时降级的同时会立刻弹出宿主 `warning` 通知，并在 `dag_run`、`/dag`、交付汇报与 `/audit` 中显式展示具体报错与路径。若候选继续修改了已有未提交编辑，先预览并确认；任务开始后这些输入再有变化，写回会停止；撤回恢复写回前的文件，暂存区保持原样。
-- 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均强制受守卫保护，必须经 `dag_run` 隔离修改、预览并由宿主弹窗确认。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
+- 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均禁止直写，必须经 `dag_run` 隔离修改并强制盲审。其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、自定义 `requireApproval: true`、软链别名与未声明夹带的规范改动须预览并弹窗确认（弹窗直接展示变更要点）；`.omp/skills/**`、`.omp/agents/**` 及明确计划的 `AGENTS.md`/`CLAUDE.md`/`SPEC.md` 在校验与盲审通过后自动写回。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
 - 希望从第一次修改就使用后台隔离，可以在 `/settings → Plugins → omp-rails` 选择 `strict_coordinator`。工具列表在下一轮对话时同步。若同步失败，主会话会提示并在下一轮重试。即使写入工具仍暂时可见，严格模式也会在调用时拦截。选择 `off` 会关闭新任务入口和手册注入，仍需收尾的已有任务会保留控制和交付工具。
 - 主会话读完资料可以直接回答，也可以先向你澄清。两种启用模式都不会因为读过文件就自动开一个后台任务。需要独立复核时可以直说“请交给后台核查并独立复核”。后台完成后由主会话汇报，插件保留原始回复和故障说明。审核结果以后台记录为准。
 - `strict_coordinator` 管主会话权限，`rigor=strict` 管后台审核。两者同时开启也允许主会话直接回答纯读问题。直接回答、主会话改写和多步汇总不能仅凭设置视为已审。
@@ -85,7 +85,7 @@ omp
 
   本地体检会查找失效的相对链接、过长文档和重复技能。若已有 `SPEC.md` 或 `docs/SPEC.md`，主会话会收到路径提示。已触发的独立评审会被要求在影响用户目标或行为时读取相关内容。仅存在需求文件不会让每次任务都自动接受盲审。
 
-  受保护范围包括 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json`、指向这些文件的软链和项目另行指定的文件。
+  受保护范围包括 `AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`docs/SPEC.md`、`docs/spec/**`、`.omp/agents/**`、`.omp/skills/**`、`.omp/model-instructions/**`、`.omp/plugin-overrides.json`、指向这些文件的软链和项目另行指定的文件（全部禁直写且必审；其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、自定义 `requireApproval: true`、软链别名及未声明夹带的规范改动须预览并弹窗确认，`.omp/skills/**`、`.omp/agents/**` 及明确计划的 `AGENTS.md`/`CLAUDE.md`/`SPEC.md` 经盲审后自动写回并清晰披露规则变化）。
 
 ### 日常沟通 5 个顺手习惯（少返工、让各类模型都更稳）
 

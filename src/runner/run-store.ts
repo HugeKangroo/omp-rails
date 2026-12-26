@@ -1,10 +1,11 @@
 import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
-import { externalIssue, externalWarning, releasedByReceipt } from "../core/receipts.ts";
+import { blockingReceipt, externalIssue, externalWarning, releasedByReceipt, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
   collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, resolveDeliverableWriteSteps, stepCommands, winnerLineageIds,
@@ -12,10 +13,7 @@ import {
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import {
-  cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace,
-  resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths,
-} from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
 
 export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
@@ -122,6 +120,12 @@ export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "s
   };
   applyUserBrief(run, params.humanPrompts);
   return run;
+}
+export function checkUnattendedFailedResume(run: RunState | null | undefined, stepId?: string): "allow" | "exhausted" | "deny" {
+  if (!run || run.status !== "failed" || run.steps.some((s) => s.status === "paused" || s.status === "waiting_decision")) return "deny";
+  const targets = resumeTargets(run, true, stepId);
+  if (!targets.length || targets.some((s) => s.status === "paused" || requiresReconciliation(s) || Boolean(blockingReceipt(run.steps, s)))) return "deny";
+  return run.autoResumedTurn !== undefined ? "exhausted" : "allow";
 }
 export function resumeTargets(run: RunState, retryFailed: boolean, stepId?: string): StepState[] {
   return targetSteps(run, stepId).filter(step =>
@@ -308,8 +312,13 @@ function formatAppliedOutcome(run: RunState): string {
   const files = f.length ? `（共 ${f.length} 个文件：${f.slice(0, 12).join(", ")}${f.length > 12 ? "…" : ""}）` : "";
   const unverified = collectRunUnverifiedNotes(run);
   const eyeNote = run.autoApplied && unverified.length ? `（含待目检项，请如实转告用户：${unverified.join("；")}）` : "";
+  const ruleDocs = f.filter(isRuleOrSpecDocPath);
+  const ruleNote = run.autoApplied && ruleDocs.length
+    ? `（本次已更新项目规范/需求文件 [${ruleDocs.join(", ")}]：请在回复开头把新增或调整的规则、边界与默认假设逐项说清楚——`
+      + "言简意赅、逻辑清晰、不压缩关键信息、不说内部黑话，便于用户按需局部修正）"
+    : "";
   return run.autoApplied
-    ? `已自动写回工作区${files}${eyeNote}（落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需重复发起校验任务；可说“撤回刚才的改动”尝试还原）。`
+    ? `已自动写回工作区${files}${eyeNote}${ruleNote}（落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需重复发起校验任务）。`
     : `已按确认写回工作区${files}。`;
 }
 export function formatDeliveryOutcome(run: RunState): string {
@@ -322,9 +331,9 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区，尚未写回${why}。请先用 dag_apply(action="preview") 核对差异；`
-      + "只有确认写回一条路径时，在同一轮用业务人话讲清「为何需确认 + 即将生效要点」后直接调用 dag_apply(action=\"apply\") 一轮完成确认"
-      + "（若有可选分支则立刻用原生 ask 给选项点选，不要停轮让用户手打文字确认，也不提内部机制词），或用 discard 放弃。";
+    return `改动暂存于隔离区，尚未写回${why}。请先调 dag_apply(action="preview") 核对差异，`
+      + "再用言简意赅的人话把「为何需确认 + 实际改了哪些规则/配置或文件要点」说清楚（不限条数或行数、不压缩关键信息、不露内部术语），"
+      + '随后在同一轮调 dag_apply(action="apply", summary="...") 发起确认（有 2+ 互斥去向时用原生 ask 点选），或调 discard 放弃。';
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
@@ -340,13 +349,17 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "failed") {
     const passedIds = run.steps.filter((s) => s.status === "passed").map((s) => s.id);
     const failedIds = run.steps.filter((s) => s.status === "failed").map((s) => s.id);
-    const partial = passedIds.length && failedIds.length
+    const exhausted = run.autoResumedTurn !== undefined;
+    const partial = !exhausted && passedIds.length && failedIds.length
       ? `（已通过分支 [${passedIds.join(", ")}] 的成果快照已完整保留，可仅传 stepId="${failedIds[0]}" 调用 dag_control(action="resume") 单独重试受阻步骤，勿整单取消重做）`
       : "";
+    const tail = exhausted
+      ? "已自动重试 1 次仍未通过，请直接向用户汇报失败原因并等待指示（勿继续自动重试或重开新 dag_run）。"
+      : `${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。`;
     return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。`
       + "若已有可用业务结论或已通过成果，首段先用人话给结论，再简明交代失败步骤、原因与影响（勿藏在底部注释）；"
       + "仅在存在 2+ 真正互斥的去向时先铺背景再用原生 ask 给出自明选项与推荐理由（勿硬凑无意义选项）。"
-      + `${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。${sealed}`;
+      + `${tail}${sealed}`;
   }
   if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";
   return `计划仍在运行中，尚未完成交付；用户可随时补充信息、暂停或询问进展（按需查 dag_control(action="status")）。${sealed}`;
@@ -393,7 +406,7 @@ export function formatDeliveryReport(run: RunState): string {
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const { summary, running, due } = runProgress(run);
   if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
-  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status)，直接一行简报并结束本轮等待收口。`;
+  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status)，简明告知当前进展并结束本轮等待收口。`;
   if (step.status === "paused" || run.status === "paused") {
     const why = run.error ?? step.error;
     return `任务已暂停（${summary}${why ? `：${why}` : ""}），已完成成果与断点已封存保留，可从保留的现场继续。`;

@@ -220,7 +220,7 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(runningPlaybook).toContain("深读、多文件分析");
   expect(runningPlaybook).toContain("## 对齐与自明沟通");
   expect(runningPlaybook).toContain("复述理解的目标、计划、验收标准");
-  expect(runningPlaybook).toContain("不人为限题数");
+  expect(runningPlaybook).toContain("不人为限条数/行数/题数");
   expect(runningPlaybook).toContain("调 ask 前先在正文用简明人话交代背景");
   expect(runningPlaybook).toContain("禁零铺垫甩表单");
   expect(runningPlaybook).toContain("选项写清后果与唯一推荐理由");
@@ -229,9 +229,9 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   expect(runningPlaybook).toContain("绝不拿粗读提前下最终结论");
   expect(runningPlaybook).toContain("切勿拿主会话粗读提前下最终结论");
   const readyPlaybook = buildPlaybookBlock("rails", { ...run, status: "ready_to_apply", candidateCommit: "abc123" }, null, null)!;
-  expect(readyPlaybook).toContain("自明展示");
-  expect(readyPlaybook).toContain("为什么需确认");
-  expect(readyPlaybook).toContain("直接调 dag_apply(action=\"apply\")");
+  expect(readyPlaybook).toContain("言简意赅、逻辑清晰");
+  expect(readyPlaybook).toContain("为何需确认");
+  expect(readyPlaybook).toContain('dag_apply(action="apply", summary="...")');
   expect(readyPlaybook).not.toContain("唤起宿主弹窗由用户确认");
 });
 

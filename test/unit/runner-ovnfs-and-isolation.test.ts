@@ -9,7 +9,7 @@ import { registerHarnessTools } from "../../src/host/tools.ts";
 import { DagScheduler, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { resolveWorkspaceTargetRoot } from "../../src/runner/iso-clone.ts";
 import {
-  initOvnfsRun, isValidOvnfsSnapRef, ovnfsCleanupRun, pruneOrphanOvnfsCheckouts, resolveOvnfsCommand,
+  buildOvnfsCheckoutName, coSlug, initOvnfsRun, isValidOvnfsSnapRef, ovnfsCleanupRun, pruneOrphanOvnfsCheckouts, resolveOvnfsCommand,
 } from "../../src/runner/ovnfs-iso.ts";
 import { approvePreview } from "../../src/runner/run-delivery.ts";
 import { loadActiveRun, runStateFilePath } from "../../src/runner/run-lock.ts";
@@ -400,5 +400,53 @@ describe("runner/ovnfs-iso & WorkspaceDriver (ovnfs-first + thin Git fallback)",
         executeTurn: async () => ({ outcome: "done", assistantText: "ok", usage }),
       },
     })).toThrow(/ovnfs serve exited before accepting connections/);
+  });
+
+  test("caps ovnfs checkout names <= 60 chars across long runIds/stepIds and preserves live checkouts during orphan prune", async () => {
+    expect(coSlug("run-a322e70d", 16)).toBe("run-a322e70d");
+    const validRe = /^rails-[a-f0-9]{8}-[a-z0-9][a-z0-9._-]*$/;
+    const cases: Array<[string, string, string]> = [
+      ["run-a322e70d", "i-clean", "track-a-trial-template"],
+      ["run-a322e70d", "i-verify", "track-a-trial-template"],
+      ["run-a322e70d", "i-integrate", "track-a-trial-template"],
+      ["run-a322e70d", "s", "track-a-trial-template"],
+      ["A".repeat(64), "i-integrate", "B".repeat(64)],
+      ["--Weird_ID!!--", "i-clean", "---UPPER/Case Step---"],
+    ];
+    for (const [runId, middle, stepId] of cases) {
+      const prefix = `rails-077e34d3-${coSlug(runId, 16)}`;
+      const name = buildOvnfsCheckoutName(prefix, middle, stepId);
+      expect(name.length).toBeLessThanOrEqual(60);
+      expect(name).toMatch(validRe);
+    }
+
+    const repo = makeGitRepo();
+    const longRunId = "Run_Long_Custom_Identifier_For_Ovnfs_64_Char_Limit_Probe";
+    const s = new DagScheduler();
+    activeRuns.push(s);
+    s.startRun({
+      cwd: repo, runId: longRunId, goal: "Long ovnfs checkout names end-to-end",
+      steps: [
+        { id: "track-a-trial-template", title: "Track A", goal: "write a", mode: "write", review: false, verify: ["test -f a.md"] },
+        { id: "track-b-feasibility-probe-matrix-long-step-id-48", title: "Track B", goal: "write b", mode: "write", review: false, verify: ["test -f b.md"] },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          const out = step.id.startsWith("track-a") ? "a.md" : "b.md";
+          writeFileSync(path.join(workDir, out), `${step.id}\n`);
+          return { outcome: "done", assistantText: `created ${out}`, usage };
+        },
+      },
+    } as Parameters<DagScheduler["startRun"]>[0]);
+    await s.waitForIdle();
+    const run = s.getRun()!;
+    expect(run.workspaceDriver).toBe("ovnfs");
+    expect(run.status).toBe("ready_to_apply");
+    expect(pruneOrphanOvnfsCheckouts(repo, new Set([run.runId]))).toBe(0);
+    const applied = s.applyChanges(true, approve(s));
+    expect(applied.ok).toBe(true);
+    expect(existsSync(path.join(repo, "a.md"))).toBe(true);
+    expect(existsSync(path.join(repo, "b.md"))).toBe(true);
   });
 });

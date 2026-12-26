@@ -2,7 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { findProjectSpecPath, inspectChangedGovernance, isGovernanceSensitivePath, isSpecDocPath } from "../../src/core/doc-governance.ts";
+import {
+  collectAutoApplyApprovalHolds, findProjectSpecPath, inspectChangedGovernance,
+  isGovernanceSensitivePath, isHardApprovalGovernancePath, isRuleOrSpecDocPath, isSpecDocPath,
+} from "../../src/core/doc-governance.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../../src/core/knowledge-audit.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy, listHostModels, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
@@ -680,5 +683,80 @@ describe("core/settings, governance & knowledge-audit", () => {
       "workspace.additionalDirectories": [],
       "read.summarize.enabled": false,
     });
+  });
+
+  test("decouples planned rule/spec & skill/agent auto-apply from hard approval holds", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-holds-"));
+    try {
+      mkdirSync(path.join(dir, ".omp", "skills", "demo"), { recursive: true });
+      mkdirSync(path.join(dir, ".omp", "agents"), { recursive: true });
+      mkdirSync(path.join(dir, ".omp", "model-instructions"), { recursive: true });
+      mkdirSync(path.join(dir, "docs", "spec"), { recursive: true });
+      writeFileSync(path.join(dir, "AGENTS.md"), "# rules\n");
+      writeFileSync(path.join(dir, "CLAUDE.md"), "# claude\n");
+      writeFileSync(path.join(dir, "SPEC.md"), "# spec\n");
+      writeFileSync(path.join(dir, "docs", "spec", "auth.md"), "# auth spec\n");
+      writeFileSync(path.join(dir, ".omp", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: demo\n---\n");
+      writeFileSync(path.join(dir, ".omp", "agents", "helper.md"), "---\nname: helper\ndescription: helper\n---\n");
+      writeFileSync(path.join(dir, ".omp", "model-instructions", "m.md"), "instr\n");
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { docSyncRules: [{ when: ["src/**"], docs: ["docs/custom.md"], requireApproval: true }] } },
+      }));
+      writeFileSync(path.join(dir, "docs", "custom.md"), "# custom\n");
+      writeFileSync(path.join(dir, "real-rules.md"), "# real\n");
+      symlinkSync("real-rules.md", path.join(dir, "alias-agents.md"));
+
+      expect(isRuleOrSpecDocPath("AGENTS.md")).toBe(true);
+      expect(isRuleOrSpecDocPath("nested/CLAUDE.md")).toBe(true);
+      expect(isRuleOrSpecDocPath("SPEC.md")).toBe(true);
+      expect(isRuleOrSpecDocPath("docs/spec/auth.md")).toBe(true);
+      expect(isRuleOrSpecDocPath(".omp/skills/demo/SKILL.md")).toBe(false);
+      expect(isRuleOrSpecDocPath(".omp/plugin-overrides.json")).toBe(false);
+      expect(isHardApprovalGovernancePath(".omp/plugin-overrides.json")).toBe(true);
+      expect(isHardApprovalGovernancePath(".omp/model-instructions/m.md")).toBe(true);
+      expect(isHardApprovalGovernancePath("AGENTS.md")).toBe(false);
+      expect(isHardApprovalGovernancePath(".omp/skills/demo/SKILL.md")).toBe(false);
+
+      // .omp/skills/** and .omp/agents/** auto-apply (no hold) even without being named in goal/step:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/skills/demo/SKILL.md", ".omp/agents/helper.md"],
+        planTexts: ["Fix python script"], writeStepTexts: ["Update skill code"],
+      })).toEqual([]);
+
+      // Planned AGENTS.md / CLAUDE.md / SPEC.md / docs/spec/auth.md auto-apply when BOTH plan AND write step target them:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md", "CLAUDE.md", "SPEC.md", "docs/spec/auth.md"],
+        planTexts: ["请更新 AGENTS.md、CLAUDE.md 和 SPEC.md"], writeStepTexts: ["Update AGENTS.md, CLAUDE.md, and docs/spec/auth.md"],
+      })).toEqual([]);
+
+      // Piggybacked / unrequested AGENTS.md or SPEC.md holds:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md", "SPEC.md"],
+        planTexts: ["Fix auth.spec.ts bug"], writeStepTexts: ["Patch auth handler"],
+      })).toEqual(["AGENTS.md", "SPEC.md"]);
+
+      // Mentioning SPEC.md as read-only reference in plan without targeting it in write step STILL holds:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["SPEC.md"],
+        planTexts: ["Implement feature per SPEC.md"], writeStepTexts: ["Create src/feature.ts"],
+      })).toEqual(["SPEC.md"]);
+
+      // Hard approval files (.omp/plugin-overrides.json, .omp/model-instructions/**, requireApproval: true) always hold:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/plugin-overrides.json", ".omp/model-instructions/m.md", "docs/custom.md"],
+        planTexts: ["Update .omp/plugin-overrides.json, .omp/model-instructions/m.md, docs/custom.md"],
+        writeStepTexts: ["Update .omp/plugin-overrides.json, .omp/model-instructions/m.md, docs/custom.md"],
+      })).toEqual([".omp/model-instructions/m.md", ".omp/plugin-overrides.json", "docs/custom.md"]);
+
+      // Indirect symlink alias to a protected path always holds:
+      rmSync(path.join(dir, "AGENTS.md"));
+      symlinkSync("real-rules.md", path.join(dir, "AGENTS.md"));
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["real-rules.md"],
+        planTexts: ["Update AGENTS.md"], writeStepTexts: ["Update AGENTS.md"],
+      })).toContain("AGENTS.md -> real-rules.md");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

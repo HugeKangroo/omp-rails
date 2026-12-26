@@ -144,7 +144,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(block).not.toContain("仅用户明示直改");
     expect(block).toContain("其余默认走 dag_run");
     expect(block).toContain("上下文是稀缺资源");
-    expect(block).toContain("当前未提交改动");
+    expect(block).toContain("未提交改动");
     expect(block).toContain("不用后台");
     expect(block).toContain("可写 task");
     for (const guide of [block, strictBlock]) {
@@ -457,7 +457,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(res.systemPrompt.join("\n")).toContain("规划拆解");
       expect(res.systemPrompt.join("\n")).toContain("验收标准");
       expect(res.systemPrompt.join("\n")).toContain("已生效成果 / 验证证据 / 默认假设与待目检项");
-      expect(res.systemPrompt.join("\n")).toContain("撤回刚才的改动");
+      expect(res.systemPrompt.join("\n")).toContain("说清楚不压缩");
+      expect(res.systemPrompt.join("\n")).not.toContain("撤回刚才的改动");
       expect(activeTools).toContain("dag_run");
       expect(activeTools).toContain("project_audit");
 
@@ -1568,19 +1569,33 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
           await sUnsol.discardRun();
 
-          // 1c. Merely naming the protected file cannot waive the preview.
+          // 1c. Explicitly planned AGENTS.md and .omp/skills/** auto-apply after blind review (with rule-disclosure guidance in summary):
           const sAuth = new DagScheduler();
           sAuth.startRun({
             cwd: dir, goal: "Update AGENTS.md", applyMode: "auto", humanPrompts: ["请更新 AGENTS.md"],
             steps: [{ id: "w", title: "W", goal: "Write AGENTS.md", mode: "write", review: true }],
-            runtime: mkRt({ "AGENTS.md": "# authorized\n" }),
+            runtime: mkRt({ "AGENTS.md": "# authorized\n", ".omp/skills/demo/SKILL.md": "---\nname: demo\ndescription: demo\n---\n" }),
           });
           await sAuth.waitForIdle();
-          expect(sAuth.getRun()!.status).toBe("ready_to_apply");
-          expect(sAuth.getRun()!.autoApplied).toBeFalsy();
-          expect(sAuth.getRun()!.autoApplyHoldReason).toContain("AGENTS.md");
-          expect(existsSync(path.join(dir, "AGENTS.md"))).toBe(false);
-          await sAuth.discardRun();
+          expect(sAuth.getRun()!.status).toBe("applied");
+          expect(sAuth.getRun()!.autoApplied).toBe(true);
+          expect(sAuth.getRun()!.summary).toContain("言简意赅");
+          expect(readFileSync(path.join(dir, "AGENTS.md"), "utf8")).toBe("# authorized\n");
+          expect(existsSync(path.join(dir, ".omp", "skills", "demo", "SKILL.md"))).toBe(true);
+          rmSync(path.join(dir, "AGENTS.md"), { force: true });
+          rmSync(path.join(dir, ".omp"), { recursive: true, force: true });
+
+          // 1c-hard. Even explicitly named .omp/plugin-overrides.json MUST still hold at ready_to_apply:
+          const sOverride = new DagScheduler();
+          sOverride.startRun({
+            cwd: dir, goal: "Update .omp/plugin-overrides.json", applyMode: "auto", humanPrompts: ["请更新 .omp/plugin-overrides.json"],
+            steps: [{ id: "w", title: "W", goal: "Write .omp/plugin-overrides.json", mode: "write", review: true }],
+            runtime: mkRt({ ".omp/plugin-overrides.json": "{}\n" }),
+          });
+          await sOverride.waitForIdle();
+          expect(sOverride.getRun()!.status).toBe("ready_to_apply");
+          expect(sOverride.getRun()!.autoApplyHoldReason).toContain(".omp/plugin-overrides.json");
+          await sOverride.discardRun();
 
           // 1d. Host concurrent baseline drift holds safely at ready_to_apply without clobbering user edits:
           const sDrift = new DagScheduler();
@@ -1708,5 +1723,22 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(selectCalls[0]!.title).toContain("原因：");
     expect(selectCalls[0]!.title).toContain("回执缺少目标工单编号证明");
     expect(selectCalls[0]!.title).toContain("[mcp_ticket] OK: created ticket");
+  });
+
+  test("verifyHostApplyApproval embeds plain-language summary directly inside the confirmation dialog", async () => {
+    const { verifyHostApplyApproval } = await import("../../src/host/approval.ts");
+    const calls: Array<{ title: string; body: string }> = [];
+    const run: any = { runId: "r-sum", cwd: "/tmp", goal: "更新校验配置" };
+    const res = await verifyHostApplyApproval(
+      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
+      {
+        repoKey: "/tmp", run, changedFiles: [".omp/plugin-overrides.json"], sensitiveFiles: [".omp/plugin-overrides.json"],
+        summary: "新增一条单元测试自动校验命令\n将并发默认值保持不变",
+      },
+    );
+    expect(res.approved).toBe(true);
+    expect(calls[0]!.title).toBe("确认写入受保护文件");
+    expect(calls[0]!.body).toContain("变更要点：\n新增一条单元测试自动校验命令\n将并发默认值保持不变");
+    expect(calls[0]!.body).not.toContain("撤回");
   });
 });

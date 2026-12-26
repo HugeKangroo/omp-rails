@@ -13,7 +13,7 @@ export const STATE_CLOSE_TAG = "</omp-rails-state>";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const CORE_MODEL = "## 主会话职责与边界\n"
   + "主会话负责沟通对齐、规划拆解、分派协调与结果交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
-  + "（继承 .gitignore 与当前未提交改动，自带校验、盲审与普通改动自动写回，可撤回）。";
+  + "（继承 .gitignore 与未提交改动，自带校验、盲审与自动写回）。";
 const RAILS_MODE_GUIDE = "当前为 Rails 模式（异常自动回退）：\n"
   + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（直用原生 bash）；探路派 scout，其余默认走 dag_run，派完停轮。\n'
   + "- 按复杂度、边界与依赖拆解：同目标 2+ 独立写集拆并行 steps（共享接口写进 context，汇总挂 dependsOn），补步/改向用 extend/steer；无关且不重叠可并开（限 3 计划）。\n"
@@ -22,10 +22,10 @@ const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令�
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
   + "- 事实先用 scout/read 查清，绝不问工具能查到的事；清晰可逆任务直接分派；存在真实歧义、多路径取舍或不可逆/受保护风险时，"
   + "先复述理解的目标、计划、验收标准与事前验尸风险再确认。\n"
-  + "- 表达遵守自明性（说人话、去黑话）：让用户单看回复即明背景与后果，禁露内部术语/代号、工具名、源码函数名或配置字段名（运行中引用 `agent://<id>`）；"
-  + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，不人为限题数，纯知会与待拍板分开。\n"
-  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（2+ 互斥去向用 ask，自动写回告知可说“撤回刚才的改动”）；"
-  + "后台未完只简报进度等唤醒，绝不拿粗读提前下最终结论。";
+  + "- 表达遵守自明性（言简意赅、逻辑清晰、说清楚不压缩、不说黑话，不人为限条数/行数/题数），禁露内部术语、工具/函数名或配置字段名（运行中引用 `agent://<id>`）；"
+  + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
+  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（变更 AGENTS.md/CLAUDE.md/SPEC.md 时在开头把规则与默认假设变化逐项讲清；"
+  + "2+ 互斥去向用 ask）；后台未完简明告知进展等唤醒，绝不拿粗读提前下最终结论。";
 interface HostPromptPatchRule { id: string; pattern: RegExp; replace: (mode: "rails" | "strict_coordinator") => string; }
 const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
   {
@@ -140,8 +140,9 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
-      + "用业务人话自明展示：① 为什么需确认（如变更项目规则/校验/叠加未提交改动），② 即将生效的核心内容，③ 纯知会未测项与可选去向分节（禁露内部术语/函数/字段名）。"
-      + "仅确认写回一条路径时同轮简述后直接调 dag_apply(action=\"apply\")；确有 2+ 可选去向时立刻调原生 ask 点选。"
+      + "用言简意赅、逻辑清晰的人话交代「为何需确认 + 实际改了哪些规则/配置或文件要点」（不限条数或行数、不压缩关键信息、禁露内部术语/函数/字段名；"
+      + "纯知会未测项与可选去向分节）。"
+      + "仅确认写回一条路径时同轮调 dag_apply(action=\"apply\", summary=\"...\") 传入要点；确有 2+ 可选去向时调原生 ask 点选。"
       + "返回 rejected_by_user 时立即停轮告知用户，严禁重试或手动复制绕过。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
@@ -177,7 +178,7 @@ export function buildStaticPlaybookBlock(
   capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null,
 ): string | null {
   if (!usesRailsPrompt(mode)) return null;
-  const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；主会话仅对齐歧义时简查，变更意图须先出最小 diff 确认）。` : "";
+  const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；未拍板分叉先对齐或标 [待确认]，禁擅自脑补硬规则）。` : "";
   const capLine = capacity
     ? `\n并发池基线：单计划最多 ${capacity.maxOuterLanes} 路步骤并行（总子代理池 ${capacity.totalSubagentPool}），独立模块按真实边界一次派齐并行 steps（勿挤成单步）。`
     : "";
@@ -214,7 +215,7 @@ export function buildDynamicRunStateBlock(
   if (mode === "off") return null;
   if (isGuidedMode(mode) && directReason) {
     return `${STATE_OPEN_TAG}\n当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本、搜索与自测请直接使用原生工具处理并验证，无需走 dag_run；`
-      + `受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须通过 dag_run 预览确认；若用户要求恢复隔离执行，调用 dag_control(action="layered")。\n${STATE_CLOSE_TAG}`;
+      + `受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须经 dag_run 隔离复核；若用户要求恢复隔离执行，调用 dag_control(action="layered")。\n${STATE_CLOSE_TAG}`;
   }
   const runs = toRunList(runOrRuns);
   const sections: string[] = [];
@@ -224,7 +225,7 @@ export function buildDynamicRunStateBlock(
   if (maintenanceHint) {
     sections.push(
       `项目知识库轻提醒（一次性）：检测到 ${maintenanceHint}；仅在自然合适的时机（绝不打断当前主诉求），`
-      + "顺口用一句话问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须先预览确认）。",
+      + "顺口询问用户是否需要整理（优先脚本与单一真源文档，触及 AGENTS.md/CLAUDE.md/.omp 须经 dag_run 隔离复核）。",
     );
   }
   return sections.length ? `${STATE_OPEN_TAG}\n${sections.join("\n\n")}\n${STATE_CLOSE_TAG}` : null;

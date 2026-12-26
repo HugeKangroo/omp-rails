@@ -82,7 +82,7 @@ export interface RunState {
   summary?: string; integratedReview?: StepReviewResult; pendingIntegratedReview?: PendingReviewState;
   integratedRepairRounds?: number;
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
-  applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string;
+  applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string; autoResumedTurn?: number;
   deliveryPolicy?: DeliveryPolicy; selectedWinnerStepId?: string; maxConcurrency?: number; immutablePaths?: string[];
   previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[];
 }

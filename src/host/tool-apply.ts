@@ -49,7 +49,10 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
     verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands for check/write/action (write checks also run on merged result; not allowed on read)."),
     review: kit.bool("Optional: omit by default (balanced merges multi-write checks into one final blind review); pass true only for extra per-step review, false to skip optional review."),
-    retryable: kit.bool("Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation (payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent operations. Ignored on write steps."),
+    retryable: kit.bool(
+      "Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation "
+      + "(payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent ops. Ignored on write.",
+    ),
     join: kit.en(["all", "settled"], "Advanced: 'all' (default, wait for all dependsOn to pass) or 'settled' (read-only comparison step: runs once all dependsOn settle with >=1 passed)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: brief constraints, order, or fallback only (never include secrets or multi-KB line-by-line code/test specs — workers read the repo and SPEC directly)."),
@@ -124,17 +127,15 @@ function handleApplyPreview(
   if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
   const lines = [deps.formatCompactStatus(run)];
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
-  if (governance.sensitiveFiles.length > 0) {
+  if (governance.sensitiveFiles.length > 0 || (run.status === "ready_to_apply" && preview?.changedFiles.length)) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
+    const head = governance.sensitiveFiles.length > 0
+      ? `⚠️ 重要提示：本次改动包含受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。`
+      : "提示：本次待确认写回改动仅含普通文件。";
     lines.push(
-      `⚠️ 重要提示：本次改动包含会持久影响后续 AI 规则、盲审或自动命令的受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。`
-        + "请用业务人话说明「为什么需确认 + 即将生效的核心规则/命令」（纯知会备注与可选去向彻底分节，不露底层函数名、配置字段名或确认机制词）；"
-        + "无附加分支时在同一轮简述后直接调用 dag_apply(action=\"apply\") 一轮完成确认，若附带可选加项则立刻用原生 ask 给选项点选，不要停轮让用户手打文字确认。",
-    );
-  } else if (run.status === "ready_to_apply" && preview?.changedFiles.length) {
-    lines.push(
-      "提示：本次仅含普通文件，核对差异无误后，在同一轮用人话简述改动要点并直接调用 dag_apply(action=\"apply\") 一轮完成确认"
-        + "（若有可选分支则立刻用原生 ask 给选项点选，不要停轮让用户手打确认，也不提内部机制词）。",
+      head + "请用言简意赅、逻辑清晰的人话交代「为何需确认 + 实际改了哪些规则/配置或文件要点」（不限条数或行数、不压缩关键信息、不露内部术语/函数名/字段名；"
+      + "纯知会备注与可选去向彻底分节）。无附加分支时同轮调 dag_apply(action=\"apply\", summary=\"...\") 传入上述要点，"
+      + "让确认弹窗直接展示实际改动；有 2+ 互斥去向时用原生 ask 点选。",
     );
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
@@ -152,7 +153,7 @@ function handleApplyPreview(
 }
 async function handleApplyCommit(
   deps: ApplyToolDeps, ctx: any, repoKey: string, previewKey: string, scheduler: DagScheduler,
-  isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, finish: () => void,
+  isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, finish: () => void, summary?: string,
 ) {
   const cur = scheduler.getRun();
   if (!cur) return textResult("写回失败：当前项目没有可应用的任务计划。", { blocked: true });
@@ -168,7 +169,7 @@ async function handleApplyCommit(
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
-    ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles,
+    ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles, summary,
     ...governance, inputEdits: preview?.inputEdits, unverified: collectRunUnverifiedNotes(cur),
   });
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
@@ -184,9 +185,7 @@ async function handleApplyCommit(
     return textResult(`写回失败：${res.error}`);
   }
   finish();
-  const undoHint = res.unrestorableFiles?.length
-    ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回`
-    : "；告知用户随时可说“撤回刚才的改动”一键还原";
+  const undoHint = res.unrestorableFiles?.length ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回` : "";
   return textResult(
     `已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，`
     + "落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需在主会话重复跑相同校验，回复时勿提内部工具名）。",
@@ -221,6 +220,8 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
       action: kit.en(["preview", "apply", "undo", "discard"]),
       runId: kit.str?.("Optional target runId when 2+ plans coexist in this session.")
         ?? { type: "string", description: "Optional target runId when 2+ plans coexist in this session." },
+      summary: kit.str?.("Optional for action='apply': concise, uncompressed plain-language summary of actual changes and why confirmation is needed.")
+        ?? { type: "string", description: "Optional plain-language change summary for action='apply'." },
     } as Record<string, any>, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
@@ -241,7 +242,10 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
           const s = resolveHostTarget(deps, cwd, ctx, action, runId);
           if (!s) return textResult(`当前项目没有可${action === "preview" ? "预览" : action === "apply" ? "应用" : "放弃"}的任务计划。`, action === "apply" ? { blocked: true } : undefined);
           if (action === "preview") return handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns);
-          if (action === "apply") return await handleApplyCommit(deps, ctx, repoKey, previewKey, s, isTrusted, previewTurns, makeFinish(s.getRun()?.runId));
+          if (action === "apply") {
+            const summary = typeof params?.summary === "string" ? params.summary : undefined;
+            return await handleApplyCommit(deps, ctx, repoKey, previewKey, s, isTrusted, previewTurns, makeFinish(s.getRun()?.runId), summary);
+          }
           return await handleApplyDiscard(s, makeFinish(s.getRun()?.runId));
         }
         return textResult(`未知 action "${action}"。`);

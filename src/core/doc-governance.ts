@@ -4,7 +4,8 @@ import { forEachProjectOverride, readPluginOverrideSettings } from "./settings.t
 const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
 interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 export interface GovernanceHighlight {
-  sensitiveFiles: string[]; sensitiveLinks?: string[]; docDriftSummary?: string; specHint?: string; suggestedDocs: string[];
+  sensitiveFiles: string[]; sensitiveLinks?: string[]; hardApprovalFiles?: string[];
+  docDriftSummary?: string; specHint?: string; suggestedDocs: string[];
 }
 interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: boolean; }
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
@@ -35,12 +36,39 @@ export function findProjectSpecPath(cwd: string): string | null {
   }
   return null;
 }
+export function isRuleOrSpecDocPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+  return Boolean(norm) && (isInstructionBasename(norm) || isSpecDocPath(norm));
+}
+export function isHardApprovalGovernancePath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+  return /(?:^|\/)\.omp\/model-instructions(?:\/|$)/.test(norm) || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
+}
 export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  if (!norm) return false;
-  return isInstructionBasename(norm) || isSpecDocPath(norm)
-    || /(?:^|\/)\.omp\/(?:skills|agents|model-instructions)(?:\/|$)/.test(norm)
-    || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
+  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm));
+}
+function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
+  if (!text) return false;
+  if (isInstructionBasename(normPath)) {
+    return path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md" ? /\bclaude\.md\b/i.test(text) : /\bagents\.md\b/i.test(text);
+  }
+  if (!isSpecDocPath(normPath)) return false;
+  return /(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text) || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text);
+}
+export function collectAutoApplyApprovalHolds(input: {
+  cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean;
+  governance?: GovernanceHighlight; planTexts?: readonly string[]; writeStepTexts?: readonly string[]; rules?: readonly DocSyncRule[] | null;
+}): string[] {
+  const gov = input.governance ?? inspectChangedGovernance(input);
+  const holds = new Set<string>([...(gov.sensitiveLinks ?? []), ...(gov.hardApprovalFiles ?? [])]);
+  for (const file of gov.sensitiveFiles) {
+    if (holds.has(file) || !isRuleOrSpecDocPath(file)) continue;
+    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
+    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
+    if (!(inRun && inStep)) holds.add(file);
+  }
+  return [...holds].sort();
 }
 export function normalizeImmutablePatterns(cwd: string, raw?: readonly unknown[]): string[] {
   if (!raw?.length) return [];
@@ -100,7 +128,7 @@ export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, 
 }
 function buildSpecSyncHint(specPath: string | null, changed: readonly string[], codeChanges: readonly string[]): string | undefined {
   if (!specPath || codeChanges.length === 0 || changed.some(isSpecDocPath)) return undefined;
-  return `项目存在需求真源 ${specPath} 且本次未同步更新；若涉及新功能或对外行为变化，请顺口提醒用户核对是否需起草最小 diff 更新该文档。`;
+  return `项目存在需求真源 ${specPath} 且本次未同步更新；若涉及新功能或对外行为变化，请顺口向用户确认是否需要同步更新该文档。`;
 }
 function scanNestedProtectedSymlinks(inspectDir: string, custom: boolean): { rel: string; isDir: boolean }[] {
   const found: { rel: string; isDir: boolean }[] = [];
@@ -150,12 +178,13 @@ function mappedLink(link: GovernanceSymlinkEntry, rel: string, prefix: string, d
 }
 export function collectSensitiveGovernance(
   inspectDir: string, cwd: string, changed: readonly string[], scopeDir?: string, rules?: readonly DocSyncRule[] | null,
-): { sensitive: Set<string>; sensitiveLinks: string[] } {
+): { sensitive: Set<string>; hardApproval: Set<string>; sensitiveLinks: string[] } {
   const docs = rules?.flatMap((rule) => rule.requireApproval ? rule.docs : []) ?? [];
-  const sensitive = new Set<string>(), linkHits = new Set<string>();
+  const sensitive = new Set<string>(), hardApproval = new Set<string>(), linkHits = new Set<string>();
   const inspect = (dir: string, prefix: string): void => {
     const links = collectGovernanceSymlinkLinks(dir, docs.length > 0);
     const protectedPath = (rel: string) => isGovernanceSensitivePath(rel) || isGovernanceSensitivePath(prefix + rel) || matchesGlobList(prefix + rel, docs);
+    const hardPath = (r: string) => isHardApprovalGovernancePath(r) || isHardApprovalGovernancePath(prefix + r) || matchesGlobList(prefix + r, docs);
     for (const file of changed) {
       if (!file.startsWith(prefix)) continue;
       const rel = file.slice(prefix.length);
@@ -167,6 +196,7 @@ export function collectSensitiveGovernance(
       }
       if (!escapesWorkspace && !protectedPath(rel) && !protectedPath(relPath) && !mappings.size) continue;
       sensitive.add(file);
+      if (escapesWorkspace || hardPath(rel) || hardPath(relPath) || mappings.size) hardApproval.add(file);
       if (relPath !== rel) mappings.add(`${file} -> ${prefix}${relPath}`);
       for (const mapping of mappings) {
         if (!linkHits.has(mapping)) linkHits.add(dir === cwd ? mapping : `${mapping}（候选）`);
@@ -175,7 +205,7 @@ export function collectSensitiveGovernance(
   };
   inspect(cwd, "");
   if (inspectDir !== cwd) inspect(inspectDir, scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") + "/" : "");
-  return { sensitive, sensitiveLinks: [...linkHits].sort() };
+  return { sensitive, hardApproval, sensitiveLinks: [...linkHits].sort() };
 }
 function collectDocDriftSuggestions(
   projectDir: string, changed: readonly string[], defaultCandidates: readonly string[], rules?: readonly DocSyncRule[] | null,
@@ -213,12 +243,14 @@ export function inspectChangedGovernance(input: {
   const inspectDir = input.inspectRoot ?? input.cwd;
   const projectDir = input.scopeDir && inspectDir !== input.cwd ? input.cwd : inspectDir;
   const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.configCwd ?? input.cwd, input.isProjectTrusted);
-  const { sensitive, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed, input.scopeDir, rules);
+  const { sensitive, hardApproval, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed, input.scopeDir, rules);
   const defaultCandidates = changed.filter((f) => !matchesGlobList(f, NON_TRIGGERS) && !isInstructionBasename(f) && !isSpecDocPath(f));
   const { suggestedDocs, docDriftSummary } = collectDocDriftSuggestions(projectDir, changed, defaultCandidates, rules);
   const specHint = buildSpecSyncHint(findProjectSpecPath(projectDir) ?? findProjectSpecPath(input.cwd), changed, defaultCandidates);
   return {
-    sensitiveFiles: [...sensitive].sort(), ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),
+    sensitiveFiles: [...sensitive].sort(),
+    ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),
+    ...(hardApproval.size > 0 ? { hardApprovalFiles: [...hardApproval].sort() } : {}),
     suggestedDocs, ...(docDriftSummary ? { docDriftSummary } : {}), ...(specHint ? { specHint } : {}),
   };
 }
