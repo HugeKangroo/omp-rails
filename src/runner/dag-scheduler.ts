@@ -11,7 +11,7 @@ import * as store from "./run-store.ts";
 import { computeRunVerifyConfigHash } from "./run-verify.ts";
 import { prepareStepWorkDir, runStepPipeline } from "./step-pipeline.ts";
 import { StepSteerRegistry, type AgentLaneCallbacks, type LaneIncomingMessage, type SchedulerRuntime, type SteerStepOptions, type SteerStepResult } from "./step-verify.ts";
-import { cleanupRunWorkspaces, initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
+import { initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type { ApprovedApplyTarget } from "./run-delivery.ts";
 export { loadActiveRun, runStateFilePath } from "./run-lock.ts";
@@ -106,7 +106,6 @@ export class DagScheduler {
     this.kickSchedule();
     return nextRun;
   }
-
   extendRun(additions: readonly StepInput[], runtime?: SchedulerRuntime, restrictMode?: "confirm", extraHumanPrompts?: readonly string[]): RunState {
     const run = this.prepareMutableRun("追加步骤", false);
     const eff = runtime ?? this.runtime;
@@ -116,7 +115,6 @@ export class DagScheduler {
     this.persist(); this.verifyAbort?.abort(); this.kickSchedule();
     return run;
   }
-
   async steerStep(stepId: string | undefined, message: string, options?: SteerStepOptions): Promise<SteerStepResult> {
     const run = this.prepareMutableRun("发送纠偏");
     return this.steers.deliver(run, stepId, message, options, () => { this.persist({ background: true }); });
@@ -147,18 +145,9 @@ export class DagScheduler {
     if (outcome === "resumed") this.kickSchedule();
     return runRef;
   }
-
-  private async settleAfterStepCancel(runRef: RunState, cancelled: readonly StepState[]): Promise<void> {
-    const staleWts = delivery.detachCancelledStepWorktrees(cancelled);
-    if (runRef.status === "cancelled") {
-      const branches = store.collectRunBranches(runRef);
-      store.clearRunCandidate(runRef); runRef.summary = store.formatDeliveryReport(runRef);
-      this.persist(); cleanupRunWorkspaces(runRef, branches);
-      return;
-    }
-    if (runRef.status === "failed" || runRef.status === "completed") runRef.summary = store.formatDeliveryReport(runRef);
-    this.persist(); delivery.cleanupStepWorktreeHandles(runRef, staleWts);
-    await this.kickSchedule(runRef);
+  private async settleAfterStepCancel(runRef: RunState, cancelled: readonly StepState[], wholeRun = false, background = false): Promise<void> {
+    const wholeCancelled = delivery.settleCancelledStepWorktrees(runRef, cancelled, () => this.persist(background ? { background: true } : undefined), wholeRun);
+    if (!wholeCancelled) await this.kickSchedule(runRef);
   }
   pauseRun(stepId?: string, interrupted = false): RunState {
     const run = this.prepareMutableRun("暂停");
@@ -171,7 +160,6 @@ export class DagScheduler {
     run.interrupted = !stepId && interrupted && run.status === "paused" ? true : undefined;
     this.persist(); return run;
   }
-
   async resumeRun(runtime?: SchedulerRuntime, retryFailed = true, stepId?: string, humanPrompts?: readonly string[]): Promise<RunState> {
     const run = this.prepareMutableRun("恢复");
     if (runtime) this.runtime = runtime;
@@ -199,7 +187,6 @@ export class DagScheduler {
     else { this.persist(); this.kickSchedule(); }
     return run;
   }
-
   async selectWinner(stepId: string, runtime?: SchedulerRuntime, humanPrompts?: readonly string[]): Promise<RunState> {
     const run = this.prepareMutableRun("选定胜出分支");
     if (runtime) this.runtime = runtime;
@@ -217,20 +204,15 @@ export class DagScheduler {
     await this.finalizeIfSettled();
     return run;
   }
-
   async cancelRun(stepId?: string): Promise<RunState> {
     const runRef = this.prepareMutableRun("取消", { blockCompleted: true, allowApplyFailed: !stepId });
     const changed = store.markTargetStepsCancelled(runRef, stepId);
     if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; }
     this.abortTargets(changed, !stepId, stepId);
     await (stepId ? this.waitForStepIdle(stepId) : this.waitForIdle());
-    if (this.run !== runRef) return runRef;
-    store.markUnsatisfiableRunSteps(runRef);
-    runRef.status = stepId ? store.projectSafeRunStatus(runRef) : "cancelled";
-    await this.settleAfterStepCancel(runRef, changed);
+    if (this.run === runRef) await this.settleAfterStepCancel(runRef, changed, !stepId);
     return runRef;
   }
-
   previewApply(isProjectTrusted?: boolean, options?: { omitPatch?: boolean }): delivery.ApplyPreviewResult {
     this.refreshIdleRun();
     if (!this.run) throw new Error("当前项目没有可预览的任务计划。");
@@ -282,7 +264,7 @@ export class DagScheduler {
       return !blocker || !this.controllers.has(blocker.id);
     });
   }
-  private kickSchedule(run = this.run): void | Promise<void> {
+  private kickSchedule(run = this.run, laneSignal?: AbortSignal): void | Promise<void> {
     if (this.scheduling || !run || this.run !== run || !this.runtime) return;
     this.scheduling = true;
     try {
@@ -299,9 +281,8 @@ export class DagScheduler {
         return;
       }
     } finally { this.scheduling = false; }
-    return this.finalizeIfSettled();
+    return this.finalizeIfSettled(laneSignal);
   }
-
   private launchLane(run: RunState, first: StepState, linear: boolean): void {
     first.status = "running";
     if (!linear || !first.startedAt) first.startedAt = Date.now();
@@ -311,10 +292,15 @@ export class DagScheduler {
       try {
         while (this.run === run && current) {
           await this.executeStep(current, lane);
+          if (current.status === "cancelled") {
+            delivery.cleanupStepWorktreeHandles(run, delivery.detachCancelledStepWorktrees([current]));
+            store.markUnsatisfiableRunSteps(run);
+            this.persist({ background: true });
+          }
           if (!linear || current.status !== "passed" || !isLinearPlan(run.steps)) break;
           current = this.readySteps(run)[0];
         }
-      } finally { if (this.run === run) await this.kickSchedule(run); }
+      } finally { if (this.run === run) await this.kickSchedule(run, lane?.signal); }
       return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
     const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
@@ -328,7 +314,6 @@ export class DagScheduler {
     const hubLabel = linear ? run.runId : (this.poolHooks?.disambiguateLabel?.(first.id, run.runId) ?? first.id);
     this.trackLaneTask(agent, linear ? run.goal : `${first.title}: ${first.goal}`, hubLabel, laneWork, laneKeys, onMessage);
   }
-
   private trackLaneTask(
     agent: string, assignment: string, label: string, work: (lane?: AgentLaneCallbacks) => Promise<string>,
     laneKeys: readonly string[], onMessage?: (msg: LaneIncomingMessage) => Promise<void>,
@@ -343,8 +328,12 @@ export class DagScheduler {
           if (started.id && run && this.run === run) for (const st of run.steps) if (laneKeys.includes(st.id) && !st.agentHubId) st.agentHubId = started.id;
           cancelFn = started.cancel;
           if (cancelFn) for (const k of laneKeys) this.laneCancels.set(k, cancelFn);
-          if (run && (this.run !== run || run.status === "paused" || run.status === "cancelled")) { try { void cancelFn?.(); } catch (e) { void e; } }
+          const stopped = !run || this.run !== run || run.status === "paused" || run.status === "cancelled"
+            || laneKeys.every((k) => { const s = run.steps.find((x) => x.id === k); return Boolean(s && s.status !== "running" && s.status !== "pending"); });
+          if (stopped) { try { void cancelFn?.(); } catch (e) { void e; } }
           await started.done;
+          const stranded = run && this.run === run ? run.steps.filter((s) => laneKeys.includes(s.id) && s.status === "running") : [];
+          if (stranded.length) await this.settleAfterStepCancel(run!, stranded, false, true);
         } else await work(undefined);
       } catch (err) {
         if (err instanceof lock.StaleRunStateError) { this.yieldStaleOwnership(); return; }
@@ -358,7 +347,6 @@ export class DagScheduler {
     this.activeTasks.set(task, { runningId: laneKeys[0], laneKeys });
     this.syncLiveOwner();
   }
-
   private async executeStep(step: StepState, lane?: AgentLaneCallbacks): Promise<void> {
     const run = this.run!, runtime = this.runtime!, ctrl = new AbortController();
     this.controllers.set(step.id, ctrl);
@@ -386,7 +374,7 @@ export class DagScheduler {
     }
   }
 
-  private async finalizeIfSettled(): Promise<void> {
+  private async finalizeIfSettled(laneSignal?: AbortSignal): Promise<void> {
     while (this.finalizing) await this.finalizing;
     const run = this.run;
     if (!run || run.steps.some((s) => s.status === "running")) return;
@@ -399,7 +387,7 @@ export class DagScheduler {
     if (run.status === "ready_to_apply" && store.isCandidateVerified(run, computeRunVerifyConfigHash(run, this.isTrusted()))) return;
     const task = delivery.finalizeSettledCandidate(run, {
       isTrusted: this.isTrusted(), runtime: this.runtime, isCurrent: () => this.run === run,
-      persist: () => this.persist({ background: true }), setVerifyAbort: (ctrl) => { this.verifyAbort = ctrl; },
+      persist: () => this.persist({ background: true }), setVerifyAbort: (ctrl) => { this.verifyAbort = ctrl; }, laneSignal,
     });
     this.finalizing = task; this.activeTasks.set(task, { laneKeys: [] }); this.syncLiveOwner();
     try {

@@ -49,7 +49,7 @@ export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   const isTrusted = deps.resolveTrust(ctx, cwd);
   const settings = deps.loadSettings(ctx, cwd, isTrusted);
   const runtime: SchedulerRuntime = {
-    pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx),
+    pi: deps.pi, hostCtx: ctx, isProjectTrusted: isTrusted, settings, launcher: createSubagentBridge(ctx, deps.pi),
     canAutoApply: run => run.autoApplySession === currentSession(deps) && ctx?.hasUI === true
       && ctx.cwd === run.launchCwd && deps.resolveTrust(ctx, ctx.cwd)
       && (!deps.resolveSessionId || deps.resolveSessionId(ctx) === run.sessionId),

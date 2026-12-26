@@ -9,7 +9,8 @@ import {
 } from "../core/settings.ts";
 import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { offloadDiffPatch, planContext, safeReportStem, upstreamEvidence } from "./reports.ts";
-import { disposeSessionSlot, executeStepTurn, resolveNativeAgentSpec, type StepSessionSlot } from "./step-executor.ts";
+import { disposeSessionSlot, type StepSessionSlot } from "./child-scope.ts";
+import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 
 const MIN_OFFLOAD_DIFF_CHARS = 16_000;

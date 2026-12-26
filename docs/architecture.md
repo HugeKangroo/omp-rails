@@ -93,7 +93,7 @@ flowchart TB
 | 执行环节 | 主要模块 |
 | --- | --- |
 | 工作区与合并 | `ovnfs-iso` 提供首选 `ovnfs` 隔离驱动（对齐 OMP `isolation.backend` 与 `ovnfs.path`，支持 Git/非 Git/`scopeDir`、快照封存、并行合并、基线漂移检查与孤儿 checkout 回收）；`iso-clone` 提供 `ovnfs` 探测、安全原子写删、外部缓存校验与回退期轻量环境桥接；`git-iso` + `worktree` 管理无 `ovnfs` 时的外部私有裸仓、detached worktree 与 Git 合并/补丁；`workspace-driver` 统一双路调度并保障非致命收尾清理。依赖严格单向无循环。 |
-| 单步执行 | `step-prompt` 向执行与复核提供同一份要求，`agent-method` 即时解析并预载 OMP 专员与技能，`step-executor` 创建短期会话并观测调用，`step-pipeline` 记录回执并管理自动返修（含长度截断自愈）。 |
+| 单步执行 | `child-scope` 统一托管子会话重入隔离、孙代理作用域/配额租约、基于宿主 `holdsRun` 语义的回合收口与跨轮/销毁时的作业及孙会话级联回收；`step-prompt` 向执行与复核提供同一份要求，`agent-method` 即时解析并预载 OMP 专员与技能，`step-executor` 创建短期会话并观测调用，`step-pipeline` 记录回执并管理自动返修（含长度截断自愈）。 |
 | 证据与验收 | `reports` 经单一原子落盘函数持久化长报告、差异、返工草稿与用户原话，并追踪补充输入变化；`fast-verify` 执行命令；`blind-review` 独立复核，并统一负责超长差异外置、计费与模型回退记录。`step-verify` 处理步骤验收，`run-verify` 负责最终候选的整单校验、单次集成盲审（透传分支长报告路径）与 `balanced`/`strict` 首次驳回/Git 双路纯文本合并冲突的有界 1 轮自动补修（`integrate-fix-1` 单次复核直通），两者只保留各自的状态转换。 |
 | 状态与交付 | `run-lock` 管理自愈文件锁、修订与任务记录读写，`run-store` 应用恢复和答复决定并生成报告。`run-delivery` 负责集成和写回，`fs-diff` 负责指纹、备份与撤回。 |
 

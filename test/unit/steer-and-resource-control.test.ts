@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
@@ -10,6 +10,7 @@ import { compactMessageForHub, createSubagentBridge } from "../../src/host/subag
 import { registerHarnessTools } from "../../src/host/tools.ts";
 import { shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { LIVE_RUN_OWNERS, loadSessionRuns } from "../../src/runner/run-lock.ts";
 import { changesSince, planContext } from "../../src/runner/reports.ts";
 import { formatStepLaneDelivery } from "../../src/runner/run-store.ts";
 import { buildIsolatedChildSettings, executeStepTurn } from "../../src/runner/step-executor.ts";
@@ -592,5 +593,248 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     expect(changesSince(run, stepA)).not.toEqual([]);
     release.resolve();
     await s.waitForIdle();
+  });
+
+  test("pre-start AgentRegistry Alt+A kill settles lanes without handle.done and external step abort cleans up step worktrees", async () => {
+    const cwd = makeProject();
+    const listeners = new Set<() => void>();
+    const entries = new Map<string, { id: string; status: string }>();
+    const fakePi = {
+      pi: {
+        AgentRegistry: {
+          global: () => ({
+            get: (id: string) => entries.get(id),
+            onChange: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; },
+          }),
+        },
+      },
+    };
+    const queuedHostCtx = {
+      cwd, hasUI: true,
+      startAgent: async () => {
+        entries.set("hub-queued", { id: "hub-queued", status: "running" });
+        return { id: "hub-queued", jobId: "j-1", close: () => undefined };
+      },
+    };
+    const sQueued = new DagScheduler();
+    sQueued.startRun({
+      cwd, goal: "Queued lane killed in Hub",
+      steps: [{ id: "q1", title: "Queued", goal: "read a", mode: "read", review: false }],
+      runtime: {
+        pi: fakePi, hostCtx: queuedHostCtx, isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        launcher: createSubagentBridge(queuedHostCtx, fakePi),
+      },
+    });
+    const queuedRun = sQueued.getRun()!;
+    await Bun.sleep(20);
+    entries.set("hub-queued", { id: "hub-queued", status: "aborted" });
+    for (const fn of listeners) fn();
+    await sQueued.waitForIdle();
+    expect(queuedRun.steps[0]!.status).toBe("cancelled");
+    expect(queuedRun.status).toBe("cancelled");
+    expect(LIVE_RUN_OWNERS.has(queuedRun.runId)).toBe(false);
+
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    Bun.spawnSync(["git", "init"], { cwd, env: gitEnv });
+    Bun.spawnSync(["git", "add", "."], { cwd, env: gitEnv });
+    Bun.spawnSync(["git", "commit", "-m", "init"], { cwd, env: gitEnv });
+    const ctrls = new Map<string, AbortController>();
+    const w1Started = Promise.withResolvers<void>();
+    const w2Release = Promise.withResolvers<void>();
+    const wtHostCtx = {
+      cwd, hasUI: true,
+      startAgent: async (spec: any, runFn: any) => {
+        const ctrl = new AbortController();
+        ctrls.set(spec.name, ctrl);
+        const done = Promise.resolve().then(() => runFn({ id: `hub-${spec.name}`, signal: ctrl.signal, setActivity: () => undefined, append: () => undefined })).then(() => undefined);
+        return { id: `hub-${spec.name}`, done, close: () => ctrl.abort() };
+      },
+    };
+    const sWt = new DagScheduler();
+    sWt.startRun({
+      cwd, goal: "External step abort cleans worktree",
+      steps: [
+        { id: "w1", title: "W1", goal: "edit a", mode: "write", review: false },
+        { id: "w2", title: "W2", goal: "edit b", mode: "write", review: false },
+      ],
+      runtime: {
+        hostCtx: wtHostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        launcher: createSubagentBridge(wtHostCtx),
+        executeTurn: async ({ step, workDir, signal }) => {
+          if (step.id === "w1") {
+            w1Started.resolve();
+            await new Promise<void>((res) => signal?.addEventListener("abort", () => res(), { once: true }));
+            return { outcome: "aborted", assistantText: "", usage };
+          }
+          await w2Release.promise;
+          writeFileSync(path.join(workDir, "b.ts"), "export const b = 2;\n");
+          return { outcome: "done", assistantText: "updated b", usage };
+        },
+      },
+    });
+    await w1Started.promise;
+    const w1WtPath = sWt.getRun()!.steps.find((s) => s.id === "w1")!.worktreePath!;
+    expect(existsSync(w1WtPath)).toBe(true);
+    ctrls.get("w1")!.abort();
+    await Bun.sleep(30);
+    w2Release.resolve();
+    await sWt.waitForIdle();
+    const w1After = sWt.getRun()!.steps.find((s) => s.id === "w1")!;
+    expect(w1After.status).toBe("cancelled");
+    expect(w1After.worktreePath).toBeUndefined();
+    expect(existsSync(w1WtPath)).toBe(false);
+  });
+
+  test("single-step cancelRun('b') racing pending launcher.launch closes b immediately while a keeps running", async () => {
+    const cwd = makeProject();
+    const aStarted = Promise.withResolvers<void>();
+    const aRelease = Promise.withResolvers<void>();
+    const bLaunchGate = Promise.withResolvers<void>();
+    const bEnteredLaunch = Promise.withResolvers<void>();
+    let bClosed = false;
+    const bDone = Promise.withResolvers<void>();
+    const s = new DagScheduler();
+    s.startRun({
+      cwd, goal: "Race single-step cancel vs launch",
+      steps: [
+        { id: "a", title: "A", goal: "read a", mode: "read", review: false },
+        { id: "b", title: "B", goal: "read b", mode: "read", review: false },
+      ],
+      runtime: {
+        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        launcher: {
+          launch: async (opts, work) => {
+            if (opts.label === "b") {
+              bEnteredLaunch.resolve();
+              await bLaunchGate.promise;
+              return { id: "hub-b", done: bDone.promise, cancel: () => { bClosed = true; bDone.resolve(); } };
+            }
+            const ctrl = new AbortController();
+            const done = work({ signal: ctrl.signal, setActivity: () => undefined, appendMessage: () => undefined }).then(() => undefined);
+            return { id: "hub-a", done, cancel: () => ctrl.abort() };
+          },
+        },
+        executeTurn: async ({ step }) => {
+          if (step.id === "a") { aStarted.resolve(); await aRelease.promise; }
+          return { outcome: "done", assistantText: "ok", usage };
+        },
+      },
+    });
+    await Promise.all([aStarted.promise, bEnteredLaunch.promise]);
+    const cancelPromise = s.cancelRun("b");
+    await Bun.sleep(10);
+    bLaunchGate.resolve();
+    await cancelPromise;
+    expect(bClosed).toBe(true);
+    expect(s.getRun()!.status).toBe("running");
+    expect(s.getRun()!.steps.find((x) => x.id === "b")!.status).toBe("cancelled");
+    aRelease.resolve();
+    await s.waitForIdle();
+    expect(s.getRun()!.steps.find((x) => x.id === "a")!.status).toBe("passed");
+    expect(s.getRun()!.status).toBe("cancelled");
+  });
+
+  test("lane.signal abort during integrated blind review pauses the run non-destructively preserving candidateCommit", async () => {
+    const cwd = makeProject();
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    Bun.spawnSync(["git", "init"], { cwd, env: gitEnv });
+    Bun.spawnSync(["git", "add", "."], { cwd, env: gitEnv });
+    Bun.spawnSync(["git", "commit", "-m", "init"], { cwd, env: gitEnv });
+    let laneCtrl!: AbortController;
+    let sawIntegrateReview = false;
+    const hostCtx = {
+      cwd, hasUI: true,
+      startAgent: async (spec: any, runFn: any) => {
+        laneCtrl = new AbortController();
+        const done = Promise.resolve().then(() => runFn({ id: `hub-${spec.name}`, signal: laneCtrl.signal, setActivity: () => undefined, append: () => undefined })).then(() => undefined);
+        return { id: `hub-${spec.name}`, done, close: () => laneCtrl.abort() };
+      },
+    };
+    const s = new DagScheduler();
+    s.startRun({
+      cwd, goal: "Abort integrated review via Alt+A",
+      steps: [
+        { id: "w1", title: "W1", goal: "edit a", mode: "write" },
+        { id: "w2", title: "W2", goal: "edit b", mode: "write", dependsOn: ["w1"] },
+      ],
+      runtime: {
+        hostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+        launcher: createSubagentBridge(hostCtx),
+        executeTurn: async ({ step, workDir }) => {
+          const target = step.id === "w1" ? "a.ts" : "b.ts";
+          writeFileSync(path.join(workDir, target), `export const v = "${step.id}";\n`);
+          return { outcome: "done", assistantText: `done ${step.id}`, usage };
+        },
+        reviewStep: async ({ step, signal }) => {
+          if (step.id === "_integrate") {
+            sawIntegrateReview = true;
+            laneCtrl.abort();
+            if (!signal?.aborted) await new Promise<void>((res) => signal?.addEventListener("abort", () => res(), { once: true }));
+            return { result: { passed: false, verdict: "aborted", issues: [] }, usage };
+          }
+          return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage };
+        },
+      },
+    });
+    await s.waitForIdle();
+    const run = s.getRun()!;
+    expect(sawIntegrateReview).toBe(true);
+    expect(run.status).toBe("paused");
+    expect(run.interrupted).toBe(true);
+    expect(run.candidateCommit).toBeTruthy();
+  });
+
+  test("session_switch pauses active SessionPlanPool belonging to the inactive session", async () => {
+    const cwd = makeProject();
+    const hooks = new Map<string, (...a: any[]) => any>();
+    const tools = new Map<string, any>();
+    railsExtension({
+      registerTool: (t: any) => tools.set(t.name, t),
+      registerCommand: () => undefined,
+      on: (ev: string, fn: any) => hooks.set(ev, fn),
+      getActiveTools: () => ["read"],
+      setActiveTools: async () => undefined,
+      pi: {
+        createAgentSession: async () => {
+          let resolvePrompt!: () => void;
+          return {
+            session: {
+              messages: [{ role: "assistant", stopReason: "aborted", content: "", usage }],
+              abort: async () => { resolvePrompt?.(); },
+              prompt: async () => { await new Promise<void>((res) => { resolvePrompt = res; }); },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    });
+    let sessionASignal!: AbortSignal;
+    let sessionAStarted!: () => void;
+    const startedPromise = new Promise<void>((res) => { sessionAStarted = res; });
+    const ctxA = {
+      cwd, isProjectTrusted: true, hasUI: true,
+      sessionManager: { getSessionFile: () => "/tmp/a.jsonl", getSessionId: () => "sess-switch-a" },
+      startAgent: async (spec: any, runFn: any) => {
+        const ctrl = new AbortController();
+        sessionASignal = ctrl.signal;
+        const done = Promise.resolve().then(() => runFn({ id: `hub-${spec.name}`, signal: ctrl.signal, setActivity: () => undefined, append: () => undefined })).then(() => undefined);
+        sessionAStarted();
+        return { id: `hub-${spec.name}`, done, close: () => ctrl.abort() };
+      },
+    };
+    const ctxB = {
+      cwd, isProjectTrusted: true, hasUI: true,
+      sessionManager: { getSessionFile: () => "/tmp/b.jsonl", getSessionId: () => "sess-switch-b" },
+    };
+    await tools.get("dag_run")!.execute("r-a", { goal: "Session A active work", steps: [{ id: "sa", title: "SA", goal: "read a", mode: "read", review: false }] }, undefined, undefined, ctxA);
+    await startedPromise;
+    await Bun.sleep(20);
+    await hooks.get("session_switch")!({}, ctxB);
+    expect(sessionASignal.aborted).toBe(true);
+    await Bun.sleep(20);
+    const savedA = loadSessionRuns(cwd, "sess-switch-a")[0];
+    expect(savedA?.status).toBe("paused");
+    expect(savedA?.interrupted).toBe(true);
   });
 });

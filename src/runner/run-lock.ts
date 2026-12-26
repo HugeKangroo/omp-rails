@@ -32,14 +32,12 @@ export const isRunActive = (run: RunState | null): boolean =>
   Boolean(run && (run.status === "running" || run.status === "verifying" || run.status === "applying" || run.status === "waiting_decision" || run.status === "paused"));
 export const isActivelyOwnedElsewhere = (run: RunState): boolean =>
   (run.status === "running" || run.status === "verifying" || run.status === "applying") && isRunOwnerAlive(run);
-export const runStateFilePath = (repoRoot: string, sessionId?: string): string => {
+const sessionFilePath = (repoRoot: string, sessionId: string | undefined, ext: string, fallback: string): string => {
   const sid = normalizeSessionId(sessionId);
-  return sid ? path.join(repoRoot, RUNS_DIR_REL, `${sid}.json`) : path.join(repoRoot, RUN_FILE_REL);
+  return sid ? path.join(repoRoot, RUNS_DIR_REL, `${sid}.${ext}`) : path.join(repoRoot, fallback);
 };
-const runLockFilePath = (repoRoot: string, sessionId?: string): string => {
-  const sid = normalizeSessionId(sessionId);
-  return sid ? path.join(repoRoot, RUNS_DIR_REL, `${sid}.lock`) : path.join(repoRoot, LOCK_FILE_REL);
-};
+export const runStateFilePath = (repoRoot: string, sessionId?: string): string => sessionFilePath(repoRoot, sessionId, "json", RUN_FILE_REL);
+const runLockFilePath = (repoRoot: string, sessionId?: string): string => sessionFilePath(repoRoot, sessionId, "lock", LOCK_FILE_REL);
 
 const safeUnlink = (filePath: string): void => { try { unlinkSync(filePath); } catch (err) { void err; } };
 function tryCreateLockFile(lockFile: string, payload: string): boolean {
@@ -199,9 +197,7 @@ export function saveSessionRun(run: RunState, options?: SaveRunOptions): void {
     commitRuns([run]);
   });
 }
-export function saveActiveRun(run: RunState, options?: { replaceExisting?: boolean }): void {
-  saveSessionRun(run, options);
-}
+export const saveActiveRun = (run: RunState, options?: { replaceExisting?: boolean }): void => saveSessionRun(run, options);
 export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
   withLockedRunFile(run, (file, disk, sid) => {
     const existing = disk ? unpackSessionRuns(disk, run.cwd, sid) : [];

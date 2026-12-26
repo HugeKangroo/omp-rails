@@ -3,11 +3,8 @@ import { normalizeRelPath } from "./paths.ts";
 import { extractContentText } from "./tool-observation.ts";
 import type { RecentDeliveryAnchor, RunState } from "./types.ts";
 export interface InlineBudgetTracker { readonly totalChars: number; remainingChars: number; }
-const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000;
-const MIN_INLINE_BUDGET_CHARS = 16_000;
-const MAX_INLINE_BUDGET_CHARS = 300_000;
-const INLINE_BUDGET_RATIO = 0.25;
-const CONSERVATIVE_CHARS_PER_TOKEN = 2.5;
+const DEFAULT_MODEL_CONTEXT_WINDOW = 128_000, MIN_INLINE_BUDGET_CHARS = 16_000, MAX_INLINE_BUDGET_CHARS = 300_000;
+const INLINE_BUDGET_RATIO = 0.25, CONSERVATIVE_CHARS_PER_TOKEN = 2.5;
 const TAIL_ELIGIBLE_ROLES = new Set(["user", "toolResult", "tool", "custom"]);
 const SUMMARY_HEADING_RE = /^(#{1,3})\s*(?:handoff|summary|tl;dr|tldr|conclusions?|结论(?:摘要)?|核心结论|决策增量|交付摘要|交接摘要)\b/i;
 const ANY_HEADING_RE = /^(#{1,3})\s+\S/;
@@ -158,9 +155,7 @@ function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null 
   const summary = extractControlPlaneSummary(rawSummary, 180).replace(/\s+/g, " ");
   const hasReport = run.steps.some((s) => Boolean(s.reportPath));
   return {
-    runId: run.runId,
-    goal: trimCleanly(run.goal.replace(/\s+/g, " "), 120),
-    status: run.status,
+    runId: run.runId, goal: trimCleanly(run.goal.replace(/\s+/g, " "), 120), status: run.status,
     summary: summary || (run.status === "applied" ? `已写回 ${run.appliedFiles?.length ?? 0} 个文件` : "已完成"),
     ...(run.status === "applied" && run.appliedFiles?.length ? { appliedCount: run.appliedFiles.length } : {}),
     ...(hasReport ? { reportDir: path.join(run.cwd, ".omp-rails", "reports", run.runId) } : {}),

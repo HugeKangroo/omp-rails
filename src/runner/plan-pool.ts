@@ -4,8 +4,9 @@ import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import type { RunState } from "../core/types.ts";
 import { DagScheduler, type SchedulerPoolHooks, type SchedulerRuntime, type StartRunInput } from "./dag-scheduler.ts";
 import { restoreLastApplyUndo, type RestoreUndoResult } from "./fs-diff.ts";
+import { markRunUndone } from "./run-delivery.ts";
 import { loadSessionRuns, normalizeSessionId, saveSessionRun, withRunLock } from "./run-lock.ts";
-import { formatDeliveryReport, normalizeHydratedRun, RunLaunchConflictError } from "./run-store.ts";
+import { normalizeHydratedRun, RunLaunchConflictError } from "./run-store.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type PoolTargetKind = "answer" | "select" | "resume" | "apply" | "preview" | "mutate" | "discard" | "status";
 const TERMINAL_EVICT_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
@@ -162,9 +163,8 @@ export class SessionPlanPool {
     return withRunLock(lockRoot, () => {
       const res = restoreLastApplyUndo(anchor?.cwd ?? lockRoot, runId), slot = res.ok && res.runId ? this.slots.get(res.runId) : undefined;
       const matched = slot?.getRun();
-      if (slot && matched && (matched.status === "applied" || matched.status === "apply_failed")) {
-        Object.assign(matched, { status: matched.status === "applied" ? "completed" : "cancelled", undone: true, error: undefined, autoApplied: undefined, appliedFiles: undefined });
-        matched.summary = formatDeliveryReport(matched); matched.updatedAt = Date.now();
+      if (slot && matched && markRunUndone(matched)) {
+        matched.updatedAt = Date.now();
         try { saveSessionRun(matched, { multiSlot: true }); } catch (err) { void err; }
         slot.bindRun(matched);
       }

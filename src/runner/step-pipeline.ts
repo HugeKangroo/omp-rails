@@ -15,8 +15,9 @@ import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, offloadStepSummary, planContext, removeStepRepairDraft, safeReportStem, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
-import { disposeSessionSlot, executeStepTurn, type StepSessionSlot } from "./step-executor.ts";
-import { buildDeltaRevisionPrompt, getActiveInnerSubagentCount, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
+import { disposeSessionSlot, getActiveInnerSubagentCount, type StepSessionSlot } from "./child-scope.ts";
+import { executeStepTurn } from "./step-executor.ts";
+import { buildDeltaRevisionPrompt, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
 import {
   isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
   type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,

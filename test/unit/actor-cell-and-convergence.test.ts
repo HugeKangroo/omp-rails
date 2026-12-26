@@ -10,7 +10,9 @@ import { isToolAllowedInMode, shouldObserveToolSideEffect } from "../../src/core
 import railsExtension from "../../src/entry.ts";
 import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
-import { applyChildToolScope, executeStepTurn, settleChildSession } from "../../src/runner/step-executor.ts";
+import { collectDescendantAgentEntries, disposeSessionSlot, isRunHoldingJob, reapChildExecutionTree, settleChildSession, type StepSessionSlot } from "../../src/runner/child-scope.ts";
+import { runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
+import { applyChildToolScope, executeStepTurn } from "../../src/runner/step-executor.ts";
 import { buildStepSystemPrompt, reconcileChildSystemPrompt } from "../../src/runner/step-prompt.ts";
 
 const roots: string[] = [];
@@ -702,5 +704,153 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(onGrandchildCall({ toolName: "bash", input: { command: "git push origin main" } }, grandchildCtx)?.block).toBe(true);
     expect(onGrandchildCall({ toolName: "write", input: { path: path.join(cwd, "..", "escape.txt") } }, grandchildCtx)?.block).toBe(true);
     expect(onGrandchildCall({ toolName: "edit", input: { path: "frozen/bench.ts" } }, grandchildCtx)?.block).toBe(true);
+  });
+
+  test("isRunHoldingJob and settleChildSession follow host holdsRun/suppressed predicates and guard against zero-progress loops", async () => {
+    const suppressedIds = new Set(["sup"]);
+    const baseAjm = { isDeliverySuppressed: (id: string) => suppressedIds.has(id) };
+    expect(isRunHoldingJob(baseAjm, { id: "nohup", status: "running", holdsRun: false })).toBe(false);
+    expect(isRunHoldingJob(baseAjm, { id: "sup", status: "running", holdsRun: true })).toBe(false);
+    expect(isRunHoldingJob(baseAjm, { id: "done", status: "completed", holdsRun: true })).toBe(false);
+    expect(isRunHoldingJob(baseAjm, { id: "sub", status: "running" })).toBe(true);
+
+    let subDone = false, drainCount = 0;
+    const waitCalls: Array<{ ownerId: string; opts?: unknown }> = [];
+    await settleChildSession({
+      getAgentId: () => "rails-v2-w1",
+      waitForIdle: async () => undefined,
+      asyncJobManager: {
+        isDeliverySuppressed: (id: string) => suppressedIds.has(id),
+        getRunningJobs: () => [
+          { id: "nohup-web", status: "running", holdsRun: false, generation: 1 },
+          ...(subDone ? [] : [{ id: "sub-1", status: "running", generation: 1 }]),
+        ],
+        waitForOwnerJobs: async (ownerId: string, opts?: unknown) => {
+          waitCalls.push({ ownerId, opts });
+          subDone = true;
+        },
+      },
+      drainAsyncJobDeliveriesForAcp: async () => { drainCount += 1; return drainCount === 1; },
+    });
+    expect(waitCalls).toEqual([{ ownerId: "rails-v2-w1", opts: { excludeSuppressed: true } }]);
+    expect(drainCount).toBe(2);
+
+    let stuckWaitCalls = 0;
+    await settleChildSession({
+      getAgentId: () => "rails-v2-stuck",
+      waitForIdle: async () => undefined,
+      asyncJobManager: {
+        getRunningJobs: () => [{ id: "j-stuck", status: "running", generation: 3 }],
+        waitForOwnerJobs: async () => { stuckWaitCalls += 1; },
+      },
+    });
+    expect(stuckWaitCalls).toBe(1);
+  });
+
+  test("reapChildExecutionTree reaps jobs with finite deadlineAt across descendants and cascade-disposes AgentRegistry on slot disposal", async () => {
+    const events: string[] = [];
+    const reapCalls: Array<{ id: string; deadlineAt: number }> = [];
+    const unregistered: string[] = [];
+    let completionWaited = false;
+    const entries = [
+      { id: "rails-v2-w1.SubA", parentId: "rails-v2-w1", session: { dispose: async () => { events.push("dispose:SubA"); } } },
+      { id: "custom-leaf", parentId: "rails-v2-w1.SubA", session: { dispose: async () => { events.push("dispose:leaf"); } } },
+      { id: "rails-v2-w2.Peer", parentId: "rails-v2-w2", session: { dispose: async () => { events.push("dispose:Peer"); } } },
+    ];
+    const reg = {
+      list: () => entries,
+      unregister: (id: string) => { unregistered.push(id); },
+    };
+    const ajm = {
+      cancelAndReapOwnerJobs: async (id: string, deadlineAt: number) => {
+        reapCalls.push({ id, deadlineAt });
+        if (id === "custom-leaf") {
+          return {
+            settled: false,
+            completion: (async () => { await Bun.sleep(15); completionWaited = true; })(),
+          };
+        }
+        return { settled: true };
+      },
+    };
+    expect(collectDescendantAgentEntries(reg, "rails-v2-w1").map((e) => e.id)).toEqual(["rails-v2-w1.SubA", "custom-leaf"]);
+    const before = Date.now();
+    await reapChildExecutionTree({ getAgentId: () => "rails-v2-w1", agentRegistry: reg, asyncJobManager: ajm }, undefined, true);
+    expect(reapCalls.map((c) => c.id).sort()).toEqual(["custom-leaf", "rails-v2-w1", "rails-v2-w1.SubA"]);
+    for (const c of reapCalls) {
+      expect(Number.isFinite(c.deadlineAt)).toBe(true);
+      expect(c.deadlineAt).toBeGreaterThan(before);
+    }
+    expect(completionWaited).toBe(true);
+    expect(events).toEqual(["dispose:leaf", "dispose:SubA"]);
+    expect(unregistered).toEqual(["custom-leaf", "rails-v2-w1.SubA"]);
+
+    const cwd = makeGitOrDirProject();
+    const warmReaps: Array<{ id: string; deadlineAt: number }> = [];
+    const warmUnreg: string[] = [];
+    let descDisposed = 0;
+    const warmEntries = [{ id: "rails-v2-warm.Sub1", parentId: "rails-v2-warm", session: { dispose: async () => { descDisposed += 1; } } }];
+    const warmReg = { list: () => warmEntries, unregister: (id: string) => { warmUnreg.push(id); } };
+    const warmAjm = {
+      getRunningJobs: () => [],
+      cancelAndReapOwnerJobs: async (id: string, deadlineAt: number) => { warmReaps.push({ id, deadlineAt }); return { settled: true }; },
+    };
+    const warmPi = {
+      getAllTools: () => [],
+      pi: {
+        AgentRegistry: { global: () => warmReg },
+        createAgentSession: async () => ({
+          session: {
+            getAgentId: () => "rails-v2-warm",
+            agentRegistry: warmReg,
+            asyncJobManager: warmAjm,
+            messages: [{ role: "assistant", stopReason: "stop", content: "## Summary\nOK", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }],
+            prompt: async () => undefined,
+            dispose: async () => undefined,
+          },
+        }),
+      },
+    };
+    const slot: StepSessionSlot = {};
+    const [step] = buildDagSteps([{ id: "warm", title: "Warm", goal: "test", mode: "read" }]);
+    const res = await executeStepTurn({
+      pi: warmPi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+      step: step!, workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, slot);
+    expect(res.outcome).toBe("done");
+    expect(slot.handle).toBeDefined();
+    expect(warmReaps.map((c) => c.id)).toEqual(["rails-v2-warm", "rails-v2-warm.Sub1"]);
+    expect(descDisposed).toBe(0);
+    expect(warmUnreg).toEqual([]);
+    await disposeSessionSlot(slot);
+    expect(descDisposed).toBe(1);
+    expect(warmUnreg).toEqual(["rails-v2-warm.Sub1"]);
+  });
+
+  test("runFastVerifyChecks reaps fd-inheriting background child processes without waiting for timeoutSec", async () => {
+    const cwd = makeGitOrDirProject();
+    const pidFile = path.join(cwd, "bg.pid");
+    let bgPid = 0;
+    try {
+      const t0 = Date.now();
+      const res = await runFastVerifyChecks({
+        cwd, isProjectTrusted: true, changedFiles: ["app.ts"],
+        extraCommands: [`(sleep 30 & echo $! > "${pidFile}") && echo verify-ok`],
+      });
+      const elapsed = Date.now() - t0;
+      bgPid = existsSync(pidFile) ? Number((await Bun.file(pidFile).text()).trim()) : 0;
+      expect(res.ok).toBe(true);
+      expect(elapsed).toBeLessThan(2_000);
+      expect(res.ran[0]?.outputTail).toContain("verify-ok");
+      expect(bgPid).toBeGreaterThan(0);
+      let alive = true;
+      for (let i = 0; i < 40; i += 1) {
+        try { process.kill(bgPid, 0); await Bun.sleep(20); }
+        catch (err: any) { if (err?.code === "ESRCH") { alive = false; break; } }
+      }
+      expect(alive).toBe(false);
+    } finally {
+      if (bgPid > 0) { try { process.kill(bgPid, "SIGKILL"); } catch (err) { void err; } }
+    }
   });
 });

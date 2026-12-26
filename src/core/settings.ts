@@ -1,9 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { resolveSafeTargetRealpath, safeLstat, writeFileAtomic } from "./paths.ts";
 import {
   PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES,
   type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
@@ -108,18 +107,13 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   if (parVal !== undefined) target.parallelism = parVal;
 }
 export function persistParallelismSetting(
-  value: Exclude<ParallelismMode, "calibrate">,
-  options?: { pluginLockPath?: string; profile?: string },
+  value: Exclude<ParallelismMode, "calibrate">, options?: { pluginLockPath?: string; profile?: string },
 ): string {
   const lockPath = options?.pluginLockPath ?? resolveDefaultPluginLockPath(options?.profile);
   const existing = readJsonRecord(lockPath) ?? {};
   const settingsObj = { ...(asRecord(existing.settings) ?? {}) };
-  const section = { ...(asRecord(settingsObj[PLUGIN_NAME]) ?? {}), parallelism: value };
-  settingsObj[PLUGIN_NAME] = section;
-  mkdirSync(path.dirname(lockPath), { recursive: true });
-  const tmpFile = `${lockPath}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmpFile, JSON.stringify({ ...existing, settings: settingsObj }, null, 2) + "\n", "utf8");
-  renameSync(tmpFile, lockPath);
+  settingsObj[PLUGIN_NAME] = { ...(asRecord(settingsObj[PLUGIN_NAME]) ?? {}), parallelism: value };
+  writeFileAtomic(lockPath, JSON.stringify({ ...existing, settings: settingsObj }, null, 2) + "\n");
   settingsCache.clear();
   return lockPath;
 }

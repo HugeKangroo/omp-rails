@@ -11,7 +11,7 @@ import { formatHostBrainModelHint, formatHostPermissionBaselineHint } from "../.
 import { attachGitIsoWorkspace, initGitRunStore } from "../../src/runner/git-iso.ts";
 import { initOvnfsRun, ovnfsCleanupRun, resolveOvnfsCommand } from "../../src/runner/ovnfs-iso.ts";
 import { cleanupPriorRunArtifacts, pruneStaleSessionRuns, runStateFilePath } from "../../src/runner/run-store.ts";
-import { clearActiveChildScope, registerActiveChildScope } from "../../src/runner/step-prompt.ts";
+import { clearActiveChildScope, registerActiveChildScope } from "../../src/runner/child-scope.ts";
 import { inspectGitRepo } from "../../src/runner/worktree.ts";
 
 function runGit(cwd: string, args: string[]): string {

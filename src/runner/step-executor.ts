@@ -13,46 +13,18 @@ import {
 } from "../core/tool-observation.ts";
 import type { StepDecisionRequest, StepMode } from "../core/types.ts";
 import {
+  clearActiveChildScope, disposeSessionSlot, drainInnerLeases, reapChildExecutionTree, registerActiveChildScope, releaseInnerLease,
+  settleChildSession, trackInnerLease, withChildReentryGuard, type StepSessionHandle, type StepSessionSlot,
+} from "./child-scope.ts";
+import {
   appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildPromptForModel,
-  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, clearActiveChildScope,
-  drainInnerLeases, pickModelSpec, reconcileChildSystemPrompt, registerActiveChildScope,
-  releaseInnerLease, resolveChildModelAndThinking, resolveRepairLock, trackInnerLease,
+  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer,
+  pickModelSpec, reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock,
   type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
 } from "./step-prompt.ts";
 
 export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
-interface StepSessionHandle {
-  readonly readOnlyRepair: boolean; modelFallbackNote?: string;
-  promptTurn: (promptText: string, hooks: ExecuteStepTurnInput) => Promise<ExecuteStepTurnResult>;
-  dispose: () => Promise<void>;
-}
-export interface StepSessionSlot { handle?: StepSessionHandle; }
-export async function disposeSessionSlot(slot?: StepSessionSlot): Promise<void> {
-  const cur = slot?.handle;
-  if (slot) slot.handle = undefined;
-  await cur?.dispose();
-}
-const CHILD_REENTRY_ENV = "OMP_RAILS_V2_CHILD";
 const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
-let activeChildCreates = 0, savedChildReentryEnv: string | undefined;
-export function isRailsManagedChild(rawPi: any): boolean {
-  if (activeChildCreates > 0 || process.env[CHILD_REENTRY_ENV] === "1") return true;
-  const agentId = typeof rawPi?.agentId === "string" ? rawPi.agentId : (typeof rawPi?.pi?.agentId === "string" ? rawPi.pi.agentId : "");
-  return agentId.startsWith("rails-v2-") && !agentId.includes(".");
-}
-export function isRecursiveExtensionReentry(rawPi: any): boolean {
-  return isRailsManagedChild(rawPi) || (typeof rawPi?.taskDepth === "number" && rawPi.taskDepth > 0);
-}
-export async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T> {
-  if (activeChildCreates === 0) savedChildReentryEnv = process.env[CHILD_REENTRY_ENV];
-  activeChildCreates += 1; process.env[CHILD_REENTRY_ENV] = "1";
-  try { return await fn(); } finally {
-    if ((activeChildCreates -= 1) === 0) {
-      if (savedChildReentryEnv === undefined) delete process.env[CHILD_REENTRY_ENV]; else process.env[CHILD_REENTRY_ENV] = savedChildReentryEnv;
-      savedChildReentryEnv = undefined;
-    }
-  }
-}
 export async function resolveNativeAgentSpec(input: {
   pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean;
 }): Promise<DiscoveredAgentSpec | null> {
@@ -211,39 +183,6 @@ function subscribeChildSession(
     }
   });
 }
-function waitWithAbort(promise: Promise<unknown>, signal?: AbortSignal): Promise<void> {
-  if (!signal) return promise.then(() => undefined);
-  if (signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => resolve();
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      () => { signal.removeEventListener("abort", onAbort); resolve(); },
-      (err) => { signal.removeEventListener("abort", onAbort); if (signal.aborted) resolve(); else reject(err); },
-    );
-  });
-}
-async function cancelChildOwnerJobs(childSession: any): Promise<void> {
-  const ownerId = childSession?.getAgentId?.(), ajm = childSession?.asyncJobManager;
-  if (ownerId && typeof ajm?.cancelAndReapOwnerJobs === "function") {
-    try { await ajm.cancelAndReapOwnerJobs(ownerId); } catch (err) { void err; }
-  }
-}
-export async function settleChildSession(childSession: any, signal?: AbortSignal, shouldStop?: () => boolean): Promise<void> {
-  while (!signal?.aborted && !shouldStop?.()) {
-    if (typeof childSession?.waitForIdle === "function") {
-      await waitWithAbort(Promise.resolve(childSession.waitForIdle()), signal);
-    }
-    if (signal?.aborted || shouldStop?.()) break;
-    const ownerId = childSession?.getAgentId?.(), ajm = childSession?.asyncJobManager;
-    if (ownerId && ajm?.getRunningJobs?.({ ownerId })?.length && typeof ajm.waitForOwnerJobs === "function") {
-      await waitWithAbort(Promise.resolve(ajm.waitForOwnerJobs(ownerId)), signal);
-      continue;
-    }
-    if (typeof childSession?.drainAsyncJobDeliveriesForAcp === "function" && await childSession.drainAsyncJobDeliveriesForAcp()) continue;
-    break;
-  }
-}
 async function openAndRunAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined, customPrompt?: string,
 ): Promise<{ res: ExecuteStepTurnResult; handle?: StepSessionHandle }> {
@@ -251,9 +190,7 @@ async function openAndRunAttempt(
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
   const enableWorkflowz = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "read" && !repairLock;
-  const roAgents = enableWorkflowz && scopeMode !== "write"
-    ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted)
-    : undefined;
+  const roAgents = enableWorkflowz && scopeMode !== "write" ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
   const wantsLsp = scopeMode === "write" || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp")) || Boolean(input.step.requiredTools?.includes("lsp"));
   const enableLsp = wantsLsp && (fullOmp || scopeMode === "check" || Boolean(agentSpec?.tools?.includes("lsp")));
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect);
@@ -262,10 +199,7 @@ async function openAndRunAttempt(
   const identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
   const customTools = allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : [];
   if (allowDecision) {
-    registerActiveChildScope(identity.agentId, {
-      stepMode: input.step.mode, workDir: input.workDir, immutablePaths: input.immutablePaths,
-      readOnlyRepair: repairLock, readOnlyAgents: roAgents,
-    });
+    registerActiveChildScope(identity.agentId, { stepMode: input.step.mode, workDir: input.workDir, immutablePaths: input.immutablePaths, readOnlyRepair: repairLock, readOnlyAgents: roAgents });
   }
   const guardExtension = buildChildModeGuardExtension(
     input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker,
@@ -274,9 +208,8 @@ async function openAndRunAttempt(
   const dispose = async (): Promise<void> => {
     if (disposed) return;
     disposed = true;
-    clearActiveChildScope(identity.agentId);
-    drainInnerLeases(innerLeases);
-    await cancelChildOwnerJobs(childSession);
+    clearActiveChildScope(identity.agentId); drainInnerLeases(innerLeases);
+    await reapChildExecutionTree(childSession, input.pi, true);
     try { await childSession?.dispose?.(); } catch (err) { void err; }
   };
   const classifySlice = (sliceFrom: number, externalAborted: boolean, thrownErr?: unknown): ExecuteStepTurnResult => {
@@ -296,24 +229,17 @@ async function openAndRunAttempt(
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
       enableLsp, skills: method.skills, promptTemplates: [], slashCommands: [],
       ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [] }),
-      systemPrompt: (base: unknown) =>
-        reconcileChildSystemPrompt(base, effectiveInput.settings.mode, effectiveInput.step.mode, stepPromptBlock, effectiveInput.noContextFiles === true),
+      systemPrompt: (base: unknown) => reconcileChildSystemPrompt(base, effectiveInput.settings.mode, effectiveInput.step.mode, stepPromptBlock, effectiveInput.noContextFiles === true),
       customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));
     childSession = created.session;
     if (!input.signal?.aborted) {
-      await applyChildToolScope(
-        childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock, enableWorkflowz,
-      );
+      await applyChildToolScope(childSession, input.pi, scopeMode, agentSpec, allowDecision, repairLock, repairLock ? undefined : input.step.requiredTools, repairLock, enableWorkflowz);
       await method.load?.(childSession);
     }
     if (input.signal?.aborted) { const res = classifySlice(0, true); await dispose(); return { res }; }
-  } catch (err) {
-    const res = classifySlice(0, Boolean(input.signal?.aborted), err);
-    await dispose();
-    return { res };
-  }
+  } catch (err) { const res = classifySlice(0, Boolean(input.signal?.aborted), err); await dispose(); return { res }; }
   const handle: StepSessionHandle = {
     readOnlyRepair: repairLock, dispose,
     promptTurn: async (promptText: string, hooks: ExecuteStepTurnInput) => {
@@ -336,10 +262,12 @@ async function openAndRunAttempt(
         hooks.onActivity?.(`${input.step.title}: 运行中`);
         await childSession.prompt(promptText);
         await settleChildSession(childSession, hooks.signal, () => Boolean(decision));
-        if (decision || hooks.signal?.aborted) await cancelChildOwnerJobs(childSession);
         return classifySlice(sliceFrom, Boolean(hooks.signal?.aborted));
       } catch (err) { return classifySlice(sliceFrom, Boolean(hooks.signal?.aborted), err); }
-      finally { hooks.onRegisterSteer?.(null); unsubscribe?.(); hooks.signal?.removeEventListener("abort", safeAbortChild); }
+      finally {
+        hooks.onRegisterSteer?.(null); unsubscribe?.(); hooks.signal?.removeEventListener("abort", safeAbortChild);
+        await reapChildExecutionTree(childSession, input.pi, false);
+      }
     },
   };
   return { res: await handle.promptTurn(buildPromptForModel(input, model, customPrompt), input), handle };

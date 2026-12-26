@@ -60,37 +60,6 @@ export interface ExternalSideEffectEvent {
   toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean; sideEffect?: boolean;
 }
-export interface ActiveChildScope {
-  stepMode: StepMode; workDir: string; immutablePaths?: readonly string[];
-  readOnlyRepair: boolean; readOnlyAgents?: ReadonlySet<string>;
-}
-const activeChildScopes = new Map<string, ActiveChildScope>();
-let activeInnerSubagents = 0;
-export const getActiveInnerSubagentCount = (): number => activeInnerSubagents;
-export const registerActiveChildScope = (agentId: string, scope: ActiveChildScope): void => { activeChildScopes.set(agentId, scope); };
-export const clearActiveChildScope = (agentId: string): void => { activeChildScopes.delete(agentId); };
-export function lookupActiveChildScope(ctx: any): ActiveChildScope | undefined {
-  for (const raw of [ctx?.agent?.parentId, ctx?.agent?.id]) {
-    if (typeof raw !== "string" || !raw.startsWith("rails-v2-")) continue;
-    const hit = activeChildScopes.get(raw) ?? activeChildScopes.get(raw.split(".")[0]!);
-    if (hit) return hit;
-  }
-  return undefined;
-}
-export function trackInnerLease(leases: Map<string, number>, key: string, count: number): void {
-  leases.set(key, count); activeInnerSubagents += count;
-}
-export function releaseInnerLease(leases: Map<string, number> | undefined, callId?: string): void {
-  if (!leases?.size) return;
-  const key = callId && leases.has(callId) ? callId : (!callId ? leases.keys().next().value : undefined);
-  if (!key) return;
-  activeInnerSubagents = Math.max(0, activeInnerSubagents - (leases.get(key) ?? 0));
-  leases.delete(key);
-}
-export function drainInnerLeases(leases: Map<string, number>): void {
-  for (const n of leases.values()) activeInnerSubagents = Math.max(0, activeInnerSubagents - n);
-  leases.clear();
-}
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
   isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null; persist?: () => void;

@@ -23,8 +23,7 @@ import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { SessionPlanPool } from "./runner/plan-pool.ts";
 import { isRunActive } from "./runner/run-lock.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
-import { isRailsManagedChild, isRecursiveExtensionReentry } from "./runner/step-executor.ts";
-import { lookupActiveChildScope } from "./runner/step-prompt.ts";
+import { isRailsManagedChild, isRecursiveExtensionReentry, lookupActiveChildScope } from "./runner/child-scope.ts";
 import { promptAndApplyCalibrationUi } from "./runner/pool-calibrate.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
@@ -77,8 +76,15 @@ async function shutdownPools(pools: Iterable<SessionPlanPool>): Promise<void> {
   }
   if (waitList.length === 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_500); })]); }
+  try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_800); })]); }
   finally { if (timer) clearTimeout(timer); }
+}
+function pauseInactivePools(pools: Map<string, SessionPlanPool>, activeKey: string): void {
+  for (const [key, pool] of [...pools.entries()]) {
+    if (key === activeKey) continue;
+    if (pool.hasOwnedActiveRun()) pool.pauseAllInterrupted();
+    else pools.delete(key);
+  }
 }
 function buildReplyScope(runs: readonly RunState[], hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
   if (!runs.length || !hasHumanInput) return undefined;
@@ -180,7 +186,7 @@ function createExtensionRuntimeCaches() {
   };
   const getScheduler = (cwd: string, ctx?: any): DagScheduler =>
     getPlanPool(cwd, ctx).getScheduler() ?? new DagScheduler(resolveSessionId(ctx));
-  return { pools, resolveRepoKey, getPlanPool, getScheduler };
+  return { pools, resolveRepoKey, scopeKeyOf, getPlanPool, getScheduler };
 }
 async function autoResumeIfInterrupted(
   bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, runs: readonly RunState[],
@@ -290,7 +296,7 @@ function createHostPromptDriftTracker() {
 }
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
-  const { pools, resolveRepoKey, getPlanPool, getScheduler } = createExtensionRuntimeCaches();
+  const { pools, resolveRepoKey, scopeKeyOf, getPlanPool, getScheduler } = createExtensionRuntimeCaches();
   const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
 
   if (isRecursiveExtensionReentry(pi)) {
@@ -338,6 +344,7 @@ export default function railsExtension(pi: any): void {
     pi.on(event, async (_ev: any, ctx: any) => {
       if (ctx?.agent?.kind === "sub") return;
       promptDrift.reset(); unbindRetryKey?.();
+      if (event !== "session_start") pauseInactivePools(pools, scopeKeyOf(ctx?.cwd ?? process.cwd(), ctx));
       if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
       const { cwd, settings, runs } = await syncSessionSurface(ctx, true);
       if (event === "session_start" && ctx?.hasUI === true && settings.parallelism === "calibrate") {

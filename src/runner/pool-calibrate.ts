@@ -8,7 +8,7 @@ import {
 } from "../core/resource-pool.ts";
 import { loadRailsSettings, modelIdentity, persistParallelismSetting } from "../core/settings.ts";
 import { inspectOvnfsReadiness } from "./ovnfs-iso.ts";
-import { withChildReentryGuard } from "./step-executor.ts";
+import { withChildReentryGuard } from "./child-scope.ts";
 
 interface WaveStats { wave: number; p90Ms: number; medMs: number; errors: number; rateLimited: boolean; }
 interface ProbeItem { ok: boolean; ms: number; rateLimited?: boolean; }
@@ -47,6 +47,10 @@ async function ovnfsJson(bin: string, args: readonly string[]) {
   if (!res.ok) return null;
   try { return JSON.parse(res.stdout); } catch { return null; }
 }
+async function cleanupOvnfsProbe(bin: string, name: string, snapId: string): Promise<void> {
+  await runProcAsync(bin, ["--color", "never", "rm", "--force", name]);
+  if (snapId) await runProcAsync(bin, ["--color", "never", "drop", "--if-unused", snapId]);
+}
 async function runOvnfsLocalProbe(bin: string, waves: readonly number[]): Promise<WaveStats[]> {
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "omp-rails-cal-")));
   const baseName = `rails-cal-base-${process.pid}-${Date.now()}`;
@@ -68,17 +72,13 @@ async function runOvnfsLocalProbe(bin: string, waves: readonly number[]): Promis
           snapId = String((await ovnfsJson(bin, ["snap", co, "-m", "p"]))?.snapshot?.id ?? "");
           const df = snapId ? await ovnfsJson(bin, ["diff", co, baseSnapId]) : null;
           return { ok: Boolean(df), ms: Math.round(performance.now() - t0) };
-        } finally {
-          await runProcAsync(bin, ["--color", "never", "rm", "--force", co]);
-          if (snapId) await runProcAsync(bin, ["--color", "never", "drop", "--if-unused", snapId]);
-        }
+        } finally { await cleanupOvnfsProbe(bin, co, snapId); }
       }));
       stats.push(toWaveStats(wave, items));
     }
     return stats;
   } finally {
-    await runProcAsync(bin, ["--color", "never", "rm", "--force", baseName]);
-    if (baseSnapId) await runProcAsync(bin, ["--color", "never", "drop", "--if-unused", baseSnapId]);
+    await cleanupOvnfsProbe(bin, baseName, baseSnapId);
     await runProcAsync(bin, ["--color", "never", "prune", dir]);
     rmSync(dir, { recursive: true, force: true });
   }

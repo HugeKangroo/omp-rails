@@ -65,6 +65,10 @@ function killProcessGroup(pid: number | undefined, sig: "SIGTERM" | "SIGKILL"): 
   if (!pid || pid <= 0) return;
   try { process.kill(-pid, sig); } catch { try { process.kill(pid, sig); } catch (err) { void err; } }
 }
+function isProcessGroupAlive(pid: number | undefined): boolean {
+  if (!pid || pid <= 0) return false;
+  try { process.kill(-pid, 0); return true; } catch (err: any) { return err?.code === "EPERM"; }
+}
 function runCommandAsync(
   cwd: string, rule: FastVerifyRule, signal?: AbortSignal,
 ): Promise<{ exitCode: number; timedOut: boolean; aborted: boolean; outputTail: string; errorMessage?: string }> {
@@ -73,13 +77,15 @@ function runCommandAsync(
       cwd, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, CI: "1", OMP_RAILS_FAST_VERIFY: "1" },
     });
     const outDec = new TextDecoder("utf-8"), errDec = new TextDecoder("utf-8");
-    let out = "", settled = false, timedOut = false, aborted = false, hardTimer: ReturnType<typeof setTimeout> | null = null;
+    let out = "", settled = false, timedOut = false, aborted = false, exitCodeSeen: number | null = null;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined, exitDrainTimer: ReturnType<typeof setTimeout> | undefined;
     const appendText = (text: string) => { if (!text) return; out += text; if (out.length > MAX_CAPTURE_CHARS) out = out.slice(-MAX_CAPTURE_CHARS); };
+    const resolveExitCode = (code: number | null): number => (typeof code === "number" ? code : (aborted ? 130 : (timedOut ? 124 : 1)));
     child.stdout?.on("data", (chunk: Buffer) => appendText(outDec.decode(chunk, { stream: true })));
     child.stderr?.on("data", (chunk: Buffer) => appendText(errDec.decode(chunk, { stream: true })));
     const killChild = () => {
       killProcessGroup(child.pid, "SIGTERM");
-      if (!hardTimer) { hardTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 1_000); hardTimer.unref?.(); }
+      if (!hardTimer) { hardTimer = setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 500); hardTimer.unref?.(); }
     };
     const timer = setTimeout(() => { timedOut = true; killChild(); }, rule.timeoutSec * 1_000);
     timer.unref?.();
@@ -87,13 +93,27 @@ function runCommandAsync(
     signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (exitCode: number, errorMessage?: string) => {
       if (settled) return;
-      settled = true; clearTimeout(timer); if (hardTimer) clearTimeout(hardTimer); signal?.removeEventListener("abort", onAbort);
-      if (child.pid && child.pid > 0) { try { process.kill(-child.pid, "SIGTERM"); } catch (err) { void err; } }
+      settled = true; clearTimeout(timer); clearTimeout(hardTimer); clearTimeout(exitDrainTimer);
+      signal?.removeEventListener("abort", onAbort);
+      killProcessGroup(child.pid, "SIGTERM");
+      if (isProcessGroupAlive(child.pid)) setTimeout(() => killProcessGroup(child.pid, "SIGKILL"), 150).unref?.();
       appendText(outDec.decode()); appendText(errDec.decode());
       resolve({ exitCode, timedOut, aborted, outputTail: trimTail(out), ...(errorMessage ? { errorMessage } : {}) });
     };
     child.on("error", (err) => finish(1, err.message));
-    child.on("close", (code) => finish(typeof code === "number" ? code : (aborted ? 130 : (timedOut ? 124 : 1))));
+    child.on("exit", (code) => {
+      exitCodeSeen = typeof code === "number" ? code : null;
+      killProcessGroup(child.pid, "SIGTERM");
+      if (!settled && !exitDrainTimer) {
+        exitDrainTimer = setTimeout(() => {
+          killProcessGroup(child.pid, "SIGKILL");
+          child.stdout?.destroy(); child.stderr?.destroy();
+          finish(resolveExitCode(exitCodeSeen));
+        }, 250);
+        exitDrainTimer.unref?.();
+      }
+    });
+    child.on("close", (code) => finish(resolveExitCode(typeof code === "number" ? code : exitCodeSeen)));
   });
 }
 export function formatFastVerifyFailure(failed: FastVerifyFailure): string {

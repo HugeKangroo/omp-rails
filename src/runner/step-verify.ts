@@ -11,7 +11,7 @@ import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindRevi
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
 import { changesSince, offloadStepSummary } from "./reports.ts";
-import type { StepSessionSlot } from "./step-executor.ts";
+import type { StepSessionSlot } from "./child-scope.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
 

@@ -1,8 +1,8 @@
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import os, { homedir } from "node:os";
 import path from "node:path";
 import { MAX_CONCURRENT_LANES, MAX_OUTER_LANES_CEILING } from "./dag-graph.ts";
-import { getOmpSettings, modelIdentity } from "./settings.ts";
+import { safeLstat, writeFileAtomic } from "./paths.ts";
+import { getOmpSettings, modelIdentity, readJsonRecord } from "./settings.ts";
 import type { ParallelismMode } from "./types.ts";
 
 export type PoolSharePct = "25%" | "50%" | "75%" | "100%";
@@ -76,36 +76,28 @@ export function computeAutoPoolBaseline(input?: HardwareInput): AutoPoolBaseline
   };
 }
 export function loadCalibrationRecord(machineSig?: string): CalibrationRecord | null {
-  const file = calibrationPath();
-  const st = statSync(file, { throwIfNoEntry: false });
+  const file = calibrationPath(), st = safeLstat(file, true);
   if (!st) { calCache = null; return null; }
   const key = `${file}:${st.mtimeMs}:${st.size}`;
-  let record: CalibrationRecord | null;
-  if (calCache?.key === key) record = calCache.record;
-  else {
-    record = null;
-    try {
-      const r = JSON.parse(readFileSync(file, "utf8")) as Partial<CalibrationRecord>;
-      if (r && typeof r.machineSig === "string" && typeof r.localOuter100 === "number" && typeof r.apiPool100 === "number"
-        && r.recommendedShare && POOL_SHARE_OPTIONS.includes(r.recommendedShare)) {
-        record = {
-          machineSig: r.machineSig, modelId: typeof r.modelId === "string" ? r.modelId : "",
-          calibratedAt: typeof r.calibratedAt === "number" ? r.calibratedAt : 0,
-          localOuter100: Math.floor(r.localOuter100), apiPool100: Math.floor(r.apiPool100), recommendedShare: r.recommendedShare,
-          ...(r.waveLatenciesMs && typeof r.waveLatenciesMs === "object" ? { waveLatenciesMs: r.waveLatenciesMs } : {}),
-        };
-      }
-    } catch (err) { void err; }
+  if (calCache?.key !== key) {
+    const r = readJsonRecord(file) as Partial<CalibrationRecord> | null;
+    const valid = r && typeof r.machineSig === "string" && typeof r.localOuter100 === "number"
+      && typeof r.apiPool100 === "number" && r.recommendedShare && POOL_SHARE_OPTIONS.includes(r.recommendedShare);
+    const record: CalibrationRecord | null = valid ? {
+      machineSig: r.machineSig!, modelId: typeof r.modelId === "string" ? r.modelId : "",
+      calibratedAt: typeof r.calibratedAt === "number" ? r.calibratedAt : 0,
+      localOuter100: Math.floor(r.localOuter100!), apiPool100: Math.floor(r.apiPool100!), recommendedShare: r.recommendedShare!,
+      ...(r.waveLatenciesMs && typeof r.waveLatenciesMs === "object" ? { waveLatenciesMs: r.waveLatenciesMs } : {}),
+    } : null;
     calCache = { key, record };
   }
+  const record = calCache.record;
   return record && (!machineSig || record.machineSig === machineSig) ? record : null;
 }
 export function saveCalibrationRecord(record: CalibrationRecord): string {
-  const file = calibrationPath(), tmpFile = `${file}.${process.pid}.${Date.now()}.tmp`;
-  mkdirSync(path.dirname(file), { recursive: true });
-  writeFileSync(tmpFile, JSON.stringify(record, null, 2) + "\n", "utf8");
-  renameSync(tmpFile, file);
-  const st = statSync(file, { throwIfNoEntry: false });
+  const file = calibrationPath();
+  writeFileAtomic(file, JSON.stringify(record, null, 2) + "\n");
+  const st = safeLstat(file, true);
   calCache = st ? { key: `${file}:${st.mtimeMs}:${st.size}`, record } : null;
   return file;
 }

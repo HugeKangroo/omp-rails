@@ -7,7 +7,7 @@ import {
   capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, filterUserInputEdits, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
-import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, projectSafeRunStatus } from "./run-store.ts";
+import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, markUnsatisfiableRunSteps, projectSafeRunStatus } from "./run-store.ts";
 import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
 import {
   applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
@@ -128,6 +128,26 @@ export function detachCancelledStepWorktrees(targets: readonly StepState[]): { w
 export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void => {
   for (const h of handles) workspace.removeWorkspaceHandle(run, h.worktreePath, h.branchName);
 };
+export function settleCancelledStepWorktrees(
+  run: RunState, cancelled: readonly StepState[], persist: () => boolean, wholeRun = false,
+): boolean {
+  const now = Date.now();
+  for (const s of cancelled) {
+    if (s.status === "running") { s.status = "cancelled"; s.decision = undefined; s.finishedAt = now; }
+  }
+  markUnsatisfiableRunSteps(run);
+  run.status = wholeRun || run.status === "cancelled" ? "cancelled" : projectSafeRunStatus(run);
+  const staleWts = detachCancelledStepWorktrees(cancelled);
+  if (run.status === "cancelled") {
+    const branches = collectRunBranches(run);
+    clearRunCandidate(run); run.summary = formatDeliveryReport(run);
+    if (persist()) workspace.cleanupRunWorkspaces(run, branches);
+    return true;
+  }
+  if (run.status === "failed" || run.status === "completed") run.summary = formatDeliveryReport(run);
+  if (persist()) cleanupStepWorktreeHandles(run, staleWts);
+  return false;
+}
 function inspectRunGovernance(run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], inspectRoot?: string): GovernanceHighlight {
   return inspectChangedGovernance({ cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, changedFiles, inspectRoot, isProjectTrusted });
 }
@@ -338,23 +358,21 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
 }
 export async function finalizeSettledCandidate(
   run: RunState,
-  deps: {
-    isTrusted: boolean;
-    runtime: SchedulerRuntime | null;
-    isCurrent: () => boolean;
-    persist: () => boolean;
-    setVerifyAbort: (ctrl: AbortController | null) => void;
-  },
+  deps: { isTrusted: boolean; runtime: SchedulerRuntime | null; isCurrent: () => boolean; persist: () => boolean; setVerifyAbort: (ctrl: AbortController | null) => void; laneSignal?: AbortSignal },
 ): Promise<void> {
   await Promise.resolve();
   integrateSettledRun(run, deps.isTrusted, deps.runtime?.pi?.pi?.settings);
   if (!deps.persist() || !deps.isCurrent()) return;
   if (run.status === "verifying" && run.candidateCommit && deps.runtime) {
     const expectedCandidate = run.candidateCommit, expectedRev = run.revision, ctrl = new AbortController();
+    const verifySignal = deps.laneSignal ? AbortSignal.any([ctrl.signal, deps.laneSignal]) : ctrl.signal;
     deps.setVerifyAbort(ctrl);
     try {
-      const check = await verifyIntegratedCandidate(run, { ...deps.runtime, signal: ctrl.signal });
-      if (ctrl.signal.aborted || !deps.isCurrent() || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
+      const check = await verifyIntegratedCandidate(run, { ...deps.runtime, signal: verifySignal });
+      if (deps.laneSignal?.aborted && !ctrl.signal.aborted && deps.isCurrent() && run.status === "verifying") {
+        run.status = "paused"; run.interrupted = true; run.summary = formatDeliveryReport(run); deps.persist(); return;
+      }
+      if (verifySignal.aborted || !deps.isCurrent() || run.status !== "verifying" || run.candidateCommit !== expectedCandidate || run.revision !== expectedRev) return;
       applyIntegratedVerifyOutcome(run, expectedCandidate, check, deps.isTrusted, deps.runtime?.pi?.pi?.settings);
       if (!deps.persist() || !deps.isCurrent()) return;
     } finally { deps.setVerifyAbort(null); }
@@ -363,14 +381,17 @@ export async function finalizeSettledCandidate(
     tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run));
   }
 }
+export function markRunUndone(run: RunState): boolean {
+  if (run.status !== "applied" && run.status !== "apply_failed") return false;
+  Object.assign(run, { status: run.status === "applied" ? "completed" : "cancelled", undone: true, error: undefined, autoApplied: undefined, appliedFiles: undefined });
+  run.summary = formatDeliveryReport(run);
+  return true;
+}
 export function executeRunUndo(run: RunState | null, cwd?: string, expectedRunId?: string): RestoreUndoResult {
   if (!expectedRunId && isRunActive(run)) return { ok: false, restoredFiles: [], skippedFiles: [], driftedFiles: [], error: "当前仍有进行中或暂停的任务计划，请先取消或放弃后再撤回。" };
   const targetRoot = run?.cwd ?? inspectGitRepo(cwd ?? process.cwd()).root;
   const delivered = run?.status === "applied" || run?.status === "apply_failed";
   const res = restoreLastApplyUndo(targetRoot, expectedRunId ?? (delivered ? run.runId : undefined));
-  if (res.ok && delivered && (!res.runId || res.runId === run.runId)) {
-    Object.assign(run, { status: run.status === "applied" ? "completed" : "cancelled", undone: true, error: undefined, autoApplied: undefined, appliedFiles: undefined });
-    run.summary = formatDeliveryReport(run);
-  }
+  if (res.ok && delivered && (!res.runId || res.runId === run.runId)) markRunUndone(run);
   return res;
 }
