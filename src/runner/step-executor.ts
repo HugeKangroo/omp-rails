@@ -120,7 +120,7 @@ export async function applyChildToolScope(
 }
 const normalizeCallId = (raw: unknown): string | undefined => typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 function buildChildModeGuardExtension(
-  pi: any, mode: StepMode, workDir: string, readOnlyRepair: boolean,
+  pi: any, mode: StepMode, workDir: string, repoRoot: string, readOnlyRepair: boolean,
   onReadPath: (rel: string) => void, tracker: ToolLifecycleTracker, immutablePaths?: readonly string[],
   isTrusted = false, readOnlyAgents?: ReadonlySet<string>, innerLeases?: Map<string, number>,
 ) {
@@ -145,8 +145,12 @@ function buildChildModeGuardExtension(
         const body = extractContentText(ev.content);
         const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
         if (!/\b\d+ln elided\b|lines truncated to \d+ chars/i.test(body) && rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
-          const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rawPath.trim()));
+          const abs = path.resolve(workDir, rawPath.trim()), safe = resolveSafeTargetRealpath(workDir, abs);
           if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
+          const reportSafe = safe.escapesWorkspace && repoRoot ? resolveSafeTargetRealpath(repoRoot, abs) : safe;
+          if (!reportSafe.escapesWorkspace && reportSafe.relPath.startsWith(".omp-rails/reports/")) {
+            onReadPath(abs); onReadPath(reportSafe.resolvedPath);
+          }
         }
       }
       tracker.onResult(rawName, callId, ev?.input, details, () => {
@@ -202,7 +206,7 @@ async function openAndRunAttempt(
     registerActiveChildScope(identity.agentId, { stepMode: input.step.mode, workDir: input.workDir, immutablePaths: input.immutablePaths, readOnlyRepair: repairLock, readOnlyAgents: roAgents });
   }
   const guardExtension = buildChildModeGuardExtension(
-    input.pi, input.step.mode, input.workDir, repairLock, (rel) => readPaths.add(rel), tracker,
+    input.pi, input.step.mode, input.workDir, input.repoRoot, repairLock, (rel) => readPaths.add(rel), tracker,
     input.immutablePaths, input.isProjectTrusted, roAgents, innerLeases,
   );
   const dispose = async (): Promise<void> => {
@@ -245,6 +249,7 @@ async function openAndRunAttempt(
     promptTurn: async (promptText: string, hooks: ExecuteStepTurnInput) => {
       if (hooks.signal?.aborted) return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE };
       decision = undefined;
+      readPaths.clear();
       const prevLen = Array.isArray(childSession?.messages) ? childSession.messages.length : 0;
       const sliceFrom = (turnCount += 1) === 1 ? 0 : prevLen;
       hooks.signal?.addEventListener("abort", safeAbortChild, { once: true });

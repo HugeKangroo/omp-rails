@@ -4,7 +4,6 @@ import { blockingReceipt, externalIssue, externalWarning, releasedByReceipt, req
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports } from "./reports.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
 import { isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import {
@@ -13,7 +12,7 @@ import {
 } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
-import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveSealedArtifactDetail, resolveWorkDirArtifactDetail, toProjectRelPaths } from "./workspace-driver.ts";
+import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveDisplayArtifactPaths } from "./workspace-driver.ts";
 
 export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
@@ -279,19 +278,6 @@ export function collectRunUnverifiedNotes(run: RunState): string[] {
   for (const s of run.steps) for (const note of stepUnverifiedNotes(s, isSupersededPreMergeWrite(run, s))) push(s.title, note);
   for (const item of run.integratedReview?.unverified ?? []) push("集成复核", item);
   return out;
-}
-export function resolveDisplayArtifactPaths(run: RunState, step: StepState, paths: readonly string[]): string[] {
-  const display = toProjectRelPaths(run, paths);
-  if (!run.baseCommit || run.status === "applied" || run.status === "completed") return display;
-  const hasSealedRef = Boolean(run.candidateCommit ?? step.commitSha);
-  const candWt = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
-  const fallbackBase = hasSealedRef ? "" : (candWt || (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : ""));
-  return paths.map((p, i) => {
-    const detail = hasSealedRef
-      ? resolveSealedArtifactDetail(run, step, p)
-      : (fallbackBase ? resolveWorkDirArtifactDetail(run, step, fallbackBase, p) : null);
-    return detail?.path ? `${display[i]} (${detail.path})` : (detail?.unavailableReason ? `${display[i]}（不可预览：${detail.unavailableReason}）` : display[i]!);
-  });
 }
 export function assertRunMutable(
   run: RunState | null, verb: string, options: { blockCompleted?: boolean; allowApplyFailed?: boolean } | boolean = true,

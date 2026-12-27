@@ -1,16 +1,18 @@
 import { approvePreview } from "../../src/runner/run-delivery.ts";
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
 import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { StaleRunStateError, withRunLock } from "../../src/runner/run-lock.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
-import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild, resolveDisplayArtifactPaths } from "../../src/runner/run-store.ts";
+import { formatDeliveryReport, formatStepLaneDelivery, needsCandidateVerificationOrRebuild } from "../../src/runner/run-store.ts";
+import { resolveDisplayArtifactPaths } from "../../src/runner/workspace-driver.ts";
 import { capturePreApplyBackups, captureWorkspaceFingerprint, listUnrestorableUndoFiles, restoreLastApplyUndo, saveApplyUndoRecord } from "../../src/runner/fs-diff.ts";
 import { findUnresolvedConflictFiles } from "../../src/runner/worktree.ts";
 import { appendStepSystemPrompt, applyChildToolScope, buildIsolatedChildSettings, buildStepUserPrompt, classifyTurnOutcome, executeStepTurn, pickModelSpec, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
@@ -5940,3 +5942,248 @@ for (const [scopeDir, unborn, overlap] of [
     }
   });
 }
+
+describe("Staged UI/visual verification previews", () => {
+  test("balanced multi-write stages .omp-rails/ui-verify and gitignored cited previews for integrated @vision review without polluting autoApply", async () => {
+    const repo = initTempGitRepo("rails-ui-stage-");
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+    const scheduler = new DagScheduler();
+    let integratedArtifacts: string[] = [];
+    let integratedExist: boolean[] = [];
+    let reviewDir = "";
+    try {
+      mkdirSync(path.join(repo, "public"), { recursive: true });
+      mkdirSync(path.join(repo, "src"), { recursive: true });
+      writeFileSync(path.join(repo, "public", "logo.svg"), "<svg/>");
+      writeFileSync(path.join(repo, ".gitignore"), "tmp-ui-verify/\n");
+      git("add", "public/logo.svg", ".gitignore");
+      git("commit", "-m", "add assets and gitignore");
+
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Build ViewA and ViewB with UI screenshot checks",
+        applyMode: "auto",
+        steps: [
+          { id: "view-a", title: "View A", goal: "Create ViewA", mode: "write" },
+          { id: "view-b", title: "View B", goal: "Create ViewB", mode: "write" },
+        ],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          isProjectTrusted: true,
+          canAutoApply: () => true,
+          async executeTurn({ step, workDir }) {
+            if (step.id === "view-a") {
+              writeFileSync(path.join(workDir, "src", "ViewA.tsx"), "export const A = 1;\n");
+              mkdirSync(path.join(workDir, ".omp-rails", "ui-verify"), { recursive: true });
+              writeFileSync(path.join(workDir, ".omp-rails", "ui-verify", "desktop.png"), "PNG-DESKTOP");
+              writeFileSync(path.join(workDir, ".omp-rails", "ui-verify", "mobile.png"), "PNG-MOBILE");
+              return { outcome: "done", assistantText: "Built ViewA referencing existing `public/logo.svg`.", usage };
+            }
+            writeFileSync(path.join(workDir, "src", "ViewB.tsx"), "export const B = 2;\n");
+            mkdirSync(path.join(workDir, "tmp-ui-verify"), { recursive: true });
+            writeFileSync(path.join(workDir, "tmp-ui-verify", "empty-state.png"), "PNG-EMPTY");
+            return { outcome: "done", assistantText: "Built ViewB; captured `tmp-ui-verify/empty-state.png`.", usage };
+          },
+          async reviewStep({ step, artifacts, workDir }) {
+            if (step.id === "_integrate") {
+              reviewDir = workDir;
+              integratedArtifacts = [...(artifacts?.visual ?? [])];
+              integratedExist = integratedArtifacts.map((p) => existsSync(p));
+            }
+            return { result: parseBlindReviewVerdict("VERDICT: PASS\nVisual previews audited."), usage };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      expect(run.status).toBe("applied");
+      expect(reviewDir).not.toBe(repo);
+      expect(integratedArtifacts.length).toBe(3);
+      expect(integratedExist).toEqual([true, true, true]);
+      const stagePrefix = path.join(realpathSync(repo), ".omp-rails", "reports", run.runId, "ui-verify");
+      for (const p of integratedArtifacts) {
+        expect(path.isAbsolute(p)).toBe(true);
+        expect(p.startsWith(stagePrefix + path.sep)).toBe(true);
+        expect(p).not.toContain("logo.svg");
+      }
+      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "desktop.png")))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "mobile.png")))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-b", "cited", "tmp-ui-verify", "empty-state.png")))).toBe(true);
+      expect(run.appliedFiles?.sort()).toEqual(["src/ViewA.tsx", "src/ViewB.tsx"]);
+      expect(existsSync(path.join(repo, "tmp-ui-verify"))).toBe(false);
+      expect(existsSync(path.join(repo, ".omp-rails", "ui-verify"))).toBe(false);
+      const statusLines = git("status", "--porcelain", "-uall").trim().split("\n").filter(Boolean).sort();
+      expect(statusLines).toEqual(["?? src/ViewA.tsx", "?? src/ViewB.tsx"]);
+      for (const p of integratedArtifacts) expect(existsSync(p)).toBe(true);
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("repair attempt clears stale staged previews and runBlindReview recognizes reads of staged absolute paths", async () => {
+    const repo = initTempGitRepo("rails-ui-stale-");
+    const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+    const scheduler = new DagScheduler();
+    let attempt = 0;
+    try {
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Fix UI screenshot across repair",
+        steps: [{ id: "ui", title: "UI", goal: "Render preview", mode: "write", review: true }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          isProjectTrusted: true,
+          async executeTurn({ workDir }) {
+            attempt += 1;
+            writeFileSync(path.join(workDir, "ui.txt"), `v${attempt}\n`);
+            const dir = path.join(workDir, ".omp-rails", "ui-verify");
+            rmSync(dir, { recursive: true, force: true });
+            mkdirSync(dir, { recursive: true });
+            writeFileSync(path.join(dir, attempt === 1 ? "stale.png" : "fixed.png"), `PNG-${attempt}`);
+            return { outcome: "done", assistantText: `Attempt ${attempt} rendered.`, usage };
+          },
+          async reviewStep({ artifacts }) {
+            if (attempt === 1) {
+              expect(artifacts?.visual?.some((p) => p.endsWith("stale.png"))).toBe(true);
+              return { result: parseBlindReviewVerdict("VERDICT: REVISE\n- Fix layout clipping"), usage };
+            }
+            return { result: parseBlindReviewVerdict("VERDICT: PASS\nFixed."), usage };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      const stepVisuals = run.steps[0]!.artifacts?.visual ?? [];
+      expect(stepVisuals.length).toBe(1);
+      expect(stepVisuals[0]!.endsWith(path.join("ui", "fixed.png"))).toBe(true);
+      const stagedPath = stepVisuals[0]!;
+      const stepStageDir = path.join(repo, ".omp-rails", "reports", run.runId, "ui-verify", "ui");
+      expect(existsSync(path.join(stepStageDir, "stale.png"))).toBe(false);
+      expect(existsSync(stagedPath)).toBe(true);
+
+      const mockReviewPi = (doRead: boolean) => ({
+        pi: {
+          SessionManager: { inMemory: () => ({}) },
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+          createAgentSession: async (opts: any) => {
+            const handlers = new Map<string, any>();
+            for (const ext of opts.preloadedPreparedExtensions ?? []) {
+              ext.factory({ on: (ev: string, fn: any) => handlers.set(ev, fn) });
+            }
+            const messages: any[] = [];
+            return {
+              session: {
+                messages,
+                getActiveToolNames: () => ["read"],
+                setActiveToolsByName: async () => undefined,
+                prompt: async () => {
+                  if (doRead) {
+                    handlers.get("tool_result")?.({
+                      toolName: "read",
+                      input: { path: stagedPath },
+                      content: [{ type: "text", text: "image loaded" }],
+                    });
+                  }
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nChecked." }], usage: { input: 1, output: 1 } });
+                },
+                waitForIdle: async () => undefined,
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      });
+      const baseModel = { id: "vision-mock", provider: "mock", input: ["text", "image"] };
+      const withRead = await runBlindReview({
+        pi: mockReviewPi(true),
+        hostCtx: { model: baseModel, models: { list: () => [baseModel] } },
+        settings: DEFAULT_SETTINGS,
+        step: run.steps[0]!,
+        workDir: repo,
+        repoRoot: repo,
+        isProjectTrusted: true,
+        verifyRuns: [],
+        artifacts: { visual: [stagedPath] },
+      });
+      expect(withRead.result.passed).toBe(true);
+      expect((withRead.result.unverified ?? []).join("\n")).not.toContain("盲审未实际 read");
+
+      const withoutRead = await runBlindReview({
+        pi: mockReviewPi(false),
+        hostCtx: { model: baseModel, models: { list: () => [baseModel] } },
+        settings: DEFAULT_SETTINGS,
+        step: run.steps[0]!,
+        workDir: repo,
+        repoRoot: repo,
+        isProjectTrusted: true,
+        verifyRuns: [],
+        artifacts: { visual: [stagedPath] },
+      });
+      expect(withoutRead.result.passed).toBe(true);
+      expect((withoutRead.result.unverified ?? []).join("\n")).toContain("盲审未实际 read");
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("swarm_explore competing write branches deliver distinct readable upstream paths to synthesize", async () => {
+    const repo = initTempGitRepo("rails-ui-swarm-");
+    const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0 };
+    const scheduler = new DagScheduler();
+    let synthPrompt = "";
+    try {
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Compare two 1-screen UI prototypes",
+        deliveryPolicy: "select",
+        steps: [
+          { id: "explore-1", title: "Proto 1", goal: "Option 1", mode: "write", review: false },
+          { id: "explore-2", title: "Proto 2", goal: "Option 2", mode: "write", review: false },
+          { id: "synthesize", title: "Synthesize", goal: "Compare renders", mode: "read", dependsOn: ["explore-1", "explore-2"], join: "settled", review: false },
+        ],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          isProjectTrusted: true,
+          async executeTurn({ step, workDir, upstreamSummaries }) {
+            if (step.id === "synthesize") {
+              synthPrompt = (upstreamSummaries ?? []).map(formatUpstreamDeliverable).join("\n\n");
+              return { outcome: "done", assistantText: "Compared both prototypes.", usage };
+            }
+            const tag = step.id === "explore-1" ? "A" : "B";
+            mkdirSync(path.join(workDir, "src"), { recursive: true });
+            mkdirSync(path.join(workDir, "renders"), { recursive: true });
+            mkdirSync(path.join(workDir, ".omp-rails", "ui-verify"), { recursive: true });
+            writeFileSync(path.join(workDir, "src", "App.tsx"), `export const App = "${tag}";\n`);
+            writeFileSync(path.join(workDir, "renders", "card.png"), `CARD-${tag}`);
+            writeFileSync(path.join(workDir, ".omp-rails", "ui-verify", "proto.png"), `PROTO-${tag}`);
+            return { outcome: "done", assistantText: `Built prototype ${tag}.`, usage };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      const run = scheduler.getRun()!;
+      expect(run.status).toBe("paused");
+      const matches = [...synthPrompt.matchAll(/Visual artifacts \(inspect directly via `read`\): ([^\n]+)/g)];
+      expect(matches.length).toBe(2);
+      const allPaths = matches.flatMap((m) => m[1]!.split(",").map((s) => s.trim()).filter(Boolean));
+      expect(allPaths.length).toBe(4);
+      expect(new Set(allPaths).size).toBe(4);
+      for (const p of allPaths) {
+        expect(path.isAbsolute(p)).toBe(true);
+        expect(existsSync(p)).toBe(true);
+      }
+      expect(allPaths.some((p) => p.endsWith(path.join("explore-1", "proto.png")))).toBe(true);
+      expect(allPaths.some((p) => p.endsWith(path.join("explore-2", "proto.png")))).toBe(true);
+      expect(allPaths.filter((p) => p.endsWith(path.join("renders", "card.png"))).length).toBe(2);
+    } finally {
+      const cache = scheduler.getRun()?.workspaceCacheDir;
+      if (cache) rmSync(cache, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});

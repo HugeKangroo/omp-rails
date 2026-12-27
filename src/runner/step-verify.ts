@@ -1,7 +1,6 @@
 import path from "node:path";
 import { outputMismatch } from "./agent-method.ts";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
-import { classifyDeliverableArtifacts } from "../core/deliverable.ts";
 import { collectRunImmutableViolations } from "../core/doc-governance.ts";
 import { safeLstat } from "../core/paths.ts";
 import { externalIssue } from "../core/receipts.ts";
@@ -10,7 +9,7 @@ import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, St
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { changesSince, offloadStepSummary } from "./reports.ts";
+import { changesSince, collectAndStageStepArtifacts, offloadStepSummary } from "./reports.ts";
 import type { StepSessionSlot } from "./child-scope.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -296,7 +295,10 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
       if (failed && !issue) return readOnlyRepair ? { ...failed, fatal: true } : failed;
     }
     if (issue) return issue;
-    step.artifacts = classifyDeliverableArtifacts(cleanWt?.worktreePath ?? workDir, [], workerOutput);
+    const verifyDir = cleanWt?.worktreePath ?? workDir;
+    step.artifacts = collectAndStageStepArtifacts({
+      repoCwd: run.cwd, runId: run.runId, stepId: step.id, workDir, verifyDir, reportText: workerOutput,
+    });
     return needReview ? runStepBlindReviewGate({ ...target, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash }) : { passed: true, feedback: "" };
   });
 }
@@ -313,7 +315,12 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
       changedFiles: projectChangedFiles, projectCwd: cleanWt?.stageRoot, cleanRef, missing: cleanWt ? missing : undefined,
     });
     if (failed) return failed;
-    if (!pending) step.artifacts = classifyDeliverableArtifacts(verifyDir, step.changedFiles, workerOutput, true);
+    if (!pending) {
+      step.artifacts = collectAndStageStepArtifacts({
+        repoCwd: run.cwd, runId: run.runId, stepId: step.id, workDir, verifyDir,
+        changedFiles: step.changedFiles, reportText: workerOutput, changedOnly: true,
+      });
+    }
     const isAutoFix = Boolean(run.integratedRepairRounds) && step.id.startsWith("integrate-fix-");
     const needReview = !isAutoFix && (Boolean(pending) || (Boolean(runtime.reviewStep || runtime.pi) && shouldTriggerBlindReview({
       settings: effectiveSettings, step, changedFiles: projectChangedFiles, workDir: verifyDir,

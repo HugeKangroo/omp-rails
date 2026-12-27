@@ -10,7 +10,8 @@ import { formatFileList, type DirectModeState } from "./approval.ts";
 import type { DagScheduler, SchedulerRuntime } from "../runner/dag-scheduler.ts";
 import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { inspectOvnfsReadiness } from "../runner/ovnfs-iso.ts";
-import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes } from "../runner/run-store.ts";
+import { resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
 
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };

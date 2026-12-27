@@ -9,7 +9,7 @@ Never declare UI/UX work complete from static code reading alone. Use the proced
 ## 1. Web & Hybrid Desktop Apps (Browser / Electron / Tauri / WebView)
 
 ### Required Capture Matrix
-Capture `.png` files into a temporary preview directory (e.g., `tmp-ui-verify/` ignored or cleaned before final apply, or project-configured preview folder — never pollute tracked source trees unless requested):
+Capture `.png` files into `.omp-rails/ui-verify/` (e.g. `.omp-rails/ui-verify/desktop.png` — automatically excluded from repo diffs/apply and archived by `omp-rails` for `@vision` blind review; never pollute tracked source trees unless requested):
 1. **Desktop populated**: `1440×900` (primary task flow with realistic data, **including long CJK strings & large numbers**).
 2. **Narrow / mobile populated**: `390×844` (or minimum supported desktop window width for Electron/Tauri).
 3. **Edge state(s)**: at least **1** non-happy state — empty/first-run state, inline validation/error state, or loading skeleton.
@@ -71,5 +71,5 @@ Run the real binary/command across:
 - **Zero deceptive axes**: bar charts start at `0`; line charts that break/truncate Y-axis must mark it explicitly.
 
 ### Raster Capture & Self-Audit
-- Export SVG/HTML/PDF pages to `.png` (e.g. `pdftoppm -png -r 150 report.pdf preview/page`, Playwright screenshot for HTML/ECharts/Vega/Recharts, or LibreOffice → PDF → `pdftoppm` for slides/docs).
+- Export SVG/HTML/PDF pages to `.png` under `.omp-rails/ui-verify/` (e.g. `pdftoppm -png -r 150 report.pdf .omp-rails/ui-verify/page`, Playwright screenshot for HTML/ECharts/Vega/Recharts, or LibreOffice → PDF → `pdftoppm` for slides/docs).
 - `read` **every** rendered page/chart `.png` and check for: overlapping tick/data labels, clipped CJK glyphs (missing font fallback tofu boxes `□□□`), cut-off legends/footnotes, unreadable small text, or awkward orphan page breaks.

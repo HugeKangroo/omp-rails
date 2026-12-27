@@ -39,6 +39,6 @@ Read `skill://product-ui-ux/references/aesthetics-and-ux-rubric.md` ([references
 Never ship UI blind from code intuition alone. Read `skill://product-ui-ux/references/cross-platform-verification.md` ([references/cross-platform-verification.md](references/cross-platform-verification.md)) for your exact target surface (Web/Hybrid Desktop, Native Desktop/Mobile, CLI/TUI, or Charts/PDFs).
 
 - Capture **at least 2 representative viewports/widths & states** (e.g., populated desktop + narrow/empty or `80×24` + `120×40` terminal).
-- Save `.png` visual captures for inspection (ensure background dev servers exit cleanly after capture so no stray processes linger).
+- Save `.png` visual captures under `.omp-rails/ui-verify/` (e.g. `.omp-rails/ui-verify/desktop.png`, `.omp-rails/ui-verify/mobile.png`) so `omp-rails` automatically archives them for `@vision` blind review and `swarm_explore` comparison without polluting delivered source trees (ensure background dev servers exit cleanly after capture so no stray processes linger).
 - `read` every rendered capture yourself first to fix clipping, CJK double-width wrapping/overflow, alignment drift, muddy contrast, or console errors **before** handing off.
-- Leave saved `.png` previews listed in your summary so `omp-rails` blind review audits them directly via `@vision` (mark unrenderable native surfaces explicitly under `UNVERIFIED:`).
+- Leave saved `.png` paths in `.omp-rails/ui-verify/` and mention them in your summary so `omp-rails` blind review audits the archived previews directly via `@vision` (mark unrenderable native surfaces explicitly under `UNVERIFIED:`).

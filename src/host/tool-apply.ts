@@ -6,7 +6,8 @@ import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
 import { offloadPreviewPatch } from "../runner/reports.ts";
 import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
-import { collectRunUnverifiedNotes, resolveDisplayArtifactPaths, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
+import { collectRunUnverifiedNotes, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
+import { resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
 import {
   checkSensitiveApplyBarrier, confirmCandidateApply, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
   type DirectModeController, type SensitivePreviewRecord,

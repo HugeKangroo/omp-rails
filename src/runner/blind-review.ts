@@ -164,7 +164,8 @@ function appendDeliverableReviewSections(
     sections.push(
       input.visionCapable === false
         ? `Visual artifacts present (${list}), but the current review model lacks image input capability. Do NOT claim visual inspection passed; verify all text/structural/data criteria and list every visual artifact under UNVERIFIED: for human visual sign-off.`
-        : `Visual artifacts to inspect directly via \`read\`: ${list} — inspect images/renders/keyframes/PDFs directly for visual defects, clipping, readability, continuity, and alignment with the goal. List subjective aesthetic sign-off items under UNVERIFIED:.`,
+        : `Visual artifacts to inspect directly via \`read\`: ${list} — pass these exact paths to \`read\` (archived previews live outside the clean checkout) `
+          + "and audit for visual defects, clipping, readability, continuity, and goal alignment. List subjective aesthetic sign-off items under UNVERIFIED:.",
     );
   }
   if (input.artifacts?.media3d?.length) {

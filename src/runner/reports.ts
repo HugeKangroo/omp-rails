@@ -1,13 +1,22 @@
-import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { collectAncestorDistances } from "../core/dag-graph.ts";
-import { collectUpstreamDeliverables, extractMarkdownToc } from "../core/deliverable.ts";
-import { hasSymlinkAncestor, readOptionalText, SAFE_RUN_ID_RE, safeLstat, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
+import {
+  classifyDeliverableArtifacts, collectUpstreamDeliverables, extractMarkdownToc,
+  extractReferencedReportPaths, isVisualArtifactExt, mergeStepArtifacts,
+} from "../core/deliverable.ts";
+import {
+  hasSymlinkAncestor, normalizeRelPath, readOptionalText, readSortedDirEntries,
+  resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
+} from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
-import type { RunState, StepState } from "../core/types.ts";
+import type { RunState, StepArtifacts, StepState } from "../core/types.ts";
+import { resolveReadableArtifactPaths } from "./workspace-driver.ts";
 
 const REPORT_DIR = ".omp-rails/reports";
+export const STEP_UI_VERIFY_REL = ".omp-rails/ui-verify";
+const MAX_STAGED_PREVIEWS = 16, MAX_STAGED_PREVIEW_BYTES = 32 * 1024 * 1024;
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_FILE_CHARS = 1_200, MAX_INLINE_BRIEF_STATE_CHARS = 16_000, MAX_RETAINED_REPORT_DIRS = 6;
 const SEMANTIC_SUMMARY_MAX_CHARS = 2_400, INLINE_SHORT_REPORT_CHARS = 1_200;
 export const trimSummary = (text: string): string => extractControlPlaneSummary(text, MAX_SUMMARY_CHARS);
@@ -124,8 +133,76 @@ export function planContext(run: RunState, step?: Pick<StepState, "id" | "depend
   return { ...base, userBrief, userBriefPath: undefined };
 }
 
+const isStageableFile = (abs: string): boolean => {
+  const st = safeLstat(abs);
+  return Boolean(st && st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= MAX_STAGED_PREVIEW_BYTES);
+};
+function walkUiVerifyPreviews(root: string, dir: string, relBase: string, depth: number, out: Array<{ srcAbs: string; destRel: string }>, seen: Set<string>): void {
+  if (depth > 3 || out.length >= MAX_STAGED_PREVIEWS) return;
+  for (const entry of readSortedDirEntries(dir)) {
+    if (out.length >= MAX_STAGED_PREVIEWS || entry.isSymbolicLink()) continue;
+    const full = path.join(dir, entry.name), rel = relBase ? `${relBase}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) { walkUiVerifyPreviews(root, full, rel, depth + 1, out, seen); continue; }
+    if (!entry.isFile() || !isVisualArtifactExt(entry.name) || !isStageableFile(full)) continue;
+    const real = safeRealpath(full);
+    if (!seen.has(real)) { seen.add(real); out.push({ srcAbs: full, destRel: rel }); }
+  }
+}
+function collectStagedPreviewSources(
+  workDir: string, verifyDir: string, changedSet: ReadonlySet<string>, reportText: string,
+): Array<{ srcAbs: string; destRel: string }> {
+  const out: Array<{ srcAbs: string; destRel: string }> = [], seen = new Set<string>();
+  const uiVerifyAbs = path.join(workDir, STEP_UI_VERIFY_REL);
+  if (!hasSymlinkAncestor(workDir, STEP_UI_VERIFY_REL) && safeLstat(uiVerifyAbs)?.isDirectory()) {
+    walkUiVerifyPreviews(uiVerifyAbs, uiVerifyAbs, "", 0, out, seen);
+  }
+  if (workDir === verifyDir || !reportText.trim() || out.length >= MAX_STAGED_PREVIEWS) return out;
+  for (const rawRel of extractReferencedReportPaths(reportText)) {
+    if (out.length >= MAX_STAGED_PREVIEWS) break;
+    const rel = normalizeRelPath(rawRel);
+    if (!isVisualArtifactExt(rel) || changedSet.has(rel) || rel.startsWith(".omp-rails/") || rel === ".git" || rel.startsWith(".git/")) continue;
+    const safe = resolveSafeTargetRealpath(workDir, path.resolve(workDir, rel));
+    if (safe.escapesWorkspace || !safe.relPath || changedSet.has(safe.relPath) || hasSymlinkAncestor(workDir, safe.relPath)) continue;
+    if (safeLstat(path.join(verifyDir, safe.relPath))) continue;
+    if (!isStageableFile(safe.resolvedPath) || seen.has(safe.resolvedPath)) continue;
+    seen.add(safe.resolvedPath);
+    out.push({ srcAbs: safe.resolvedPath, destRel: path.posix.join("cited", safe.relPath) });
+  }
+  return out;
+}
+export function collectAndStageStepArtifacts(input: {
+  repoCwd: string; runId: string; stepId: string; workDir: string; verifyDir: string;
+  changedFiles?: readonly string[]; reportText?: string; changedOnly?: boolean;
+}): StepArtifacts | undefined {
+  const uiVerifyRel = `${REPORT_DIR}/${input.runId}/ui-verify`, destRoot = path.join(input.repoCwd, uiVerifyRel, safeReportStem(input.stepId));
+  const canStage = SAFE_RUN_ID_RE.test(input.runId) && !hasSymlinkAncestor(input.repoCwd, uiVerifyRel);
+  if (canStage) safeRemoveTree(destRoot);
+  const changed = input.changedFiles ?? [], reportText = input.reportText ?? "";
+  const stagedVisual: string[] = [];
+  if (canStage) {
+    for (const src of collectStagedPreviewSources(input.workDir, input.verifyDir, new Set(changed), reportText)) {
+      const dst = path.join(destRoot, src.destRel);
+      try {
+        mkdirSync(path.dirname(dst), { recursive: true });
+        copyFileSync(src.srcAbs, dst, constants.COPYFILE_FICLONE);
+        stagedVisual.push(safeRealpath(dst));
+      } catch (err) { void err; }
+    }
+  }
+  const base = classifyDeliverableArtifacts(input.verifyDir, changed, reportText, input.changedOnly === true);
+  return mergeStepArtifacts(base, stagedVisual.length ? { visual: stagedVisual } : undefined);
+}
 export function upstreamEvidence(run: RunState, step: StepState) {
-  return collectUpstreamDeliverables(run, step, (source) => changesSince(run, source));
+  const list = collectUpstreamDeliverables(run, step, (source) => changesSince(run, source));
+  if (step.mode !== "read" || !run.baseCommit || run.status === "applied" || run.status === "completed") return list;
+  const byId = new Map(run.steps.map((s) => [s.id, s]));
+  return list.map((u) => {
+    const source = byId.get(u.id);
+    if (!source || !u.artifacts) return u;
+    const visual = u.artifacts.visual?.length ? resolveReadableArtifactPaths(run, source, u.artifacts.visual) : undefined;
+    const media3d = u.artifacts.media3d?.length ? resolveReadableArtifactPaths(run, source, u.artifacts.media3d) : undefined;
+    return { ...u, artifacts: { ...(visual ? { visual } : {}), ...(media3d ? { media3d } : {}) } };
+  });
 }
 
 export function cleanupReports(prior: RunState, keepRecentCompleted = false): void {

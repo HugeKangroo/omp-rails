@@ -31,7 +31,7 @@ export const hasHostGitBaseCommit = (run: Parameters<typeof hostGitBaseCommit>[0
 export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): string =>
   run.scopeDir ? path.join(run.cwd, run.scopeDir) : run.cwd;
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>
-  run.scopeDir ? files.map((f) => `${run.scopeDir}/${f}`) : [...files];
+  run.scopeDir ? files.map((f) => (path.isAbsolute(f) ? f : `${run.scopeDir}/${f}`)) : [...files];
 const gitStoreOf = (run: Pick<RunState, "cwd" | "workspaceCacheDir">): string => gitIso.resolveGitStoreDir(run.cwd, run.workspaceCacheDir);
 
 function selectWorkspaceDriver(
@@ -262,6 +262,26 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   const blob = run.isGitRepo && worktrees.readGitBlobAtCommit(gitStoreOf(run), ref, rel);
   return blob ? exportPreviewFile(run.cwd, out, blob) : null;
 }
+function resolveArtifactEntries(run: RunState, step: StepState, paths: readonly string[], mode: "display" | "readable"): string[] {
+  const display = toProjectRelPaths(run, paths);
+  const canInspect = Boolean(run.baseCommit && run.status !== "applied" && run.status !== "completed");
+  const hasSealedRef = Boolean(run.candidateCommit ?? step.commitSha);
+  const candWt = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
+  const fallbackBase = hasSealedRef ? "" : (candWt || (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : ""));
+  return paths.map((p, i) => {
+    if (path.isAbsolute(p)) return p;
+    if (!canInspect) return display[i]!;
+    const detail = hasSealedRef
+      ? resolveSealedArtifactDetail(run, step, p)
+      : (fallbackBase ? resolveWorkDirArtifactDetail(run, step, fallbackBase, p) : null);
+    if (mode === "readable") return detail?.path ?? display[i]!;
+    return detail?.path ? `${display[i]} (${detail.path})` : (detail?.unavailableReason ? `${display[i]}（不可预览：${detail.unavailableReason}）` : display[i]!);
+  });
+}
+export const resolveDisplayArtifactPaths = (run: RunState, step: StepState, paths: readonly string[]): string[] =>
+  resolveArtifactEntries(run, step, paths, "display");
+export const resolveReadableArtifactPaths = (run: RunState, step: StepState, paths: readonly string[]): string[] =>
+  resolveArtifactEntries(run, step, paths, "readable");
 export function removeWorkspaceHandle(run: RunState, workDir?: string, branchName?: string): void {
   try {
     if (isOvnfsRun(run)) ovnfsIso.ovnfsRemoveWorkspace(run.workspaceCacheDir!, workDir);

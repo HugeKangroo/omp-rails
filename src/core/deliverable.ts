@@ -113,20 +113,41 @@ function cleanCandidatePath(raw: string, decodePercent = false): string {
   return normalizeRelPath(target);
 }
 
+export const isVisualArtifactExt = (filePath: string): boolean =>
+  VISUAL_EXTS.has(path.posix.extname(filePath).toLowerCase());
+
+export function extractReferencedReportPaths(reportText: string): string[] {
+  const candidates = new Set<string>();
+  for (const pattern of [BACKTICK_PATH_RE, BARE_MEDIA_PATH_RE]) {
+    for (const match of reportText.matchAll(pattern)) {
+      const cleaned = cleanCandidatePath(match[1]!);
+      if (cleaned) candidates.add(cleaned);
+    }
+  }
+  for (const match of reportText.matchAll(MD_LINK_PATH_RE)) {
+    const raw = match[1]!.trim();
+    const target = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
+    const cleaned = cleanCandidatePath(target, true);
+    if (cleaned) candidates.add(cleaned);
+  }
+  return [...candidates];
+}
+
+export function mergeStepArtifacts(...items: Array<StepArtifacts | undefined>): StepArtifacts | undefined {
+  const visual = new Set<string>(), media3d = new Set<string>();
+  for (const item of items) {
+    for (const p of item?.visual ?? []) visual.add(p);
+    for (const p of item?.media3d ?? []) media3d.add(p);
+  }
+  if (!visual.size && !media3d.size) return;
+  return { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) };
+}
+
 export function classifyDeliverableArtifacts(
   cwd: string, changedFiles: readonly string[], reportText = "", changedOnly = false,
 ): StepArtifacts | undefined {
   const candidates = new Set(changedFiles);
-  if (!changedOnly) {
-    for (const pattern of [BACKTICK_PATH_RE, BARE_MEDIA_PATH_RE]) {
-      for (const match of reportText.matchAll(pattern)) candidates.add(match[1]!);
-    }
-    for (const match of reportText.matchAll(MD_LINK_PATH_RE)) {
-      const raw = match[1]!.trim();
-      const target = /^<([^>\n]+)>$/.exec(raw)?.[1] ?? raw.replace(/\s+["'][^"']*["']\s*$/, "");
-      candidates.add(cleanCandidatePath(target, true));
-    }
-  }
+  if (!changedOnly) for (const ref of extractReferencedReportPaths(reportText)) candidates.add(ref);
   const visual = new Set<string>(), media3d = new Set<string>();
   for (const raw of candidates) {
     const file = cleanCandidatePath(raw);
