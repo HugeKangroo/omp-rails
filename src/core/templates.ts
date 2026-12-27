@@ -84,7 +84,10 @@ function expandSwarmExploreSteps(input: ExpandTemplateInput, fullGoal: string, r
   if (bMode === "read" && input.verify?.length) throw new Error('template="swarm_explore" 在默认只读分支下不支持 verify 命令；如需本地命令校验请设 branchMode="check" 或 "write"，外部工具设 branchMode="action"。');
   const specs = branchGoals.length >= 2
     ? branchGoals.map((b, idx) => `探索方向 ${idx + 1}：${b}`)
-    : ["方向 A（稳妥务实方案）：围绕目标提出并验证最直接、低风险的可行路径。", "方向 B（系统或替代方案）：围绕目标从第一性原理探索更彻底或更优的替代路径。"];
+    : [
+      "方向 A（业界成熟先例 / 主流基线方案）：调研并核实同类问题的成熟开源/工业惯例、现成标准与已知踩坑点，结合当前项目约束验证低风险借力路径。",
+      "方向 B（第一性原理 / 轻量化定制方案）：从项目底层硬约束与本质目标出发，剥离不合体量的惯性复杂度，探索更直接或突破性的定制路径。",
+    ];
   const branchIds = specs.map((_, idx) => `explore-${idx + 1}`);
   const steps: StepInput[] = specs.map((goal, idx) => ({
     id: branchIds[idx]!, title: bMode === "write" ? `竞优方案 ${idx + 1}` : `并行探索 ${idx + 1}`, goal: `${goal}\n\n目标：${fullGoal}`, mode: bMode,
@@ -97,6 +100,7 @@ function expandSwarmExploreSteps(input: ExpandTemplateInput, fullGoal: string, r
     goal: (bMode === "write"
       ? "对比所有并行竞优写分支的实测验证结果、改动范围、失败原因与核心权衡（切勿合并各路代码），输出中立对照表并明确给出推荐晋升的唯一分支 id 或建议全部放弃及依据。"
       : "综合所有并行探索分支的事实、数据与依据：按核心机制与关键差异去重，如实保留分歧、未覆盖盲区与未核实项；"
+        + "对照当前项目约束评估成熟先例的适配度（契合优先借力；若偏离成熟做法，写清具体约束依据与第一性原理理由），"
         + "按目标实际需要输出中立对照表或汇总结论（仅在目标要求选型或给方案时再给出推荐方案、落地步骤及转向条件），"
         + "并从「事前验尸」视角点出最可能导致整体失败的 2–3 个隐含风险。")
       + `\n\n目标：${fullGoal}`,
@@ -116,7 +120,11 @@ export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
     return [{
       id: "investigate", title: "深度调研与事实核验", mode, acceptance: input.acceptance,
       ...(mode === "check" && input.verify?.length ? { verify: input.verify } : {}), review,
-      goal: `围绕目标做深度调研与交叉核验，可按需运行本地只读探针/脚本验证原始文档、源码、数据与关键数值（严禁改写目标交付文件）；区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），直接写给用户，遵守原文格式、语言与篇幅；交付前复查引用位置与步骤可行性，勿追加无关说明。\n\n目标：${fullGoal}`,
+      goal: "围绕目标做深度调研与交叉核验，可按需运行本地只读探针/脚本验证原始文档、源码、数据与关键数值（严禁改写目标交付文件）；"
+        + "若涉及开放架构/算法/体验选型、外部 SDK 或陌生领域，同时检索业界成熟先例、官方标准与已知踩坑/失效边界，"
+        + "结合当前项目约束过筛（有契合先例优先借力，无合适先例或约束特殊时写明依据并回到第一性原理推演）；"
+        + "区分已核查事实与推论，证据不足时如实说明缺口与未覆盖范围（不凑数猜测），"
+        + `直接写给用户，遵守原文格式、语言与篇幅；交付前复查引用位置与步骤可行性，勿追加无关说明。\n\n目标：${fullGoal}`,
     }];
   }
   if (input.template === "action") {

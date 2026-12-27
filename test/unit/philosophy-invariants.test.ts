@@ -4,7 +4,7 @@
  * Per AGENTS.md §2.4, these tests encode the core product philosophy of omp-rails
  * as an interactive OMP derivative + enhancement (docs/omp-host-contract.md):
  *   INV-1: OMP-native coordinator role whitelist (assist exposes unlimited concrete-file read, host meta tools, dag_*, local-Git bash, and read-only-agent task(scout), hiding/routing wait, glob/find/grep/ast_grep, directory read, editors, writable-task, eval/lsp/debug/MCP/non-Git bash; strict_coordinator remains strict test boundary hiding task/bash/wait)
- *   INV-2: Reasoned opt-out only (unlocking direct file edits requires real failure auto-fallback or host-confirmed reason)
+ *   INV-2: No model-requested escape hatch; main-session editors unlock ONLY via passive auto-fallback on real isolation/apply failure in trusted UI sessions
  *   INV-3: Sovereign governance files hard boundary across all actors & modes (structured tools, bash writes, AND ctx.agent.kind === "sub")
  *   INV-4: Worker step-mode containment & native OMP approval tier declarations on all 4 harness tools
  *   INV-5: Harness housekeeping cleanup never clobbers already-verified deliverables
@@ -154,28 +154,31 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-2 [Reasoned opt-out only]: unlocking hidden file editors in main session requires explicit user-confirmed direct mode", async () => {
+  test("INV-2 [No manual escape hatch]: dag_control removes direct/layered; editors unlock only via passive auto-fallback in trusted UI sessions", async () => {
     const dir = makeRepo();
     const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
     process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(dir, ".fallback.jsonl");
     try {
       const { handlers, tools } = mountHost(["read", "bash", "edit", "write"], new Set(["read"]));
       const call = handlers.get("tool_call")!;
-      let allow = false;
-      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => allow, setStatus: () => undefined, notify: () => undefined } };
+      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
 
-      const headless = await tools.get("dag_control")!.execute("d0", { action: "direct", reason: "direct edit" }, undefined, undefined, { ...ctx, hasUI: false });
-      expect(headless.details?.blocked).toBe(true);
+      const actionEnum = tools.get("dag_control")!.parameters?.properties?.action?.enum ?? [];
+      expect(actionEnum).not.toContain("direct");
+      expect(actionEnum).not.toContain("layered");
+      const manualDirect = await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "bypass" }, undefined, undefined, ctx);
+      expect(manualDirect.content[0].text).toContain("未知 action");
       expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)?.block).toBe(true);
 
-      const declined = await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "direct edit" }, undefined, undefined, ctx);
-      expect(declined.details?.blocked).toBe(true);
+      const headlessFb = await tools.get("dag_run")!.execute("d0", { goal: "x", scopeDir: ".omp" }, undefined, undefined, { ...ctx, hasUI: false });
+      expect(headlessFb.content[0].text).not.toContain("已自动回退到原生执行模式");
       expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)?.block).toBe(true);
 
-      allow = true;
-      const approved = await tools.get("dag_control")!.execute("d2", { action: "direct", reason: "user requested direct edit" }, undefined, undefined, ctx);
-      expect(approved.details?.directMode).toBe(true);
+      const uiFb = await tools.get("dag_run")!.execute("d2", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
+      expect(uiFb.content[0].text).toContain("已自动回退到原生执行模式");
       expect(call({ toolName: "edit", input: { path: "app.ts" } }, ctx)).toBeUndefined();
+      const rows = readFileSync(process.env.OMP_RAILS_FALLBACK_LOG_PATH, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      expect(rows.some((r) => r.source === "dag_run_launch_error")).toBe(true);
     } finally {
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
       else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
@@ -183,14 +186,14 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     }
   });
 
-  test("INV-3 [Sovereign governance hard boundary]: protected files cannot be mutated directly via structured tools or bash in ANY mode (including direct & subagents)", async () => {
+  test("INV-3 [Sovereign governance hard boundary]: protected files cannot be mutated directly via structured tools or bash in ANY mode (including fallback & subagents)", async () => {
     const dir = makeRepo();
     const prevLog = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
     process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(dir, ".fallback.jsonl");
     try {
       const { handlers, tools } = mountHost(["read", "bash", "edit", "write"], new Set(["read"]));
       const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
-      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "direct session" }, undefined, undefined, ctx);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
       const call = handlers.get("tool_call")!;
 
       for (const ev of [
@@ -357,9 +360,9 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       });
       expect(activeDrift.action).toBe("block");
 
-      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
-      const pDirect = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt;
-      expect(pDirect).toEqual(pIdle);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
+      const pFallback = (await before({ reason: "prompt", prompt: "hi", systemPrompt: nativeSample }, ctx))?.systemPrompt;
+      expect(pFallback).toEqual(pIdle);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -407,11 +410,15 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
     })!;
     const surfaceTexts = [
       railsStatic, strictStatic, readyBlock, waitingBlock, dagRunDesc,
+      readFileSync(path.resolve(import.meta.dir, "../../src/core/policy.ts"), "utf8"),
       readFileSync(path.resolve(import.meta.dir, "../../src/host/tool-apply.ts"), "utf8"),
       readFileSync(path.resolve(import.meta.dir, "../../src/host/approval.ts"), "utf8"),
       readFileSync(path.resolve(import.meta.dir, "../../src/runner/run-store.ts"), "utf8"),
     ].join("\n");
-    for (const banned of ["唤起宿主确认弹窗", "拍板落盘", "回“写回”", "宿主确认框", 'dag_apply(action="git")']) {
+    for (const banned of [
+      "唤起宿主确认弹窗", "拍板落盘", "回“写回”", "宿主确认框", 'dag_apply(action="git")',
+      'action="direct"', "action='direct'", 'action="layered"', "action='layered'",
+    ]) {
       expect(surfaceTexts).not.toContain(banned);
     }
 

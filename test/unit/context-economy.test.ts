@@ -302,10 +302,9 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(existsSync(logPath)).toBe(false);
   rmSync(path.join(cwd, ".omp-rails"), { recursive: true, force: true });
 
-  // Declined confirm keeps layered mode:
-  confirmAnswer = false;
-  const declined = await dagControl.execute("dir-no", { action: "direct", reason: "need direct" }, undefined, undefined, ctx);
-  expect(declined.details?.blocked).toBe(true);
+  // Manual direct escape hatch is removed — dag_control rejects it and keeps layered mode:
+  const noDirect = await dagControl.execute("dir-no", { action: "direct", reason: "need direct" }, undefined, undefined, ctx);
+  expect(noDirect.content[0].text).toContain("未知 action");
   expect(activeTools).not.toContain("edit");
 
   const pbLayered = await beforeStart({ reason: "prompt", prompt: "init", systemPrompt: "BASE" }, ctx);
@@ -328,31 +327,14 @@ test("fail-safe layered assist auto-falls back to native OMP with JSONL trace lo
   expect(records1[0].cwd).toBe(cwd);
   expect(records1[0].reason).toContain("scopeDir");
 
-  // Natural-language restore via dag_control(action="layered") restores layered control plane immediately:
-  await dagControl.execute("lay1", { action: "layered" }, undefined, undefined, ctx);
-  expect(activeTools).not.toContain("edit");
-  expect(activeTools).toContain("bash");
-  expect(statusLine).toBeUndefined();
-
-  // Approved direct confirm unlocks, logs user_direct, and session_switch resets back to layered:
-  confirmAnswer = true;
-  const approved = await dagControl.execute("dir-yes", { action: "direct", reason: "用户要求不用后台" }, undefined, undefined, ctx);
-  expect(approved.details?.directMode).toBe(true);
-  expect(activeTools).toContain("edit");
-  expect(statusLine).toBe("原生直通中");
-  const records2 = readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  expect(records2).toHaveLength(2);
-  expect(records2[1].source).toBe("user_direct");
-
+  // session_switch resets passive auto-fallback cleanly back to layered mode:
   await sessionSwitch({}, ctx);
   expect(activeTools).not.toContain("edit");
   expect(statusLine).toBeUndefined();
 
-  // strict_coordinator rejects direct mode:
-  writeFileSync(path.join(cwd, ".omp", "plugin-overrides.json"), JSON.stringify({ settings: { "omp-rails": { mode: "strict_coordinator" } } }));
-  const strictReject = await dagControl.execute("dir-strict", { action: "direct", reason: "try bypass" }, undefined, undefined, ctx);
-  expect(strictReject.details?.blocked).toBe(true);
-  expect(strictReject.content[0].text).toContain("严格总控模式不支持");
+  // dag_control(action="layered") is also removed:
+  const noLayered = await dagControl.execute("lay1", { action: "layered" }, undefined, undefined, ctx);
+  expect(noLayered.content[0].text).toContain("未知 action");
 });
 
 test("integratedReview supersedes stale pre-merge parallel write-branch unverified notes and deduplicates remaining items", async () => {

@@ -141,7 +141,7 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         expect(res?.reason).toContain("dag_run");
       }
 
-      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "need native tools" }, undefined, undefined, ctx);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
       expect(activeTools).toContain("mcp_notion_search");
       expect(activeTools).toContain("lsp");
       expect(toolCall({ toolName: "mcp_notion_search", input: { query: "spec" } }, ctx)).toBeUndefined();
@@ -248,12 +248,12 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         expect(res?.reason).toContain("scout");
       }
 
-      await tools.get("dag_control")!.execute("d-direct", { action: "direct", reason: "run tests directly" }, undefined, undefined, ctx);
-      expect(toolCall({ toolName: "bash", input: { command: "git ls-files" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "read", input: { path: "." } }, ctx)).toBeUndefined();
-      expect(toolCall({ toolName: "glob", input: { pattern: "src/*.ts" } }, ctx)).toBeUndefined();
-      await tools.get("dag_control")!.execute("d-layer", { action: "layered" }, undefined, undefined, ctx);
+      const noDirect = await tools.get("dag_control")!.execute("d-direct", { action: "direct", reason: "run tests directly" }, undefined, undefined, ctx);
+      expect(noDirect.content[0].text).toContain("未知 action");
+      expect(toolCall({ toolName: "bash", input: { command: "git ls-files" } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "bash", input: { command: "bun test" } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "read", input: { path: "." } }, ctx)?.block).toBe(true);
+      expect(toolCall({ toolName: "glob", input: { pattern: "src/*.ts" } }, ctx)?.block).toBe(true);
 
       const runFile = runStateFilePath(dir);
       mkdirSync(path.dirname(runFile), { recursive: true });
@@ -417,11 +417,11 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
       const naturalUser = onContext({ messages: [{ role: "user", content: "how is it going?" }] }, ctx);
       expect(naturalUser.messages[0].content).toContain("Deferred Q?");
 
-      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "dev server" }, undefined, undefined, ctx);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
       const directPrompt = (await before({ reason: "prompt", prompt: "run dev", systemPrompt: "BASE" }, ctx))?.systemPrompt as string;
       expect(directPrompt).toBe(idlePrompt);
       const directTail = onContext({ messages: [{ role: "user", content: "run dev" }] }, ctx);
-      expect(directTail.messages[0].content).toContain("当前会话已回退为原生执行模式（dev server）");
+      expect(directTail.messages[0].content).toContain("当前会话已回退为原生执行模式");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

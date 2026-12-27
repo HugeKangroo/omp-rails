@@ -1103,7 +1103,7 @@ async function scenario7CleanRoomPackaging(): Promise<void> {
   const skillsBlockMatch = capturedSysPrompt.match(/<skills>([\s\S]*?)<\/skills>/i);
   assert.ok(skillsBlockMatch, "OMP system prompt must contain a <skills>...</skills> catalog block");
   const skillsBlock = skillsBlockMatch[1]!;
-  for (const autoName of ["interrogate", "benchmark-check"]) {
+  for (const autoName of ["interrogate", "benchmark-check", "product-ui-ux"]) {
     assert.ok(skillsBlock.includes(`- ${autoName}:`), `auto-invocable bundled skill "${autoName}" must be listed in <skills>`);
   }
   for (const manualName of ["sharpen", "skill-distill", "doc-sync", "unslop"]) {
@@ -1812,7 +1812,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
   console.log("  ✓ Scenario 10: integrated fastVerify blocks incompatible merge (V01) & cross-process crash recovery resumes S07/S08 cleanly");
 }
 
-// Scenario 11: Layered assist hides/blocks direct writes by default, unlocks ordinary edits via 1-click dag_control(direct), while STILL hard-blocking protected files (AGENTS.md -> dag_run via NativeCowDriver).
+// Scenario 11: Layered assist hides/blocks direct writes by default, unlocks ordinary edits only via passive auto-fallback on isolation failure, while STILL hard-blocking protected files (AGENTS.md -> dag_run via ovnfs).
 async function scenario11AssistProtectedBoundary(): Promise<void> {
   let protectedWriteBlocked = false;
   let initialLayeredHidWrite = false;
@@ -1849,7 +1849,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       if (isBgWakeup(last)) {
         if (stepN === 0) {
           stepN = 1;
-          return sseToolCall("m-s11-direct", "dag_control", { action: "direct", reason: "用户要求临时直改普通文件" });
+          return sseToolCall("m-s11-fb", "dag_run", { goal: "Attempt invalid scope", scopeDir: ".omp" });
         }
         return sseText("收到后台任务完成通知。");
       }
@@ -1872,7 +1872,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
           stepN = 0;
           return sseText("已派只读侦察，等待自动唤醒。");
         }
-        if (stepN === 1 && txt.includes("已获得用户确认")) {
+        if (stepN === 1 && txt.includes("已自动回退到原生执行模式")) {
           if (toolNames.includes("write")) directUnlockedWrite = true;
           stepN = 2;
           return sseToolCall("m-s11-w1", "write", { path: "a.md", content: "direct-a\n" });
@@ -1919,7 +1919,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       assert.equal(initialLayeredHidWrite, true, "Route A assist must hide write/edit while keeping bash, task & dag_run visible");
       assert.equal(writableTaskBlocked, true, "Route A assist must block writable native task calls and route to dag_run");
       assert.equal(scoutTaskRan, true, "Route A assist must allow read-only native task(agent='scout') to execute");
-      assert.equal(directUnlockedWrite, true, "1-click dag_control(direct) must unlock native write in assist mode");
+      assert.equal(directUnlockedWrite, true, "passive auto-fallback on isolation failure must unlock native write in assist mode");
       assert.equal(protectedWriteBlocked, true, "direct mode must STILL hard-block protected-file write in assist mode");
       assert.equal(readFileSync(path.join(cwd, "a.md"), "utf8"), "direct-a\n", "1st ordinary direct file write allowed after direct unlock");
       assert.equal(readFileSync(path.join(cwd, "b.md"), "utf8"), "direct-b\n", "2nd ordinary direct file write ALSO allowed after direct unlock");
@@ -1930,7 +1930,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       assert.equal(st.steps[0]?.reviewResult?.passed, true, "protected AGENTS.md cannot opt out of blind review even with rigor=fast & review=false");
     },
   });
-  console.log("  ✓ Scenario 11: layered assist gates writable task while allowing read-only scout, unlocks ordinary edits via direct, and hard-blocks AGENTS.md to ovnfs dag_run");
+  console.log("  ✓ Scenario 11: layered assist gates writable task while allowing read-only scout, unlocks ordinary edits on passive auto-fallback, and hard-blocks AGENTS.md to ovnfs dag_run");
 }
 
 async function expectMainReply({ events, waitFor }: ScenarioDriver, input: string, expected: string, role: "custom" | "user" = "custom"): Promise<void> {

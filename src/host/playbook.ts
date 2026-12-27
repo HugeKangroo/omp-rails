@@ -12,20 +12,20 @@ export const STATE_OPEN_TAG = "<omp-rails-state>";
 export const STATE_CLOSE_TAG = "</omp-rails-state>";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const CORE_MODEL = "## 主会话职责与边界\n"
-  + "主会话负责沟通对齐、规划拆解、分派协调与结果交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
-  + "（继承 .gitignore 与未提交改动，自带校验、盲审与自动写回）。";
-const RAILS_MODE_GUIDE = "当前为 Rails 模式（异常自动回退）：\n"
+  + "主会话负责对齐、规划拆解、分派与交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
+  + "（含 .gitignore 与未提交改动，自带校验、盲审与自动写回）。";
+const RAILS_MODE_GUIDE = "当前为 Rails 模式：\n"
   + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（直用原生 bash）；探路派 scout，其余默认走 dag_run，派完停轮。\n'
-  + "- 按复杂度、边界与依赖拆解：同目标 2+ 独立写集拆并行 steps（共享接口写进 context，汇总挂 dependsOn），补步/改向用 extend/steer；无关且不重叠可并开（限 3 计划）。\n"
-  + '- 需不用后台或直用原生编辑/可写 task 时调 dag_control(action="direct", reason="...") 确认；AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写。';
+  + "- 同目标 2+ 独立写集拆并行 steps（共享接口写进 context，汇总挂 dependsOn），续补/改向用 extend/steer；无关不重叠可并开（限 3）。\n"
+  + "- 受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）禁直写，须经 dag_run 隔离修改与盲审。";
 const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立目标时拆并行 steps，普通改动默认自动写回）。";
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
-  + "- 事实先用 scout/read 查清，绝不问工具能查到的事；清晰可逆任务直接分派；存在真实歧义、多路径取舍或不可逆/受保护风险时，"
-  + "先复述理解的目标、计划、验收标准与事前验尸风险再确认。\n"
+  + "- 仓内事实先用 scout/read 查清（禁问工具能查的事）；仓内信息少且涉开放架构/算法/体验选型时，先派 scout/后台查成熟先例再按约束取舍（无契合先例走第一性原理）；"
+  + "清晰可逆任务直派，有歧义/多路取舍/高风险时先复述理解的目标、计划、验收标准与事前验尸风险再确认。\n"
   + "- 表达遵守自明性（言简意赅、逻辑清晰、说清楚不压缩、不说黑话，不人为限条数/行数/题数），禁露内部术语、工具/函数名或配置字段名（运行中引用 `agent://<id>`）；"
   + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
-  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（变更 AGENTS.md/CLAUDE.md/SPEC.md 时在开头把规则与默认假设变化逐项讲清；"
-  + "2+ 互斥去向用 ask）；后台未完简明告知进展等唤醒，绝不拿粗读提前下最终结论。";
+  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（改 AGENTS.md/CLAUDE.md/SPEC.md 开头逐项讲清规则与假设变化；"
+  + "2+ 互斥去向用 ask）；未完告知进展等唤醒，绝不拿粗读提前下最终结论。";
 interface HostPromptPatchRule { id: string; pattern: RegExp; replace: (mode: "rails" | "strict_coordinator") => string; }
 const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
   {
@@ -44,7 +44,7 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
     pattern: /^- File\/directory reads: `read` \(directory lists entries\)\.$/m,
     replace: (mode) => (mode === "strict_coordinator"
       ? "- Known concrete files: `read` (repo exploration & deep analysis → `dag_run`)."
-      : '- Known concrete files/images/reports/skill://: `read` (directory exploration & repo search → read-only `task(agent="scout")`).'),
+      : '- Known local files/images/reports/skill://: `read` (directory/repo search & web/URL research → read-only `task(agent="scout")` or `dag_run`).'),
   },
   {
     id: "separate_checkouts",
@@ -85,8 +85,11 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
     replace: () => "⁂ Critical\n<critical>\n"
       + "- Route all file edits, tests, scripts, and non-Git commands to `dag_run` "
       + '(only pure local `git` runs in main-session `bash`; known files use `read`, repo search uses `task(agent="scout")`).\n'
-      + "- Discover repo facts via `scout`/`read` first (NEVER ask the user for facts tools can find); dispatch clear reversible tasks directly, "
-      + "and align concisely with a recommendation first only on genuine ambiguity, multi-path trade-offs, or irreversible/protected risks.\n</critical>",
+      + "- Discover repo facts via `scout`/`read` first (NEVER ask the user for facts tools can find); "
+      + "when local context is sparse on open architecture, algorithm, UX, or SDK choices, survey mature prior art & known pitfalls first "
+      + "(via read-only `task(agent=\"scout\")` for quick lookups, or `dag_run` `investigate`/`swarm_explore` for multi-source research — never crawl remote URLs in the main session) "
+      + "and filter through project constraints (use first principles when no prior art fits); "
+      + "dispatch clear reversible tasks directly, and align concisely with a recommendation first only on genuine ambiguity, multi-path trade-offs, or irreversible/protected risks.\n</critical>",
   },
   {
     id: "critical_context",
@@ -149,6 +152,7 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
     const intr = run.status === "paused" && run.interrupted ? "（上次因会话退出中断，可直接调 dag_control(action=\"resume\") 继续）" : "";
     const nextHint = run.status === "failed"
       ? "若已有已通过步骤成果，首段先用人话交付核心结论，再简明说明失败原因与影响（勿藏在底部注释）；"
+        + "若系陌生外部依赖/方案卡点，先查一手文档或成熟先例（派 scout 或后台核查）核实根因再 resume/extend，勿盲目原样重试；"
         + "仅在存在 2+ 真正互斥去向时才先铺背景再调原生 ask（选项自明带推荐理由，绝不硬凑“原样重跑”凑数项），重试仅传 stepId 调 resume 保留已通过成果。"
       : "已完成步骤与断点均已保留，调 dag_control(action=\"resume\") 可从断点接续；写回中断须先核对磁盘或撤回，勿重复写回。";
     return `当前阶段规程（已暂停/失败）：如实说明未完成项、原因或磁盘影响，切勿汇报已完成。${intr}${nextHint}`;
@@ -215,7 +219,7 @@ export function buildDynamicRunStateBlock(
   if (mode === "off") return null;
   if (isGuidedMode(mode) && directReason) {
     return `${STATE_OPEN_TAG}\n当前会话已回退为原生执行模式（${directReason}）：普通文件、脚本、搜索与自测请直接使用原生工具处理并验证，无需走 dag_run；`
-      + `受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须经 dag_run 隔离复核；若用户要求恢复隔离执行，调用 dag_control(action="layered")。\n${STATE_CLOSE_TAG}`;
+      + `受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）仍禁止直写，须经 dag_run 隔离复核（新开会话后自动恢复隔离执行）。\n${STATE_CLOSE_TAG}`;
   }
   const runs = toRunList(runOrRuns);
   const sections: string[] = [];

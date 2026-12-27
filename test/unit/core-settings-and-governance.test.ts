@@ -759,4 +759,25 @@ describe("core/settings, governance & knowledge-audit", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("bundled product-ui-ux skill stays lean, auto-invocable, and links valid progressive references", () => {
+    const skillDir = path.resolve(import.meta.dir, "../../skills/product-ui-ux");
+    const skillFile = path.join(skillDir, "SKILL.md");
+    const text = readFileSync(skillFile, "utf8");
+    const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+    expect(lines.length).toBeLessThanOrEqual(80);
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
+    expect(fm).toContain("name: product-ui-ux");
+    expect(fm).not.toContain("disable-model-invocation: true");
+    const desc = /^description:\s*(.+)$/m.exec(fm)?.[1]?.trim() ?? "";
+    expect(desc.length).toBeGreaterThan(0);
+    expect(desc.length).toBeLessThanOrEqual(220);
+    for (const ref of ["references/aesthetics-and-ux-rubric.md", "references/cross-platform-verification.md"]) {
+      expect(text).toContain(`skill://product-ui-ux/${ref}`);
+      expect(text).toContain(`](${ref})`);
+      expect(readFileSync(path.join(skillDir, ref), "utf8").trim().length).toBeGreaterThan(200);
+    }
+    const audit = auditProjectKnowledge(skillDir);
+    expect(audit.findings.filter((f) => f.code === "broken_doc_link")).toEqual([]);
+  });
 });

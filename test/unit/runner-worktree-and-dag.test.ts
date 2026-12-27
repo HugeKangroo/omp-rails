@@ -1089,6 +1089,27 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         repairFeedback: "test failed again",
       });
       expect(retryPrompt).toContain("falsify your root-cause premise");
+      expect(retryPrompt).toContain("web_search");
+      const firstRetryPrompt = buildStepUserPrompt({
+        step: { ...stepWithAcceptance, attempt: 2 },
+        upstreamSummaries: [],
+        repairFeedback: "unknown SDK error",
+      });
+      expect(firstRetryPrompt).toContain("local dependency source");
+      expect(firstRetryPrompt).toContain("web_search");
+      const { buildDeltaRevisionPrompt, buildStepSystemPrompt } = await import("../../src/runner/step-prompt.ts");
+      expect(buildDeltaRevisionPrompt("write", "sdk boom", "verify")).toContain("web_search");
+      const workerSys = await buildStepSystemPrompt({
+        pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        step: stepWithAcceptance, workDir: dir, repoRoot: dir, upstreamSummaries: [],
+      }, null);
+      expect(workerSys).toContain("# Blocker & anti-spin research");
+      expect(workerSys).toContain("local installed dependency source");
+      const reviewerSys = await buildStepSystemPrompt({
+        pi: {}, hostCtx: {}, settings: DEFAULT_SETTINGS, isProjectTrusted: true, noContextFiles: true,
+        step: stepWithAcceptance, workDir: dir, repoRoot: dir, upstreamSummaries: [],
+      }, null);
+      expect(reviewerSys).not.toContain("# Blocker & anti-spin research");
       const reviewGoal = buildBlindReviewGoal({
         step: stepWithAcceptance, diffStat: "1 file changed", diffPatch: "+idempotent", verifyRuns: [],
       });

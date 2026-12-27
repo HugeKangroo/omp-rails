@@ -346,4 +346,14 @@ describe("core/templates & dag-graph", () => {
     expect(tailReadNorm[0].verify).toEqual(["test -s a.txt"]);
     expect(tailReadNorm[1].verify).toBeUndefined();
   });
+
+  test("Gate A templates frame default swarm_explore as prior art vs first principles and ground investigate externally when sparse", () => {
+    const swarm = expandTemplateSteps({ template: "swarm_explore", goal: "Design cache eviction", rigor: "balanced" });
+    expect(swarm[0]!.goal).toContain("业界成熟先例");
+    expect(swarm[1]!.goal).toContain("第一性原理");
+    expect(swarm[2]!.goal).toContain("成熟先例");
+    const inv = expandTemplateSteps({ template: "investigate", goal: "Choose auth library", rigor: "balanced" });
+    expect(inv[0]!.goal).toContain("业界成熟先例");
+    expect(inv[0]!.goal).toContain("第一性原理");
+  });
 });

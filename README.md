@@ -26,9 +26,9 @@ omp
 
 默认使用 **`rails` 模式**（兼容旧 `assist`）。
 
-- `rails` 作为交互式 OMP 的衍生与加强，**尊重并直接运行在你的 OMP 原生权限与配置之上**（通用命令准入、危险命令拦截与 `git push` 审批均统一由 OMP 原生 `tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor` 接管）；主会话保留无次数/字数截断的具体文件 `read`（支持具体文件、图片预览、报告与 `skill://`/`proc://`）、只读专员窄口 `task`（如内置 `scout`，经 `discoverAgents` + `isReadOnlyAgent` 机械校验并禁 `isolated`/自定义 `tools`）、宿主元工具与本地 Git `bash`，将全仓搜索工具（`glob`/`find`/`grep`/`ast_grep`）与目录列举 `read(目录)` 归口至只读 `scout` 侦察汇总，并隐藏或拦截直接落盘写工具（`write`/`edit`/`ast_edit`/`patch`、可写 `task`、`eval`、`lsp`/`debug`/MCP 与非 Git 命令），引导改写、多路独立任务并行编排（不限于代码，含文档/调研/运维/分析）与深度交付走 `dag_run` 拿隔离、独立盲审与备份一键撤回，同时在全模式守住受保护治理文件、活跃任务基线漂移与一次性外部防重放四条核心红线。`strict_coordinator` 保持严格全隐藏，作为测试与护栏验证接口。
+- `rails` 作为交互式 OMP 的衍生与加强，**尊重并直接运行在你的 OMP 原生权限与配置之上**（通用命令准入、危险命令拦截与 `git push` 审批均统一由 OMP 原生 `tools.approval` / `bash.patterns` / `bashInterceptor` / `toolInterceptor` 接管）；主会话保留无次数/字数截断的具体文件 `read`（支持具体文件、图片预览、报告与 `skill://`/`proc://`）、只读专员窄口 `task`（如内置 `scout`，经 `discoverAgents` + `isReadOnlyAgent` 机械校验并禁 `isolated`/自定义 `tools`）、宿主元工具与本地 Git `bash`，将全仓与联网搜索工具（`glob`/`find`/`grep`/`ast_grep`/`web_search`）及目录/远程网页/PDF 读取 `read(目录|http/https)` 归口至只读 `scout` 侦察汇总（深度多源调研走 `dag_run`），并隐藏或拦截直接落盘写工具（`write`/`edit`/`ast_edit`/`patch`、可写 `task`、`eval`、`lsp`/`debug`/MCP 与非 Git 命令），引导改写、多路独立任务并行编排（不限于代码，含文档/调研/运维/分析）与深度交付走 `dag_run` 拿隔离、独立盲审与备份一键撤回，同时在全模式守住受保护治理文件、活跃任务基线漂移与一次性外部防重放四条核心红线。`strict_coordinator` 保持严格全隐藏，作为测试与护栏验证接口。
 - **隔离后端默认首选 `ovnfs`（完整功能前置依赖，对齐 OMP `isolation.backend: auto` 与 `ovnfs.path`）**：安装 `ovnfs` 后，无论干净/脏/无提交的 Git 仓、非 Git 目录还是 `scopeDir` 子目录，均以毫秒级写时复制虚拟 checkout 隔离，原生自带 `.gitignore` 本地数据、`.env` 与 `.venv`/`node_modules`（`.ompignore` 与不可信项目秘钥通过 `hidden` 规则隐藏），且这些忽略项不会混入候选交付差异。未安装 `ovnfs` 时，整仓 Git 自动回退到外部私有裸仓 + detached worktree + 轻量环境桥接；非 Git 目录与 `scopeDir` 写步骤会提示安装 `ovnfs` 或先 `git init`（纯只读步骤不受影响）。**若已安装或配置了 `ovnfs` 但二进制损坏或守护进程启动失败，系统不会静默掩盖**：Git 仓临时降级的同时会立刻弹出宿主 `warning` 通知，并在 `dag_run`、`/dag`、交付汇报与 `/audit` 中显式展示具体报错与路径。若候选继续修改了已有未提交编辑，先预览并确认；任务开始后这些输入再有变化，写回会停止；撤回恢复写回前的文件，暂存区保持原样。
-- 若遇到隔离异常或用户明确要求不用后台直改普通文件，可自动回退或经确认临时切回原生模式（**直接修改的文件不在后台备份和撤回范围内**）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均禁止直写，必须经 `dag_run` 隔离修改并强制盲审。其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、自定义 `requireApproval: true`、软链别名与未声明夹带的规范改动须预览并弹窗确认（弹窗直接展示变更要点）；`.omp/skills/**`、`.omp/agents/**` 及明确计划的 `AGENTS.md`/`CLAUDE.md`/`SPEC.md` 在校验与盲审通过后自动写回。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
+- 若遇到隔离启动或写回异常，系统会自动回退到原生普通工具模式（**直接修改的文件不在后台备份和撤回范围内**；如需完全关闭保护请在设置中选择 `mode="off"`）；无论何种模式（含原生回退及子代理），受保护文件（`AGENTS.md`、`CLAUDE.md`、`SPEC.md`、`.omp/**` 及项目 `requireApproval` 路径）均禁止直写，必须经 `dag_run` 隔离修改并强制盲审。其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、自定义 `requireApproval: true`、软链别名与未声明夹带的规范改动须预览并弹窗确认（弹窗直接展示变更要点）；`.omp/skills/**`、`.omp/agents/**` 及明确计划的 `AGENTS.md`/`CLAUDE.md`/`SPEC.md` 在校验与盲审通过后自动写回。已有后台计划不会把 `assist` 切成只读，仍可直接核查资料。
 - 希望从第一次修改就使用后台隔离，可以在 `/settings → Plugins → omp-rails` 选择 `strict_coordinator`。工具列表在下一轮对话时同步。若同步失败，主会话会提示并在下一轮重试。即使写入工具仍暂时可见，严格模式也会在调用时拦截。选择 `off` 会关闭新任务入口和手册注入，仍需收尾的已有任务会保留控制和交付工具。
 - 主会话读完资料可以直接回答，也可以先向你澄清。两种启用模式都不会因为读过文件就自动开一个后台任务。需要独立复核时可以直说“请交给后台核查并独立复核”。后台完成后由主会话汇报，插件保留原始回复和故障说明。审核结果以后台记录为准。
 - `strict_coordinator` 管主会话权限，`rigor=strict` 管后台审核。两者同时开启也允许主会话直接回答纯读问题。直接回答、主会话改写和多步汇总不能仅凭设置视为已审。
@@ -95,7 +95,7 @@ omp
 2. **陌生领域先让它帮你“点概念、照盲区”**：拿不准专业边界或有多个设计分歧时，直接说“这块我不太熟，先帮我理清概念、逐个拍板再定方案”，或显式调用 `/skill:sharpen` 走完整需求对齐工作坊再派工（查 Bug 时也建议先别急着抛个人猜想，让它先查事实防锚定）。
 3. **长对话或大改动前让它先复述，切无关话题说一声“新任务”**：聊了很多轮后让它先复述“已确定事实 / 暂定假设 / 成功标准”（清晰小改不用）；同窗口切无关问题时明确说“新任务，先只读查一下”。
 4. **激进探索一定成对锁死正确性底线**：想跳出旧框架时，说“先测瓶颈，看看有没有数量级简化或提速空间，底线是输出完全正确；达不到就说明卡点在哪”。
-5. **盯紧“证据四问”与“人话进度卡”**：宣称“修好了 / 安全 / 快了 40%”时，要求交代验证深度与同条件基线（提问“改这里会不会搞炸别处 / 为什么当初这么写”会自动加载 `interrogate`，对比性能或算法指标会自动加载 `benchmark-check`）；切走回来随时说“用人话汇报下当前成果、取舍和待我拍板的事”。
+5. **盯紧“证据四问”与“人话进度卡”**：宣称“修好了 / 安全 / 快了 40%”时，要求交代验证深度与同条件基线（提问“改这里会不会搞炸别处 / 为什么当初这么写”会自动加载 `interrogate`，对比性能或算法指标会自动加载 `benchmark-check`，做界面或交互设计开发会自动加载 `product-ui-ux`）；切走回来随时说“用人话汇报下当前成果、取舍和待我拍板的事”。
 
 ---
 
@@ -129,7 +129,7 @@ omp
 - **`/dag`**：打印当前会话后台任务计划的只读进度摘要；支持 `/dag resume` 恢复暂停/失败任务，以及 `/dag calibrate` 测速并推荐并发百分比；若因退出或中断暂停，重新进入会话后按 **`F5`** 或在对话中说「继续」即可从保留现场无缝恢复（崩溃后以 `omp --restore` 重启会自动接续，不同 OMP 会话各自隔离状态）
 - **`/audit`**：立即执行一次零费用项目知识库只读体检
 - **OMP 宿主推荐配置**：设备迁移或首次搭配使用时，参见 [OMP 推荐配置](docs/omp-recommended-config.md)（含 `mnemopi` 多语言检索、`sharpshooter` 中文短指令阈值与异家族盲审角色分工建议）。
-- **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：3 个手动维护技能（0 常驻上下文；分别用于证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`sharpen` 动手前只读对齐、`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律），自然对话即可命中。
+- **`/skill:sharpen`** / **`/skill:doc-sync`** / **`/skill:unslop`** / **`/skill:skill-distill`**：4 个手动维护技能（0 常驻上下文；分别用于动手前深度需求对齐、证据化文档同步与重复错转检查、文章去水润色、以及无损蒸馏 `~/.omp/agent/managed-skills/`）；另有 3 个自动按需技能（`interrogate` 只读影响面实证与历史考古、`benchmark-check` 指标 7 连拷问及隔离爬山纪律、`product-ui-ux` 跨端美学与 UX 设计翻译、单屏竞优与实染看图自检），自然对话即可命中。
 
 ---
 

@@ -171,7 +171,7 @@ export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, 
   }
   return { ok: true, approved: approvePreview({ ...recheck, unrestorableFiles }) };
 }
-export interface DirectModeState { active: boolean; source?: "auto_fallback" | "user_confirm"; reason?: string; logPath?: string; }
+export interface DirectModeState { active: boolean; source?: "auto_fallback"; reason?: string; logPath?: string; }
 export const formatFallbackUnlockNote = (fb: { unlocked: boolean; logPath?: string }, tail: string): string =>
   fb.unlocked ? `\n已自动回退到原生执行模式并记录溯源日志${fb.logPath ? `（${fb.logPath}）` : ""}，${tail}（受保护文件仍禁直写）。` : "";
 interface FallbackLogInput { source: string; cwd: string; sessionId?: string; runId?: string; reason: string; error?: unknown; }
@@ -180,8 +180,6 @@ export interface DirectModeController {
   isActive: () => boolean;
   reset: () => void;
   triggerAutoFallback: (ctx: any, info: { source: string; reason: string; runId?: string; error?: unknown }) => Promise<{ unlocked: boolean; logPath?: string }>;
-  requestDirect: (ctx: any, reason: string) => Promise<{ ok: boolean; message: string }>;
-  restoreLayered: (ctx: any) => Promise<{ ok: boolean; message: string }>;
 }
 function appendFallbackLog(input: FallbackLogInput): string | undefined {
   const logPath = process.env.OMP_RAILS_FALLBACK_LOG_PATH?.trim() || path.join(homedir(), ".omp", "rails-fallback.jsonl");
@@ -193,17 +191,6 @@ function appendFallbackLog(input: FallbackLogInput): string | undefined {
   };
   try { mkdirSync(path.dirname(logPath), { recursive: true }); appendFileSync(logPath, `${JSON.stringify(record)}\n`, "utf8"); return logPath; }
   catch { return undefined; }
-}
-async function verifyHostDirectModeApproval(ctx: any, reason: string): Promise<HostApplyApprovalResult> {
-  const body = (reason.trim() ? `原因：${reason.trim().slice(0, 160)}\n` : "")
-    + "点 Yes：后续普通改动与命令将直接改本地文件，不再隔离也无法一键撤回（项目规则与配置仍需确认）；点 No：保持隔离。\n"
-    + "随时说“恢复隔离”或新开会话即可切回。";
-  return promptHostConfirm(ctx, {
-    title: "确认关闭隔离，直接修改本地文件", body,
-    noUiReason: "临时切回原生模式已拦截：当前会话无宿主交互确认界面（无 UI 模式）。",
-    cancelReason: "切回原生模式已取消（rejected_by_user）：用户未确认，继续保持隔离执行。",
-    errorReason: "切回原生模式已中止：宿主确认交互失败，继续保持隔离执行。",
-  });
 }
 export function createDirectModeController(deps: {
   resolveTrust: (ctx: any, cwd: string) => boolean;
@@ -226,27 +213,6 @@ export function createDirectModeController(deps: {
       await deps.syncSurface(ctx);
       try { ctx?.ui?.notify?.(`隔离执行异常，已自动回退到原生模式${logPath ? `（日志：${logPath}）` : ""}。`, "warning"); } catch { void 0; }
       return { unlocked: true, logPath };
-    },
-    async requestDirect(ctx, reason) {
-      const cwd = ctx?.cwd ?? process.cwd(), mode = deps.loadMode(ctx, cwd);
-      if (mode === "strict_coordinator") return { ok: false, message: "严格总控模式不支持切回原生直通；如需直接执行请在设置中切换模式。" };
-      if (mode === "off") return { ok: true, message: "后台模式已关闭，当前已是原生模式。" };
-      if (current.active) return { ok: true, message: "当前会话已处于原生执行模式，可直接执行普通操作（受保护文件仍禁直写）。" };
-      const res = await verifyHostDirectModeApproval(ctx, reason);
-      if (!res.approved) return { ok: false, message: res.reason ?? "切回原生模式已取消。" };
-      const logPath = appendFallbackLog({
-        source: "user_direct", cwd, sessionId: deps.resolveSessionId?.(ctx), reason: reason || "用户要求直接执行",
-      });
-      current = { active: true, source: "user_confirm", reason: reason.trim().slice(0, 180) || "用户要求直接执行", logPath };
-      await deps.syncSurface(ctx);
-      return { ok: true, message: "已获得用户确认：当前会话已切回原生执行模式（受保护文件仍禁直写；随时在对话中说“恢复隔离”即可切回）。" };
-    },
-    async restoreLayered(ctx) {
-      const cwd = ctx?.cwd ?? process.cwd(), mode = deps.loadMode(ctx, cwd);
-      if (!isGuidedMode(mode)) return { ok: true, message: "当前非引导模式，无需恢复分层。" };
-      current = { active: false };
-      await deps.syncSurface(ctx);
-      return { ok: true, message: "已恢复隔离分层执行模式。" };
     },
   };
 }

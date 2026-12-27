@@ -30,16 +30,16 @@ const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6),
 const DAG_RUN_DESCRIPTION =
   "Isolated execution & blind-review engine (code, docs, research, ops). "
   + "Main session handles planning, decomposition, and coordination; delegate analysis, checks, edits, and external ops here "
-  + "(inherits tools, .gitignore data/venvs, uncommitted edits; auto-verifies, reviews, auto-applies verified edits). "
-  + "Skip only for pure Q&A, known file/skill:// `read`, read-only `task(agent='scout')`, local git commands via `bash`, or `direct`.\n\n"
+  + "(inherits tools, .gitignore/venvs & dirty edits; auto-verifies/reviews/applies). "
+  + "Skip only for pure Q&A, file/skill:// `read`, read-only `task(agent='scout')`, or local git commands via `bash`.\n\n"
   + "# Parallel-First Decomposition\n"
-  + "- Need repo facts first? Spawn `task(agent='scout')` and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
+  + "- Recon: `task(agent='scout')` for repo facts & quick prior art & pitfalls (or `template='investigate'|'swarm_explore'` for multi-source open design/algo/UX/SDK research) and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
   + "- Same goal, 2+ independent write sets/modes: ONE `dag_run` with parallel `steps[]` "
-  + "(put shared API contracts in `context` or a contract step; `dependsOn` only on synthesis/verify; "
-  + "keep single-step read fan-out in inner M subagents; `template='swarm_explore'` for competing tries). "
-  + "Same-goal continuation or overlapping active write files -> `dag_control(action='extend'|'steer')`.\n"
-  + `- Unrelated task while a plan runs: check state slots (max ${MAX_CONCURRENT_PLANS} plans sharing adaptive outer lanes & inner M quota) & write scopes — launch a separate \`dag_run\` if non-overlapping (pass \`maxConcurrency\` for heavy builds).\n`
-  + "- Keep dispatch contracts concise (outcomes, not shell scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` (retryable=false ONLY for one-time irreversible mutations).\n"
+  + "(shared API contracts in `context` or a contract step; `dependsOn` only on synthesis/verify; "
+  + "single-step read fan-out in inner M; `template='swarm_explore'` for competing tries). "
+  + "Continuation/overlapping writes -> `dag_control(action='extend'|'steer')`.\n"
+  + `- Unrelated task while running: check slots (max ${MAX_CONCURRENT_PLANS} plans, shared lanes & inner M) & write scopes — launch a separate \`dag_run\` if disjoint (\`maxConcurrency\` for heavy builds).\n`
+  + "- Keep dispatch contracts concise (outcomes, not scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` (retryable=false ONLY for one-time irreversible mutations).\n"
   + "- End turn after dispatch (auto-wakeup); never kill via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
@@ -317,12 +317,6 @@ async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params,
   return controlResult(deps, runtime.hostCtx, runtime.settings, run, heading, scope);
 }
 
-async function handleModeSwitchAction(deps: ToolBindingDeps, ctx: any, action: "direct" | "layered", params: Record<string, unknown>) {
-  if (!deps.directMode) return textResult("当前运行环境不支持模式切换。", { blocked: true });
-  if (action === "layered") return textResult((await deps.directMode.restoreLayered(ctx)).message, { directMode: false });
-  const res = await deps.directMode.requestDirect(ctx, typeof params.reason === "string" ? params.reason : "");
-  return textResult(res.message, res.ok ? { directMode: true } : { blocked: true });
-}
 async function runSteerOrLifecycle(
   deps: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, action: string,
   params: Record<string, unknown>, scope: ReplyScope | undefined, runId?: string, stepId?: string,
@@ -345,7 +339,6 @@ async function runSteerOrLifecycle(
 }
 async function executeDagControl(deps: ToolBindingDeps, params: Record<string, unknown>, ctx: any) {
   const action = params.action;
-  if (action === "direct" || action === "layered") return await handleModeSwitchAction(deps, ctx, action, params);
   const { cwd, settings, runtime } = buildRuntime(deps, ctx), pool = deps.getPlanPool?.(cwd, ctx), scope = deps.currentReply?.();
   const runId = trimStr(params.runId) || undefined, stepId = typeof params.stepId === "string" ? params.stepId.trim() : undefined;
   try {
@@ -373,15 +366,14 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
     approval: (args: Record<string, unknown>) => (args?.action === "status" ? "read" as const : "write" as const),
     formatApprovalDetails: (args: Record<string, unknown>) =>
       [args?.action && `action=${args.action}`, args?.runId && `runId=${args.runId}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason || args?.message).slice(0, 100)].filter(Boolean).join(" · "),
-    description: "Control a session dag_run (pass runId when 2+ plans coexist): status, steer, pause/resume, extend, answer, select (promote one winner), cancel, or switch 'direct'/'layered'.",
+    description: "Control a session dag_run (pass runId when 2+ plans coexist): status, steer, pause/resume, extend, answer, select (promote one winner), or cancel.",
     parameters: kit.obj({
-      action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "select", "cancel", "direct", "layered"]),
+      action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "select", "cancel"]),
       runId: kit.str("Optional target runId when 2+ plans coexist in this session (omit for status to list all plans)."),
       stepId: kit.str("Target step id for 'status', 'steer', 'answer', 'select', 'pause', 'resume' or 'cancel'. Omit for a whole-plan or all-running-steps operation."),
       message: kit.str("Mid-run guidance/correction for action='steer' (delivered live to the active worker session or queued before pass, and synced into blind review criteria)."),
       deliverAs: kit.en(["steer", "followUp"], "For action='steer': 'steer' (default, interrupt at next turn boundary) or 'followUp' (queue after current completion)."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
-      reason: kit.str("Optional reason for action='direct' (assist mode only: asks user confirmation for native direct execution; NOT needed for local git add/commit/branch/stash — run those directly via bash)."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),

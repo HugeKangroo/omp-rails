@@ -21,9 +21,7 @@ interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning"
 interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; maxLanes?: number; }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
   if (mode === "off") return {};
-  const directLine = isGuidedMode(mode) && opts?.directMode?.active
-    ? (opts.directMode.source === "auto_fallback" ? "已回退原生模式" : "原生直通中")
-    : undefined;
+  const directLine = isGuidedMode(mode) && opts?.directMode?.active ? "已回退原生模式" : undefined;
   const line = mode === "strict_coordinator" ? "总控模式" : directLine;
   if (!run || ["cancelled", "completed"].includes(run.status)) return { line };
   if (run.status === "applied") {
@@ -284,7 +282,7 @@ export function registerDiagnosticCommands(
       const runs = pool ? pool.hydrate(cwd) : (() => { const r = getScheduler(cwd, ctx).hydrate(cwd); return r ? [r] : []; })();
       const base = formatReadOnlyDagSummary(runs);
       const direct = directControl?.state();
-      return direct?.active ? `${base}\n当前会话处于临时直通状态（在对话中说“恢复隔离”即可切回）。` : base;
+      return direct?.active ? `${base}\n当前会话因隔离异常已自动回退为原生执行模式（受保护文件仍禁直写；新开会话可恢复隔离）。` : base;
     });
   register("audit", "执行零成本项目知识库只读体检（AGENTS.md / SPEC.md 与活文档膨胀 / 死链 / .omp/skills / .omp/agents）",
     (_args, _ctx, cwd) => formatAuditOutput(pi, auditProjectKnowledge(resolveRepoRoot(cwd)), getMissingPromptAnchors?.()));

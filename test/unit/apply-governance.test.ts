@@ -43,8 +43,7 @@ async function assist(file: string, trusted: boolean, launch = cwd) {
   const hooks = new Map<string, any>();
   const tools = new Map<string, any>();
   rails({ on: (name: string, fn: any) => hooks.set(name, fn), registerTool: (t: any) => tools.set(t.name, t), registerCommand() {} });
-  const ctx = { cwd: launch, hasUI: true, isProjectTrusted: trusted, ui: { confirm: async () => true, setStatus() {}, notify() {} } };
-  await tools.get("dag_control")!.execute("d", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+  const ctx = { cwd: launch, hasUI: true, isProjectTrusted: trusted, agent: { kind: "sub", id: "gov-sub", name: "worker", depth: 1 }, ui: { confirm: async () => true, setStatus() {}, notify() {} } };
   return hooks.get("tool_call")({ toolName: "write", input: { path: file, content: "edit" } }, ctx);
 }
 

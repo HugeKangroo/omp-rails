@@ -145,8 +145,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(block).toContain("其余默认走 dag_run");
     expect(block).toContain("上下文是稀缺资源");
     expect(block).toContain("未提交改动");
-    expect(block).toContain("不用后台");
-    expect(block).toContain("可写 task");
+    expect(block).toContain("禁直写");
+    expect(block).not.toContain('action="direct"');
     for (const guide of [block, strictBlock]) {
       for (const cue of ["规划拆解", "事前验尸", "验收标准", "待目检项"]) {
         expect(guide).toContain(cue);
@@ -154,6 +154,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(guide).not.toContain("隔离执行并经 `dag_apply` 确认写回");
     }
     expect(block).toContain("自动写回");
+    expect(block).toContain("查成熟先例");
+    expect(block).toContain("第一性原理");
+    const descTools = new Map<string, any>();
+    registerHarnessTools({
+      pi: { registerTool: (t: any) => descTools.set(t.name, t) },
+      getScheduler: () => new DagScheduler(),
+      resolveRepoRoot: () => "/tmp",
+      resolveTrust: () => true,
+      loadSettings: () => DEFAULT_SETTINGS,
+    });
+    const dagRunDesc = String(descTools.get("dag_run")?.description ?? "");
+    expect(dagRunDesc).toContain("prior art & pitfalls");
+    expect(dagRunDesc.length).toBeLessThanOrEqual(1_500);
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("rails", null, null, "docs/SPEC.md")!;
     expect(specBlock).toContain("Rails 模式");
@@ -322,15 +335,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(activeTools).not.toContain("write");
       expect(activeTools).toContain("bash");
       expect(activeTools).toContain("dag_run");
-      // 1-click user confirm via dag_control(action="direct") unlocks full native tools immediately:
+      // Manual direct/layered escape hatch is removed from dag_control — stays hidden until passive auto-fallback or mode="off":
       const dagCtrlEarly = registeredTools.get("dag_control")!;
-      const directOk = await dagCtrlEarly.execute(
+      const directRejected = await dagCtrlEarly.execute(
         "d-direct", { action: "direct", reason: "用户要求临时直改" }, undefined, undefined,
         { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined } },
       );
-      expect(directOk.details?.directMode).toBe(true);
-      expect(activeTools).toContain("edit");
-      expect(activeTools).toContain("write");
+      expect(directRejected.content[0].text).toContain("未知 action");
+      expect(activeTools).not.toContain("edit");
+      expect(activeTools).not.toContain("write");
       expect(activeTools).toContain("bash");
       expect(activeTools).toContain("dag_run");
 
@@ -652,12 +665,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(activeTools).not.toContain("eval");
       expect(activeTools).toContain("bash");
 
-      await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, uiCtx);
-      expect(activeTools).toContain("wait");
-      expect(activeTools).toContain("eval");
-      expect(activeTools).toContain("bash");
-
-      await tools.get("dag_control")!.execute("d2", { action: "layered" }, undefined, undefined, uiCtx);
+      const noDirect = await tools.get("dag_control")!.execute("d1", { action: "direct", reason: "test" }, undefined, undefined, uiCtx);
+      expect(noDirect.content[0].text).toContain("未知 action");
       expect(activeTools).not.toContain("wait");
       expect(activeTools).not.toContain("eval");
       expect(activeTools).toContain("bash");
@@ -779,15 +788,21 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       }
       expect(toolCallHook({ toolName: "read", input: { path: "README.md" } }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "read", input: { path: "." } }, ctx)?.reason).toContain("scout");
+      expect(toolCallHook({ toolName: "read", input: { path: "https://example.com/paper.pdf" } }, ctx)?.reason).toContain("scout");
+      expect(toolCallHook({ toolName: "web_search", input: { query: "test" } }, ctx)?.reason).toContain("scout");
+      expect(toolCallHook({ toolName: "read", input: { path: "skill://product-ui-ux" } }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "glob", input: { pattern: "*.md" } }, ctx)?.reason).toContain("scout");
       const layeredEditBlock = toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx);
       expect(layeredEditBlock?.block).toBe(true);
-      expect(layeredEditBlock?.reason).toContain('dag_control(action="direct"');
+      expect(layeredEditBlock?.reason).not.toContain('action="direct"');
       expect(toolCallHook({ toolName: "edit", input: { path: "AGENTS.md" } }, ctx)?.reason).toContain("受保护文件");
 
-      // After user confirms dag_control(action="direct"), ordinary edits, directory reads, search & bash run freely without nags while protected files STILL block:
-      await tools.get("dag_control")!.execute("dir1", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+      // After passive isolation-failure auto-fallback, ordinary edits, directory reads, search & bash run freely while protected files STILL block:
+      const fbRes = await tools.get("dag_run")!.execute("iso-fb", { goal: "invalid", scopeDir: ".omp" }, undefined, undefined, ctx);
+      expect(fbRes.content[0].text).toContain("已自动回退到原生执行模式");
       expect(toolCallHook({ toolName: "read", input: { path: "." } }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "read", input: { path: "https://example.com/doc.md" } }, ctx)).toBeUndefined();
+      expect(toolCallHook({ toolName: "web_search", input: { query: "test" } }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "glob", input: { pattern: "*.md" } }, ctx)).toBeUndefined();
       expect(toolCallHook({ toolName: "edit", input: { path: "a.md" } }, ctx)).toBeUndefined();
       expect(toolResultHook({ toolName: "edit", input: { path: "a.md" }, content: "ok" }, ctx)).toBeUndefined();
@@ -1045,14 +1060,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         const toolResultHook = handlers.get("tool_result")!;
         const beforeStartHook = handlers.get("before_agent_start")!;
 
-        // 1. Layered assist keeps web_search & pure local git bash unblocked while blocking non-Git bash and hidden direct file writes:
+        // 1. Layered assist keeps local concrete reads & pure local git bash unblocked while routing web_search/remote read to scout and blocking non-Git bash & hidden direct file writes:
+        await beforeStartHook({ reason: "prompt", prompt: "init", systemPrompt: "BASE" }, ctx);
+        expect(activeTools).not.toContain("web_search");
+        expect(activeTools).toContain("read");
         inputHook({ source: "user" }, ctx);
         for (let i = 1; i <= 8; i += 1) {
           expect(toolCallHook({ toolName: "bash", input: { command: "git status" } }, ctx)).toBeUndefined();
           expect(toolCallHook({ toolName: "bash", input: { command: `echo ${i}` } }, ctx)?.block).toBe(true);
           expect(toolCallHook({ toolName: "write", input: { path: `out-${i}.txt`, content: `${i}` } }, ctx)?.block).toBe(true);
-          expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)).toBeUndefined();
-          expect(toolResultHook({ toolName: "web_search", input: { q: `q${i}` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
+          expect(toolCallHook({ toolName: "web_search", input: { q: `q${i}` } }, ctx)?.reason).toContain("scout");
+          expect(toolCallHook({ toolName: "read", input: { path: `https://example.com/doc-${i}.pdf` } }, ctx)?.reason).toContain("scout");
+          expect(toolCallHook({ toolName: "read", input: { path: `local-${i}.md` } }, ctx)).toBeUndefined();
+          expect(toolResultHook({ toolName: "read", input: { path: `local-${i}.md` }, content: [{ type: "text", text: "ok" }] }, ctx)).toBeUndefined();
         }
 
         // 2. GPT R4: swarm_explore with branchMode='action' inherits actionRetry unless explicitly overridden:

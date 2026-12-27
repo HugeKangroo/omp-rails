@@ -1000,7 +1000,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       });
       const ctx = { cwd: isoDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => confirmDirect, setStatus: () => undefined, notify: () => undefined }, sessionManager: { getSessionFile: () => "/tmp/s.jsonl", getSessionId: () => sid } };
       await handlers.get("session_start")!({}, ctx);
-      await tools.get("dag_control")!.execute("d-iso", { action: "direct", reason: "test" }, undefined, undefined, ctx);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, ctx);
       confirmDirect = false;
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
       else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
@@ -1579,7 +1579,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       expect(onCall({ toolName: "task", input: { task: "implicit default task agent" } }, trustedCtx)?.block).toBe(true);
       expect(onCall({ toolName: "task", input: { agent: "mut-agent", task: "run local helper" } }, trustedCtx)?.block).toBe(true);
       expect(onCall({ toolName: "edit", input: { path: "src/a.ts" } }, trustedCtx)?.block).toBe(true);
-      await tools.get("dag_control")!.execute("d-task", { action: "direct", reason: "test" }, undefined, undefined, trustedCtx);
+      await tools.get("dag_run")!.execute("iso-fb", { goal: "x", scopeDir: ".omp" }, undefined, undefined, trustedCtx);
       if (prevLog === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH;
       else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevLog;
       for (const allowed of [

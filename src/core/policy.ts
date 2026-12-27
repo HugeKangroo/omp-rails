@@ -23,7 +23,7 @@ const PATH_INSPECT_TOOLS = new Set(["read", "grep", "glob", "find", "ls", "view_
 const PATH_FIELD_KEYS = ["path", "file_path", "dir", "cwd", "directory", "root", "paths", "files"] as const;
 const ACTIVE_DRIFT_STATUSES = new Set(["running", "verifying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
 const DELIVERY_RUN_STATUSES = new Set([...ACTIVE_DRIFT_STATUSES, "failed"]);
-const SCOUT_DELEGATED_SEARCH_TOOLS = new Set(["glob", "find", "grep", "ast_grep"]);
+const SCOUT_DELEGATED_SEARCH_TOOLS = new Set(["glob", "find", "grep", "ast_grep", "web_search"]);
 type PolicyActor = "main" | "recursive" | "worker";
 export type PolicyDecision = { action: "allow" } | { action: "block"; level: "L1" | "L2" | "L3"; reason: string };
 interface PolicyEvalInput {
@@ -206,8 +206,7 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
     if (!isPureLocalGitCommand(command)) {
       return block(
         "L1",
-        "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行；"
-          + "若用户明确要求主会话直跑 Shell，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
+        "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行。",
       );
     }
     if (GIT_REPO_SEARCH_CMD_RE.test(command)) return scoutDelegatedBlock("git 仓内搜索/列举");
@@ -299,28 +298,39 @@ function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   return block(
     "L1",
     "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；"
-      + "改文件、跑测或外部操作请交由 dag_run 隔离执行，或经 dag_control(action=\"direct\", reason=\"...\") 确认切原生。",
+      + "改文件、跑测或外部操作请交由 dag_run 隔离执行。",
   );
 }
-function isDirectoryRead(ev: any, cwd: string): boolean {
+function extractReadTarget(ev: any): string {
   const inp = ev?.input && typeof ev.input === "object" && !Array.isArray(ev.input) ? ev.input as Record<string, unknown> : null;
-  const raw = typeof inp?.path === "string" ? inp.path : (typeof inp?.file_path === "string" ? inp.file_path : "");
-  const clean = raw.trim().replace(/:\d+(?:-\d+)?(?:\?.*)?$/, "").replace(/\?.*$/, "");
+  const raw = typeof inp?.path === "string"
+    ? inp.path
+    : (typeof inp?.file_path === "string" ? inp.file_path : (typeof inp?.url === "string" ? inp.url : ""));
+  return raw.trim();
+}
+function isRemoteHttpRead(ev: any): boolean {
+  return /^https?:\/\//i.test(extractReadTarget(ev));
+}
+function isDirectoryRead(ev: any, cwd: string): boolean {
+  const clean = extractReadTarget(ev).replace(/:\d+(?:-\d+)?(?:\?.*)?$/, "").replace(/\?.*$/, "");
   if (!clean || /^[a-z][a-z\d+.-]*:\/\//i.test(clean)) return false;
   return Boolean(safeLstat(path.resolve(cwd, clean), true)?.isDirectory());
 }
-function scoutDelegatedBlock(label: string): PolicyDecision {
+function scoutDelegatedBlock(label: string, external = false): PolicyDecision {
+  const route = external
+    ? '联网检索与远程网页/PDF 读取请交由只读 task（tasks 每项显式指定 agent: "scout"）轻量核实，或交由 dag_run(template="investigate"|"swarm_explore") 做多源深度调研并带回精炼结论'
+    : '目录探索与全仓搜索请交由只读 task（tasks 每项须显式指定 agent: "scout"）并发执行并带回文件清单与摘要';
   return block(
     "L1",
-    `本次 ${label} 已拦截，未执行。伴随模式下目录探索与全仓搜索请交由只读 task（tasks 每项须显式指定 agent: "scout"）并发执行并带回文件清单与摘要`
-      + "（已知具体文件路径、图片、报告或 skill:// 可直接用 read）；如需主会话直用搜索工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认。",
+    `本次 ${label} 已拦截，未执行。伴随模式下${route}（已知本地文件路径、图片、报告或 skill:// 可直接用 read）。`,
   );
 }
 function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: string): PolicyDecision | null {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return null;
+  if (low === "read" && isRemoteHttpRead(input.ev)) return scoutDelegatedBlock("read 远程网页/PDF", true);
   const dirRead = low === "read" && isDirectoryRead(input.ev, input.cwd);
   if (!SCOUT_DELEGATED_SEARCH_TOOLS.has(low) && !dirRead) return null;
-  return scoutDelegatedBlock(dirRead ? "read 目录列举" : name);
+  return scoutDelegatedBlock(dirRead ? "read 目录列举" : name, low === "web_search");
 }
 function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
   if (low === "wait") {
@@ -328,8 +338,7 @@ function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
   }
   return block(
     "L1",
-    `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行；`
-      + "若用户明确要求不用后台直连工具，请调用 dag_control(action=\"direct\", reason=\"...\") 经用户确认切回原生模式。",
+    `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行。`,
   );
 }
 export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {

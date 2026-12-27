@@ -205,13 +205,22 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
       + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
       + "`read` `help://eval/agents` or `help://eval/judge` before first use."
     : "";
+  const blockerBlock = input.noContextFiles === true || input.readOnlyRepair
+    ? ""
+    : "# Blocker & anti-spin research\n"
+      + "- Fix clear local syntax, type, path, or caller bugs directly without research overhead.\n"
+      + "- When hitting unfamiliar external SDK/platform/protocol behavior or failing once on a non-obvious error (before guessing a second workaround), "
+      + "verify primary truth first: (1) inspect local installed dependency source/types/lockfiles or run a <5s minimal isolated probe; "
+      + "(2) check official docs, specs, or known upstream issues (`web_search` or mounted docs tools when available); "
+      + "(3) fix technical blockers in-place, calling `need_decision` with verified evidence only if primary truth proves "
+      + "the route/API itself is unviable or needs major scope/dependency changes.";
   const selfCheckBlock = "# Stopping & pre-handoff self-check\n"
     + "Stopping & pre-handoff self-check: for existence/absence queries, stop once authoritative entrypoints (schemas/configs, registries, primary call sites, docs) close the proof — "
     + "never spiral into unbounded binary decompilation or tangential sweeps. Before your final reply, verify: (1) direct answer to the user's core question first; "
     + "(2) every cited path, line, and exit code matches actual tool output; (3) stated scope is accurately qualified; (4) full deliverable lives in this mode's sole valid medium.";
   const blocks = [
     `# Step Execution Contract\nYou are executing step "${input.step.title}" (mode: ${input.step.mode}) inside a clean, isolated session.\n\n${modeGuidance}`,
-    ...(input.noContextFiles === true ? [] : [mediumGuidance, ...(workflowzBlock ? [workflowzBlock] : []), selfCheckBlock]),
+    ...(input.noContextFiles === true ? [] : [mediumGuidance, ...(workflowzBlock ? [workflowzBlock] : []), ...(blockerBlock ? [blockerBlock] : []), selfCheckBlock]),
     `<project-orientation>\n${orient}\n</project-orientation>`,
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
@@ -310,9 +319,12 @@ export function buildStepUserPrompt(
     const repeated = !input.step.repair?.history?.length || hasRepeatedHistoryIssues(input.step.repair.history);
     const header = input.step.attempt >= 3
       ? (repeated
-          ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; explicitly state and falsify your root-cause premise before retrying:`
+          ? `Previous check failed repeatedly (attempt ${input.step.attempt}) — stop patching on the same assumption; `
+            + "inspect local dependency source/version, minimal repro, or official docs/known pitfalls via web_search "
+            + "to explicitly state and falsify your root-cause premise before retrying (call need_decision with evidence if the route itself is unviable):"
           : `Prior issues were resolved, but remaining items failed review (attempt ${input.step.attempt}) — preserve already-verified content and fix only the items listed below:`)
-      : "Previous check failed — fix the root cause and re-verify:";
+      : "Previous check failed — fix clear local bugs directly; if hitting unfamiliar SDK/platform behavior or uncertain assumptions, "
+        + "verify local dependency source or official docs/known pitfalls (web_search) instead of guessing another workaround:";
     parts.push(`${header}\n${input.repairFeedback}`);
   }
   const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
@@ -320,7 +332,8 @@ export function buildStepUserPrompt(
 }
 const DELTA_LEAD = {
   steer: "Updated mid-run guidance arrived — apply it directly in this live session while preserving all unaffected verified work:",
-  verify: "Automated verification failed on your current output — fix the exact failure in place without redoing unaffected work:",
+  verify: "Automated verification failed on your current output — fix clear local bugs in place without redoing unaffected work "
+    + "(if an external/SDK or non-obvious failure repeats, verify local dependency source or official docs via web_search instead of guessing):",
   review: "Independent review confirmed your core work holds, with bounded items requiring targeted revision — fix ONLY these items in place without redoing verified exploration:",
 };
 export function buildDeltaRevisionPrompt(stepMode: StepState["mode"], feedback: string, kind: "verify" | "review" | "steer"): string {
