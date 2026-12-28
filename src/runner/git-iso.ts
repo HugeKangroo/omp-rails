@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
+import { hasSymlinkAncestor, normalizeRelPath, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import {
   bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir,
-  loadCowIgnoreGlobs, normalizeInRootSymlink, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir,
+  normalizeInRootSymlink, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir,
 } from "./iso-clone.ts";
 import { ensureExcludeFileHasRails, listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
 
@@ -36,11 +36,10 @@ function wireDetachedWorktreeMeta(store: string, leaf: string, workDir: string, 
 }
 
 function copyNonCowGitFiles(repoRoot: string, dstRoot: string, files: readonly string[]): void {
-  const ompGlobs = loadCowIgnoreGlobs(repoRoot, [".ompignore"]);
   mkdirSync(dstRoot, { recursive: true });
-  for (const raw of files) {
+  for (const raw of filterOmpIgnoredPaths(repoRoot, files)) {
     const rel = normalizeRelPath(raw);
-    if (!rel || ompGlobs.length && matchesGlobList(rel, ompGlobs) || hasSymlinkAncestor(repoRoot, rel)) continue;
+    if (!rel || hasSymlinkAncestor(repoRoot, rel)) continue;
     const src = path.join(repoRoot, rel), dst = path.join(dstRoot, rel), st = safeLstat(src);
     if (!st) continue;
     mkdirSync(path.dirname(dst), { recursive: true });

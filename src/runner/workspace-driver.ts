@@ -171,7 +171,7 @@ export const findWorkspaceConflicts = (run: RunState, workDir: string, files: re
 export const listWorkspaceUnmergedPaths = (run: RunState, workDir: string): string[] =>
   isOvnfsRun(run) ? ovnfsIso.ovnfsListUnmergedPaths(run.workspaceCacheDir!, workDir) : worktrees.listUnmergedConflictPaths(workDir);
 export const listWorkspaceIgnoredFiles = (run: RunState, workDir: string): string[] =>
-  isOvnfsRun(run) ? ovnfsIso.ovnfsListIgnoredInWorkspace(run.workspaceCacheDir!, workDir) : worktrees.listIgnoredUntrackedFiles(workDir);
+  isOvnfsRun(run) ? [] : worktrees.listIgnoredUntrackedFiles(workDir);
 export const isWorkspaceClean = (run: RunState, verifyDir: string, expectedRef?: string): boolean =>
   isOvnfsRun(run) ? ovnfsIso.ovnfsIsWorkspaceCleanAt(run.workspaceCacheDir!, verifyDir, expectedRef) : worktrees.isWorktreeCleanAt(verifyDir, expectedRef);
 export const workspaceSnapshotExists = (run: RunState, ref?: string): boolean =>

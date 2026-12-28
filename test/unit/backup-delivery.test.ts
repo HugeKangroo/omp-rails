@@ -127,22 +127,29 @@ describe("delivery evidence and undo", () => {
   });
 
   test("only exact manually previewed size exceptions allow an irreversible Git write", async () => {
-    const asset = join(cwd, "asset.bin");
-    writeFileSync(asset, "");
-    truncateSync(asset, 33 * 1024 * 1024);
-    commitBaseline();
-    const scheduler = await stage(["asset.bin"]);
-    expect(scheduler.getRun()?.autoApplyHoldReason).toContain("超出自动撤回备份范围");
-    const approved = approve(scheduler);
-    expect(approved.unrestorableFiles).toEqual(["asset.bin"]);
-    for (const unrestorableFiles of [undefined, ["b.txt"], ["asset.bin", "b.txt"]]) {
-      expect(scheduler.applyChanges(true, { ...approved, unrestorableFiles }).ok).toBe(false);
-      expect(readUndoRecordRaw(cwd)).toBeNull();
+    const prev = process.env.OMP_RAILS_DISABLE_OVNFS;
+    process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+    try {
+      const asset = join(cwd, "asset.bin");
+      writeFileSync(asset, "");
+      truncateSync(asset, 33 * 1024 * 1024);
+      commitBaseline();
+      const scheduler = await stage(["asset.bin"]);
+      expect(scheduler.getRun()?.autoApplyHoldReason).toContain("超出自动撤回备份范围");
+      const approved = approve(scheduler);
+      expect(approved.unrestorableFiles).toEqual(["asset.bin"]);
+      for (const unrestorableFiles of [undefined, ["b.txt"], ["asset.bin", "b.txt"]]) {
+        expect(scheduler.applyChanges(true, { ...approved, unrestorableFiles }).ok).toBe(false);
+        expect(readUndoRecordRaw(cwd)).toBeNull();
+      }
+      expect(scheduler.applyChanges(true, approved)).toMatchObject({ ok: true, unrestorableFiles: ["asset.bin"] });
+      expect(readFileSync(asset, "utf8")).toBe("after");
+      expect(scheduler.undoLastApply(cwd).ok).toBe(false);
+      expect(readFileSync(asset, "utf8")).toBe("after");
+    } finally {
+      if (prev === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+      else process.env.OMP_RAILS_DISABLE_OVNFS = prev;
     }
-    expect(scheduler.applyChanges(true, approved)).toMatchObject({ ok: true, unrestorableFiles: ["asset.bin"] });
-    expect(readFileSync(asset, "utf8")).toBe("after");
-    expect(scheduler.undoLastApply(cwd).ok).toBe(false);
-    expect(readFileSync(asset, "utf8")).toBe("after");
   });
 
   for (const driver of ["Git", "CoW"]) {

@@ -86,8 +86,11 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
             dirHidden: !existsSync(path.join(workDir, "secrets/prod.key")),
             gitOk: gitSt === "",
           });
-          writeFileSync(path.join(workDir, ".env"), "MUTATED_IN_STEP\n");
-          writeFileSync(path.join(workDir, "data/ephemeral.tmp"), `scratch-${step.id}\n`);
+          mkdirSync(path.join(workDir, ".cache"), { recursive: true });
+          mkdirSync(path.join(workDir, "__pycache__"), { recursive: true });
+          writeFileSync(path.join(workDir, ".cache/ephemeral.tmp"), `scratch-${step.id}\n`);
+          writeFileSync(path.join(workDir, "__pycache__/scratch.pyc"), `pyc-${step.id}\n`);
+          writeFileSync(path.join(workDir, `data/${step.id}.csv`), `k,v\n${step.id},2\n`);
           writeFileSync(path.join(workDir, step.id === "p1" ? "src/mod1.ts" : "src/mod2.ts"), `export const ${step.id} = 2;\n`);
           return { outcome: "done", assistantText: "done", usage };
         },
@@ -114,12 +117,15 @@ describe("OMP-style CoW-first full-tree isolation & private bare Git store", () 
     expect(existsSync(path.join(repo, ".omp-rails", "worktrees"))).toBe(false);
 
     const prev = scheduler.previewApply(true);
-    expect(prev.preview?.changedFiles).toEqual(["src/mod1.ts", "src/mod2.ts"]);
+    expect(prev.preview?.changedFiles).toEqual(["data/p1.csv", "data/p2.csv", "src/mod1.ts", "src/mod2.ts"]);
     expect(scheduler.applyChanges(true, approve(scheduler, true)).ok).toBe(true);
     expect(readFileSync(path.join(repo, "src/mod1.ts"), "utf8")).toContain("2");
     expect(readFileSync(path.join(repo, "src/mod2.ts"), "utf8")).toContain("2");
+    expect(readFileSync(path.join(repo, "data/p1.csv"), "utf8")).toContain("p1,2");
+    expect(readFileSync(path.join(repo, "data/p2.csv"), "utf8")).toContain("p2,2");
     expect(readFileSync(path.join(repo, ".env"), "utf8")).toBe("DB_URL=postgres://local/app\n");
-    expect(existsSync(path.join(repo, "data/ephemeral.tmp"))).toBe(false);
+    expect(existsSync(path.join(repo, ".cache/ephemeral.tmp"))).toBe(false);
+    expect(existsSync(path.join(repo, "__pycache__/scratch.pyc"))).toBe(false);
   });
 
   test("untrusted Git and non-Git runs strip .env and *.key while non-CoW fallback still bridges >128 ignored files and .env for trusted runs", async () => {

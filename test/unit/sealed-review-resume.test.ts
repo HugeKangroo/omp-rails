@@ -33,10 +33,11 @@ async function resumePausedReview(scheduler: DagScheduler, runtime: SchedulerRun
   return loadActiveRun(cwd)!;
 }
 
-test("gitignored data/, .venv/, and .env are visible in trusted isolated Git workspaces (while .ompignore stays excluded) without polluting deliverable auto-apply", async () => {
+test("ovnfs isolates all project files uniformly (delivering edited .gitignore data/.env with undo while excluding .venv/__pycache__ and .ompignore), and Git fallback keeps bridged read visibility", async () => {
   initGit(true);
   mkdirSync(join(cwd, "data"), { recursive: true });
   mkdirSync(join(cwd, ".venv", "bin"), { recursive: true });
+  mkdirSync(join(cwd, "__pycache__"), { recursive: true });
   writeFileSync(join(cwd, "data", "samples.csv"), "svc_a,210\nsvc_b,135\n");
   writeFileSync(join(cwd, ".venv", "bin", "cfg.txt"), "PY=3.12\n");
   writeFileSync(join(cwd, ".env"), "SECRET_KEY=never_bridge\n");
@@ -57,12 +58,14 @@ test("gitignored data/, .venv/, and .env are visible in trusted isolated Git wor
       expect(existsSync(join(workDir, "private-notes.txt"))).toBe(false);
       writeFileSync(join(workDir, ".env"), "MUTATED_ENV");
       writeFileSync(join(workDir, "data", "samples.csv"), "MUTATED_IN_ISOLATION");
-      writeFileSync(join(workDir, "tmp_cache.csv"), "ephemeral");
+      writeFileSync(join(workDir, ".venv", "bin", "scratch.txt"), "venv-scratch");
+      writeFileSync(join(workDir, "__pycache__", "mod.pyc"), "bytecode");
       writeFileSync(join(workDir, "summary.txt"), "rows=2 mode=verified");
       return { outcome: "done", assistantText: "done", usage };
     },
     async reviewStep({ workDir }) {
-      expect(readFileSync(join(workDir, "data", "samples.csv"), "utf8")).toContain("svc_b,135");
+      expect(readFileSync(join(workDir, "data", "samples.csv"), "utf8")).toBe("MUTATED_IN_ISOLATION");
+      expect(readFileSync(join(workDir, ".env"), "utf8")).toBe("MUTATED_ENV");
       expect(readFileSync(join(workDir, "summary.txt"), "utf8")).toBe("rows=2 mode=verified");
       return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
     },
@@ -73,12 +76,49 @@ test("gitignored data/, .venv/, and .env are visible in trusted isolated Git wor
   expect(run.status).toBe("applied");
   expect(run.autoApplied).toBe(true);
   expect(readFileSync(join(cwd, "summary.txt"), "utf8")).toBe("rows=2 mode=verified");
+  expect(readFileSync(join(cwd, "data", "samples.csv"), "utf8")).toBe("MUTATED_IN_ISOLATION");
+  expect(readFileSync(join(cwd, ".env"), "utf8")).toBe("MUTATED_ENV");
+  expect(existsSync(join(cwd, ".venv", "bin", "scratch.txt"))).toBe(false);
+  expect(existsSync(join(cwd, "__pycache__", "mod.pyc"))).toBe(false);
+  expect(scheduler.undoLastApply(cwd).ok).toBe(true);
   expect(readFileSync(join(cwd, "data", "samples.csv"), "utf8")).toBe("svc_a,210\nsvc_b,135\n");
   expect(readFileSync(join(cwd, ".env"), "utf8")).toBe("SECRET_KEY=never_bridge\n");
-  expect(existsSync(join(cwd, "tmp_cache.csv"))).toBe(false);
+  expect(existsSync(join(cwd, "summary.txt"))).toBe(false);
+
+  const prevDisable = process.env.OMP_RAILS_DISABLE_OVNFS;
+  process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+  try {
+    const fb = new DagScheduler();
+    fb.startRun({
+      cwd, goal: "Git fallback read visibility", applyMode: "auto", steps: [write],
+      runtime: {
+        settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+        async executeTurn({ workDir }) {
+          expect(readFileSync(join(workDir, "data", "samples.csv"), "utf8")).toContain("svc_b,135");
+          expect(readFileSync(join(workDir, ".venv", "bin", "cfg.txt"), "utf8")).toContain("PY=3.12");
+          expect(readFileSync(join(workDir, ".env"), "utf8")).toContain("SECRET_KEY=never_bridge");
+          writeFileSync(join(workDir, "tmp_cache.csv"), "ephemeral");
+          writeFileSync(join(workDir, "summary.txt"), "rows=2 fb");
+          return { outcome: "done", assistantText: "done", usage };
+        },
+        async reviewStep({ workDir }) {
+          expect(readFileSync(join(workDir, "data", "samples.csv"), "utf8")).toContain("svc_b,135");
+          expect(readFileSync(join(workDir, "summary.txt"), "utf8")).toBe("rows=2 fb");
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+        },
+      },
+    });
+    await fb.waitForIdle();
+    expect(fb.getRun()?.workspaceDriver).toBe("git");
+    expect(fb.getRun()?.status).toBe("applied");
+    expect(existsSync(join(cwd, "tmp_cache.csv"))).toBe(false);
+  } finally {
+    if (prevDisable === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+    else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisable;
+  }
 });
 
-test("gitignored data/, .venv/, and .env are visible in trusted native_cow workspaces without polluting snapshots or blocking auto-apply", async () => {
+test("gitignored data/ and .env are visible and deliverable in trusted non-Git ovnfs workspaces while .venv stays excluded", async () => {
   const previous = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
   const cache = mkdtempSync(join(tmpdir(), "rails-cow-bridge-"));
   process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cache;

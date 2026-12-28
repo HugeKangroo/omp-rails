@@ -2518,7 +2518,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           const toolCount = msgs.filter((m) => m.role === "tool").length;
           if (toolCount === 0) {
             return sseToolCall("s16-inv-b1", "bash", {
-              command: "test -s .env && test ! -e private_service_keys.txt && printf ENV_AND_OMPIGNORE_OK && sh .venv/bin/metric_calc.sh data/sample_metrics.csv",
+              command: "printf scratch > data/ephemeral.tmp && test -s .env && test ! -e private_service_keys.txt && printf ENV_AND_OMPIGNORE_OK && sh .venv/bin/metric_calc.sh data/sample_metrics.csv",
             });
           }
           const out = msgText(last ?? {});
@@ -2537,7 +2537,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         if (all.includes("Generate metrics_summary.md")) {
           const toolCount = msgs.filter((m) => m.role === "tool").length;
           if (toolCount === 0) {
-            return sseToolCall("s16-sum-scratch", "bash", { command: "printf scratch > data/ephemeral.tmp && cat data/sample_metrics.csv" });
+            return sseToolCall("s16-sum-scratch", "bash", { command: "mkdir -p .cache && printf scratch > .cache/ephemeral.tmp && cat data/sample_metrics.csv" });
           }
           if (toolCount === 1) {
             return sseToolCall("s16-sum-w", "write", { path: "metrics_summary.md", content: "# Telemetry\nServices: 3 (svc_a, svc_b, svc_c)\n" });
@@ -2680,7 +2680,8 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
       assert.equal(parRun.steps.every((st: any) => st.reviewResult?.passed === true), true, "every step under strict rigor must have a passed blind review");
       assert.equal(existsSync(path.join(cwd, "metric_engine.sh")), true);
       assert.equal(existsSync(path.join(cwd, "metrics_summary.md")), true);
-      assert.equal(existsSync(path.join(cwd, "data", "ephemeral.tmp")), false, "scratch writes inside bridged gitignored data/ must never leak to host");
+      assert.equal(existsSync(path.join(cwd, "data", "ephemeral.tmp")), false, "scratch writes inside check step must never leak to host");
+      assert.equal(existsSync(path.join(cwd, ".cache", "ephemeral.tmp")), false, "toolchain cache writes must never leak to host");
       assert.equal(confirmModals, 0, "ordinary files must auto-apply silently even under strict rigor");
 
       const s2u = waitForNext((e) => e.type === "session_settled", "s16 undo settled");

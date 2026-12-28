@@ -32,7 +32,7 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
   };
 }
 const cowUndoCapForRun = (run: RunState): number =>
-  !workspace.hasHostGitBaseCommit(run) ? (workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : COPY_MAX_BYTES) : 0;
+  workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : (!workspace.hasHostGitBaseCommit(run) ? COPY_MAX_BYTES : 0);
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
   if (!run.candidateCommit) return inspect();
   const copy = workspace.createInternalWorkspace(run, "clean", run.candidateCommit, "preview");

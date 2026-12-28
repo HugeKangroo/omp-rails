@@ -169,25 +169,19 @@ export function isCacheBaseWritable(cacheBase: string): boolean {
   catch (err) { void err; return false; }
   finally { try { rmSync(probe, { force: true }); } catch (err) { void err; } }
 }
-export function loadCowIgnoreGlobs(rootDir: string, files = [".ompignore", ".gitignore"]): string[] {
+export function loadCowIgnoreGlobs(rootDir: string): string[] {
   const globs: string[] = [];
-  for (const name of files) {
-    const raw = readOptionalText(path.join(rootDir, name));
-    if (!raw) continue;
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
-      const anchored = trimmed.startsWith("/"), clean = trimmed.replace(/^\/+/, ""), core = clean.replace(/\/+$/, "");
-      if (!core) continue;
-      globs.push(clean);
-      if (!anchored && !core.includes("/")) globs.push(`**/${clean}`);
-    }
+  for (const line of (readOptionalText(path.join(rootDir, ".ompignore")) ?? "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("!")) continue;
+    const anchored = trimmed.startsWith("/"), clean = trimmed.replace(/^\/+/, ""), core = clean.replace(/\/+$/, "");
+    if (core) { globs.push(clean); if (!anchored && !core.includes("/")) globs.push(`**/${clean}`); }
   }
   return [...new Set(globs)];
 }
 export function filterOmpIgnoredPaths(rootDir: string, paths?: readonly string[]): string[] {
   if (!paths?.length) return [];
-  const ompGlobs = loadCowIgnoreGlobs(rootDir, [".ompignore"]);
+  const ompGlobs = loadCowIgnoreGlobs(rootDir);
   return ompGlobs.length ? paths.filter((f) => !matchesGlobList(f, ompGlobs)) : [...paths];
 }
 export function normalizeInRootSymlink(rootDir: string, rel: string, rawTarget: string): string {
@@ -201,7 +195,7 @@ function matchesOmpExclude(rel: string, isDir: boolean, ompGlobs: readonly strin
   return ompGlobs.length > 0 && (matchesGlobList(rel, ompGlobs) || (isDir && matchesGlobList(`${rel}/`, ompGlobs)));
 }
 export function bridgeIgnoredEntries(srcRoot: string, dstRoot: string, rawRels: Iterable<string>, options?: WorkspaceBridgeOptions): void {
-  const ompGlobs = loadCowIgnoreGlobs(srcRoot, [".ompignore"]), stripSecrets = options?.stripSecrets === true;
+  const ompGlobs = loadCowIgnoreGlobs(srcRoot), stripSecrets = options?.stripSecrets === true;
   let count = 0;
   for (const raw of rawRels) {
     if (count >= MAX_BRIDGE_ENTRIES) break;

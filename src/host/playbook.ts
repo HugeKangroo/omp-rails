@@ -22,7 +22,7 @@ const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令�
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
   + "- 仓内事实先用 scout/read 查清（禁问工具能查的事）；仓内信息少且涉开放架构/算法/体验选型时，先派 scout/后台查成熟先例再按约束取舍（无契合先例走第一性原理）；"
   + "清晰可逆任务直派，有歧义/多路取舍/高风险时先复述理解的目标、计划、验收标准与事前验尸风险再确认。\n"
-  + "- 表达遵守自明性（言简意赅、逻辑清晰、说清楚不压缩、不说黑话，不人为限条数/行数/题数），禁露内部术语、工具/函数名或配置字段名（运行中引用 `agent://<id>`）；"
+  + "- 表达遵守自明性（言简意赅、逻辑清晰、说清楚不压缩、不说黑话，不人为限条数/行数/题数），禁露插件内部术语/工具/配置字段名（运行中引用 `agent://<id>`；项目路径、`.gitignore`、Git 提交等通用概念直说，禁造代称）；"
   + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
   + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（改 AGENTS.md/CLAUDE.md/SPEC.md 开头逐项讲清规则与假设变化；"
   + "2+ 互斥去向用 ask）；未完告知进展等唤醒，绝不拿粗读提前下最终结论。";
@@ -33,8 +33,9 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
     pattern: /^# Tone\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m,
     replace: () => "# Tone\n"
       + "- Plain, self-evident language: clear, complete sentences without filler, cheerleading, or cryptic telegram fragments.\n"
-      + "- Self-evident communication: never assume the user knows internal implementation details; NEVER leak internal jargon, "
-      + "tool/code symbols, config keys, or state fields (e.g. DAG, worktree, commit hash, rigor) — "
+      + "- Self-evident communication: never assume the user knows harness internals; NEVER leak plugin-internal terms, "
+      + "tool/code symbols, config keys, or state fields (e.g. DAG, dag_run, rigor, ovnfs, ActorCell), while naming standard project & Git facts "
+      + "directly (exact file paths, .gitignore, Git commits/branches — NEVER invent euphemisms like 'internal archive record' or 'ignore rules') — "
       + "a reader should understand what happened, why it matters, trade-offs, and next steps from your reply alone.\n"
       + "- Concrete & honest: state verified outcomes, evidence, default assumptions, and unverified gaps plainly; "
       + "separate pure notices from decisions requiring user input.",

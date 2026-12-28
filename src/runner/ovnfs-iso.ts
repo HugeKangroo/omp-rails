@@ -5,12 +5,16 @@ import path from "node:path";
 import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
 import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
-import { commitStepChanges, findUnresolvedConflictFiles, listIgnoredUntrackedFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, sealDirtyBaseCommit, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
+import {
+  commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree,
+  runGit, runGitBuffer, sealDirtyBaseCommit, TOOLCHAIN_CACHE_DIRS, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle,
+} from "./worktree.ts";
 export { inspectOvnfsReadiness, resolveOvnfsCommand, type OvnfsReadiness } from "./iso-clone.ts";
 export const OVNFS_SNAP_PREFIX = "ovnfs-";
 const VALID_OVNFS_SNAP_RE = /^ovnfs-s\d+$/;
-const TRUSTED_VENV_RULES = ["local .venv", "local .tox", "local .nox"];
+const TRUSTED_VENV_RULES = ["local .venv", "local venv", "local .tox", "local .nox"];
 const SECRET_HIDDEN_RULES = ["hidden .env", "hidden .env.*", "hidden *.env", "hidden *.pem", "hidden *.key"];
+const CACHE_EXHAUST_RULE = `cache cachedir | ${TOOLCHAIN_CACHE_DIRS.join(" | ")} | *.pyc | .DS_Store`;
 const ascPath = (a: { path: string }, b: { path: string }): number => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 const OVNFS_MAX_CO_LEN = 60;
 const shortHash4 = (raw: string): string => new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 4);
@@ -60,12 +64,12 @@ function listOvnfsState(binary: string): OvnfsListReply {
   try { return runOvnfsJson<OvnfsListReply>(binary, ["ls"]); } catch (err) { void err; return {}; }
 }
 function buildOvnfsRules(targetRoot: string, isProjectTrusted: boolean): string[] {
-  const ompGlobs = loadCowIgnoreGlobs(targetRoot, [".ompignore"]);
+  const ompGlobs = loadCowIgnoreGlobs(targetRoot);
   const hiddenOmp = ompGlobs.map((g) => g.replace(/^\*\*\/+/, "").trim()).filter((g) => g && !/[\r\n]/.test(g)).map((g) => `hidden ${g}`);
   const extra = isProjectTrusted
     ? TRUSTED_VENV_RULES.filter((r) => !matchesGlobList(r.slice(6), ompGlobs) && !matchesGlobList(`${r.slice(6)}/`, ompGlobs))
     : SECRET_HIDDEN_RULES;
-  return [...new Set(["hidden .omp-rails/", ...hiddenOmp, ...extra])];
+  return [...new Set(["hidden .omp-rails/", ...hiddenOmp, ...extra, CACHE_EXHAUST_RULE, "source *"])];
 }
 export function readOvnfsRunMeta(cacheDir?: string): OvnfsRunMeta {
   const base = cacheDir ? parseBaseRunMeta(ovnfsMetaPath(cacheDir)) : null;
@@ -150,7 +154,7 @@ export function initOvnfsRun(input: {
   const mountScopeRel = mountSource !== realTarget ? normalizeRelPath(path.relative(mountSource, realTarget)) : undefined;
   const isDirty = Boolean(input.dirtyInputs) || !input.headSha;
   if (input.isGit && isDirty) {
-    try { sealDirtyBaseCommit(baseCheckoutPath); } catch (err) { ovnfsRmQuiet(input.binary, baseCheckout); throw err; }
+    try { ensurePrivateCacheExcluded(baseCheckoutPath); sealDirtyBaseCommit(baseCheckoutPath); } catch (err) { ovnfsRmQuiet(input.binary, baseCheckout); throw err; }
   }
   const baseSnap = runOvnfsJson<{ snapshot: { id: string } }>(input.binary, ["snap", baseCheckout, "-m", "base"]).snapshot.id;
   const inputEdits = filterOmpIgnoredPaths(realTarget, input.dirtyInputs?.edits);
@@ -179,14 +183,10 @@ export function ovnfsCreateWorkspace(input: {
   if (!directSnap) {
     try {
       withEphemeralCheckout(meta, input.baseRef, "mat", ({ coName: srcCo, coRoot: srcRoot, workDir: srcWork }) => {
-        if (meta.isGit) {
-          const fetched = runGit(coRoot, ["fetch", srcRoot, "HEAD"]);
-          if (!fetched.ok) throw new Error(`ovnfs 同步候选快照失败：${fetched.stderr.trim()}`);
-          const reset = runGit(coRoot, ["reset", "--hard", "FETCH_HEAD"]);
-          if (!reset.ok) throw new Error(`ovnfs 检出候选快照失败：${reset.stderr.trim()}`);
-          return;
-        }
         applyScopedChanges(srcWork, worktreePath, diffScoped(meta, srcCo, meta.baseSnap, false).changes);
+        if (meta.isGit && (!runGit(coRoot, ["fetch", srcRoot, "HEAD"]).ok || !runGit(coRoot, ["reset", "-q", "FETCH_HEAD"]).ok)) {
+          throw new Error("ovnfs 同步候选 Git 基线失败。");
+        }
       });
     } catch (err) { ovnfsRmQuiet(meta.binary, coName); throw err; }
   }
@@ -199,6 +199,7 @@ export function ovnfsSealStepChanges(
   const meta = loadCheckedOvnfsMeta(cacheDir);
   const { coName, coRoot } = resolveCheckoutIdentity(meta, workDir);
   if (meta.isGit) {
+    ensurePrivateCacheExcluded(coRoot);
     commitStepChanges(coRoot, stepId, title);
     if (existsSync(path.join(coRoot, ".gitattributes")) && runGit(coRoot, ["rev-parse", "--verify", "HEAD"]).ok) {
       runGit(coRoot, ["rm", "-rf", "-q", "--cached", "."]);
@@ -213,38 +214,52 @@ export function ovnfsSealStepChanges(
   const snapId = snapAndRecord(cacheDir, meta, coName, stepId);
   return { commitSha: wrapOvnfsSnap(snapId), changedFiles, ...(isMerge ? { isMergeCommit: true } : {}) };
 }
+const listGitTrackedSubset = (coRoot: string, ref: string, paths: readonly string[]): Set<string> => {
+  if (!ref || !paths.length) return new Set();
+  const res = runGitBuffer(coRoot, ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", ref, "--", ...paths]);
+  return res.ok ? new Set(res.stdout.toString("utf8").split("\0").filter(Boolean)) : new Set();
+};
+const findFsMergeConflicts = (workDir: string, theirsWork: string, oursSet: ReadonlySet<string>, changes: readonly OvnfsDiffChange[]): string[] =>
+  changes.filter((ch) => oursSet.has(ch.path) && !fingerprintsEqual(captureWorkspaceFingerprint(workDir, ch.path), captureWorkspaceFingerprint(theirsWork, ch.path)))
+    .map((ch) => ch.path).sort();
+function mergeGitTrackedParent(
+  coRoot: string, workDir: string, theirsRoot: string, theirsWork: string, oursSet: ReadonlySet<string>,
+  theirsList: readonly OvnfsDiffChange[], ref: string, options: { keepConflicts?: boolean },
+): Set<string> | MergeResult {
+  const fetched = runGit(coRoot, ["fetch", theirsRoot, "HEAD"]);
+  if (!fetched.ok) return { ok: false, conflictFiles: [], error: fetched.stderr.trim() || `git fetch failed for ${ref}` };
+  const paths = theirsList.map((c) => c.path), mbRes = runGit(coRoot, ["merge-base", "HEAD", "FETCH_HEAD"]);
+  const inHead = listGitTrackedSubset(coRoot, "HEAD", paths), inTheirs = listGitTrackedSubset(coRoot, "FETCH_HEAD", paths);
+  const inBase = listGitTrackedSubset(coRoot, mbRes.ok ? mbRes.stdout.trim() : "", paths);
+  const mixed = theirsList.filter((ch) => !((inHead.has(ch.path) || inBase.has(ch.path)) && (inTheirs.has(ch.path) || inBase.has(ch.path))));
+  const pre = findFsMergeConflicts(workDir, theirsWork, oursSet, mixed);
+  if (pre.length) return { ok: false, conflictFiles: pre, binaryConflict: true, error: `Merge conflict on ${pre.join(", ")}` };
+  for (const ch of theirsList) {
+    if (!oursSet.has(ch.path) && inTheirs.has(ch.path) && !inHead.has(ch.path) && safeLstat(path.join(workDir, ch.path))) copyEntryAtomic(theirsWork, workDir, ch.path, "D");
+  }
+  const gm = mergeCommitsIntoWorktree(coRoot, ["FETCH_HEAD"], options);
+  return gm.ok ? new Set(paths.filter((p) => inTheirs.has(p) || inBase.has(p))) : gm;
+}
 export function ovnfsMergeSnapshots(
   cacheDir: string, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options: { keepConflicts?: boolean } = {},
 ): MergeResult {
-  const meta = loadCheckedOvnfsMeta(cacheDir);
-  const { coName, coRoot } = resolveCheckoutIdentity(meta, workDir);
-  if (meta.isGit) {
-    for (const ref of parentRefs) {
-      const merged = withEphemeralCheckout(meta, ref, "merge", ({ coRoot: theirsRoot }) => {
-        const fetched = runGit(coRoot, ["fetch", theirsRoot, "HEAD"]);
-        return fetched.ok
-          ? mergeCommitsIntoWorktree(coRoot, ["FETCH_HEAD"], options)
-          : { ok: false, conflictFiles: [], error: fetched.stderr.trim() || `git fetch failed for ${ref}` };
-      });
-      if (!merged.ok) return merged;
-    }
-  } else {
-    const lcaSnap = unwrapOvnfsSnap(commonBaseRef);
-    for (const ref of parentRefs) {
-      const conflict = withEphemeralCheckout(meta, ref, "merge", ({ coName: theirsName, workDir: theirsWork }) => {
-        const oursSet = new Set(diffScoped(meta, coName, lcaSnap, false).changes.map((c) => c.path));
-        const theirsList = diffScoped(meta, theirsName, lcaSnap, false).changes;
-        const conflicts = theirsList
-          .filter((ch) => oursSet.has(ch.path) && !fingerprintsEqual(captureWorkspaceFingerprint(workDir, ch.path), captureWorkspaceFingerprint(theirsWork, ch.path)))
-          .map((ch) => ch.path).sort();
-        if (conflicts.length > 0) return conflicts;
-        for (const ch of theirsList.filter((c) => !oursSet.has(c.path))) copyEntryAtomic(theirsWork, workDir, ch.path, ch.status);
-        return [] as string[];
-      });
-      if (conflict.length > 0) {
-        return { ok: false, conflictFiles: conflict, error: `Merge conflict on ${conflict.join(", ")}（非 Git 目录并行分支修改了同一文件，请改为串行写步骤或显式拆分文件范围）` };
+  const meta = loadCheckedOvnfsMeta(cacheDir), { coName, coRoot } = resolveCheckoutIdentity(meta, workDir), lcaSnap = unwrapOvnfsSnap(commonBaseRef);
+  for (const ref of parentRefs) {
+    const res = withEphemeralCheckout(meta, ref, "merge", ({ coName: theirsName, coRoot: theirsRoot, workDir: theirsWork }) => {
+      const oursSet = new Set(diffScoped(meta, coName, lcaSnap, false).changes.map((c) => c.path));
+      const theirsList = diffScoped(meta, theirsName, lcaSnap, false).changes;
+      const gitRes = meta.isGit ? mergeGitTrackedParent(coRoot, workDir, theirsRoot, theirsWork, oursSet, theirsList, ref, options) : null;
+      if (gitRes && !(gitRes instanceof Set)) return gitRes;
+      const fsTheirs = gitRes ? theirsList.filter((c) => !gitRes.has(c.path)) : theirsList;
+      const conflicts = findFsMergeConflicts(workDir, theirsWork, oursSet, fsTheirs);
+      if (conflicts.length) {
+        const msg = meta.isGit ? "" : "（非 Git 目录并行分支修改了同一文件，请改为串行写步骤或显式拆分文件范围）";
+        return { ok: false, conflictFiles: conflicts, ...(meta.isGit ? { binaryConflict: true } : {}), error: `Merge conflict on ${conflicts.join(", ")}${msg}` };
       }
-    }
+      for (const ch of fsTheirs) if (!oursSet.has(ch.path)) copyEntryAtomic(theirsWork, workDir, ch.path, ch.status);
+      return { ok: true, conflictFiles: [] } as MergeResult;
+    });
+    if (!res.ok) return res;
   }
   return { ok: true, headSha: wrapOvnfsSnap(snapAndRecord(cacheDir, meta, coName, "merge")), conflictFiles: [] };
 }
@@ -335,10 +350,6 @@ export function ovnfsListUnmergedPaths(cacheDir: string, workDir: string): strin
   const gitRoot = ovnfsGitCoRoot(cacheDir, workDir);
   return gitRoot ? listUnmergedConflictPaths(gitRoot) : [];
 }
-export function ovnfsListIgnoredInWorkspace(cacheDir: string, workDir: string): string[] {
-  const gitRoot = ovnfsGitCoRoot(cacheDir, workDir);
-  return gitRoot ? listIgnoredUntrackedFiles(gitRoot) : [];
-}
 export function ovnfsRemoveWorkspace(cacheDir: string, workDir?: string): void {
   if (!cacheDir || !workDir || !isAllowedCowCacheDir(cacheDir) || !hasOvnfsRunStore(cacheDir)) return;
   try { const meta = readOvnfsRunMeta(cacheDir); ovnfsRmQuiet(meta.binary, resolveCheckoutIdentity(meta, workDir).coName); } catch (err) { void err; }
@@ -348,14 +359,8 @@ export function ovnfsCleanupRun(cacheDir?: string): void {
   if (hasOvnfsRunStore(cacheDir)) {
     const meta = readOvnfsRunMeta(cacheDir);
     if (meta.binary && meta.prefix) {
-      let removedBase = false;
-      for (const item of listOvnfsState(meta.binary).checkouts ?? []) {
-        if (typeof item.name === "string" && item.name.startsWith(`${meta.prefix}-`)) {
-          ovnfsRmQuiet(meta.binary, item.name);
-          if (item.name === meta.baseCheckout) removedBase = true;
-        }
-      }
-      if (!removedBase) ovnfsRmQuiet(meta.binary, meta.baseCheckout);
+      const names = (listOvnfsState(meta.binary).checkouts ?? []).map((c) => c.name ?? "").filter((n) => n.startsWith(`${meta.prefix}-`));
+      for (const name of new Set([...names, meta.baseCheckout])) ovnfsRmQuiet(meta.binary, name);
       for (const snap of meta.snapshots) ovnfsDropQuiet(meta.binary, snap);
     }
   }
@@ -365,17 +370,11 @@ export function pruneOrphanOvnfsCheckouts(targetRoot: string, keepRunIds: Readon
   const binary = resolveOvnfsCommand(ompSettings);
   if (!binary) return 0;
   const pfx = `rails-${projHashOf(targetRoot)}-`, keep = [...keepRunIds].flatMap((id) => [`${coSlug(id, 16)}-`, `${id.toLowerCase()}-`]);
-  const listed = listOvnfsState(binary);
-  let removed = 0;
-  for (const item of listed.checkouts ?? []) {
-    const name = item.name ?? "";
-    if (name.startsWith(pfx) && !keep.some((k) => name.slice(pfx.length).startsWith(k))) { ovnfsRmQuiet(binary, name); removed += 1; }
-  }
-  for (const snap of listed.snapshots ?? []) {
-    const co = snap.checkout ?? "";
-    if (snap.orphan && snap.id && co.startsWith(pfx) && !keep.some((k) => co.slice(pfx.length).startsWith(k))) ovnfsDropQuiet(binary, snap.id);
-  }
-  return removed;
+  const isOrphan = (name = ""): boolean => name.startsWith(pfx) && !keep.some((k) => name.slice(pfx.length).startsWith(k));
+  const listed = listOvnfsState(binary), orphans = (listed.checkouts ?? []).map((c) => c.name ?? "").filter(isOrphan);
+  for (const name of orphans) ovnfsRmQuiet(binary, name);
+  for (const s of listed.snapshots ?? []) if (s.orphan && s.id && isOrphan(s.checkout)) ovnfsDropQuiet(binary, s.id);
+  return orphans.length;
 }
 export function isAllowedOvnfsWorkPath(cacheDir: string, workPath: string, runId?: string): boolean {
   if (!path.isAbsolute(workPath)) return false;

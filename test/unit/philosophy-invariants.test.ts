@@ -338,6 +338,8 @@ describe("Product & Philosophy Invariants (AGENTS.md §1 & §2.4)", () => {
       expect(pIdle[0]).toContain("# Engineering");
       expect(pIdle[0]).toContain("# Escalation");
       expect(pIdle[0]).toContain("Self-evident communication");
+      expect(pIdle[0]).toContain(".gitignore");
+      expect(pIdle[0]).toContain("NEVER invent euphemisms");
       expect(pIdle[0]).not.toContain("Assume technical reader");
       expect(pIdle[0]).not.toContain("Fragments when clearer");
       expect(pIdle[0]).toContain("⁂ Delivery");

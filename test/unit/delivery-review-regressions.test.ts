@@ -48,12 +48,56 @@ function approveCurrent(scheduler: DagScheduler) {
 }
 
 describe("F6-F11 delivery & review regressions", () => {
-  test("F6 (E06): downstream read step reads sealed snapshot (missing gitignored sales.csv), discloses new gitignored files, and clean .gitignore delivers both", async () => {
+  test("F6 (E06): ovnfs delivers .gitignore sales.csv + index.txt end-to-end with undo, while Git fallback omits sales.csv and fails sealed review", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "rails-f6-e06-"));
     const usage = { inputTokens: 1, outputTokens: 1, costUsd: 0.001 };
     const hasSales31 = (dir: string): boolean => existsSync(path.join(dir, "sales.csv")) && readFileSync(path.join(dir, "sales.csv"), "utf8") === "31";
+    const prevDisable = process.env.OMP_RAILS_DISABLE_OVNFS;
     try {
-      // Negative: sales.csv is gitignored -> write produces sales.csv + index.txt, downstream read check must see sealed snapshot (sales.csv missing):
+      // ovnfs (default): sales.csv is gitignored, yet both files are sealed, seen by downstream read & review, applied, and undone:
+      const ignoredOvnfsRepo = path.join(root, "ignored-ovnfs");
+      initGitRepo(ignoredOvnfsRepo, { ".gitignore": "sales.csv\n" });
+      const ovnfsWorkerSaw: Array<[string, boolean]> = [];
+      const ovnfsReviewSaw: Array<[string, boolean]> = [];
+      const sOvnfs = new DagScheduler();
+      sOvnfs.startRun({
+        cwd: ignoredOvnfsRepo,
+        goal: "Create sales.csv containing 31 and a matching index.txt, then verify both",
+        steps: [
+          { id: "w", title: "Write", mode: "write", goal: "Write sales.csv and index.txt" },
+          { id: "r", title: "Check", mode: "read", dependsOn: ["w"], goal: "Read sales.csv and confirm it holds 31" },
+        ],
+        runtime: {
+          isProjectTrusted: true,
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+          executeTurn: async ({ step, workDir }) => {
+            if (step.mode === "write") {
+              writeFileSync(path.join(workDir, "sales.csv"), "31");
+              writeFileSync(path.join(workDir, "index.txt"), "sales.csv");
+            }
+            ovnfsWorkerSaw.push([step.id, hasSales31(workDir)]);
+            return { outcome: "done", assistantText: "sales.csv holds 31", usage };
+          },
+          reviewStep: async ({ step, workDir }) => {
+            const ok = hasSales31(workDir);
+            ovnfsReviewSaw.push([step.id, ok]);
+            return { result: { passed: ok, verdict: ok ? "PASS" : "FAIL", issues: ok ? [] : ["missing"] }, usage };
+          },
+        },
+      });
+      await sOvnfs.waitForIdle();
+      expect(sOvnfs.getRun()!.workspaceDriver).toBe("ovnfs");
+      expect(ovnfsWorkerSaw).toContainEqual(["r", true]);
+      expect(ovnfsReviewSaw).toEqual([["r", true], ["_integrate", true]]);
+      expect(sOvnfs.getRun()!.status).toBe("ready_to_apply");
+      expect(sOvnfs.applyChanges(true, approveCurrent(sOvnfs)).ok).toBe(true);
+      expect(hasSales31(ignoredOvnfsRepo)).toBe(true);
+      expect(existsSync(path.join(ignoredOvnfsRepo, "index.txt"))).toBe(true);
+      expect(sOvnfs.undoLastApply(ignoredOvnfsRepo).ok).toBe(true);
+      expect(existsSync(path.join(ignoredOvnfsRepo, "sales.csv"))).toBe(false);
+
+      // Git fallback (without ovnfs): gitignored sales.csv is omitted from sealed snapshot and fails downstream read + review:
+      process.env.OMP_RAILS_DISABLE_OVNFS = "1";
       const ignoredRepo = path.join(root, "ignored");
       initGitRepo(ignoredRepo, { ".gitignore": "sales.csv\n" });
       const workerSawSales: Array<[string, boolean]> = [];
@@ -86,6 +130,7 @@ describe("F6-F11 delivery & review regressions", () => {
       });
       await sIgnored.waitForIdle();
       const ignoredRun = sIgnored.getRun()!;
+      expect(ignoredRun.workspaceDriver).toBe("git");
       expect(workerSawSales).toContainEqual(["r", false]);
       expect(reviewSawSales.length).toBeGreaterThan(0);
       expect(reviewSawSales.every(([, ok]) => ok === false)).toBe(true);
@@ -133,6 +178,8 @@ describe("F6-F11 delivery & review regressions", () => {
       expect(hasSales31(cleanRepo)).toBe(true);
       expect(existsSync(path.join(cleanRepo, "index.txt"))).toBe(true);
     } finally {
+      if (prevDisable === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+      else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisable;
       rmSync(root, { recursive: true, force: true });
     }
   });

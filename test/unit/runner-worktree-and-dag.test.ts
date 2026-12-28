@@ -1402,12 +1402,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sV04.getRun()!.steps[0]!.error).toContain("校验命令执行期间修改了工作树文件");
       await sV04.cancelRun();
 
-      // V06: Worker creating only a .gitignore-ignored file fails explicitly instead of empty "completed":
-      writeFileSync(path.join(repo, ".gitignore"), "secret.env\n");
+      // V06: ovnfs delivers .gitignore'd secret.env uniformly; Git fallback (no ovnfs) fails explicitly including pre-existing ignored dirs:
+      writeFileSync(path.join(repo, ".gitignore"), "secret.env\nrenders/\n");
+      mkdirSync(path.join(repo, "renders"), { recursive: true });
+      writeFileSync(path.join(repo, "renders", "old.json"), '{"count":1}\n');
       execFileSync("git", ["add", ".gitignore"], { cwd: repo, env });
       execFileSync("git", ["commit", "-m", "add gitignore"], { cwd: repo, env });
-      const sV06 = new DagScheduler();
-      sV06.startRun({
+      const sV06Ovnfs = new DagScheduler();
+      sV06Ovnfs.startRun({
         cwd: repo, goal: "Create secret.env",
         steps: [{ id: "ign", title: "Ign", goal: "Write secret.env", mode: "write", review: false }],
         runtime: {
@@ -1418,11 +1420,38 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
         },
       });
-      await sV06.waitForIdle();
-      expect(sV06.getRun()!.status).toBe("failed");
-      expect(sV06.getRun()!.steps[0]!.error).toContain(".gitignore 忽略的文件");
-      expect(sV06.getRun()!.steps[0]!.error).toContain("secret.env");
-      await sV06.cancelRun();
+      await sV06Ovnfs.waitForIdle();
+      expect(sV06Ovnfs.getRun()!.workspaceDriver).toBe("ovnfs");
+      expect(sV06Ovnfs.getRun()!.status).toBe("ready_to_apply");
+      await sV06Ovnfs.cancelRun();
+
+      const prevDisV06 = process.env.OMP_RAILS_DISABLE_OVNFS;
+      process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+      try {
+        const sV06 = new DagScheduler();
+        sV06.startRun({
+          cwd: repo, goal: "Create secret.env and update renders/",
+          steps: [{ id: "ign", title: "Ign", goal: "Write ignored files", mode: "write", review: false }],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ workDir }) => {
+              writeFileSync(path.join(workDir, "secret.env"), "TOKEN=1\n");
+              writeFileSync(path.join(workDir, "renders", "new.png"), "PNG\n");
+              return { outcome: "done", assistantText: "wrote ignored files", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sV06.waitForIdle();
+        expect(sV06.getRun()!.workspaceDriver).toBe("git");
+        expect(sV06.getRun()!.status).toBe("failed");
+        expect(sV06.getRun()!.steps[0]!.error).toContain(".gitignore 忽略的文件");
+        expect(sV06.getRun()!.steps[0]!.error).toContain("secret.env");
+        expect(sV06.getRun()!.steps[0]!.error).toContain("renders/new.png");
+        await sV06.cancelRun();
+      } finally {
+        if (prevDisV06 === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+        else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisV06;
+      }
 
       // V07: A balanced terminal repair reverting all changes must replace the stale failure with a fresh review.
       let v07Attempt = 0;
@@ -2109,25 +2138,32 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN10.getRun()!.status).toBe("ready_to_apply");
       await sN10.discardRun();
 
-      // N11a: Ignored artifact baseline persists across resume (does not silently turn completed on second try):
+      // N11a: Git-fallback ignored artifact baseline persists across resume (does not silently turn completed on second try):
       writeFileSync(path.join(repo, ".gitignore"), "secret.env\n");
       execFileSync("git", ["add", ".gitignore"], { cwd: repo, env: gitEnv });
       execFileSync("git", ["commit", "-m", "ignore secret"], { cwd: repo, env: gitEnv });
-      const sN11Ig = new DagScheduler();
-      const igRuntime = {
-        isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
-        executeTurn: async ({ workDir }: any) => {
-          writeFileSync(path.join(workDir, "secret.env"), "TOKEN=1\n");
-          return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
-        },
-      };
-      sN11Ig.startRun({ cwd: repo, goal: "Write ignored", steps: [{ id: "ig", title: "Ig", goal: "Write secret.env", mode: "write", review: false }], runtime: igRuntime });
-      await sN11Ig.waitForIdle();
-      expect(sN11Ig.getRun()!.status).toBe("failed");
-      await sN11Ig.resumeRun(igRuntime);
-      await sN11Ig.waitForIdle();
-      expect(sN11Ig.getRun()!.status).toBe("failed");
-      await sN11Ig.cancelRun();
+      const prevDisN11 = process.env.OMP_RAILS_DISABLE_OVNFS;
+      process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+      try {
+        const sN11Ig = new DagScheduler();
+        const igRuntime = {
+          isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+          executeTurn: async ({ workDir }: any) => {
+            writeFileSync(path.join(workDir, "secret.env"), "TOKEN=1\n");
+            return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        };
+        sN11Ig.startRun({ cwd: repo, goal: "Write ignored", steps: [{ id: "ig", title: "Ig", goal: "Write secret.env", mode: "write", review: false }], runtime: igRuntime });
+        await sN11Ig.waitForIdle();
+        expect(sN11Ig.getRun()!.status).toBe("failed");
+        await sN11Ig.resumeRun(igRuntime);
+        await sN11Ig.waitForIdle();
+        expect(sN11Ig.getRun()!.status).toBe("failed");
+        await sN11Ig.cancelRun();
+      } finally {
+        if (prevDisN11 === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+        else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisN11;
+      }
 
       // N11b: Strict/acceptance step producing 0 changes still triggers blind review:
       let emptyReviewed = false;
@@ -3454,15 +3490,15 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(r2Hook?.({ toolName: "read" })).toBeUndefined();
       expect(r2Hook?.({ toolName: "need_decision" })).toBeUndefined();
 
-      // Batch 2 (R3): Write step with BOTH tracked log.txt and .gitignore'd result.tmp verifies in clean checkout -> test -s result.tmp fails cleanly:
+      // Batch 2 (R3): ovnfs delivers .gitignore'd result.tmp & passes clean verify; Git fallback fails cleanly in clean checkout:
       const r3Repo = initTempGitRepo("rails-v2-r3-");
       try {
         const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
         writeFileSync(path.join(r3Repo, ".gitignore"), "*.tmp\npreview.svg\n");
         execFileSync("git", ["add", ".gitignore"], { cwd: r3Repo, env: gitEnv });
         execFileSync("git", ["commit", "-m", "ignore tmp"], { cwd: r3Repo, env: gitEnv });
-        const sR3 = new DagScheduler();
-        sR3.startRun({
+        const sR3Ovnfs = new DagScheduler();
+        sR3Ovnfs.startRun({
           cwd: r3Repo, goal: "Deliver log and tmp",
           steps: [{ id: "w", title: "W", goal: "Write log.txt and result.tmp", mode: "write", verify: ["test -s result.tmp"], review: false }],
           runtime: {
@@ -3475,9 +3511,35 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             },
           },
         });
-        await sR3.waitForIdle();
-        expect(sR3.getRun()!.status).toBe("failed");
-        expect(sR3.getRun()!.steps[0]!.error).toContain("被 .gitignore 忽略");
+        await sR3Ovnfs.waitForIdle();
+        expect(sR3Ovnfs.getRun()!.workspaceDriver).toBe("ovnfs");
+        expect(sR3Ovnfs.getRun()!.status).toBe("ready_to_apply");
+        await sR3Ovnfs.discardRun();
+
+        const prevDisR3 = process.env.OMP_RAILS_DISABLE_OVNFS;
+        process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+        try {
+          const sR3 = new DagScheduler();
+          sR3.startRun({
+            cwd: r3Repo, goal: "Deliver log and tmp",
+            steps: [{ id: "w", title: "W", goal: "Write log.txt and result.tmp", mode: "write", verify: ["test -s result.tmp"], review: false }],
+            runtime: {
+              isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+              executeTurn: async ({ workDir }) => {
+                writeFileSync(path.join(workDir, "log.txt"), "ok\n");
+                writeFileSync(path.join(workDir, "result.tmp"), "ignored-data\n");
+                writeFileSync(path.join(workDir, "preview.svg"), "<svg/>");
+                return { outcome: "done", assistantText: "Wrote log.txt, result.tmp and preview.svg", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+              },
+            },
+          });
+          await sR3.waitForIdle();
+          expect(sR3.getRun()!.status).toBe("failed");
+          expect(sR3.getRun()!.steps[0]!.error).toContain("被 .gitignore 忽略");
+        } finally {
+          if (prevDisR3 === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+          else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisR3;
+        }
 
         // Batch 2 (G08): Changing fastVerifyCommands invalidates single-step verifiedConfigHash on read-only extend:
         mkdirSync(path.join(r3Repo, ".omp"), { recursive: true });
@@ -3559,7 +3621,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           if (step.id === "a") {
             await waiting;
             writeFileSync(path.join(workDir, "a.txt"), "a\n");
-            writeFileSync(path.join(workDir, "foo.tmp"), "cache\n");
+            mkdirSync(path.join(workDir, ".cache"), { recursive: true });
+            writeFileSync(path.join(workDir, ".cache", "foo.tmp"), "cache\n");
           } else if (!step.answer) {
             originalPath = path.join(workDir, "original.txt");
             writeFileSync(originalPath, "original\n");
@@ -3687,15 +3750,15 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const { restoreLastApplyUndo, captureWorkspaceFingerprint } = await import("../../src/runner/fs-diff.ts");
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
-    // N4: 2-step chain where step B creates .gitignore'd foo.tmp still fails integrated verify in clean checkout:
+    // N4: ovnfs delivers .gitignore'd foo.tmp across integrated verify; Git fallback still fails integrated verify in clean checkout:
     const n4Repo = initTempGitRepo("rails-v2-n4-");
     try {
       writeFileSync(path.join(n4Repo, ".gitignore"), "foo.tmp\n.omp/plugin-overrides.json\n");
       execFileSync("git", ["add", ".gitignore"], { cwd: n4Repo, env: gitEnv });
       execFileSync("git", ["commit", "-m", "ignore"], { cwd: n4Repo, env: gitEnv });
-      const sN4 = new DagScheduler();
-      sN4.startRun({
-        cwd: n4Repo, goal: "N4 chain",
+      const sN4Ovnfs = new DagScheduler();
+      sN4Ovnfs.startRun({
+        cwd: n4Repo, goal: "N4 chain ovnfs",
         steps: [
           { id: "a", title: "A", goal: "A", mode: "write", review: false, verify: ["test ! -e b.txt || test -s foo.tmp"] },
           { id: "b", title: "B", goal: "B", mode: "write", review: false, dependsOn: ["a"] },
@@ -3709,9 +3772,37 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
         },
       });
-      await sN4.waitForIdle();
-      expect(sN4.getRun()!.status).toBe("failed");
-      await sN4.discardRun();
+      await sN4Ovnfs.waitForIdle();
+      expect(sN4Ovnfs.getRun()!.workspaceDriver).toBe("ovnfs");
+      expect(sN4Ovnfs.getRun()!.status).toBe("ready_to_apply");
+      await sN4Ovnfs.discardRun();
+
+      const prevDisN4 = process.env.OMP_RAILS_DISABLE_OVNFS;
+      process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+      try {
+        const sN4 = new DagScheduler();
+        sN4.startRun({
+          cwd: n4Repo, goal: "N4 chain",
+          steps: [
+            { id: "a", title: "A", goal: "A", mode: "write", review: false, verify: ["test ! -e b.txt || test -s foo.tmp"] },
+            { id: "b", title: "B", goal: "B", mode: "write", review: false, dependsOn: ["a"] },
+          ],
+          runtime: {
+            isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+            executeTurn: async ({ step, workDir }) => {
+              writeFileSync(path.join(workDir, `${step.id}.txt`), "ok\n");
+              if (step.id === "b") writeFileSync(path.join(workDir, "foo.tmp"), "temp\n");
+              return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            },
+          },
+        });
+        await sN4.waitForIdle();
+        expect(sN4.getRun()!.status).toBe("failed");
+        await sN4.discardRun();
+      } finally {
+        if (prevDisN4 === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+        else process.env.OMP_RAILS_DISABLE_OVNFS = prevDisN4;
+      }
 
       // N5a & N5b: Config changed during blind review OR during confirm dialog MUST block apply:
       mkdirSync(path.join(n4Repo, ".omp"), { recursive: true });
@@ -5981,9 +6072,9 @@ describe("Staged UI/visual verification previews", () => {
               return { outcome: "done", assistantText: "Built ViewA referencing existing `public/logo.svg`.", usage };
             }
             writeFileSync(path.join(workDir, "src", "ViewB.tsx"), "export const B = 2;\n");
-            mkdirSync(path.join(workDir, "tmp-ui-verify"), { recursive: true });
-            writeFileSync(path.join(workDir, "tmp-ui-verify", "empty-state.png"), "PNG-EMPTY");
-            return { outcome: "done", assistantText: "Built ViewB; captured `tmp-ui-verify/empty-state.png`.", usage };
+            mkdirSync(path.join(workDir, ".cache", "ui-verify"), { recursive: true });
+            writeFileSync(path.join(workDir, ".cache", "ui-verify", "empty-state.png"), "PNG-EMPTY");
+            return { outcome: "done", assistantText: "Built ViewB; captured `.cache/ui-verify/empty-state.png`.", usage };
           },
           async reviewStep({ step, artifacts, workDir }) {
             if (step.id === "_integrate") {
@@ -6009,9 +6100,9 @@ describe("Staged UI/visual verification previews", () => {
       }
       expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "desktop.png")))).toBe(true);
       expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "mobile.png")))).toBe(true);
-      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-b", "cited", "tmp-ui-verify", "empty-state.png")))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-b", "cited", ".cache", "ui-verify", "empty-state.png")))).toBe(true);
       expect(run.appliedFiles?.sort()).toEqual(["src/ViewA.tsx", "src/ViewB.tsx"]);
-      expect(existsSync(path.join(repo, "tmp-ui-verify"))).toBe(false);
+      expect(existsSync(path.join(repo, ".cache", "ui-verify"))).toBe(false);
       expect(existsSync(path.join(repo, ".omp-rails", "ui-verify"))).toBe(false);
       const statusLines = git("status", "--porcelain", "-uall").trim().split("\n").filter(Boolean).sort();
       expect(statusLines).toEqual(["?? src/ViewA.tsx", "?? src/ViewB.tsx"]);

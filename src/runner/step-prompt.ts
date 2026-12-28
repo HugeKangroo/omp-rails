@@ -186,7 +186,7 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
       + "Non-read-only external tools have been removed; do NOT claim a new external mutation — revise the report from the captured receipt, verify read-only, or call `need_decision`."
     : `${STEP_MODE_GUIDANCE[input.step.mode]}${decisionRule}`;
   const mediumGuidance = input.step.mode === "write"
-    ? "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers non-ignored changes back via the main session. "
+    ? "Write deliverable changes via relative paths inside this workspace copy; only a write step delivers workspace changes back via the main session (toolchain caches stay excluded). "
       + `Save disposable visual/render verification captures under .omp-rails/ui-verify/ (auto-archived for blind review without polluting the repo). ${HOST_PATH_GUARD}`
     : "Your final assistant reply IS the sole deliverable (temporary workspace files are discarded and never delivered; output your complete findings and evidence directly in your final reply). "
       + HOST_PATH_GUARD;

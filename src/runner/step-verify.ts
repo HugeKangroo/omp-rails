@@ -384,7 +384,7 @@ export async function verifyAndReviewWriteStep(
   if (committed.changedFiles.length === 0 && step.omittedFiles.length > 0) {
     return {
       passed: false, ...(zeroChange ? { zeroChange: true } : {}),
-      feedback: `工作区中产生了被 .gitignore 忽略的文件或被忽略规则排除的文件（${step.omittedFiles.join(", ")}），未产生任何可纳入隔离交付的改动。请将交付物输出到非忽略目录或向用户说明忽略规则冲突，切勿静默交付空结果。`,
+      feedback: `工作区中产生了被 .gitignore 忽略的文件（${step.omittedFiles.join(", ")}），当前无 ovnfs 的 Git 回退模式未产生可交付改动。请安装/启用 ovnfs、输出到非忽略目录或向用户直白说明 .gitignore 冲突，切勿静默交付空结果。`,
     };
   }
   const gate = await runSealedWriteVerifyAndReview(input, committed.commitSha ?? step.baseCommit);

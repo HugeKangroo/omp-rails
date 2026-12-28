@@ -39,33 +39,40 @@ test("large Git originals distinguish missing paths, differing bytes and invalid
 });
 
 test("Git preview re-exports sealed bytes and still refuses to overwrite overlapping untracked files", async () => {
-  const base = commit();
-  const scheduler = new DagScheduler();
-  scheduler.startRun({
-    cwd, goal: "produce image", steps: [{ id: "w", title: "w", goal: "write", mode: "write", review: false }],
-    runtime: {
-      settings: DEFAULT_SETTINGS, isProjectTrusted: true,
-      async executeTurn({ workDir }) {
-        writeFileSync(join(workDir, "image.png"), "sealed");
-        return { outcome: "done", assistantText: "done", usage };
+  const prev = process.env.OMP_RAILS_DISABLE_OVNFS;
+  process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+  try {
+    const base = commit();
+    const scheduler = new DagScheduler();
+    scheduler.startRun({
+      cwd, goal: "produce image", steps: [{ id: "w", title: "w", goal: "write", mode: "write", review: false }],
+      runtime: {
+        settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        async executeTurn({ workDir }) {
+          writeFileSync(join(workDir, "image.png"), "sealed");
+          return { outcome: "done", assistantText: "done", usage };
+        },
       },
-    },
-  });
-  await scheduler.waitForIdle();
-  const run = scheduler.getRun()!;
-  expect(run.status).toBe("ready_to_apply");
-  const original = join(cwd, "image.png");
-  writeFileSync(original, Buffer.alloc(3 * 1024 ** 2));
-  expect(scheduler.previewApply(true).unrestorableFiles).toEqual(["image.png"]);
-  const image = () => resolveSealedArtifactDetail(run, run.steps[0]!, "image.png")!.path!;
-  const preview = image();
-  writeFileSync(preview, "modified");
-  expect(readFileSync(image(), "utf8")).toBe("sealed");
-  rmSync(preview);
-  symlinkSync(original, preview);
-  expect(readFileSync(image(), "utf8")).toBe("sealed");
-  expect(prepareWorkspaceApply(run, base, run.candidateCommit!).ok).toBe(false);
-  expect(readFileSync(original).length).toBe(3 * 1024 ** 2);
+    });
+    await scheduler.waitForIdle();
+    const run = scheduler.getRun()!;
+    expect(run.status).toBe("ready_to_apply");
+    const original = join(cwd, "image.png");
+    writeFileSync(original, Buffer.alloc(3 * 1024 ** 2));
+    expect(scheduler.previewApply(true).unrestorableFiles).toEqual(["image.png"]);
+    const image = () => resolveSealedArtifactDetail(run, run.steps[0]!, "image.png")!.path!;
+    const preview = image();
+    writeFileSync(preview, "modified");
+    expect(readFileSync(image(), "utf8")).toBe("sealed");
+    rmSync(preview);
+    symlinkSync(original, preview);
+    expect(readFileSync(image(), "utf8")).toBe("sealed");
+    expect(prepareWorkspaceApply(run, base, run.candidateCommit!).ok).toBe(false);
+    expect(readFileSync(original).length).toBe(3 * 1024 ** 2);
+  } finally {
+    if (prev === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS;
+    else process.env.OMP_RAILS_DISABLE_OVNFS = prev;
+  }
 });
 
 test("untrusted required checks cannot start a dependent action or execute a shell", async () => {

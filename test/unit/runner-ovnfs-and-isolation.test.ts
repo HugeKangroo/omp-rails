@@ -449,4 +449,130 @@ describe("runner/ovnfs-iso & WorkspaceDriver (ovnfs-first + thin Git fallback)",
     expect(existsSync(path.join(repo, "a.md"))).toBe(true);
     expect(existsSync(path.join(repo, "b.md"))).toBe(true);
   });
+
+  test("Route A: Git + ovnfs delivers pre-existing .gitignore output dirs end-to-end (including git add -f, >2MB undo, deletions, verify, and cache exclusion)", async () => {
+    const repo = makeGitRepo();
+    const bigOrig = Buffer.alloc(2 * 1024 * 1024 + 256, 0x31);
+    const bigNext = Buffer.alloc(2 * 1024 * 1024 + 256, 0x32);
+    mkdirSync(path.join(repo, "renders"), { recursive: true });
+    mkdirSync(path.join(repo, "__pycache__"), { recursive: true });
+    mkdirSync(path.join(repo, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(path.join(repo, ".gitignore"), "renders/\n__pycache__/\nnode_modules/\n");
+    execFileSync("git", ["add", ".gitignore"], { cwd: repo, env: gitEnv });
+    execFileSync("git", ["commit", "-qm", "ignore renders and caches"], { cwd: repo, env: gitEnv });
+    writeFileSync(path.join(repo, "renders", "manifest.json"), '{"count": 10}\n');
+    writeFileSync(path.join(repo, "renders", "old.png"), "OLD_PNG");
+    writeFileSync(path.join(repo, "renders", "big.bin"), bigOrig);
+
+    for (const forceCommit of [false, true]) {
+      const s = new DagScheduler();
+      activeRuns.push(s);
+      s.startRun({
+        cwd: repo, goal: `Update renders (forceCommit=${forceCommit})`, applyMode: "auto",
+        steps: [{
+          id: "gen", title: "Generate renders", goal: "Regenerate renders/", mode: "write", review: true,
+          verify: [
+            "test -s renders/img-001.png",
+            "test ! -e renders/old.png",
+            `node -e 'if (JSON.parse(require("fs").readFileSync("renders/manifest.json","utf8")).count !== 500) process.exit(1)'`,
+          ],
+        }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, isProjectTrusted: true, canAutoApply: () => true,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "renders", "manifest.json"), '{"count": 500}\n');
+            writeFileSync(path.join(workDir, "renders", "img-001.png"), "NEW_PNG");
+            writeFileSync(path.join(workDir, "renders", "big.bin"), bigNext);
+            rmSync(path.join(workDir, "renders", "old.png"));
+            writeFileSync(path.join(workDir, "__pycache__", "noise.pyc"), "pyc");
+            writeFileSync(path.join(workDir, "node_modules", "pkg", "noise.js"), "js");
+            if (forceCommit) {
+              execFileSync("git", ["add", "-f", "renders"], { cwd: workDir, env: gitEnv });
+              execFileSync("git", ["commit", "-qm", "worker force commit"], { cwd: workDir, env: gitEnv });
+            }
+            return { outcome: "done", assistantText: "regenerated 500 renders", usage };
+          },
+          reviewStep: async ({ workDir }) => {
+            expect(JSON.parse(readFileSync(path.join(workDir, "renders", "manifest.json"), "utf8")).count).toBe(500);
+            expect(existsSync(path.join(workDir, "renders", "old.png"))).toBe(false);
+            return { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+          },
+        },
+      });
+      await s.waitForIdle();
+      const run = s.getRun()!;
+      expect(run.workspaceDriver).toBe("ovnfs");
+      expect(run.status).toBe("applied");
+      expect(run.autoApplied).toBe(true);
+      expect(run.appliedFiles?.sort()).toEqual(["renders/big.bin", "renders/img-001.png", "renders/manifest.json", "renders/old.png"]);
+      expect(JSON.parse(readFileSync(path.join(repo, "renders", "manifest.json"), "utf8")).count).toBe(500);
+      expect(existsSync(path.join(repo, "renders", "img-001.png"))).toBe(true);
+      expect(existsSync(path.join(repo, "renders", "old.png"))).toBe(false);
+      expect(readFileSync(path.join(repo, "renders", "big.bin")).equals(bigNext)).toBe(true);
+      expect(existsSync(path.join(repo, "__pycache__", "noise.pyc"))).toBe(false);
+      expect(existsSync(path.join(repo, "node_modules", "pkg", "noise.js"))).toBe(false);
+      expect(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf8" }).trim()).toBe("");
+      expect(s.undoLastApply(repo).ok).toBe(true);
+      expect(JSON.parse(readFileSync(path.join(repo, "renders", "manifest.json"), "utf8")).count).toBe(10);
+      expect(readFileSync(path.join(repo, "renders", "old.png"), "utf8")).toBe("OLD_PNG");
+      expect(readFileSync(path.join(repo, "renders", "big.bin")).equals(bigOrig)).toBe(true);
+      expect(existsSync(path.join(repo, "renders", "img-001.png"))).toBe(false);
+    }
+  });
+
+  test("Route A: Git + ovnfs hybrid parallel merge combines 3-way tracked edits with .gitignore outputs and catches same-file ignored conflicts", async () => {
+    const repo = makeGitRepo();
+    mkdirSync(path.join(repo, "renders"), { recursive: true });
+    writeFileSync(path.join(repo, ".gitignore"), "renders/\n");
+    writeFileSync(path.join(repo, "a.txt"), "top\nmid\nbottom\n");
+    execFileSync("git", ["add", "-A"], { cwd: repo, env: gitEnv });
+    execFileSync("git", ["commit", "-qm", "hybrid-base"], { cwd: repo, env: gitEnv });
+    writeFileSync(path.join(repo, "renders", "manifest.json"), '{"count": 0}\n');
+
+    const sOk = new DagScheduler();
+    activeRuns.push(sOk);
+    sOk.startRun({
+      cwd: repo, goal: "Hybrid parallel merge",
+      steps: [
+        { id: "p1", title: "P1", goal: "edit top + 1.png", mode: "write", review: false },
+        { id: "p2", title: "P2", goal: "edit bottom + 2.png", mode: "write", review: false },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          const cur = readFileSync(path.join(workDir, "a.txt"), "utf8");
+          writeFileSync(path.join(workDir, "a.txt"), step.id === "p1" ? cur.replace("top", "TOP") : cur.replace("bottom", "BOTTOM"));
+          writeFileSync(path.join(workDir, "renders", step.id === "p1" ? "1.png" : "2.png"), step.id);
+          return { outcome: "done", assistantText: "ok", usage };
+        },
+      },
+    });
+    await sOk.waitForIdle();
+    expect(sOk.getRun()!.status).toBe("ready_to_apply");
+    expect(sOk.applyChanges(true, approve(sOk, true)).ok).toBe(true);
+    expect(readFileSync(path.join(repo, "a.txt"), "utf8")).toBe("TOP\nmid\nBOTTOM\n");
+    expect(readFileSync(path.join(repo, "renders", "1.png"), "utf8")).toBe("p1");
+    expect(readFileSync(path.join(repo, "renders", "2.png"), "utf8")).toBe("p2");
+
+    const sConflict = new DagScheduler();
+    activeRuns.push(sConflict);
+    sConflict.startRun({
+      cwd: repo, goal: "Conflicting ignored manifest",
+      steps: [
+        { id: "c1", title: "C1", goal: "write manifest 1", mode: "write", review: false },
+        { id: "c2", title: "C2", goal: "write manifest 2", mode: "write", review: false },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          writeFileSync(path.join(workDir, "renders", "manifest.json"), `{"from":"${step.id}"}\n`);
+          return { outcome: "done", assistantText: "ok", usage };
+        },
+      },
+    });
+    await sConflict.waitForIdle();
+    expect(sConflict.getRun()!.status).toBe("failed");
+    expect(sConflict.getRun()!.error).toContain("renders/manifest.json");
+    expect(sConflict.getRun()!.conflictSources).toEqual({ merged: ["c1"], incoming: "c2" });
+  });
 });

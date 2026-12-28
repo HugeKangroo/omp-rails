@@ -33,14 +33,17 @@ export function inspectGitRepo(cwd: string, captureRef = false): GitRepoInfo {
   if (!ref.ok && (ref.code !== 1 || !headSha)) throw new Error("无法核实当前 Git 分支，已阻止写回。");
   return { isGit: true, root, headSha, gitBaseline: `${ref.ok ? ref.stdout.trim() : "detached"}:${headSha ?? "unborn"}` };
 }
-export function ensureExcludeFileHasRails(excludeFile: string, seedBody?: string): void {
+export function ensureExcludeFileHasRails(excludeFile: string, seedBody?: string, extras: readonly string[] = []): void {
   mkdirSync(path.dirname(excludeFile), { recursive: true });
   const existing = seedBody ?? (existsSync(excludeFile) ? readFileSync(excludeFile, "utf8") : "");
-  if (!existing.split(/\r?\n/).some((line) => line.trim() === ".omp-rails/")) {
-    appendFileSync(excludeFile, `${seedBody !== undefined ? existing : ""}${existing.endsWith("\n") || !existing ? "" : "\n"}.omp-rails/\n`, "utf8");
-  } else if (seedBody !== undefined) {
-    appendFileSync(excludeFile, existing, "utf8");
-  }
+  const present = new Set(existing.split(/\r?\n/).map((line) => line.trim()));
+  const missing = [".omp-rails/", ...extras].filter((p) => !present.has(p));
+  const suffix = missing.length ? `${existing.endsWith("\n") || !existing ? "" : "\n"}${missing.join("\n")}\n` : "";
+  if (seedBody !== undefined || suffix) appendFileSync(excludeFile, `${seedBody !== undefined ? existing : ""}${suffix}`, "utf8");
+}
+export function ensurePrivateCacheExcluded(workDir: string): void {
+  const rel = runGit(workDir, ["rev-parse", "--git-path", "info/exclude"]);
+  if (rel.ok) ensureExcludeFileHasRails(path.resolve(workDir, rel.stdout.trim()), undefined, [...IGNORED_CACHE_PREFIXES, "*.pyc", ".DS_Store"]);
 }
 export function ensureWorktreeExcluded(repoRoot: string): void {
   const gitCommon = runGit(repoRoot, ["rev-parse", "--git-common-dir"]);
@@ -133,10 +136,15 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
   const st = runGit(worktreePath, ["status", "--porcelain=v1", "-uall"]);
   return st.ok && st.stdout.trim() === "";
 }
-const IGNORED_CACHE_PREFIXES = ["node_modules/", ".omp-rails/", ".cache/", "__pycache__/", ".pytest_cache/"];
+export const TOOLCHAIN_CACHE_DIRS = [
+  "node_modules", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+  ".next", ".nuxt", ".turbo", ".gradle", ".parcel-cache", "coverage",
+];
+const IGNORED_CACHE_PREFIXES = [".omp-rails/", ".venv/", "venv/", ".tox/", ".nox/", ...TOOLCHAIN_CACHE_DIRS.map((d) => `${d}/`)];
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
-  return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory")
-    .filter((f) => !IGNORED_CACHE_PREFIXES.some((p) => f === p || f === p.slice(0, -1) || f.startsWith(p)));
+  const excl = IGNORED_CACHE_PREFIXES.map((p) => `:(exclude,glob)**/${p.slice(0, -1)}/**`);
+  return listGitPaths(worktreePath, "ls-files", "--others", "--ignored", "--exclude-standard", "--", ".", ...excl)
+    .filter((f) => !f.endsWith(".pyc") && path.posix.basename(f) !== ".DS_Store");
 }
 export function commitExists(repoOrGitDir: string, sha: string): boolean {
   return Boolean(sha) && runGit(repoOrGitDir, ["rev-parse", "-q", "--verify", `${sha}^{commit}`]).ok;
