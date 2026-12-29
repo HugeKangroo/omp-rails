@@ -574,7 +574,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       confirmAnswer = false;
       const declined = await dagApply.execute("5a", { action: "apply" }, undefined, undefined, interactiveCtx);
       expect(declined.content[0].text).toContain("写回已取消");
-      expect(lastConfirmMessage).toContain("改到项目规则/配置");
+      expect(lastConfirmMessage).toContain("为什么需要你确认：");
+      expect(lastConfirmMessage).toContain("目标路径关联受保护文件（映射：.omp/skills -> skills/demo/SKILL.md）");
       expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
 
       // 3. Clearing previewedCandidateSig on disk (e.g. candidate replaced) re-arms preview requirement:
@@ -940,7 +941,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           ui: { confirm: async (_t: string, body: string) => { confirmBody = body; return false; } },
         });
         expect(applyRes.details?.blocked).toBe(true);
-        expect(confirmBody).toContain("未核验（2 项）");
+        expect(confirmBody).toContain("待人工目检（2 项未自动核验）");
         expect(confirmBody).toContain("Step lighting check needed");
         expect(confirmBody).toContain("Integrated visual check needed");
       } finally {
@@ -1758,7 +1759,44 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     );
     expect(res.approved).toBe(true);
     expect(calls[0]!.title).toBe("确认写入受保护文件");
+    expect(calls[0]!.body).toContain("为什么需要你确认：");
+    expect(calls[0]!.body).toContain("涉及项目插件或模型指令配置");
     expect(calls[0]!.body).toContain("变更要点：\n新增一条单元测试自动校验命令\n将并发默认值保持不变");
-    expect(calls[0]!.body).not.toContain("撤回");
+    expect(calls[0]!.body).toContain("撤回刚才的改动");
+    expect(calls[0]!.body).not.toContain("无法一键撤回");
+
+    calls.length = 0;
+    const stepRun: any = {
+      runId: "r-auto-sum", cwd: "/tmp", goal: "修复导出",
+      steps: [{ id: "w1", title: "修复 CSV 转义", goal: "补齐引号转义", mode: "write", status: "passed", summary: "修复导出逗号和引号转义问题\n补充了边界用例" }],
+    };
+    await verifyHostApplyApproval(
+      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
+      { repoKey: "/tmp", run: stepRun, changedFiles: ["export.ts"], sensitiveFiles: [] },
+    );
+    expect(calls[0]!.body).toContain("变更要点：\n- 修复导出逗号和引号转义问题");
+
+    calls.length = 0;
+    await verifyHostApplyApproval(
+      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
+      { repoKey: "/tmp", run: stepRun, changedFiles: ["huge.bin"], sensitiveFiles: [], unrestorableFiles: ["huge.bin"] },
+    );
+    expect(calls[0]!.body).toContain("无法一键撤回：huge.bin");
+  });
+
+  test("formatApprovalDetails on dag_run, dag_control, and dag_apply use plain Chinese without raw key=value dumps", async () => {
+    const { formatRunApprovalDetails, formatControlApprovalDetails, formatApplyApprovalDetails } = await import("../../src/host/approval.ts");
+    const runDetail = formatRunApprovalDetails({ template: "investigate", goal: "核查登录超时" });
+    expect(runDetail).toContain("启动隔离调研：核查登录超时");
+    expect(runDetail).not.toContain("template=");
+    const ctrlDetail = formatControlApprovalDetails({ action: "steer", stepId: "fix", message: "补上边界用例" });
+    expect(ctrlDetail).toContain("向运行中步骤补充要求");
+    expect(ctrlDetail).toContain("步骤 fix");
+    expect(ctrlDetail).not.toContain("action=");
+    const applyDetail = formatApplyApprovalDetails({ action: "apply", runId: "run-123", summary: "更新校验配置\n第二行" });
+    expect(applyDetail).toContain("将已验证的隔离改动写入工作区");
+    expect(applyDetail).toContain("更新校验配置");
+    expect(applyDetail).not.toContain("action=");
+    expect(applyDetail).not.toContain("runId=");
   });
 });

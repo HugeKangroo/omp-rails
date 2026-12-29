@@ -15,7 +15,9 @@ import { isRunActive } from "../runner/run-lock.ts";
 import { assertCanStartNewRun, checkUnattendedFailedResume, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
 import { probeWorkspace } from "../runner/workspace-driver.ts";
-import { formatFallbackUnlockNote, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
+import {
+  formatControlApprovalDetails, formatFallbackUnlockNote, formatRunApprovalDetails, verifyHostActionRetryApproval, verifyHostExternalReconciliation,
+} from "./approval.ts";
 import { formatAuditOutput, formatCompactStatus, formatCompactStatusAll, formatStepDetail, needsRetryApproval, questionKey } from "./status-ui.ts";
 import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
 import { buildDagApplyTool, buildStepSchema, makeSchemaKit, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
@@ -139,8 +141,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     deps.pi.arktype?.withJsonSchema?.(kit.str(), { type: "string", enum: [...values], description }) ?? kit.en(values, description);
   return {
     name: "dag_run", label: "Run Background Plan", loadMode: "essential" as const, approval: "exec" as const,
-    formatApprovalDetails: (args: Record<string, unknown>) =>
-      `${Array.isArray(args?.steps) ? `${args.steps.length} steps` : `template=${String(args?.template ?? "implement")}`} · ${trimStr(args?.goal).slice(0, 120)}`,
+    formatApprovalDetails: formatRunApprovalDetails,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
       goal: kit.str("Overall objective. Bare goal is ONLY for a single focused task; split 2+ independent tracks/outputs into parallel steps[]."),
@@ -150,7 +151,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),
       applyMode: option(["auto", "confirm"],
         "Optional: omit/'auto' (default, auto-applies verified edits including planned AGENTS.md/SPEC.md/.omp/skills; "
-        + "overrides, unplanned rule edits & dirty overlays auto-hold) or 'confirm' ONLY when user explicitly asks to preview before writing."),
+        + "overrides & unplanned rule edits auto-hold) or 'confirm' ONLY when user explicitly asks to preview before writing."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
@@ -364,8 +365,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
   return {
     name: "dag_control", label: "Control Background Plan", loadMode: "essential" as const,
     approval: (args: Record<string, unknown>) => (args?.action === "status" ? "read" as const : "write" as const),
-    formatApprovalDetails: (args: Record<string, unknown>) =>
-      [args?.action && `action=${args.action}`, args?.runId && `runId=${args.runId}`, args?.stepId && `step=${args.stepId}`, trimStr(args?.reason || args?.message).slice(0, 100)].filter(Boolean).join(" · "),
+    formatApprovalDetails: formatControlApprovalDetails,
     description: "Control a session dag_run (pass runId when 2+ plans coexist): status, steer, pause/resume, extend, answer, select (promote one winner), or cancel.",
     parameters: kit.obj({
       action: kit.en(["status", "steer", "pause", "resume", "extend", "answer", "select", "cancel"]),

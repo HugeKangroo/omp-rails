@@ -647,7 +647,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
 
 async function checkDirtyGitDelivery() {
   const before = "user in progress\n", after = before + "verified addition\n";
-  let preview = "", reviews = 0;
+  let reviews = 0;
   await runOmpScenario({
     name: "s3-overlay", mode: "strict_coordinator", rigor: "balanced", withUI: true,
     setupProject(cwd) {
@@ -660,8 +660,8 @@ async function checkDirtyGitDelivery() {
       writeFileSync(path.join(cwd, "dist/included.txt"), "tracked input\n");
       execFileSync("git", ["add", "-f", "dist/included.txt"], { cwd });
     },
-    onUiRequest(ev) {
-      return { confirmed: ev.method === "confirm" && ev.title === "确认写入本地改动" && ev.message.includes("未提交的修改上（shared.txt）") };
+    onUiRequest() {
+      return { confirmed: false };
     },
     onRequest({ messages = [] }) {
       const last = messages.at(-1);
@@ -673,15 +673,10 @@ async function checkDirtyGitDelivery() {
         if (last?.role === "tool") return sseText("Updated shared.txt");
         return sseToolCall("overlay-write", "bash", { command: "grep -qx 'user in progress' shared.txt && echo 'verified addition' >> shared.txt" });
       }
-      if (isBgWakeup(last)) return sseText("等待确认。");
-      if (last?.role === "tool") {
-        if (msgText(last).includes("改动文件 (1)")) preview = msgText(last);
-        return sseText("已处理。");
-      }
+      if (isBgWakeup(last)) return sseText("已自动写回。");
+      if (last?.role === "tool") return sseText("已处理。");
       const request = msgText(last ?? {});
-      for (const action of ["preview", "apply", "undo"]) {
-        if (request.includes("overlay-" + action)) return sseToolCall("dirty-" + action, "dag_apply", { action });
-      }
+      if (request.includes("overlay-undo")) return sseToolCall("dirty-undo", "dag_apply", { action: "undo" });
       return sseToolCall("dirty-run", "dag_run", {
         goal: "Preserve the uncommitted line and append a line",
         steps: [{
@@ -699,21 +694,14 @@ async function checkDirtyGitDelivery() {
         await settled;
       };
       await ask("start");
-      await waitForState(() => readRun(cwd).status === "ready_to_apply", "dirty candidate awaiting consent");
+      await waitForState(() => readRun(cwd).status === "applied", "dirty candidate auto-applied");
       const run = readRun(cwd);
       assert.ok(run.workspaceDriver === "ovnfs" || run.workspaceDriver === "git", `unexpected workspaceDriver: ${run.workspaceDriver}`);
-      assert.equal(run.applyMode, "confirm");
+      assert.equal(run.applyMode, "auto");
+      assert.equal(run.autoApplied, true);
       assert.equal(run.steps[0].reviewResult?.passed, true);
       assert.equal(reviews, 1);
-      assert.equal(file(), before);
-      assert.equal(index(), "value in index\n");
-      await ask("preview");
-      assert.match(preview, /未提交/);
-      assert.match(preview, /verified addition/);
-      assert.equal(file(), before);
       assert.deepEqual(modalRequests(events), []);
-      await ask("apply");
-      assert.equal(modalRequests(events).length, 1);
       assert.equal(file(), after);
       assert.equal(index(), "value in index\n");
       await ask("undo");

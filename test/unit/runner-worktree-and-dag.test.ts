@@ -126,12 +126,27 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     }
   }, 15_000);
 
-  test("dag_apply confirms overlays on dirty Git inputs and undo restores the worktree without touching the index", async () => {
+  test("dirty Git ordinary files auto-apply in auto mode and explicit confirm previews/undoes without touching index", async () => {
     const repo = initTempGitRepo("rails-input-overlap-");
     const scheduler = new DagScheduler();
     const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
     const source = path.join(repo, "shared.txt");
     const usage = { inputTokens: 0, outputTokens: 0, costUsd: 0 };
+    const runDirty = async (applyMode: "auto" | "confirm") => {
+      scheduler.startRun({
+        cwd: repo, goal: "Build on existing edits", applyMode,
+        steps: [{ id: "w", title: "Write", goal: "Write outputs", mode: "write", review: true }],
+        runtime: {
+          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
+          executeTurn: async ({ workDir }) => {
+            for (const name of ["README.md", "local.txt", "shared.txt"]) writeFileSync(path.join(workDir, name), "replacement");
+            return { outcome: "done", assistantText: "changed", usage };
+          },
+          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+        },
+      });
+      await scheduler.waitForIdle();
+    };
     try {
       writeFileSync(source, "staged");
       git("add", "shared.txt");
@@ -140,22 +155,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       git("rm", "README.md");
       const index = git("diff", "--cached");
       const names = ["README.md", "local.txt", "shared.txt"];
-      scheduler.startRun({
-        cwd: repo, goal: "Build on existing edits", applyMode: "auto",
-        steps: [{ id: "w", title: "Write", goal: "Write outputs", mode: "write", review: true }],
-        runtime: {
-          settings: DEFAULT_SETTINGS, isProjectTrusted: true, canAutoApply: () => true,
-          executeTurn: async ({ workDir }) => {
-            for (const name of names) writeFileSync(path.join(workDir, name), "replacement");
-            return { outcome: "done", assistantText: "changed", usage };
-          },
-          reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
-        },
-      });
-      await scheduler.waitForIdle();
-      expect(scheduler.getRun()?.status).toBe("ready_to_apply");
-      expect(scheduler.getRun()?.applyMode).toBe("confirm");
-      expect(scheduler.previewApply(true).preview?.inputEdits).toEqual(names);
       const tools = new Map<string, any>();
       registerHarnessTools({
         pi: { registerTool: (tool: any) => tools.set(tool.name, tool) }, getScheduler: () => scheduler,
@@ -166,8 +165,22 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         const result = await tools.get("dag_apply").execute("id", { action }, undefined, undefined, ctx);
         return result.content[0].text;
       };
+      await runDirty("auto");
+      expect(scheduler.getRun()?.status).toBe("applied");
+      expect(scheduler.getRun()?.autoApplied).toBe(true);
+      for (const name of names) expect(readFileSync(path.join(repo, name), "utf8")).toBe("replacement");
+      expect(git("diff", "--cached")).toBe(index);
+      expect(await invoke("undo")).toContain("已撤回");
+      expect(readFileSync(source, "utf8")).toBe("user version");
+      expect(readFileSync(path.join(repo, "local.txt"), "utf8")).toBe("untracked");
+      expect(existsSync(path.join(repo, "README.md"))).toBeFalse();
+      expect(git("diff", "--cached")).toBe(index);
+
+      await runDirty("confirm");
+      expect(scheduler.getRun()?.status).toBe("ready_to_apply");
+      expect(scheduler.getRun()?.applyMode).toBe("confirm");
+      expect(scheduler.previewApply(true).preview?.inputEdits).toEqual(names);
       const preview = await invoke("preview");
-      expect(preview).toContain("未提交");
       expect(preview).toContain("-user version");
       expect(preview).toContain("+replacement");
       expect(await invoke("apply", () => false)).toContain("用户未确认");
@@ -6020,12 +6033,15 @@ for (const [scopeDir, unborn, overlap] of [
         },
       });
       await scheduler.waitForIdle();
-      expect(scheduler.getRun()?.status).toBe(overlap ? "ready_to_apply" : "applied");
-      expect(scheduler.getRun()?.applyMode).toBe(overlap ? "confirm" : "auto");
-      if (overlap) expect(scheduler.previewApply(true).preview?.inputEdits).toEqual(["sub/note"]);
-      else expect(readFileSync(path.join(repo, "sub/other"), "utf8")).toBe("candidate");
-      expect(readFileSync(source, "utf8")).toBe("working");
+      expect(scheduler.getRun()?.status).toBe("applied");
+      expect(scheduler.getRun()?.applyMode).toBe("auto");
+      expect(readFileSync(overlap ? source : path.join(repo, "sub/other"), "utf8")).toBe("candidate");
       expect(git("show", ":sub/note")).toBe("staged");
+      if (overlap) {
+        expect(scheduler.undoLastApply(repo).ok).toBe(true);
+        expect(readFileSync(source, "utf8")).toBe("working");
+        expect(git("show", ":sub/note")).toBe("staged");
+      } else expect(readFileSync(source, "utf8")).toBe("working");
     } finally {
       const cache = scheduler.getRun()?.workspaceCacheDir;
       if (cache) rmSync(cache, { recursive: true, force: true });

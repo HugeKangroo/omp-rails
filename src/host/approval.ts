@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ReconciliationDecision } from "../core/decisions.ts";
+import { isHardApprovalGovernancePath, isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { isGuidedMode, type RailsMode, type RunState, type StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
@@ -11,12 +12,37 @@ import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
 
 interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[]; summary?: string;
-  docDriftSummary?: string; inputEdits?: readonly string[]; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
+  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 interface HostApplyApprovalResult { approved: boolean; reason?: string; }
 interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
+const RUN_TEMPLATE_LABELS: Record<string, string> = {
+  investigate: "启动隔离调研", action: "启动外部操作任务", refactor: "启动隔离重构", swarm_explore: "启动多方案并行探索",
+};
+const CONTROL_ACTION_LABELS: Record<string, string> = {
+  status: "查看后台任务进度", steer: "向运行中步骤补充要求", pause: "暂停后台任务", resume: "继续后台任务",
+  extend: "追加后续步骤", answer: "转交你的决定", select: "选定采用方案", cancel: "取消后台任务",
+};
+const APPLY_ACTION_LABELS: Record<string, string> = {
+  preview: "预览隔离区改动差异", apply: "将已验证的隔离改动写入工作区",
+  undo: "撤回上一次写入的改动", discard: "放弃隔离区改动（不改本地文件）",
+};
+const trimText = (raw: unknown): string => (typeof raw === "string" ? raw.trim() : "");
+export function formatRunApprovalDetails(args: Record<string, unknown>): string {
+  const head = Array.isArray(args?.steps) ? `启动隔离任务（共 ${args.steps.length} 步）` : (RUN_TEMPLATE_LABELS[trimText(args?.template)] ?? "启动隔离任务");
+  const goal = trimText(args?.goal).slice(0, 120);
+  return goal ? `${head}：${goal}` : head;
+}
+export function formatControlApprovalDetails(args: Record<string, unknown>): string {
+  const step = trimText(args?.stepId), detail = trimText(args?.answer || args?.message || args?.reason).slice(0, 100);
+  return [CONTROL_ACTION_LABELS[trimText(args?.action)] ?? "控制后台任务", step && `步骤 ${step}`, detail].filter(Boolean).join(" · ");
+}
+export function formatApplyApprovalDetails(args: Record<string, unknown>): string {
+  const firstLine = trimText(args?.summary).split(/\r?\n/)[0]?.slice(0, 80) ?? "", runId = trimText(args?.runId);
+  return [APPLY_ACTION_LABELS[trimText(args?.action)] ?? "处理隔离区改动", firstLine || (runId && `计划 ${runId}`)].filter(Boolean).join(" · ");
+}
 export interface SensitivePreviewRecord { epoch: number; runId: string; sig: string; turn: number; }
 const candidateApprovalSig = (run: RunState, scope: SensitiveScope, changed: readonly string[]): string =>
   JSON.stringify([run.cwd, run.runId, run.revision ?? 0, run.baseCommit, run.candidateCommit, sensitiveKey(scope), changed]);
@@ -67,30 +93,46 @@ function summarizeActionReceipt(step: StepState): string {
   return (lines.slice(-2).join(" | ") || raw).replace(/\s+/g, " ").slice(0, 160);
 }
 function formatActionStepBody(step: StepState, prompt: string): string {
-  const detail = actionPauseDetail(step), receipt = summarizeActionReceipt(step);
-  return [`原因：该外部操作为防重复执行已暂停${detail ? `（${detail}）` : ""}`, ...(receipt ? [`上次记录：${receipt}`] : []), prompt].join("\n");
+  const detail = actionPauseDetail(step), receipt = summarizeActionReceipt(step), goal = step.goal?.trim();
+  const reason = `原因：步骤「${step.title}」是一次性外部操作，系统无法自动判断外部是否已生效，为防重复提交已暂停${detail ? `（${detail}）` : ""}`;
+  return [
+    reason, ...(goal && goal !== step.title.trim() ? [`动作目标：${goal.replace(/\s+/g, " ").slice(0, 140)}`] : []),
+    ...(receipt ? [`上次记录：${receipt}`] : []), prompt,
+  ].join("\n");
 }
 function describeApplyConfirmReason(input: HostApplyApprovalInput): string {
-  if (input.sensitiveFiles.length > 0) {
-    const linkNote = input.sensitiveLinks?.length ? `（映射：${input.sensitiveLinks.join(", ")}）` : "";
-    return `改到项目规则/配置（${input.sensitiveFiles.join(", ")}${linkNote}），会影响后续 AI 行为`;
+  const hard: string[] = [], rules: string[] = [], custom: string[] = [], parts: string[] = [];
+  for (const f of input.sensitiveFiles) {
+    (isHardApprovalGovernancePath(f) ? hard : isRuleOrSpecDocPath(f) ? rules : custom).push(f);
   }
-  if (input.inputEdits?.length) return `将叠加在你未提交的修改上（${formatFileList(input.inputEdits)}）`;
-  return input.run.autoApplyHoldReason || "本次设为手动确认后写入";
+  if (hard.length) parts.push(`涉及项目插件或模型指令配置（${hard.join(", ")}），生效后会改变本项目的校验或权限规则`);
+  if (rules.length) parts.push(`包含你本轮未直接点名的项目规范或需求文档（${rules.join(", ")}），需确认是否采纳这些规则改动`);
+  if (custom.length) parts.push(`触及本项目设为「写入前必审」的关键文件（${custom.join(", ")}）`);
+  if (input.sensitiveLinks?.length) parts.push(`目标路径关联受保护文件（映射：${input.sensitiveLinks.join(", ")}）`);
+  if (parts.length) return parts.join("；");
+  if (input.unrestorableFiles?.length) return `包含超出自动备份上限的大文件（${formatFileList(input.unrestorableFiles, 6)}），写入后无法一键撤回`;
+  return input.run.autoApplyHoldReason || "本次按「先预览确认再写入」模式执行";
 }
-
 function cleanApprovalSummary(raw?: string): string {
   return raw ? raw.trim().replace(/\n{3,}/g, "\n\n").slice(0, 900) : "";
 }
+function fallbackApplySummary(run: RunState): string {
+  const items = (run.steps ?? []).filter((s) => s.mode === "write" && s.status === "passed").slice(0, 5).map((s) => {
+    const line = s.summary?.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `${s.title}：${s.goal}`;
+    return `- ${line.replace(/\s+/g, " ").slice(0, 140)}`;
+  });
+  return items.length ? items.join("\n") : (run.goal?.trim() ? `- ${run.goal.trim().slice(0, 200)}` : "");
+}
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   const hasSensitive = input.sensitiveFiles.length > 0, title = hasSensitive ? "确认写入受保护文件" : "确认写入本地改动";
-  const lines = [`原因：${describeApplyConfirmReason(input)}`, `改动（${input.changedFiles.length} 个文件）：${formatFileList(input.changedFiles, 12)}`];
-  const summary = cleanApprovalSummary(input.summary);
+  const lines = [`为什么需要你确认：${describeApplyConfirmReason(input)}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 12)}`];
+  const summary = cleanApprovalSummary(input.summary) || fallbackApplySummary(input.run);
   if (summary) lines.push(`变更要点：\n${summary}`);
-  if (hasSensitive && input.inputEdits?.length) lines.push(`叠加未提交文件：${formatFileList(input.inputEdits)}`);
-  if (input.unverified?.length) lines.push(`未核验（${input.unverified.length} 项）：${formatFileList(input.unverified, 3)}`);
-  if (input.unrestorableFiles?.length) lines.push(`⚠️ 不可一键撤回：${input.unrestorableFiles.join(", ")}（请先自行备份）`);
-  lines.push(input.unrestorableFiles?.length ? "点 Yes：写入本地文件（上述文件不可自动撤回）；点 No：保持原样。" : "点 Yes：写入本地文件；点 No：保持原样。");
+  if (input.unverified?.length) lines.push(`待人工目检（${input.unverified.length} 项未自动核验）：${formatFileList(input.unverified, 3)}`);
+  if (input.unrestorableFiles?.length) lines.push(`⚠️ 无法一键撤回：${input.unrestorableFiles.join(", ")}（超出自动备份上限，确认前请先自行备份）`);
+  lines.push(input.unrestorableFiles?.length
+    ? "点 Yes（同意写入）：写入上述文件（注意：上述超大文件无法自动撤回）；点 No（暂不写入）：不改任何现有文件，改动继续保留在隔离区。"
+    : "点 Yes（同意写入）：写入上述文件（原件已自动备份，写入后随时可说「撤回刚才的改动」一键还原）；点 No（暂不写入）：不改任何现有文件，改动继续保留在隔离区。");
   return promptHostConfirm(ctx, {
     title, body: lines.join("\n"),
     noUiReason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
@@ -106,7 +148,7 @@ const RETRY_CANCEL_REASON = "重新开放外部操作已取消（rejected_by_use
 export async function verifyHostActionRetryApproval(ctx: any, _run: RunState, step: StepState, _answer: string): Promise<HostApplyApprovalResult> {
   return promptHostConfirm(ctx, {
     title: `确认重新执行「${step.title}」`,
-    body: formatActionStepBody(step, "点 Yes：重新执行（若上次已生效会导致重复操作）；点 No：继续暂停。"),
+    body: formatActionStepBody(step, "点 Yes：重新执行该操作（若上次其实已成功，会产生重复提交）；点 No：保持暂停，不重复执行。"),
     noUiReason: RETRY_NO_UI_REASON, cancelReason: RETRY_CANCEL_REASON,
     errorReason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。",
   });
@@ -115,8 +157,8 @@ async function confirmExternalFallback(
   ctx: any, step: StepState, allowRetry: boolean, kept: (msg?: string) => HostReconciliationResult,
 ): Promise<HostReconciliationResult> {
   const prompt = allowRetry
-    ? "点 Yes：重新执行（可能重复操作）；点 No：继续暂停。"
-    : "点 Yes：标记已完成并继续后续（不重跑）；点 No：继续暂停。";
+    ? "点 Yes：重新执行该操作（若上次其实已成功，会产生重复提交）；点 No：保持暂停。"
+    : "点 Yes：标记已完成并继续后续（不重跑）；点 No：保持暂停。";
   const title = allowRetry ? `确认重新执行「${step.title}」` : `确认「${step.title}」已生效`;
   if ((await ctx.ui.confirm(title, formatActionStepBody(step, prompt))) === true) return { decision: allowRetry ? "retry" : "confirmed" };
   return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
@@ -130,11 +172,11 @@ export async function verifyHostExternalReconciliation(
       : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。";
     return { decision: "keep_paused", reason };
   }
-  const optDone = "已确认生效，继续后续步骤（不重跑）", optRetry = "确认未生效，重新执行（可能重复操作）";
-  const optKeep = "先保持暂停", optCancel = "取消本次任务";
+  const optDone = "已确认外部已生效 → 标记完成并继续后续步骤（不重跑）", optRetry = "确认外部未生效 → 重新执行一次（若已生效会重复操作）";
+  const optKeep = "暂不确定 → 先保持暂停", optCancel = "放弃并取消本次任务";
   const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
   const detail = actionPauseDetail(step), receiptText = summarizeActionReceipt(step);
-  const title = `请核实「${step.title}」的外部执行结果\n原因：为防重复操作已暂停${detail ? `（${detail}）` : ""}${receiptText ? `\n上次记录：${receiptText}` : ""}`;
+  const title = `请核实外部操作「${step.title}」是否已在外部生效\n原因：该操作不宜自动重放，为防重复操作已暂停${detail ? `（${detail}）` : ""}${receiptText ? `\n上次记录：${receiptText}` : ""}`;
   try {
     if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, step, allowRetry, kept);
     const choices = allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]);

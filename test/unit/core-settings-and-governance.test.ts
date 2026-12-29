@@ -741,6 +741,20 @@ describe("core/settings, governance & knowledge-audit", () => {
         planTexts: ["Implement feature per SPEC.md"], writeStepTexts: ["Create src/feature.ts"],
       })).toEqual(["SPEC.md"]);
 
+      // Natural Chinese aliases work for planned updates while keeping cross-file guards intact:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md"],
+        planTexts: ["请把这条写进开发规范"], writeStepTexts: ["Update AGENTS.md"],
+      })).toEqual([]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["docs/spec/auth.md"],
+        planTexts: ["同步更新需求文档"], writeStepTexts: ["Update docs/spec/auth.md"],
+      })).toEqual([]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["CLAUDE.md"],
+        planTexts: ["更新项目规范"], writeStepTexts: ["更新 AGENTS.md"],
+      })).toEqual(["CLAUDE.md"]);
+
       // Hard approval files (.omp/plugin-overrides.json, .omp/model-instructions/**, requireApproval: true) always hold:
       expect(collectAutoApplyApprovalHolds({
         cwd: dir, isProjectTrusted: true, changedFiles: [".omp/plugin-overrides.json", ".omp/model-instructions/m.md", "docs/custom.md"],

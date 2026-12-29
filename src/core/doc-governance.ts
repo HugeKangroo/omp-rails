@@ -48,13 +48,19 @@ export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
   return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm));
 }
-function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
+const RULE_DOC_ALIAS_RE = /(?:项目|开发|协作|仓库|AI|Agent)\s*(?:规范|规则|准则|指南|指令)/i;
+const SPEC_DOC_ALIAS_RE = /(?:需求|产品|功能|技术|系统)\s*(?:真源|规格|规范|文档|说明)|规格(?:说明书|文档)/;
+function mentionsPlannedRuleOrSpec(text: string, normPath: string, allowNaturalAlias = false): boolean {
   if (!text) return false;
   if (isInstructionBasename(normPath)) {
-    return path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md" ? /\bclaude\.md\b/i.test(text) : /\bagents\.md\b/i.test(text);
+    const isClaude = path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md";
+    const hasClaude = /\bclaude\.md\b/i.test(text), hasAgents = /\bagents\.md\b/i.test(text);
+    if (isClaude ? hasClaude : hasAgents) return true;
+    return allowNaturalAlias && !(isClaude ? hasAgents : hasClaude) && RULE_DOC_ALIAS_RE.test(text);
   }
   if (!isSpecDocPath(normPath)) return false;
-  return /(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text) || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text);
+  if (/(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text) || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text)) return true;
+  return allowNaturalAlias && SPEC_DOC_ALIAS_RE.test(text);
 }
 export function collectAutoApplyApprovalHolds(input: {
   cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean;
@@ -64,8 +70,8 @@ export function collectAutoApplyApprovalHolds(input: {
   const holds = new Set<string>([...(gov.sensitiveLinks ?? []), ...(gov.hardApprovalFiles ?? [])]);
   for (const file of gov.sensitiveFiles) {
     if (holds.has(file) || !isRuleOrSpecDocPath(file)) continue;
-    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
-    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
+    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file, true));
+    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file, true));
     if (!(inRun && inStep)) holds.add(file);
   }
   return [...holds].sort();

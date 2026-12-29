@@ -4,7 +4,7 @@ import { parentEscapesWorkspace, readOptionalText, resolveSafeScopeDir } from ".
 import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import {
-  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, filterUserInputEdits, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
+  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
   restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
 } from "./fs-diff.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, markUnsatisfiableRunSteps, projectSafeRunStatus } from "./run-store.ts";
@@ -162,12 +162,9 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, o
   return runInspect((candidateDir) => {
     const rawPreview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { omitPatch: options?.omitPatch, candidateDir }) : null;
     const projectRelFiles = rawPreview ? workspace.toProjectRelPaths(run, rawPreview.changedFiles) : [];
-    const userInputEdits = rawPreview?.inputEdits?.length ? filterUserInputEdits(run.cwd, workspace.toProjectRelPaths(run, rawPreview.inputEdits)) : [];
-    const diffStat = rawPreview && !options?.omitPatch && userInputEdits.length
-      ? [`叠加到未提交的文件，需确认：${userInputEdits.join(", ")}`, rawPreview.diffStat].filter(Boolean).join("\n")
-      : (rawPreview?.diffStat ?? "");
+    const inputEdits = rawPreview?.inputEdits?.length ? workspace.toProjectRelPaths(run, rawPreview.inputEdits) : [];
     const preview = rawPreview
-      ? { changedFiles: projectRelFiles, diffStat, diffPatch: rawPreview.diffPatch, truncated: rawPreview.truncated, ...(userInputEdits.length ? { inputEdits: userInputEdits } : {}) }
+      ? { changedFiles: projectRelFiles, diffStat: rawPreview.diffStat, diffPatch: rawPreview.diffPatch, truncated: rawPreview.truncated, ...(inputEdits.length ? { inputEdits } : {}) }
       : null;
     const governance = inspectRunGovernance(run, isProjectTrusted, projectRelFiles, candidateDir);
     const unrestorableFiles = rawPreview?.changedFiles.length
@@ -232,7 +229,7 @@ function applyBarrier(run: RunState, approved: ApprovedApplyTarget, isProjectTru
   if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。`;
 }
 function finalizeApply(
-  run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>, autoApplied: boolean,
+  run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>,
 ) {
   const { meta, expected, preBackups } = undo;
   let error: string | undefined;
@@ -245,7 +242,7 @@ function finalizeApply(
       else if (!touched) untouched.push(b.relPath);
       else { b.after = after; written.push(b.relPath); }
     }
-    if (!unknown.length) saveApplyUndoRecord(run.cwd, { ...meta, autoApplied: autoApplied && applied.ok }, preBackups.filter((b) => b.after), true);
+    if (!unknown.length) saveApplyUndoRecord(run.cwd, meta, preBackups.filter((b) => b.after), true);
     if (!applied.ok || unknown.length) {
       const list = (paths: string[]) => workspace.toProjectRelPaths(run, paths).join(", ") || "无";
       error = `写回异常（${applied.error ?? "写后指纹与候选不符"}）。已写：${list(written)}。未写：${list(untouched)}。状态不明：${list(unknown)}。已保留备份，请核对磁盘，切勿重复写回。`;
@@ -262,7 +259,7 @@ function collectRunApprovalHolds(
   return collectAutoApplyApprovalHolds({
     cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot: candidateDir,
     changedFiles, isProjectTrusted, governance, planTexts: brief ? [brief] : [],
-    writeStepTexts: passedWriteSteps(run).map((s) => `${s.title}\n${s.goal}`),
+    writeStepTexts: passedWriteSteps(run).map((s) => [s.title, s.goal, s.instructions, ...(s.acceptance ?? [])].filter(Boolean).join("\n")),
   });
 }
 function checkPatchApproval(
@@ -319,7 +316,7 @@ export function executeRunApply(
       run.status = "ready_to_apply"; onBeforePatch?.();
       return fail(applied.error ?? "写回失败。");
     }
-    const finalized = finalizeApply(run, undo, applied, Boolean(canAutoApply));
+    const finalized = finalizeApply(run, undo, applied);
     shouldCleanup = finalized.shouldCleanup;
     clearRunCandidate(run);
     run.status = finalized.error ? "apply_failed" : "applied"; run.error = finalized.error; run.appliedFiles = finalized.appliedFiles;
@@ -352,7 +349,6 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     let previewRes: ApplyPreviewResult;
     try { previewRes = buildRunApplyPreview(run, isProjectTrusted, { omitPatch: true }); }
     catch (err) { return hold(errText(err)); }
-    if (previewRes.preview?.inputEdits?.length) { run.applyMode = "confirm"; return hold("候选叠加在未提交的改动上，请先预览并确认"); }
     const changed = previewRes.preview?.changedFiles ?? [], drift = workspace.checkWorkspaceBaselineDrift(run, changed);
     if (drift) return hold(drift);
     if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);

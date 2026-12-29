@@ -9,7 +9,7 @@ import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
 import { collectRunUnverifiedNotes, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
 import { resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
 import {
-  checkSensitiveApplyBarrier, confirmCandidateApply, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
+  checkSensitiveApplyBarrier, confirmCandidateApply, formatApplyApprovalDetails, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
   type DirectModeController, type SensitivePreviewRecord,
 } from "./approval.ts";
 import { syncHostPoolStatusUi, syncHostStatusUi } from "./status-ui.ts";
@@ -114,7 +114,7 @@ function formatPreviewDiffLines(
   const mustReview = [...governance.sensitiveFiles, ...(governance.sensitiveLinks ?? []), ...(preview.inputEdits ?? [])];
   const patchPath = offloadPreviewPatch(run.cwd, run.runId, preview.diffPatch);
   const focusedPatch = filterApprovalDiffPatch(preview.diffPatch, mustReview, run.scopeDir);
-  if (focusedPatch) out.push(`需逐行确认改动详情（受保护/叠加未提交文件）:\n${focusedPatch}`);
+  if (focusedPatch) out.push(`需重点核对的改动详情:\n${focusedPatch}`);
   if (patchPath) out.push(`完整差异文件（普通文件已通过独立复核，直接将此路径提供给用户按需查阅，主会话无需通读全文）：${patchPath}`);
   return out;
 }
@@ -171,7 +171,7 @@ async function handleApplyCommit(
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
     ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles, summary,
-    ...governance, inputEdits: preview?.inputEdits, unverified: collectRunUnverifiedNotes(cur),
+    ...governance, unverified: collectRunUnverifiedNotes(cur),
   });
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   const res = scheduler.applyChanges(isTrusted, gate.approved);
@@ -212,17 +212,16 @@ async function handleApplyDiscard(scheduler: DagScheduler, finish: () => void) {
 }
 export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();
+  const str = (d: string) => kit.str?.(d) ?? { type: "string", description: d };
   return {
     name: "dag_apply", label: "Apply Background Changes", loadMode: "essential" as const,
     approval: (args: Record<string, unknown>) => (args?.action === "preview" ? "read" as const : "write" as const),
-    formatApprovalDetails: (args: Record<string, unknown>) => [args?.action && `action=${args.action}`, args?.runId && `runId=${args.runId}`].filter(Boolean).join(" · "),
+    formatApprovalDetails: formatApplyApprovalDetails,
     description: "Preview, confirm-apply, undo, or discard isolated dag_run workspace changes (pass runId when 2+ plans coexist).",
     parameters: kit.obj({
       action: kit.en(["preview", "apply", "undo", "discard"]),
-      runId: kit.str?.("Optional target runId when 2+ plans coexist in this session.")
-        ?? { type: "string", description: "Optional target runId when 2+ plans coexist in this session." },
-      summary: kit.str?.("Optional for action='apply': concise, uncompressed plain-language summary of actual changes and why confirmation is needed.")
-        ?? { type: "string", description: "Optional plain-language change summary for action='apply'." },
+      runId: str("Optional target runId when 2+ plans coexist in this session."),
+      summary: str("For action='apply': pass concise plain-language change points and why confirmation is needed."),
     } as Record<string, any>, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);
