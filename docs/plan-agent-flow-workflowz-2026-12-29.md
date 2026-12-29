@@ -2,7 +2,7 @@
 
 > **状态说明（区分约定与事实）**：本文为 **架构演进规划与防退化总账**。
 > - **重构前基线**：`omp-rails@0.16.3`（`8bd2f48`）。
-> - **已落地状态（本地提交，未发布）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 Flow Graph `when`/`Brain` `replan`/`.omp/flows/*.md` + 内层 `%load .omp/workflows/*` + 体检扩展）与 Phase 4（活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）已全部落地并过门禁；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
+> - **已发布状态（v0.17.0）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 Flow Graph `when`/`Brain` `replan`/`.omp/flows/*.md` + 内层 `%load .omp/workflows/*` + 体检扩展）、Phase 4（`fe24b05` 活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）及收口补齐（`cfcec98` `output`/replan schema、`.omp/flows` 自动发现、`externalPaths.read` 门禁与孙代 `AgentGrant` 交集）已全部随 `omp-rails@0.17.0` 发布；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
 > - **重构铁律**：任一阶段动代码前与合入前，必须逐项核对第 1.5 节 **Agent 第一性收益代价标尺** 与第 8 节 **`P-01..P-16` 提示词契约表**、`F-01..F-22` 功能护栏表，先补齐等价正反回归测试再删旧实现，严禁静默偏移或丢失既有能力。
 
 相关真源：[AGENTS.md](../AGENTS.md) · [运行架构](architecture.md) · [OMP 宿主边界](omp-host-contract.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [OMP 推荐配置](omp-recommended-config.md) · [README.md](../README.md)
