@@ -27,7 +27,7 @@
 
 | 优先级 | 沉淀载体 | 适用什么 | 核心约束 |
 | --- | --- | --- | --- |
-| **1（最高）** | **可复现脚本 / 配置 / 机械校验器**（如 `scripts/`、`.omp/plugin-overrides.json` 的 `fastVerifyCommands` 与 `docSyncRules`） | 一切能确定性执行、转换、核验或兜底的逻辑（格式检查、数据清洗、构建、静态门禁、样本断言等） | 必须有明确输入/输出与可失败反例；不依赖模型“自觉遵守”，Flash 类次级模型也能 100% 稳定复跑 |
+| **1（最高）** | **可复现脚本 / 声明式流程 / 配置 / 机械校验器**（如 `scripts/`、`.omp/flows/*.md`、`.omp/workflows/*.js|py`、`.omp/plugin-overrides.json` 的 `fastVerifyCommands` 与 `docSyncRules`） | 一切能确定性执行、编排、转换、核验或兜底的逻辑（格式检查、多步流程拓扑与权限上限、内层批处理脚本、静态门禁等） | 必须有明确输入/输出与可失败反例；不依赖模型“自觉遵守”，Flash 类次级模型也能 100% 稳定复跑 |
 | **2** | **单一真源文档（统一两层渐进结构）**（`SPEC.md` / `docs/SPEC.md` 需求真源；`README.md` 与 `docs/` 技术/架构文档） | **需求真源**只记人机共识的「目标 / 非目标 / 可观察功能与验收标准 / 全局约束 / 状态标记（已验收 vs 计划中）+ 末尾 3–5 条关键变更决策」（不写实现 `How`、版本靠 Git 历史）；**技术文档**记架构口径、术语表与验证边界 | 全部活文档统一遵循**两层渐进**：初期单文件不过度预拆，超行数预算后拆为「第 1 层薄总纲/索引 → 第 2 层按需子文档（如 `docs/spec/<domain>.md`、`docs/<topic>.md`，绝不拆第 3 层）」且按需只读相关子文档；唯一区分仅在修改权（`SPEC.md`/`docs/SPEC.md`/`docs/spec/**` 属人主权强审批，绝不私自修改） |
 | **3** | **极简 `AGENTS.md`（瘦地图 + 强指针）** | 跨任务通用硬边界、禁区、项目入口命令，以及**触发指针表**（“做 X 事之前必须先读 Y 文档 / 跑 Z 脚本”） | 每轮常驻上下文（高 Context Load），必须设行数预算；每句话须通过 **No-Op Test**（删掉不改变模型行为就删） |
 | **4（最谨慎，默认不建）** | **按需加载的交互/决策 SOP（Skill）** | **仅限**同时满足以下条件的流程：① 高频重复；② 无法脚本化（需要多步人机对齐、追问节奏或主观评审）；③ 写入 `AGENTS.md` 会严重污染常驻上下文 | 须带精准触发描述、受控体量（超长参考拆分）、写前去重与真人审批；单次任务结论与确定性逻辑一律不得写成 Skill |
@@ -83,10 +83,10 @@
 
 ### 已落地能力
 - **后台子会话**。[会话执行器](../src/runner/step-executor.ts) 每次尝试新建会话，传入 `memoryEnabled: false`，并通过可用的宿主设置接口请求关闭记忆后端、自动学习和 Advisor。工具可用性取决于宿主挂载、步骤模式和专员声明。第 3 节关于全局写入的要求仍需宿主能力配合，不能据此假定插件已逐一拦截所有相关工具。
-- **规范文件与需求核对**。[治理检查](../src/core/doc-governance.ts) 识别内建保护路径、软链映射和项目自定义审批项。受保护改动禁止直接覆写（含原生 `task` 子代理）与自动写回，须先在 `dag_apply(action="preview")` 中高亮展示差异，再调用 `dag_apply(action="apply")` 由宿主交互确认弹窗拍板写回（无 UI 环境自动拒绝）。写回前在锁内重核规则与映射。
+- **规范文件与需求核对**。[治理检查](../src/core/doc-governance.ts) 识别内建保护路径（含 `.omp/flows/**`、`.omp/workflows/**`）、软链映射和项目自定义审批项。受保护改动禁止直接覆写（含原生 `task` 子代理）且必经独立盲审；其中 `.omp/plugin-overrides.json`、`.omp/model-instructions/**`、`requireApproval: true`、软链别名及未声明夹带的规范改动禁止自动写回，须先 `dag_apply(action="preview")` 再 `dag_apply(action="apply", summary="...")` 经宿主确认弹窗拍板（无 UI 自动拒绝）；`.omp/skills/**`、`.omp/agents/**`、`.omp/flows/**`、`.omp/workflows/**` 及显式计划的 `AGENTS.md`/`CLAUDE.md`/`SPEC.md` 经校验与盲审通过后自动写回并在回复开头披露规则变化。写回前在锁内重核规则与映射。
 - **文档同步规则**。`docSyncRules` 的 `when` 匹配本次变更且没有任何 `docs` 路径随之变更时，提示检查文档。`requireApproval: true` 将 `docs` 匹配的路径列入强审批，即使这次没有改动 `when` 指定的源码。可信项目的自定义保护文件也必须复核。审批与复核均不能单独证明文档内容已经更新。
 - **需求文档**。已有 `SPEC.md` 或 `docs/SPEC.md` 时，主会话获得路径提示。[独立评审](../src/runner/blind-review.ts) 启动后，提示词要求在影响项目目标或用户行为时读取相关条款。仅存在需求文件不会强制启动盲审，系统也没有逐条核验评审是否实际读过这些条款。
-- **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、统一的活文档两层渐进防膨胀（`doc_oversized`：`SPEC.md`/`docs/SPEC.md > 300` 行、`README.md`/`docs/spec/** > 400` 行、其余非归档活文档 `> 500` 行，自动跳过 `archive/`、`adr/` 与带日期历史快照）、Markdown 相对路径死链与越界链接（含根目录 `SPEC.md`）、根目录散落野文档，以及 `.omp/skills/` 与 `.omp/agents/` 的纯防守只读卫生检查（缺 frontmatter、超长、近亲重复）。
+- **零成本项目知识库确定性体检**：[knowledge-audit.ts](../src/core/knowledge-audit.ts) 提供零 LLM 成本只读体检（`project_audit` 工具与 `/audit` 命令），检查 `AGENTS.md` 缺失/行数膨胀、统一的活文档两层渐进防膨胀（`doc_oversized`：`SPEC.md`/`docs/SPEC.md > 300` 行、`README.md`/`docs/spec/** > 400` 行、其余非归档活文档 `> 500` 行，自动跳过 `archive/`、`adr/` 与带日期历史快照）、Markdown 相对路径死链与越界链接（含根目录 `SPEC.md`）、根目录散落野文档、`.omp/skills/` 与 `.omp/agents/` 卫生，以及声明式 `.omp/flows/*.md`（schema、权限上限、并行写集重叠且豁免互斥 `when` 分支）和 `.omp/workflows/*` 脚本引用/行数检查。
 - **内置 SOP 克制原则与预算棘轮**：`skills/` 下严格收口为 **7 个**内置技能（由仓库门禁 `scripts/check-quality.ts` 机械锁死上限：总数 `<= 8`、自动触发 `<= 4`、单文件 `<= 80` 行、自动描述 `<= 220` 字符）：
   - **3 个自动按需触发**（自然语言直达，零日常干扰）：`interrogate`（只读：影响面 5 级安全证明 + Git 历史 `why` 考古 + 对抗审计 + SPEC 漂移核对）、`benchmark-check`（评测只读：性能/算法指标 7 连拷问；迭代爬山优化须走隔离 `dag_run` 或人工确认）、`product-ui-ux`（跨端美学与 UX 设计工作流：面向非设计师的产品参照系翻译、单屏小样竞优、审美克制与 UX 五态底线、Web/桌面/移动/TUI/图表实染看图自检与 `@vision` 盲审衔接）；
   - **4 个低频手动触发**（`disable-model-invocation: true`，0 常驻上下文）：`sharpen`（深度需求打磨与先对齐工作坊）、`doc-sync`（含重复错归类与红灯证伪转检查）、`skill-distill`、`unslop`。
@@ -104,4 +104,4 @@
 - **同题复测**。仓库中的 `docs/evidence/rails-review-retest-2026-12-16/README.md` 记录三模型的严格组与补充试验。相对 `3d1e53d`，最终版启动拒绝从 18/35 降到 2/14，完整交付仍为 8/12。七次对显式复核报告的追加审核累计 91.07 秒、约 0.039 美元。固定正反例盲审从 11/12 变为 10/12，未证明可安全取消终点复核。
 - **证据局限**。此前 81 次样本早于终点必审、主会话回复保留和工作区修正。本次抽检没有重跑完整矩阵，各轮不能合并推断成功率。后台复核范围、主会话汇报准确性、跨领域交付质量和返修成本须分别核对。
 - **补证和评审记录**。执行通过、独立评审通过和无未核验项分别判断。纯静态补查用 `read`（不允许 `verify`），需要运行本地测试、脚本或复算用隔离的 `check` 步骤（机械禁用写文件、MCP 与外部工具，不受上游未核验项阻塞）。可重试不代表没有副作用，存在缺口时不自动启动依赖它的外部操作（`action`）。新计划可明确引用上一份完整报告，按原件指纹核对。修复前后的同题结果、费用和盲审反例见仓库中的 `docs/evidence/rails-evidence-followup-2026-12-16/README.md`。
-- **跨行业动态审核标准（Rubric）与外层受控动态 Flow Graph + 内层原生 `Workflowz` 演进缺口 `[规划中]`**。代码、远端运维、3D/游戏资产、影视生成与深度调研等任务需要统一的事前 Rubric 协商（区分机器可证伪项与真人主观签收项）、只读全观测 `Reviewer`，以及可沉淀至第 1 层（可复现脚本/配置）的声明式 `.omp/flows/*.md` 与内层 `.omp/workflows/*.js|py` 编排入口；详细方案与防退化核对清单见 [架构演进规划](plan-agent-flow-workflowz-2026-12-29.md)。
+- **跨行业动态审核标准（Rubric）与受控动态 Flow Graph + 内层原生 `Workflowz` 已落地**。代码、远端运维、3D/游戏资产、影视生成与深度调研等任务已通过统一的事前/事前验尸 Rubric 推导（机器可证伪项与真人主观 `unverified[]` 分离）、只读全观测 `Reviewer`（`YieldTool` 结构化裁决）、5 维单调 `CapabilityGrant`、原生 `local://rails/<runId>/` 交接，以及可沉淀至第 1 层的 `.omp/flows/*.md`（`when` 条件边 + `Brain` `kind: "replan"`）与内层 `.omp/workflows/*.js|py`（`%load`）完整闭环；完整对照见 [架构演进规划](plan-agent-flow-workflowz-2026-12-29.md)。
