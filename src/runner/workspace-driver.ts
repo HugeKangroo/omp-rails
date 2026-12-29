@@ -122,9 +122,7 @@ function extractLegacyGitCandidate(repoRoot: string, baseRef: string): worktrees
   } finally { rmSync(idx, { force: true }); }
   return { worktreePath: dir, branchName: "/_internal/legacy-preview", baseCommit: baseRef };
 }
-export const createInternalWorkspace = (
-  run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string,
-): worktrees.WorktreeHandle =>
+export const createInternalWorkspace = (run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag?: string): worktrees.WorktreeHandle =>
   isOvnfsRun(run)
     ? ovnfsIso.ovnfsCreateWorkspace({ cacheDir: run.workspaceCacheDir!, kind, id: tag ?? kind, baseRef })
     : (gitIso.hasGitRunStore(run.workspaceCacheDir)

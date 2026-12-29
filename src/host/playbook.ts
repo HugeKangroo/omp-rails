@@ -175,13 +175,23 @@ export function isWakeupTailMessage(messages: unknown): boolean {
   const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
   return Boolean(last && (last.role === "custom" || extractContentText(last.content).includes("<system-notice>")));
 }
-export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | null, capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null): string | null {
+export function buildStaticPlaybookBlock(
+  mode: RailsMode, specPath?: string | null, capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null,
+  extra?: { flows?: ReadonlyArray<{ name: string; description: string }>; distinctBrain?: boolean },
+): string | null {
   if (!usesRailsPrompt(mode)) return null;
   const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；未拍板分叉先对齐或标 [待确认]，禁擅自脑补硬规则）。` : "";
   const capLine = capacity
     ? `\n并发池基线：单计划最多 ${capacity.maxOuterLanes} 路步骤并行（总子代理池 ${capacity.totalSubagentPool}），独立模块按真实边界一次派齐并行 steps（勿挤成单步）。`
     : "";
-  return `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}${specLine}${capLine}\n${PLAYBOOK_CLOSE_TAG}`;
+  const flowLine = extra?.flows?.length
+    ? `\n项目声明式流程（dag_run 传 flow="<name>" 复用）：${extra.flows.map((f) => `${f.name}（${f.description.slice(0, 60)}）`).join("；")}。`
+    : "";
+  const brainLine = extra?.distinctBrain
+    ? "\n已绑定独立规划模型：复杂多模块或需先探测再定拓扑的任务，调 dag_run 时传 replan=true 交由后台规划脑探测并动态展开并行步骤。"
+    : "";
+  const head = `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}`;
+  return `${head}${specLine}${capLine}${flowLine}${brainLine}\n${PLAYBOOK_CLOSE_TAG}`;
 }
 function formatVisibleRunsState(runs: readonly RunState[], deferBatch: boolean, poolBudget?: PoolBudget): string[] {
   const visible = runs.filter((r) => !["applied", "cancelled", "completed"].includes(r.status));

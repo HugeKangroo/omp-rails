@@ -4,6 +4,7 @@ import { deriveSubagentGrant } from "./core/capability-grant.ts";
 import { appendTailBlocksToMessages } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath, loadProjectImmutablePaths } from "./core/doc-governance.ts";
+import { listProjectFlowSummaries } from "./core/flow-loader.ts";
 import { normalizeSessionId } from "./core/paths.ts";
 import { evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand, isHarnessToolCall,
   isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision } from "./core/policy.ts";
@@ -15,6 +16,7 @@ import { createDirectModeController } from "./host/approval.ts";
 import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES,
   detectHostPromptAnchorDrift, isWakeupTailMessage, reconcileHostSystemPrompt } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostPoolStatusUi } from "./host/status-ui.ts";
+import { shouldPlanWithDistinctBrain } from "./host/tool-apply.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { SessionPlanPool } from "./runner/plan-pool.ts";
@@ -224,11 +226,14 @@ function guardGrandchildTool(pi: any, ev: any, ctx: any, cwd: string, trusted: b
   const live = lookupActiveChildScope(ctx);
   const workDir = live?.workDir ?? cwd;
   const immutablePaths = live?.immutablePaths ?? loadProjectImmutablePaths(cwd, trusted);
-  const grant = live?.grant ? deriveSubagentGrant(live.grant, undefined, live.readOnlyAgents) : undefined;
+  const subName = typeof ctx?.agent?.name === "string" ? ctx.agent.name.trim().toLowerCase() : "";
+  const subOverride = subName ? live?.agentGrants?.get(subName) : undefined;
+  const grant = live?.grant ? deriveSubagentGrant(live.grant, subOverride, live.readOnlyAgents) : undefined;
   return dispatchPolicyDecision(evaluateToolPolicy({
     actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted, mode: "rails", directActive: true,
     stepMode: live?.stepMode ?? "write", readOnlyRepair: live?.readOnlyRepair, immutablePaths, readOnlyAgents: live?.readOnlyAgents,
     ...(grant ? { grant, explicitExternalMutating: live?.explicitExternalMutating } : {}),
+    ...(live?.allowedReadRoots ? { allowedReadRoots: live.allowedReadRoots } : {}),
   }));
 }
 function maybeNativeAsyncTaskHint(ev: any, ctx: any, deps: { isDirectActive: () => boolean; loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings }, cwd: string) {
@@ -376,7 +381,8 @@ export default function railsExtension(pi: any): void {
     if (isRetry) runs = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     promptDrift.observe(settings.mode, ev?.systemPrompt, ctx);
     const cap = getOmpSettings(pi) ? resolveHostPoolBudget(pi, settings.parallelism, ctx?.model, { ignoreLoad: true }) : null;
-    const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey), cap);
+    const extra = { flows: listProjectFlowSummaries(repoKey, resolveProjectTrust(ctx, cwd)), distinctBrain: shouldPlanWithDistinctBrain(pi, settings, ctx) };
+    const block = buildStaticPlaybookBlock(settings.mode, findProjectSpecPath(repoKey), cap, extra);
     const nextPrompt = reconcileHostSystemPrompt(ev?.systemPrompt, settings.mode, block);
     return nextPrompt !== ev?.systemPrompt ? { systemPrompt: nextPrompt } : undefined;
   });

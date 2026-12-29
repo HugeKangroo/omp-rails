@@ -35,7 +35,8 @@ const DAG_RUN_DESCRIPTION =
   + "single-step read fan-out in inner M; `template='swarm_explore'` for competing tries). "
   + "Continuation/overlapping writes -> `dag_control(action='extend'|'steer')`.\n"
   + `- Unrelated task while running: check slots (max ${MAX_CONCURRENT_PLANS} plans, shared lanes & inner M) & write scopes — launch a separate \`dag_run\` if disjoint (\`maxConcurrency\` for heavy builds).\n`
-  + "- Keep dispatch contracts concise (outcomes, not scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` (retryable=false ONLY for one-time irreversible mutations).\n"
+  + "- Keep dispatch contracts concise (outcomes, not scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` "
+  + "(retryable=false ONLY for one-time irreversible mutations). Use flow='<name>' for .omp/flows or replan=true.\n"
   + "- End turn after dispatch (auto-wakeup); never kill via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {

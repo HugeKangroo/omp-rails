@@ -14,6 +14,8 @@ export const REPLAN_OUTPUT_SCHEMA = {
         properties: { id: { type: "string" }, title: { type: "string" }, goal: { type: "string" } },
         optionalProperties: {
           kind: { enum: ["step", "replan"] }, mode: { enum: ["read", "check", "action", "write"] },
+          when: { properties: { step: { type: "string" } }, optionalProperties: { path: { type: "string" }, equals: {}, notEquals: {}, in: { elements: {} }, exists: { type: "boolean" } } },
+          grant: {}, output: {},
           dependsOn: { elements: { type: "string" } }, acceptance: { elements: { type: "string" } },
           verify: { elements: { type: "string" } }, agent: { type: "string" }, instructions: { type: "string" },
           workflows: { elements: { type: "string" } }, retryable: { type: "boolean" },
@@ -59,6 +61,19 @@ export function parseFlowMarkdown(text: string, cwd: string): ParsedFlowTemplate
     rawNodes: rawList.map((n) => asRecord(n)).filter((n): n is Record<string, unknown> => n !== null),
     body,
   };
+}
+export function listProjectFlowSummaries(cwd: string, isProjectTrusted: boolean): Array<{ name: string; description: string }> {
+  if (!isProjectTrusted) return [];
+  const dir = path.join(cwd, ".omp", "flows"), out: Array<{ name: string; description: string }> = [];
+  for (const e of readSortedDirEntries(dir)) {
+    if (out.length >= 12 || !e.isFile() || e.isSymbolicLink() || !e.name.toLowerCase().endsWith(".md")) continue;
+    try {
+      const fm = parseYamlFrontmatter(readFileSync(path.join(dir, e.name), "utf8"))?.frontmatter;
+      const name = asStr(fm?.name), description = asStr(fm?.description);
+      if (name && description) out.push({ name, description });
+    } catch (err) { void err; }
+  }
+  return out;
 }
 export function loadProjectFlowTemplate(cwd: string, flowName: string, isProjectTrusted: boolean): ParsedFlowTemplate {
   const clean = flowName.trim().replace(/\.md$/i, "");

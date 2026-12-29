@@ -1,5 +1,5 @@
 {
-  "ompVersion": "omp/19.8.9",
+  "ompVersion": "omp/19.8.14",
   "apiTypes": {
     "pi.registerTool": "function",
     "pi.registerCommand": "function",
@@ -213,6 +213,8 @@
     "__resetAutoQaFlushStateForTests",
     "addFileDeleteFallback",
     "addFileWriteFallback",
+    "agentSpotlightSettings",
+    "allProjectsRootFor",
     "allowsSkillTokens",
     "ansiSpans",
     "applyBrowserModeChange",
@@ -697,7 +699,6 @@
     "withFileMutationSession",
     "wrapRegisteredTool",
     "wrapRegisteredTools",
-    "wrapShellLineForClientTerminal",
     "wrapSteeringForModel",
     "writeFileWithFallback",
     "writeStartupNotice",
@@ -849,7 +850,7 @@
     "- **Question or investigation:** read and answer; the output is the proof; execute nothing.",
     "- Blocked only when tools can't reach the info; a failed check is not a blocker. Finish reachable work, then state what's missing and what you tried. NEVER ask for info tools can find."
   ],
-  "normalizedPromptHash": "cb676b38459ee3aa",
+  "normalizedPromptHash": "0a2b2c80b9449cb6",
   "matchedAnchors": [
     "tone",
     "specialized_dir_read",

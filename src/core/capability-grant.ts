@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { findImmutableViolations, findWritablePathViolations, loadProjectImmutablePaths, normalizeImmutablePatterns } from "./doc-governance.ts";
-import { asRecord, cleanStringList, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
+import { asRecord, cleanStringList, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath, stripUriSelectors } from "./paths.ts";
 import { forEachProjectOverride, getOmpSettings, readPluginOverrideSettings } from "./settings.ts";
 import type { AllowedAgentsSpec, CapabilityGrant, CapabilityGrantOverride, ExecCapability, ExternalCapability, FsCapability, LocalUriAccess, StepInput, StepMode } from "./types.ts";
 export const FS_RANK: Record<FsCapability, number> = { none: 0, read: 1, write: 2 };
@@ -56,13 +56,13 @@ export const isPathUnderPrefix = (target: string, prefix: string): boolean => {
 };
 export function matchesDeniedPath(rawTarget: string, resolvedAbs: string, cwd: string, deniedPaths?: readonly string[]): boolean {
   if (!deniedPaths?.length) return false;
-  const normAbs = safeRealpath(resolvedAbs), root = safeRealpath(cwd);
+  const normAbs = safeRealpath(resolvedAbs), root = safeRealpath(cwd), base = path.posix.basename(normalizeRelPath(normAbs));
   const rel = normAbs === root ? "." : (normAbs.startsWith(root + path.sep) ? normalizeRelPath(path.relative(root, normAbs)) : "");
   const rawRel = normalizeRelPath(rawTarget);
   for (const entry of deniedPaths) {
     if (path.isAbsolute(entry)) {
       if (isPathUnderPrefix(normAbs, safeRealpath(entry))) return true;
-    } else if ((rel && matchesGlobList(rel, [entry])) || (!path.isAbsolute(rawTarget) && matchesGlobList(rawRel, [entry]))) {
+    } else if ((rel && matchesGlobList(rel, [entry])) || (!path.isAbsolute(rawTarget) && matchesGlobList(rawRel, [entry])) || (!entry.includes("/") && matchesGlobList(base, [entry]))) {
       return true;
     }
   }
@@ -298,9 +298,7 @@ export function resolveEffectiveStepGrant(input: {
     uris: { local: final.uris?.local ?? "read_shared", ssh: final.uris?.ssh ?? { read: [], write: [] } },
   };
 }
-export const hasExplicitExternalMutatingGrant = (
-  step?: Pick<StepInput, "grant">, runGrant?: CapabilityGrantOverride, agentGrant?: CapabilityGrantOverride,
-): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
+export const hasExplicitExternalMutatingGrant = (step?: Pick<StepInput, "grant">, runGrant?: CapabilityGrantOverride, agentGrant?: CapabilityGrantOverride): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
 export function resolveReviewerGrant(stepGrant: CapabilityGrant, oneShotIrreversible = false, readOnlyAgents?: ReadonlySet<string>, allowDelegate = false): CapabilityGrant {
   const canDelegate = allowDelegate && !oneShotIrreversible;
   return intersectCapabilityGrants(stepGrant, {
@@ -321,9 +319,7 @@ function matchHostBashPattern(command: string, pattern: unknown): boolean {
   const esc = pattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`(?:^|[;&|\\n]\\s*)${esc}(?:$|[\\s;&|\\n])`, "i").test(command);
 }
-export function checkWorkerApprovalTier(
-  pi: any, rawName: string, ev: any, grant?: CapabilityGrant, explicitExternalMutating?: boolean, requiredTools?: readonly string[],
-): string | null {
+export function checkWorkerApprovalTier(pi: any, rawName: string, ev: any, grant?: CapabilityGrant, explicitExternalMutating?: boolean, requiredTools?: readonly string[]): string | null {
   const global = asRecord(getOmpSettings(pi)?.getGlobalSettings?.()), low = rawName.toLowerCase();
   const explicitMut = grant?.external === "mutating" && explicitExternalMutating === true;
   if (low === "bash" && typeof ev?.input?.command === "string") {
@@ -360,25 +356,33 @@ function checkSingleWorkerUriTarget(file: string, isWrite: boolean, grant?: Capa
     ? "隔离步骤写工具仅允许修改当前副本内相对路径文件或 local://flow/ 交接空间，禁止写入 ssh://、proc:// 等外部或宿主 URI。"
     : null;
 }
-function checkSingleWorkerTarget(file: string, cwd: string, isWrite: boolean, grant?: CapabilityGrant): string | null {
-  if (URI_SCHEME_RE.test(file)) return checkSingleWorkerUriTarget(file, isWrite, grant);
-  const safe = resolveSafeTargetRealpath(cwd, file), abs = path.isAbsolute(file) ? safeRealpath(file) : safe.resolvedPath;
-  if (matchesDeniedPath(file, abs, cwd, grant?.deniedPaths)) return `本次操作已拦截：路径 ${file} 命中禁读/禁访边界（deniedPaths）。`;
-  return isWrite && safe.escapesWorkspace && !(grant?.externalPaths?.write ?? []).some((p) => isPathUnderPrefix(abs, p))
-    ? "请使用当前副本内的文件路径，交付由主会话处理。"
-    : null;
-}
-export function checkWorkerTargetPaths(targets: readonly string[], cwd: string, isWrite: boolean, grant?: CapabilityGrant, fallbackImmutable?: readonly string[]): string | null {
-  for (const file of targets) { const hit = checkSingleWorkerTarget(file, cwd, isWrite, grant); if (hit) return hit; }
-  if (!isWrite) return null;
-  const base = safeRealpath(cwd), prefix = path.resolve(cwd) + path.sep;
-  const rels = targets.filter((f) => !URI_SCHEME_RE.test(f) && !resolveSafeTargetRealpath(cwd, f).escapesWorkspace).map((f) => {
-    const abs = path.resolve(base, f.startsWith(prefix) ? path.relative(cwd, f) : f);
-    if (abs === base) return ".";
-    if (abs.startsWith(base + path.sep)) return normalizeRelPath(path.relative(base, abs));
-    const parent = resolveSafeTargetRealpath(base, path.dirname(abs));
+export function normalizeRepoTargets(rawPaths: readonly string[], cwd: string, repoRoot = cwd): string[] {
+  const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
+  return rawPaths.map((file) => {
+    const abs = path.resolve(base, file.startsWith(prefix) ? path.relative(cwd, file) : file);
+    if (abs === root) return ".";
+    if (abs.startsWith(root + path.sep)) return normalizeRelPath(path.relative(root, abs));
+    const parent = resolveSafeTargetRealpath(root, path.dirname(abs));
     return parent.escapesWorkspace ? "" : path.posix.join(parent.relPath, path.basename(abs));
   }).filter(Boolean);
+}
+function checkSingleWorkerTarget(file: string, cwd: string, isWrite: boolean, grant?: CapabilityGrant, allowedReadRoots?: readonly string[]): string | null {
+  if (URI_SCHEME_RE.test(file)) return checkSingleWorkerUriTarget(file, isWrite, grant);
+  const clean = stripUriSelectors(file) || file, safe = resolveSafeTargetRealpath(cwd, clean);
+  const abs = path.isAbsolute(clean) ? safeRealpath(clean) : safe.resolvedPath;
+  if (matchesDeniedPath(clean, abs, cwd, grant?.deniedPaths)) return `本次操作已拦截：路径 ${file} 命中禁读/禁访边界（deniedPaths）。`;
+  if (!safe.escapesWorkspace) return null;
+  if (isWrite) return (grant?.externalPaths?.write ?? []).some((p) => isPathUnderPrefix(abs, p)) ? null : "请使用当前副本内的文件路径，交付由主会话处理。";
+  if (!grant?.externalPaths) return null;
+  const readRoots = [...(grant.externalPaths.read ?? []), ...(grant.externalPaths.write ?? []), ...(allowedReadRoots ?? []).map(safeRealpath)];
+  return readRoots.some((p) => isPathUnderPrefix(abs, p)) ? null : `本次操作已拦截：路径 ${file} 超出工作区且未在 externalPaths.read 中授权。`;
+}
+export function checkWorkerTargetPaths(
+  targets: readonly string[], cwd: string, isWrite: boolean, grant?: CapabilityGrant, fallbackImmutable?: readonly string[], allowedReadRoots?: readonly string[],
+): string | null {
+  for (const file of targets) { const hit = checkSingleWorkerTarget(file, cwd, isWrite, grant, allowedReadRoots); if (hit) return hit; }
+  if (!isWrite) return null;
+  const rels = normalizeRepoTargets(targets.filter((f) => !URI_SCHEME_RE.test(f) && !resolveSafeTargetRealpath(cwd, f).escapesWorkspace), cwd);
   const imm = grant?.immutablePaths ?? fallbackImmutable, hits = imm?.length ? findImmutableViolations(rels, imm) : [];
   if (hits.length) return `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`;
   const out = grant?.writablePaths !== undefined ? findWritablePathViolations(rels, grant.writablePaths) : [];

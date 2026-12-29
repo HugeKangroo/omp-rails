@@ -253,9 +253,7 @@ function hasExactPathMention(text: string, relPath: string): boolean {
   const esc = relPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?:^|[\\s\`"'(\\[（:：，,])${esc}(?=$|[\\s\`"')\\]）,:：。，])`).test(text);
 }
-function appendUninspectedArtifactNotes(
-  result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined,
-): void {
+function appendUninspectedArtifactNotes(result: StepReviewResult, artifacts: StepArtifacts | undefined, visionCapable: boolean | undefined, readPaths: readonly string[] | undefined): void {
   const merged = [...(result.unverified ?? [])], readSet = readPaths && new Set(readPaths);
   const mentioned = (file: string) => merged.some(item => hasExactPathMention(item, file));
   for (const file of artifacts?.visual ?? []) {

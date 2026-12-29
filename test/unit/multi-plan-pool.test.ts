@@ -225,7 +225,7 @@ describe("SessionPlanPool: multi-plan concurrency, fair-share lanes, runId routi
       },
     };
     const r1 = pool.startRun({ cwd: repo, goal: "Plan 1 auth", steps: [{ id: "q1", title: "Q1", goal: "check src/auth.ts", mode: "read", review: false }], runtime: rt });
-    const r2 = pool.startRun({ cwd: repo, goal: "Plan 2 docs", steps: [{ id: "q2", title: "Q2", goal: "update docs/guide.md", mode: "write", review: false }], runtime: rt });
+    const r2 = pool.startRun({ cwd: repo, goal: "Plan 2 docs", steps: [{ id: "q2", title: "Q2", goal: "update docs/guide.md", mode: "write", grant: { writablePaths: ["docs/guide.md"] }, review: false }], runtime: rt });
     for (let i = 0; i < 60 && pool.listRuns().filter((r) => r.status === "waiting_decision").length < 2; i++) await Bun.sleep(15);
 
     const statusAll = await tools.get("dag_control")!.execute("c1", { action: "status" }, undefined, undefined, { cwd: repo, isProjectTrusted: true, hasUI: true });

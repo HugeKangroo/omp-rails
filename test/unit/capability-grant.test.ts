@@ -508,4 +508,120 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("externalPaths.read denies outside-workspace reads by default (even with line selectors) while allowing repo, local artifacts, and authorized prefixes", () => {
+    const repo = makeGitRepo("omp-rails-extread-repo-");
+    const extAllowed = makeTempDir("omp-rails-extread-allow-");
+    const extDenied = makeTempDir("omp-rails-extread-deny-");
+    const localArt = makeTempDir("omp-rails-extread-local-");
+    try {
+      const secretFile = path.join(extDenied, "secret.txt");
+      const assetFile = path.join(extAllowed, "clip.png");
+      const deniedInsideAllowed = path.join(extAllowed, ".env.local");
+      const specFile = path.join(repo, "SPEC.md");
+      const localContract = path.join(localArt, "rails", "r1", "contract.md");
+      mkdirSync(path.dirname(localContract), { recursive: true });
+      writeFileSync(secretFile, "top-secret\n");
+      writeFileSync(assetFile, "png-bytes");
+      writeFileSync(deniedInsideAllowed, "TOKEN=1\n");
+      writeFileSync(specFile, "# Spec\n");
+      writeFileSync(localContract, "# Contract\n");
+
+      const baseGrant = resolveEffectiveStepGrant({
+        cwd: repo, isProjectTrusted: true,
+        step: { mode: "read" },
+      });
+      const pi = {
+        getAllTools: () => [{ name: "read", approval: "read" }],
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
+      };
+
+      const outsideBlocked = evaluateToolPolicy({
+        actor: "worker", pi, cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read",
+        grant: baseGrant, allowedReadRoots: [repo, localArt],
+        ev: { toolName: "read", input: { path: `${secretFile}:1-5` } },
+      });
+      expect(outsideBlocked.action).toBe("block");
+      if (outsideBlocked.action === "block") expect(outsideBlocked.reason).toContain("externalPaths.read");
+
+      const repoSpecOk = evaluateToolPolicy({
+        actor: "worker", pi, cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read",
+        grant: baseGrant, allowedReadRoots: [repo, localArt],
+        ev: { toolName: "read", input: { path: `${specFile}:1-5` } },
+      });
+      expect(repoSpecOk.action).toBe("allow");
+
+      const localArtOk = evaluateToolPolicy({
+        actor: "worker", pi, cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read",
+        grant: baseGrant, allowedReadRoots: [repo, localArt],
+        ev: { toolName: "read", input: { path: localContract } },
+      });
+      expect(localArtOk.action).toBe("allow");
+
+      const grantWithExt = {
+        ...baseGrant,
+        externalPaths: { read: [extAllowed], write: [] },
+        deniedPaths: [".env*"],
+      };
+      const extOk = evaluateToolPolicy({
+        actor: "worker", pi, cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read",
+        grant: grantWithExt, allowedReadRoots: [repo, localArt],
+        ev: { toolName: "read", input: { path: assetFile } },
+      });
+      expect(extOk.action).toBe("allow");
+
+      const deniedHit = evaluateToolPolicy({
+        actor: "worker", pi, cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read",
+        grant: grantWithExt, allowedReadRoots: [repo, localArt],
+        ev: { toolName: "read", input: { path: deniedInsideAllowed } },
+      });
+      expect(deniedHit.action).toBe("block");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(extAllowed, { recursive: true, force: true });
+      rmSync(extDenied, { recursive: true, force: true });
+      rmSync(localArt, { recursive: true, force: true });
+    }
+  });
+
+  test("guardGrandchildTool intersects custom subagent frontmatter grant with parent scope", () => {
+    const repo = makeGitRepo("omp-rails-grandchild-grant-");
+    try {
+      const parentGrant = modeToCapabilityGrant("write");
+      parentGrant.writablePaths = ["src/**"];
+      parentGrant.externalPaths = { read: [], write: [] };
+      const handlers = new Map<string, (...args: any[]) => any>();
+      const pi = {
+        taskDepth: 1,
+        on: (ev: string, fn: (...args: any[]) => any) => handlers.set(ev, fn),
+        getAllTools: () => [{ name: "edit", approval: "write" }, { name: "read", approval: "read" }],
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
+      };
+      railsExtension(pi);
+      const toolCall = handlers.get("tool_call")!;
+      registerActiveChildScope("rails-v2-w", {
+        stepMode: "write", workDir: repo, readOnlyRepair: false, grant: parentGrant,
+        agentGrants: new Map([
+          ["narrow-helper", { fs: "write", writablePaths: ["src/auth/**"] }],
+          ["ro-helper", { fs: "read", writablePaths: [] }],
+        ]),
+        allowedReadRoots: [repo],
+      });
+      try {
+        const ctxNarrow = { cwd: repo, isProjectTrusted: true, agent: { kind: "sub", id: "rails-v2-w.1", parentId: "rails-v2-w", name: "narrow-helper" } };
+        expect(toolCall({ toolName: "edit", input: { path: "src/auth/login.ts" } }, ctxNarrow)).toBeUndefined();
+        const blocked = toolCall({ toolName: "edit", input: { path: "src/other.ts" } }, ctxNarrow);
+        expect(blocked?.block).toBe(true);
+        expect(blocked?.reason).toContain("writablePaths");
+
+        const ctxRo = { cwd: repo, isProjectTrusted: true, agent: { kind: "sub", id: "rails-v2-w.2", parentId: "rails-v2-w", name: "ro-helper" } };
+        const roBlocked = toolCall({ toolName: "edit", input: { path: "src/auth/login.ts" } }, ctxRo);
+        expect(roBlocked?.block).toBe(true);
+      } finally {
+        clearActiveChildScope("rails-v2-w");
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

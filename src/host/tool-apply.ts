@@ -81,7 +81,7 @@ export function parseDagRunOptions(params: Record<string, unknown>, cwd: string)
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
 }
-function shouldPlanWithDistinctBrain(pi: any, settings: RailsSettings, ctx: any): boolean {
+export function shouldPlanWithDistinctBrain(pi: any, settings: RailsSettings, ctx: any): boolean {
   const omp = pi?.pi?.settings, brainSpec = resolveRailsRoleModelSpec(omp, RAILS_BRAIN_ROLE, settings.brainModel);
   if (!brainSpec) return false;
   const hostId = modelIdentity(ctx?.model), brainId = modelIdentity(resolveModelSpec(brainSpec, ctx, omp).model);
@@ -150,6 +150,7 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
       + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops). Optional when grant is specified."),
     kind: kit.en(["step", "replan"], "Optional: 'step' (default) or 'replan' (read-only Brain node that dynamically appends downstream steps via yield)."),
     when: kit.obj({ step: kit.str(), path: kit.str(), equals: kit.any(), notEquals: kit.any(), in: kit.arr(kit.any()), exists: kit.bool() }, ["step"]),
+    output: kit.any("Optional JTD/JSON output schema enforced via yield (enables downstream when predicates)."),
     workflows: kit.arr(kit.str(), "Optional .omp/workflows/*.js|py scripts for inner eval %load."),
     grant: buildGrantSchema(kit),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids that MUST finish first. Omit or leave [] to run IN PARALLEL with sibling steps; "

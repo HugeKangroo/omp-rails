@@ -1,8 +1,8 @@
 import path from "node:path";
-import { checkWorkerApprovalTier, checkWorkerTargetPaths } from "./capability-grant.ts";
+import { checkWorkerApprovalTier, checkWorkerTargetPaths, normalizeRepoTargets } from "./capability-grant.ts";
 import { findHarnessToolInVerifyCommand } from "./dag-graph.ts";
 import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
-import { normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath } from "./paths.ts";
+import { safeLstat, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths, isDebugReadOnlyAction, isLspReadOnlyAction, isReadOnlyMcpTool } from "./tool-observation.ts";
 import { HARNESS_TOOL_SET, isGuidedMode, type CapabilityGrant, type RailsMode, type RunState, type StepMode } from "./types.ts";
@@ -29,7 +29,7 @@ interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
   directActive?: boolean; run?: RunState | null; runs?: readonly RunState[]; stepMode?: StepMode; readOnlyRepair?: boolean;
   immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>;
-  grant?: CapabilityGrant; explicitExternalMutating?: boolean; requiredTools?: readonly string[];
+  grant?: CapabilityGrant; explicitExternalMutating?: boolean; requiredTools?: readonly string[]; allowedReadRoots?: readonly string[];
 }
 interface AgentDefLike { name?: unknown; source?: unknown; tools?: unknown; }
 export function readBundledAgents(pi: any): AgentDefLike[] {
@@ -140,16 +140,6 @@ function extractBashProtectedTargets(command: string): string[] {
   }
   return targets;
 }
-function normalizeRepoTargets(rawPaths: readonly string[], cwd: string, repoRoot: string): string[] {
-  const base = safeRealpath(cwd), root = safeRealpath(repoRoot), prefix = path.resolve(cwd) + path.sep;
-  return rawPaths.map((file) => {
-    const abs = path.resolve(base, file.startsWith(prefix) ? path.relative(cwd, file) : file);
-    if (abs === root) return ".";
-    if (abs.startsWith(root + path.sep)) return normalizeRelPath(path.relative(root, abs));
-    const parent = resolveSafeTargetRealpath(root, path.dirname(abs));
-    return parent.escapesWorkspace ? "" : path.posix.join(parent.relPath, path.basename(abs));
-  }).filter(Boolean);
-}
 function checkProtectedPaths(rawPaths: readonly string[], cwd: string, repoRoot: string, trusted: boolean): PolicyDecision | null {
   const files = normalizeRepoTargets(rawPaths, cwd, repoRoot);
   if (!files.length) return null;
@@ -196,10 +186,7 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
       return block("L1", `"${harnessTool}" 是主会话原生工具而非 Shell 命令，请直接在主会话调用 ${harnessTool} 工具，无需经 bash 或 dag_run 执行。`);
     }
     if (!isPureLocalGitCommand(command)) {
-      return block(
-        "L1",
-        "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行。",
-      );
+      return block("L1", "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行。");
     }
     if (GIT_REPO_SEARCH_CMD_RE.test(command)) return scoutDelegatedBlock("git 仓内搜索/列举");
   }
@@ -247,7 +234,7 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   if (actBlock) return actBlock;
   if (cls === "read_only" || cls === "control") {
     const rt = extractReadTarget(input.ev);
-    const msg = rt && (grant?.deniedPaths?.length || grant?.uris?.local === "none" || /^ssh:\/\//i.test(rt)) ? checkWorkerTargetPaths([rt], input.cwd, false, grant) : null;
+    const msg = rt && grant ? checkWorkerTargetPaths([rt], input.cwd, false, grant, undefined, input.allowedReadRoots) : null;
     return msg ? block("L2", msg) : ALLOW;
   }
   if (cls === "local_file_mutate") {
@@ -303,11 +290,7 @@ function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   if (parsed && parsed.items.length > 0 && !parsed.hasIsolated && !parsed.hasCustomTools && parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
     return ALLOW;
   }
-  return block(
-    "L1",
-    "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；"
-      + "改文件、跑测或外部操作请交由 dag_run 隔离执行。",
-  );
+  return block("L1", "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；" + "改文件、跑测或外部操作请交由 dag_run 隔离执行。");
 }
 function extractReadTarget(ev: any): string {
   const inp = ev?.input && typeof ev.input === "object" && !Array.isArray(ev.input) ? ev.input as Record<string, unknown> : null;

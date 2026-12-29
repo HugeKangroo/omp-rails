@@ -248,9 +248,7 @@ function verifyRestorableBackupSource(targetRoot: string, baseCommit: string | u
   }
   return typeof entry.contentBase64 === "string" && Bun.SHA256.hash(Buffer.from(entry.contentBase64, "base64"), "hex") === hash;
 }
-function precheckUndoEntries(rootCwd: string, targetRoot: string, record: ApplyUndoRecord, safeBlobDir?: string): {
-  safeEntries: UndoFileBackup[]; skippedFiles: string[]; driftedFiles: string[]; missingFingerprint: boolean; gitBlobs: Map<string, Buffer>;
-} {
+function precheckUndoEntries(rootCwd: string, targetRoot: string, record: ApplyUndoRecord, safeBlobDir?: string): { safeEntries: UndoFileBackup[]; skippedFiles: string[]; driftedFiles: string[]; missingFingerprint: boolean; gitBlobs: Map<string, Buffer>; } {
   const entries = record.files ?? [], knownPaths = new Set(entries.map((e) => e.relPath));
   const safeEntries: UndoFileBackup[] = [], skippedFiles: string[] = [], driftedFiles: string[] = [], gitBlobs = new Map<string, Buffer>();
   let missingFingerprint = false;

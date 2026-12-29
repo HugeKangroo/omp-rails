@@ -8,7 +8,7 @@ import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from
 import { addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity, resetModelAvailabilityCache, ZERO_USAGE } from "../core/settings.ts";
 import { createToolLifecycleTracker, extractContentText, isToolAllowedByGrant, isToolAllowedInMode, isUnexecutedToolResult,
   queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker } from "../core/tool-observation.ts";
-import type { CapabilityGrant, StepDecisionRequest, StepMode } from "../core/types.ts";
+import type { CapabilityGrant, CapabilityGrantOverride, StepDecisionRequest, StepMode } from "../core/types.ts";
 import { clearActiveChildScope, disposeSessionSlot, drainInnerLeases, reapChildExecutionTree, registerActiveChildScope, releaseInnerLease,
   settleChildSession, trackInnerLease, withChildReentryGuard, type StepSessionHandle, type StepSessionSlot } from "./child-scope.ts";
 import {
@@ -38,9 +38,7 @@ export async function resolveNativeAgentSpec(input: {
   } catch { return null; }
 }
 const FALLBACK_MEMORY_OFF: Record<string, unknown> = { "memory.backend": "off", "autolearn.enabled": false };
-export function buildIsolatedChildSettings(
-  pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false, innerMaxConcurrency?: number,
-): unknown {
+export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false, innerMaxConcurrency?: number): unknown {
   const base = getOmpSettings(pi);
   if (!base) return undefined;
   const memOff = pi?.pi?.MEMORY_OFF_SETTINGS && typeof pi.pi.MEMORY_OFF_SETTINGS === "object"
@@ -63,9 +61,7 @@ export function buildIsolatedChildSettings(
   if (typeof base.overlay === "function") { try { return base.overlay(overrides, { derived: true }); } catch (err) { void err; } }
   return undefined;
 }
-function resolveScopedSpawns(
-  agent: DiscoveredAgentSpec | null, scopeMode: StepMode, enableWorkflowz: boolean, readOnlyAgents?: ReadonlySet<string>, grant?: CapabilityGrant,
-): string | undefined {
+function resolveScopedSpawns(agent: DiscoveredAgentSpec | null, scopeMode: StepMode, enableWorkflowz: boolean, readOnlyAgents?: ReadonlySet<string>, grant?: CapabilityGrant): string | undefined {
   const aa = grant?.delegate?.allowedAgents;
   if (enableWorkflowz && Array.isArray(aa)) return aa.join(",");
   const declared = Array.isArray(agent?.spawns) ? agent.spawns : agent?.spawns?.split(",").map((s) => s.trim()).filter(Boolean);
@@ -134,14 +130,14 @@ function buildChildModeGuardExtension(
   pi: any, mode: StepMode, workDir: string, repoRoot: string, readOnlyRepair: boolean,
   onReadPath: (rel: string) => void, tracker: ToolLifecycleTracker, immutablePaths?: readonly string[],
   isTrusted = false, readOnlyAgents?: ReadonlySet<string>, innerLeases?: Map<string, number>,
-  grant?: CapabilityGrant, explicitExternalMutating?: boolean, requiredTools?: readonly string[],
+  grant?: CapabilityGrant, explicitExternalMutating?: boolean, requiredTools?: readonly string[], allowedReadRoots?: readonly string[],
 ) {
   return (childPi: any) => {
     childPi.on("tool_call", (ev: any) => {
       const decision = evaluateToolPolicy({
         actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted: isTrusted,
         mode: "rails", directActive: true, stepMode: mode, readOnlyRepair, immutablePaths, readOnlyAgents,
-        grant, explicitExternalMutating, requiredTools,
+        grant, explicitExternalMutating, requiredTools, allowedReadRoots,
       });
       if (decision.action === "block") return { block: true, reason: decision.reason };
       if (innerLeases && String(ev?.toolName ?? "").toLowerCase() === "task") {
@@ -224,6 +220,28 @@ const computeRuntimeFlags = (input: ExecuteStepTurnInput, agentSpec: DiscoveredA
   const wantsLsp = grant.fs === "write" || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp") || input.step.requiredTools?.includes("lsp"));
   return { fullOmp, enableWorkflowz, enableLsp: wantsLsp && (fullOmp || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp"))) };
 };
+function collectAllowedReadRoots(input: ExecuteStepTurnInput, grant: CapabilityGrant): string[] {
+  const roots = new Set<string>();
+  if (grant.fs !== "none") { roots.add(input.repoRoot); if (input.launchCwd) roots.add(input.launchCwd); }
+  if (grant.uris?.local !== "none" && input.localArtifactsDir) roots.add(input.localArtifactsDir);
+  for (const s of (input.hostCtx?.skills ?? []) as Array<{ filePath?: unknown }>) {
+    if (typeof s?.filePath === "string" && s.filePath.trim()) roots.add(path.dirname(s.filePath));
+  }
+  return [...roots];
+}
+async function collectDiscoveredAgentGrants(pi: any, cwd: string, isTrusted: boolean): Promise<Map<string, CapabilityGrantOverride>> {
+  const out = new Map<string, CapabilityGrantOverride>();
+  if (typeof pi?.pi?.discoverAgents !== "function") return out;
+  try {
+    const disc = await pi.pi.discoverAgents(cwd), list: DiscoveredAgentSpec[] = Array.isArray(disc?.agents) ? disc.agents : [];
+    for (const a of list) {
+      if (!a?.name || (!isTrusted && a.source === "project")) continue;
+      const g = enrichAgentFrontmatter(a, cwd, isTrusted).grant;
+      if (g) out.set(a.name.trim().toLowerCase(), g);
+    }
+  } catch (err) { void err; }
+  return out;
+}
 async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
   const { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
@@ -237,7 +255,9 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
   });
   const effectiveGrant = agentSpec?.grant ? intersectCapabilityGrants(baseGrant, agentSpec.grant, roAgents) : baseGrant;
   const explicitExternalMutating = input.explicitExternalMutating ?? hasExplicitExternalMutatingGrant(input.step, input.runGrant, agentSpec?.grant);
-  return { effectiveInput, repairLock, scopeMode, isolatedWorkspace, roAgents, effectiveGrant, explicitExternalMutating, ...computeRuntimeFlags(input, agentSpec, effectiveGrant, repairLock) };
+  const flags = computeRuntimeFlags(input, agentSpec, effectiveGrant, repairLock);
+  const agentGrants = flags.enableWorkflowz ? await collectDiscoveredAgentGrants(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
+  return { effectiveInput, repairLock, scopeMode, isolatedWorkspace, roAgents, effectiveGrant, explicitExternalMutating, agentGrants, ...flags };
 }
 async function openAndRunAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined, customPrompt?: string,
@@ -245,21 +265,24 @@ async function openAndRunAttempt(
   let decision: StepDecisionRequest | undefined, childSession: any = null, disposed = false, turnCount = 0;
   let effectiveOutputSchema: unknown, yieldTool: ReturnType<typeof buildYieldCustomTool> = null;
   const readPaths = new Set<string>(), ctx = await resolveAttemptContext(input, agentSpec);
-  const { effectiveInput, repairLock, scopeMode, isolatedWorkspace, roAgents, effectiveGrant, explicitExternalMutating, fullOmp, enableWorkflowz, enableLsp } = ctx;
+  const { effectiveInput, repairLock, scopeMode, isolatedWorkspace, roAgents, effectiveGrant, explicitExternalMutating, agentGrants, fullOmp, enableWorkflowz, enableLsp } = ctx;
+  const allowedReadRoots = collectAllowedReadRoots(input, effectiveGrant);
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect, repairLock ? undefined : effectiveGrant);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const allowDecision = input.noContextFiles !== true, identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
   const imm = effectiveGrant.immutablePaths ?? input.immutablePaths;
   if (allowDecision || enableWorkflowz) {
-    registerActiveChildScope(identity.agentId, { stepMode: input.step.mode, workDir: input.workDir, immutablePaths: imm, readOnlyRepair: repairLock, readOnlyAgents: roAgents, grant: effectiveGrant, explicitExternalMutating });
+    registerActiveChildScope(identity.agentId, {
+      stepMode: input.step.mode, workDir: input.workDir, immutablePaths: imm, readOnlyRepair: repairLock,
+      readOnlyAgents: roAgents, grant: effectiveGrant, explicitExternalMutating, agentGrants, allowedReadRoots,
+    });
   }
   const guardExtension = buildChildModeGuardExtension(
     input.pi, input.step.mode, input.workDir, input.repoRoot, repairLock, (rel) => readPaths.add(rel), tracker,
-    imm, input.isProjectTrusted, roAgents, innerLeases, effectiveGrant, explicitExternalMutating, input.step.requiredTools,
+    imm, input.isProjectTrusted, roAgents, innerLeases, effectiveGrant, explicitExternalMutating, input.step.requiredTools, allowedReadRoots,
   );
   const dispose = async (): Promise<void> => {
-    if (disposed) return;
-    disposed = true;
+    if (disposed) return; disposed = true;
     clearActiveChildScope(identity.agentId); drainInnerLeases(innerLeases);
     await reapChildExecutionTree(childSession, input.pi, true);
     try { await childSession?.dispose?.(); } catch (err) { void err; }

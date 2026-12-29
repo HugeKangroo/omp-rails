@@ -1,4 +1,4 @@
-import type { CapabilityGrant, StepMode } from "../core/types.ts";
+import type { CapabilityGrant, CapabilityGrantOverride, StepMode } from "../core/types.ts";
 import type { ExecuteStepTurnInput, ExecuteStepTurnResult } from "./step-prompt.ts";
 export interface StepSessionHandle {
   readonly readOnlyRepair: boolean; modelFallbackNote?: string;
@@ -37,6 +37,7 @@ export interface ActiveChildScope {
   stepMode: StepMode; workDir: string; immutablePaths?: readonly string[];
   readOnlyRepair: boolean; readOnlyAgents?: ReadonlySet<string>;
   grant?: CapabilityGrant; explicitExternalMutating?: boolean;
+  agentGrants?: ReadonlyMap<string, CapabilityGrantOverride>; allowedReadRoots?: readonly string[];
 }
 const activeChildScopes = new Map<string, ActiveChildScope>();
 let activeInnerSubagents = 0;

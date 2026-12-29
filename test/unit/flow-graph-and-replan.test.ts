@@ -7,13 +7,14 @@ import {
   buildDagSteps, evaluateStepWhen, isConditionallySkipped, isLinearPlan, isStepReady,
   isStepUnsatisfiable, MAX_REPLANS_PER_RUN, projectRunStatus,
 } from "../../src/core/dag-graph.ts";
-import { runProgress } from "../../src/core/deliverable.ts";
-import { loadProjectFlowTemplate, parseFlowMarkdown, REPLAN_OUTPUT_SCHEMA } from "../../src/core/flow-loader.ts";
+import { runProgress, summarizeRunWriteScope } from "../../src/core/deliverable.ts";
+import { listProjectFlowSummaries, loadProjectFlowTemplate, parseFlowMarkdown, REPLAN_OUTPUT_SCHEMA } from "../../src/core/flow-loader.ts";
 import { auditProjectKnowledge } from "../../src/core/knowledge-audit.ts";
 import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import type { RunState, StepState } from "../../src/core/types.ts";
-import { resolveDagLaunchPlan, parseDagRunOptions } from "../../src/host/tool-apply.ts";
+import { buildStaticPlaybookBlock } from "../../src/host/playbook.ts";
+import { buildStepSchema, makeSchemaKit, resolveDagLaunchPlan, parseDagRunOptions } from "../../src/host/tool-apply.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
 import { applyReplanExpansionIfNeeded, commitReplanAdditions, prepareMethod } from "../../src/runner/agent-method.ts";
 import { assembleBlindReviewVerdict, buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
@@ -496,5 +497,51 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
     });
     expect(verdict?.passed).toBe(true);
     expect(verdict?.unverified).toEqual(["Aesthetic lighting and camera pacing in out/shot.png"]);
+  });
+
+  test("step/replan schemas expose output/when/grant, playbook surfaces flows & distinctBrain, and summarizeRunWriteScope reads writablePaths", () => {
+    const stepSchema = buildStepSchema(makeSchemaKit(undefined)) as { properties: Record<string, unknown> };
+    expect(stepSchema.properties.output).toBeDefined();
+    const replanStepProps = REPLAN_OUTPUT_SCHEMA.optionalProperties.steps.elements.optionalProperties as Record<string, unknown>;
+    expect(replanStepProps.when).toBeDefined();
+    expect(replanStepProps.grant).toBeDefined();
+    expect(replanStepProps.output).toBeDefined();
+
+    const repo = makeGitRepo();
+    try {
+      mkdirSync(path.join(repo, ".omp", "flows"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "flows", "deploy-check.md"), [
+        "---",
+        "name: deploy-check",
+        "description: Run pre-deploy probe and blind review",
+        "nodes:",
+        "  - id: probe",
+        "    goal: Check status",
+        "    mode: read",
+        "---",
+        "",
+      ].join("\n"));
+
+      expect(listProjectFlowSummaries(repo, false)).toEqual([]);
+      const flows = listProjectFlowSummaries(repo, true);
+      expect(flows).toEqual([{ name: "deploy-check", description: "Run pre-deploy probe and blind review" }]);
+
+      const baseBlock = buildStaticPlaybookBlock("rails", "SPEC.md")!;
+      expect(baseBlock).not.toContain("项目声明式流程");
+      expect(baseBlock).not.toContain("已绑定独立规划模型");
+
+      const enriched = buildStaticPlaybookBlock("rails", "SPEC.md", null, { flows, distinctBrain: true })!;
+      expect(enriched).toContain("deploy-check");
+      expect(enriched).toContain('flow="<name>"');
+      expect(enriched).toContain("replan=true");
+
+      const scopedRun = makeMockRun(repo, buildDagSteps([
+        { id: "w", title: "Edit docs/foo.md", goal: "Update src/bar.ts", mode: "write", grant: { writablePaths: ["packages/core/**"] } },
+      ]));
+      expect(summarizeRunWriteScope(scopedRun)).toContain("packages/core/**");
+      expect(summarizeRunWriteScope(scopedRun)).not.toContain("docs/foo.md");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

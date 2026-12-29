@@ -159,10 +159,7 @@ export function failRunningSteps(run: RunState, message: string, targetStepIds?:
   for (const s of run.steps) if (s.status === "running" && (!scope || scope.has(s.id))) { s.status = "failed"; s.error = message; s.finishedAt = Date.now(); }
   if (!scope) run.error = message;
 }
-export function appendExtendedSteps(
-  run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[],
-  retry?: ActionRetry, isProjectTrusted = true, ompSettings?: any,
-): void {
+export function appendExtendedSteps(run: RunState, additions: readonly StepInput[], extraHumanPrompts?: readonly string[], retry?: ActionRetry, isProjectTrusted = true, ompSettings?: any): void {
   const steps = planExtendedSteps(run, additions, retry);
   if (additions.some(s => (s.mode ?? inferStepModeFromGrant(s.grant)) !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   const writes = additions.filter(s => (s.mode ?? inferStepModeFromGrant(s.grant)) === "write");

@@ -71,10 +71,7 @@ export function checkSensitiveApplyBarrier(
   if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
 }
-export async function promptHostConfirm(
-  ctx: any,
-  spec: { title: string; body: string; noUiReason: string; cancelReason: string; errorReason: string },
-): Promise<HostApplyApprovalResult> {
+export async function promptHostConfirm(ctx: any, spec: { title: string; body: string; noUiReason: string; cancelReason: string; errorReason: string }): Promise<HostApplyApprovalResult> {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.confirm !== "function") return { approved: false, reason: spec.noUiReason };
   try {
     return (await ctx.ui.confirm(spec.title, spec.body)) === true ? { approved: true } : { approved: false, reason: spec.cancelReason };
@@ -160,9 +157,7 @@ async function confirmExternalFallback(
   if ((await ctx.ui.confirm(title, formatActionStepBody(step, prompt))) === true) return { decision: allowRetry ? "retry" : "confirmed" };
   return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
 }
-export async function verifyHostExternalReconciliation(
-  ctx: any, _run: RunState, step: StepState, _answer: string, allowRetry: boolean, canOfferRetry: boolean,
-): Promise<HostReconciliationResult> {
+export async function verifyHostExternalReconciliation(ctx: any, _run: RunState, step: StepState, _answer: string, allowRetry: boolean, canOfferRetry: boolean): Promise<HostReconciliationResult> {
   if (ctx?.hasUI !== true || (typeof ctx?.ui?.select !== "function" && typeof ctx?.ui?.confirm !== "function")) {
     const reason = allowRetry
       ? RETRY_NO_UI_REASON

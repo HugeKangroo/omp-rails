@@ -25,8 +25,7 @@ export function summarizeRunWriteScope(run: RunState): string {
   if (!writeSteps.length) return "只读/核查（不改文件）";
   const paths = new Set<string>();
   for (const s of writeSteps) {
-    if (s.changedFiles.length) { for (const f of s.changedFiles) paths.add(f); continue; }
-    for (const m of `${s.title} ${s.goal}`.matchAll(/(?:^|\s)`?([A-Za-z0-9_.-]+\/[A-Za-z0-9_./*-]+)`?/g)) paths.add(m[1]!);
+    for (const f of (s.changedFiles.length ? s.changedFiles : (s.grant?.writablePaths ?? run.grant?.writablePaths ?? []))) paths.add(f);
   }
   if (!paths.size) return `写步骤: ${writeSteps.map((s) => s.title).slice(0, 3).join(", ")}`;
   const list = [...paths];

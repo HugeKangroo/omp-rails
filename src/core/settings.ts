@@ -46,9 +46,7 @@ export function readJsonRecord(filePath: string, onWarning?: (msg: string) => vo
     return null;
   }
 }
-export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: string) => void): {
-  validJson: boolean; section: Record<string, unknown> | undefined;
-} {
+export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: string) => void): { validJson: boolean; section: Record<string, unknown> | undefined; } {
   const json = readJsonRecord(filePath, onWarning);
   return { validJson: json !== null, section: asRecord(asRecord(json?.settings)?.[PLUGIN_NAME]) ?? undefined };
 }
