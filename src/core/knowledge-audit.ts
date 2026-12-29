@@ -1,18 +1,24 @@
 import { existsSync, lstatSync, readFileSync, statSync, type Dirent } from "node:fs";
 import path from "node:path";
-import { normalizeRelPath, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
+import { auditProjectFlowsAndWorkflows } from "./flow-loader.ts";
+import { normalizeRelPath, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
 type KnowledgeAuditSeverity = "error" | "warn" | "info";
 type KnowledgeAuditCode =
   | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl" | "doc_oversized"
   | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap"
-  | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap";
+  | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap"
+  | "flow_invalid_schema" | "flow_oversized" | "flow_grant_exceeds_ceiling" | "flow_parallel_write_overlap"
+  | "workflow_oversized" | "workflow_missing";
 interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
 interface ExternalSkillSummary { name: string; description: string; source?: string }
 interface KnowledgeAuditOptions {
   maxAgentsLines?: number; maxAgentsChars?: number; maxSpecLines?: number; maxEntryDocLines?: number;
   maxDocLines?: number; maxSkillLines?: number; maxAgentDefLines?: number; maxRootExtraDocs?: number; compareSkills?: readonly ExternalSkillSummary[];
 }
-interface KnowledgeAuditReport { cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number; findings: KnowledgeAuditFinding[] }
+interface KnowledgeAuditReport {
+  cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number;
+  checkedFlows?: number; checkedWorkflows?: number; findings: KnowledgeAuditFinding[];
+}
 const STANDARD_ROOT_DOCS = new Set([
   "readme.md", "agents.md", "claude.md", "spec.md", "changelog.md", "changes.md",
   "history.md", "license.md", "contributing.md", "code_of_conduct.md", "security.md", "todo.md",
@@ -79,11 +85,10 @@ function collectLivingDocs(cwd: string) {
   return { docs, addIfNew };
 }
 function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
-  const match = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text);
-  if (!match) return null;
   try {
-    const entries = Object.entries(Bun.YAML.parse(match[1]!) ?? {});
-    const { name, description } = Object.fromEntries(entries.map(([key, value]) => [key.toLowerCase(), value]));
+    const fm = parseYamlFrontmatter(text)?.frontmatter;
+    if (!fm) return null;
+    const { name, description } = Object.fromEntries(Object.entries(fm).map(([key, value]) => [key.toLowerCase(), value]));
     if (typeof name !== "string" || typeof description !== "string") return null;
     return name.trim() && description.trim() ? { name, description } : null;
   } catch { return null; }
@@ -219,7 +224,6 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const maxRootExtraDocs = options.maxRootExtraDocs ?? 4;
   const findings: KnowledgeAuditFinding[] = [];
   const push: PushFindingFn = (severity, code, relPath, message, suggestion) => { findings.push({ severity, code, path: relPath, message, ...(suggestion ? { suggestion } : {}) }); };
-
   let hasInstructions = false;
   for (const label of ["AGENTS.md", "CLAUDE.md"]) {
     const text = readFileCapped(path.join(cwd, label), 1024 * 1024)?.text;
@@ -233,7 +237,6 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   if (!hasInstructions) {
     push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
   }
-
   const rootEntries = readSortedDirEntries(cwd);
   const isEngineeringWorkspace = rootEntries.some((e) => ENGINEERING_MARKERS.has(e.name.toLowerCase()));
   const extraRootDocs = rootEntries
@@ -241,18 +244,23 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   if (isEngineeringWorkspace && extraRootDocs.length >= maxRootExtraDocs) {
     push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
   }
-
   const docLimits = { spec: options.maxSpecLines ?? 300, entry: options.maxEntryDocLines ?? 400, doc: options.maxDocLines ?? 500 };
   const { checkedDocs, onSkill } = auditMarkdownDocs(cwd, docLimits, push);
   const checkedSkills = auditProjectDefinitions(cwd, "skill", maxSkillLines, push, options.compareSkills, onSkill);
   const checkedAgents = auditProjectDefinitions(cwd, "agent", maxAgentDefLines, push);
-  return { cwd: path.resolve(cwd), checkedDocs, checkedSkills, checkedAgents, findings };
+  const { checkedFlows, checkedWorkflows } = auditProjectFlowsAndWorkflows(cwd, push);
+  return {
+    cwd: path.resolve(cwd), checkedDocs, checkedSkills, checkedAgents,
+    ...(checkedFlows ? { checkedFlows } : {}), ...(checkedWorkflows ? { checkedWorkflows } : {}), findings,
+  };
 }
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {
   const count = (s: KnowledgeAuditSeverity) => report.findings.filter((f) => f.severity === s).length;
+  const extra = (report.checkedFlows ?? 0) > 0 || (report.checkedWorkflows ?? 0) > 0
+    ? ` · 流程 ${report.checkedFlows ?? 0} 个 · 工作流脚本 ${report.checkedWorkflows ?? 0} 个` : "";
   const lines = [
     `项目知识库只读体检 (${report.cwd})`,
-    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个 · 错误 ${count("error")} · 警告 ${count("warn")} · 提示 ${count("info")}`,
+    `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个${extra} · 错误 ${count("error")} · 警告 ${count("warn")} · 提示 ${count("info")}`,
   ];
   if (report.findings.length === 0) return [...lines, "✓ 未发现文档膨胀、死链、根目录文档散落或重复 Skill/Agent 堆积。"].join("\n");
   const icon = (s: KnowledgeAuditSeverity) => (s === "error" ? "✕" : s === "warn" ? "⚠" : "ℹ");

@@ -1,6 +1,5 @@
 import type { CapabilityGrant, StepMode } from "../core/types.ts";
 import type { ExecuteStepTurnInput, ExecuteStepTurnResult } from "./step-prompt.ts";
-
 export interface StepSessionHandle {
   readonly readOnlyRepair: boolean; modelFallbackNote?: string;
   promptTurn: (promptText: string, hooks: ExecuteStepTurnInput) => Promise<ExecuteStepTurnResult>;

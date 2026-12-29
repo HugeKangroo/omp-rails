@@ -2,19 +2,12 @@ import { constants, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import path from "node:path";
 import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { collectAncestorDistances } from "../core/dag-graph.ts";
-import {
-  classifyDeliverableArtifacts, collectUpstreamDeliverables,
-  extractReferencedReportPaths, isVisualArtifactExt, mergeStepArtifacts,
-} from "../core/deliverable.ts";
-import {
-  hasSymlinkAncestor, normalizeRelPath, readOptionalText, readSortedDirEntries,
-  resolveHostLocalRoot, resolveLocalUriPath, resolveSafeTargetRealpath, SAFE_RUN_ID_RE,
-  safeLstat, safeRealpath, safeRemoveTree, toLocalRailUri, writeFileAtomic,
-} from "../core/paths.ts";
+import { classifyDeliverableArtifacts, collectUpstreamDeliverables, extractReferencedReportPaths, isVisualArtifactExt, mergeStepArtifacts } from "../core/deliverable.ts";
+import { hasSymlinkAncestor, normalizeRelPath, readOptionalText, readSortedDirEntries, resolveHostLocalRoot, resolveLocalUriPath, resolveSafeTargetRealpath,
+  SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, toLocalRailUri, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
 import type { RunState, StepArtifacts, StepState } from "../core/types.ts";
 import { resolveReadableArtifactPaths } from "./workspace-driver.ts";
-
 export const STEP_UI_VERIFY_REL = ".omp-rails/ui-verify";
 const MAX_STAGED_PREVIEWS = 16, MAX_STAGED_PREVIEW_BYTES = 32 * 1024 * 1024;
 const MAX_SUMMARY_CHARS = 600, MAX_USER_BRIEF_FILE_CHARS = 1_200, MAX_INLINE_BRIEF_STATE_CHARS = 16_000, MAX_RETAINED_REPORT_DIRS = 6;
@@ -52,6 +45,7 @@ export function syncRunContract(run: RunState, hostCtx?: any): void {
   if (fullBrief) sections.push(`## Verbatim User Brief\n${fullBrief}`);
   addList("Mid-Run Guidance", run.steps.flatMap((s) => s.steerNotes ?? []));
   addList("Confirmed Human Decisions", run.steps.flatMap((s) => (s.decisionHistory ?? []).map((d) => `[${s.id}] Q: ${d.question} -> A: ${d.answer}`)));
+  if (run.replanCount) addList("Plan Steps", run.steps.map((s) => `${s.id} (${s.mode}${s.dependsOn.length ? `, dependsOn: ${s.dependsOn.join("/")}` : ""}): ${s.title}`));
   const res = writeLocalRailFile(run, "contract.md", sections.join("\n\n") + "\n", "写入任务契约", false, hostCtx);
   if (res.uri) run.contractUri = res.uri;
 }
@@ -117,7 +111,6 @@ export function planContext(run: RunState, step?: Pick<StepState, "id" | "depend
   const orig = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
   return { ...base, userBrief: [orig, `--- Follow-up user input ---\n${notes.join("\n")}`].filter(Boolean).join("\n\n"), userBriefPath: undefined };
 }
-
 const isStageableFile = (abs: string): boolean => {
   const st = safeLstat(abs);
   return Boolean(st && st.isFile() && !st.isSymbolicLink() && st.size > 0 && st.size <= MAX_STAGED_PREVIEW_BYTES);
@@ -184,7 +177,6 @@ export function upstreamEvidence(run: RunState, step: StepState) {
     return { ...u, artifacts: { ...(visual ? { visual } : {}), ...(media3d ? { media3d } : {}) } };
   });
 }
-
 function cleanupReportsPrune(rootAbs: string, runId: string, keep: boolean): void {
   if (!safeLstat(rootAbs)?.isDirectory()) return;
   if (!keep) { safeRemoveTree(path.join(rootAbs, runId)); return; }

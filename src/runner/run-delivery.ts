@@ -3,16 +3,12 @@ import { collectAutoApplyApprovalHolds, collectRunImmutableViolations, inspectCh
 import { parentEscapesWorkspace, readOptionalText, resolveSafeScopeDir } from "../core/paths.ts";
 import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
-import {
-  capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES, readUndoRecordRaw,
-  restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult,
-} from "./fs-diff.ts";
+import { capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES,
+  readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult } from "./fs-diff.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, markUnsatisfiableRunSteps, projectSafeRunStatus } from "./run-store.ts";
 import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
-import {
-  applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
-  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, trySpawnIntegratedAutoRepair, verifyIntegratedCandidate,
-} from "./run-verify.ts";
+import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
+  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, trySpawnIntegratedAutoRepair, verifyIntegratedCandidate } from "./run-verify.ts";
 import type { SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
@@ -24,7 +20,6 @@ export interface ApprovedApplyTarget {
 export interface SensitiveScope { sensitiveFiles: readonly string[]; sensitiveLinks?: readonly string[]; }
 export const sensitiveKey = ({ sensitiveFiles, sensitiveLinks = [] }: SensitiveScope): string | undefined =>
   sensitiveFiles.length || sensitiveLinks.length ? JSON.stringify([sensitiveFiles, sensitiveLinks]) : undefined;
-
 export function approvePreview({ run, preview, governance, unrestorableFiles }: ApplyPreviewResult): ApprovedApplyTarget {
   return {
     runId: run.runId, revision: run.revision ?? 0, baseCommit: run.baseCommit, candidateCommit: run.candidateCommit,
@@ -228,9 +223,7 @@ function applyBarrier(run: RunState, approved: ApprovedApplyTarget, isProjectTru
   if (notReady) return notReady;
   if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return `隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，已阻止写回工作区。`;
 }
-function finalizeApply(
-  run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>,
-) {
+function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, applied: ReturnType<typeof workspace.applyPreparedWorkspace>) {
   const { meta, expected, preBackups } = undo;
   let error: string | undefined;
   const written: string[] = [], untouched: string[] = [], unknown: string[] = [];
@@ -252,9 +245,7 @@ function finalizeApply(
   }
   return { error, appliedFiles: workspace.toProjectRelPaths(run, written), shouldCleanup: !error && applied.ok && !unknown.length };
 }
-function collectRunApprovalHolds(
-  run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight,
-): string[] {
+function collectRunApprovalHolds(run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight): string[] {
   const brief = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
   return collectAutoApplyApprovalHolds({
     cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot: candidateDir,

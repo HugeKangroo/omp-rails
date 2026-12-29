@@ -9,15 +9,12 @@ import * as gitIso from "./git-iso.ts";
 import { isCacheBaseWritable, resolveCowProjectCacheBase, resolveWorkspaceTargetRoot } from "./iso-clone.ts";
 import * as ovnfsIso from "./ovnfs-iso.ts";
 import * as worktrees from "./worktree.ts";
-
 export interface WorkspaceProbeResult {
   canWrite: boolean; driver: WorkspaceDriverKind | "none"; root: string;
   scopeRel?: string; isGitRepo: boolean; gitBaseline?: string; headSha?: string;
   ovnfsBinary?: string; ovnfsWarning?: string; blockReason?: string;
 }
-export interface PreparedWorkspaceApply {
-  ok: boolean; appliedFiles: string[]; patch?: Buffer; ovnfsApply?: ovnfsIso.OvnfsPreparedApply; error?: string;
-}
+export interface PreparedWorkspaceApply { ok: boolean; appliedFiles: string[]; patch?: Buffer; ovnfsApply?: ovnfsIso.OvnfsPreparedApply; error?: string; }
 export const isOvnfsRun = (run: Pick<RunState, "workspaceDriver" | "workspaceCacheDir">): boolean =>
   run.workspaceDriver === "ovnfs" && Boolean(run.workspaceCacheDir);
 export const hostGitBaseCommit = (run: Pick<RunState, "isGitRepo" | "workspaceDriver" | "workspaceCacheDir" | "baseCommit">): string | undefined => {
@@ -33,10 +30,7 @@ export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): st
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>
   run.scopeDir ? files.map((f) => (path.isAbsolute(f) ? f : `${run.scopeDir}/${f}`)) : [...files];
 const gitStoreOf = (run: Pick<RunState, "cwd" | "workspaceCacheDir">): string => gitIso.resolveGitStoreDir(run.cwd, run.workspaceCacheDir);
-
-function selectWorkspaceDriver(
-  git: ReturnType<typeof worktrees.inspectGitRepo>, hasScope: boolean, scopeRel: string | undefined, ompSettings?: any,
-): WorkspaceProbeResult {
+function selectWorkspaceDriver(git: ReturnType<typeof worktrees.inspectGitRepo>, hasScope: boolean, scopeRel: string | undefined, ompSettings?: any): WorkspaceProbeResult {
   const ready = ovnfsIso.inspectOvnfsReadiness(ompSettings);
   if (ready.configuredBackend === "auto" && ready.resolvedBin) {
     return {
@@ -178,9 +172,7 @@ export const workspaceSnapshotExists = (run: RunState, ref?: string): boolean =>
   Boolean(ref) && (isOvnfsRun(run) ? ovnfsIso.ovnfsSnapshotExists(run.workspaceCacheDir!, ref!) : worktrees.commitExists(gitStoreOf(run), ref!));
 export const listWorkspaceChangedFiles = (run: RunState, baseRef: string, headRef: string, candidateDir?: string): string[] =>
   isOvnfsRun(run) ? ovnfsIso.ovnfsListChangedFilesBetween(run.workspaceCacheDir!, baseRef, headRef, candidateDir) : worktrees.listChangedFilesBetween(gitStoreOf(run), baseRef, headRef);
-export function buildWorkspacePreview(
-  run: RunState, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string },
-): worktrees.CandidatePreview {
+export function buildWorkspacePreview(run: RunState, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string }): worktrees.CandidatePreview {
   if (isOvnfsRun(run)) return ovnfsIso.ovnfsBuildPreview(run.workspaceCacheDir!, baseRef, candidateRef, options);
   const inputEdits = gitIso.hasGitRunStore(run.workspaceCacheDir) ? gitIso.readGitRunMeta(run.workspaceCacheDir).inputEdits : undefined;
   return worktrees.buildCandidatePreview(gitStoreOf(run), baseRef, candidateRef, inputEdits, options?.omitPatch);

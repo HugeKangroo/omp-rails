@@ -1,28 +1,21 @@
-import { inferStepModeFromGrant, parseCapabilityGrantOverride } from "../core/capability-grant.ts";
+import { inferStepModeFromGrant } from "../core/capability-grant.ts";
 import { runProgress } from "../core/deliverable.ts";
-import {
-  cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ExplicitDecisionAction, type ReconciliationDecision,
-} from "../core/decisions.ts";
+import { cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ExplicitDecisionAction, type ReconciliationDecision } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
-import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
+import { buildDagSteps, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
-import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { auditProjectKnowledge } from "../core/knowledge-audit.ts";
-import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
-import { errText, isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepInput, type StepState } from "../core/types.ts";
+import { errText, isGuidedMode, TEMPLATE_NAMES, type RailsSettings, type RunState, type StepState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { isRunActive } from "../runner/run-lock.ts";
 import { assertCanStartNewRun, checkUnattendedFailedResume, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
-import { probeWorkspace } from "../runner/workspace-driver.ts";
-import {
-  formatControlApprovalDetails, formatFallbackUnlockNote, formatRunApprovalDetails, verifyHostActionRetryApproval, verifyHostExternalReconciliation,
-} from "./approval.ts";
+import { formatControlApprovalDetails, formatFallbackUnlockNote, formatRunApprovalDetails, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
 import { formatAuditOutput, formatCompactStatus, formatCompactStatusAll, formatStepDetail, needsRetryApproval, questionKey } from "./status-ui.ts";
 import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
-import { buildDagApplyTool, buildGrantSchema, buildStepSchema, makeSchemaKit, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
-
+import { buildDagApplyTool, buildGrantSchema, buildStepSchema, makeSchemaKit, parseDagRunOptions, parseEnumParam,
+  parseStepsParam, resolveDagLaunchPlan, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
 export interface ReplyScope {
   runId: string; questions: Set<string>; answering?: boolean; paused: Set<string | undefined>;
   questionsByRun?: Map<string, Set<string>>; pausedByRun?: Map<string, Set<string | undefined>>;
@@ -62,46 +55,6 @@ export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
   };
   return { cwd, settings, runtime };
 }
-function parseEnumParam<T extends string>(raw: unknown, allowed: readonly T[], label: string): T | undefined {
-  if (raw == null || (typeof raw === "string" && !raw.trim())) return;
-  const value = typeof raw === "string" ? raw.trim().replace(/^"([^"]*)"$/, "$1").trim().toLowerCase() : null;
-  const match = allowed.find(item => item.toLowerCase() === value);
-  if (!match) throw new Error(`未知${label} "${raw}"，可选值：${allowed.join(", ")}。`);
-  return match;
-}
-function parseStepsParam(raw: unknown): StepInput[] {
-  if (!Array.isArray(raw)) throw new Error("参数 steps 必须是步骤数组。");
-  if (!raw.length) throw new Error("参数 steps 不能为空数组，请至少提供 1 个步骤。");
-  const invalidIdx = raw.findIndex((item) => !item || typeof item !== "object" || Array.isArray(item));
-  if (invalidIdx >= 0) throw new Error(`参数 steps[${invalidIdx}] 必须是步骤对象。`);
-  return raw;
-}
-function parseMaxConcurrency(raw: unknown): number | undefined {
-  if (raw == null || raw === "") return undefined;
-  const n = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > MAX_OUTER_LANES_CEILING) {
-    throw new Error(`maxConcurrency 必须是 1-${MAX_OUTER_LANES_CEILING} 之间的整数（收到 ${String(raw)}）。`);
-  }
-  return n;
-}
-function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
-  const goal = trimStr(params?.goal);
-  if (!goal) throw new Error("请提供清晰的 goal。");
-  return {
-    goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
-    scopeDir: trimStr(params.scopeDir) || undefined,
-    template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
-    branchMode: parseEnumParam(params.branchMode, ["read", "check", "action", "write"], " branchMode"),
-    applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
-    deliveryPolicy: parseEnumParam(params.deliveryPolicy, ["merge", "select"], " deliveryPolicy"),
-    maxConcurrency: parseMaxConcurrency(params.maxConcurrency),
-    immutablePaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.immutablePaths)),
-    authorizedProtectedPaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.authorizedProtectedPaths)),
-    grant: parseCapabilityGrantOverride(params?.grant, cwd),
-    acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
-    context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
-  };
-}
 function runningWaitGuidance(forLaunch = false, parallel = false): string {
   const head = parallel ? "多步并行已启动" : "后台任务已启动";
   return forLaunch
@@ -114,14 +67,9 @@ function nextActionHint(run: RunState): string {
   return (run.status === "running" || run.status === "verifying") ? runningWaitGuidance(false, !isLinearPlan(run.steps)) : "";
 }
 function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unknown>, cwd: string, settings: RailsSettings, ctx: any) {
-  const opt = parseDagRunOptions(params, cwd);
+  const rawOpt = parseDagRunOptions(params, cwd);
   if (settings.mode === "off") return { blockedResult: textResult("后台模式已关闭，无法启动新任务。", { blocked: true }) };
-  const template = opt.template ?? "implement";
-  const deliveryPolicy = opt.deliveryPolicy ?? (!opt.customSteps && template === "swarm_explore" && opt.branchMode === "write" ? "select" : undefined);
-  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
-  const steps = opt.customSteps
-    ? normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy)
-    : expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
+  const { opt: nextOpt, template, steps } = resolveDagLaunchPlan(deps, rawOpt, cwd, settings, ctx);
   buildDagSteps(steps, settings.actionRetry);
   const pool = deps.getPlanPool?.(cwd, ctx), turnState = deps.getTurnState?.();
   const unattended = Boolean(deps.currentReply && !deps.currentReply() && !turnState?.lastPromptAt);
@@ -132,12 +80,12 @@ function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unkno
   if (pool) {
     const runs = pool.hydrate(cwd), exhausted = runs.find(isSameTurnExhausted);
     if (exhausted) return { blockedResult: textResult(exhaustedMsg(exhausted.runId), { blocked: true }) };
-    return { opt: { ...opt, deliveryPolicy }, template, steps, pool, brief: deps.currentPrompts?.(cwd, params, runs) };
+    return { opt: nextOpt, template, steps, pool, brief: deps.currentPrompts?.(cwd, params, runs) };
   }
   const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
   if (isSameTurnExhausted(existing)) return { blockedResult: textResult(exhaustedMsg(existing!.runId), { blocked: true }) };
   assertCanStartNewRun(existing);
-  return { opt: { ...opt, deliveryPolicy }, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
+  return { opt: nextOpt, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
 }
 function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   const option = (values: readonly string[], description: string) =>
@@ -157,6 +105,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
         + "overrides & unplanned rule edits auto-hold) or 'confirm' ONLY when user explicitly asks to preview before writing."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
+      flow: kit.str("Optional declarative flow name from .omp/flows/<name>.md (or built-in preset)."),
+      replan: kit.bool("Optional: start with a Brain replan node when rails-brain differs from main model."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
       branchMode: option(["read", "check", "action", "write"], "swarm_explore only: branch mode — read (default), check, action, or write (competing hypotheses, auto-enables deliveryPolicy='select')."),
       deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
@@ -176,7 +126,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       if ("blockedResult" in prepared && prepared.blockedResult) return prepared.blockedResult;
       const { opt, template, steps, brief } = prepared;
       try {
-        const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => (s.mode ?? inferStepModeFromGrant(s.grant)) === "write");
+        const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true
+          && steps.some(s => (s.mode ?? inferStepModeFromGrant(s.grant)) === "write" || s.kind === "replan");
         const autoApplySession = auto ? currentSession(deps) : undefined;
         const startInput = {
           ...opt, cwd, template: opt.customSteps ? undefined : template, steps, runtime, humanPrompts: brief?.humanPrompts,
@@ -212,9 +163,7 @@ function checkReply(scope: ReplyScope | undefined, run: RunState, target: StepSt
   if (!scope) return;
   if (!scopeQuestions(scope, run.runId)?.has(questionKey(target))) return "问题已变化，请核对当前仍需用户决定的事项。";
 }
-function controlResult(
-  deps: ToolBindingDeps, ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false,
-) {
+function controlResult(deps: ToolBindingDeps, ctx: any, settings: RailsSettings, run: RunState, heading: string, scope?: ReplyScope, blocked = false) {
   syncDepsStatusUi(deps, ctx, run.launchCwd ?? run.cwd, settings.mode, run);
   const qs = scope ? scopeQuestions(scope, run.runId) : undefined;
   heading += qs && runProgress(run).waiting.some(step => qs.has(questionKey(step))) ? "若用户本轮还有明确答复，请逐项转交。未回答的继续等待。" : nextActionHint(run);
@@ -326,7 +275,6 @@ async function continuePlan(deps: ToolBindingDeps, { scheduler, runtime, params,
   brief?.consume(run.runId);
   return controlResult(deps, runtime.hostCtx, runtime.settings, run, heading, scope);
 }
-
 async function runSteerOrLifecycle(
   deps: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, action: string,
   params: Record<string, unknown>, scope: ReplyScope | undefined, runId?: string, stepId?: string,

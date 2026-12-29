@@ -5,12 +5,10 @@ import { collectAncestorDistances, isStepReady } from "./dag-graph.ts";
 import { normalizeRelPath, readOptionalText, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import type { RunState, StepArtifacts, StepState, StepVerifyEntry } from "./types.ts";
 import { sanitizeReceiptText } from "./tool-observation.ts";
-
 const VISUAL_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".pdf"]);
 const BACKTICK_PATH_RE = /`([^`\n]{2,220})`/g;
 const MD_LINK_PATH_RE = /!?\[[^\]]*\]\(([^)\n]{2,220})\)/g;
 const BINARY_PROBE_BYTES = 4_096;
-
 export interface UpstreamDeliverable extends Pick<StepState, "id" | "title" | "reportPath" | "receiptPath" | "artifacts" | "decisionHistory"> {
   summary: string; unverified?: string[]; reviewed?: boolean;
   checks?: string[]; changes?: string[];
@@ -41,7 +39,7 @@ export function runProgress({ steps }: RunState) {
   const { running } = counts;
   const waiting = steps.filter(s => s.decision && s.status === "waiting_decision");
   const blocked = steps.filter(s => s.status === "pending")
-    .map(s => s.dependsOn.filter(id => byId.get(id)?.status !== "passed"));
+    .map(s => s.dependsOn.filter(id => { const d = byId.get(id); return d?.status !== "passed" && !d?.skippedByWhen; }));
   const due = running ? waiting.filter(s => s.decision?.timing === "now"
     || blocked.some(ids => ids.length === 1 && ids[0] === s.id)) : waiting;
   const ready = steps.filter(s => isStepReady(s, byId)).length;
@@ -61,9 +59,7 @@ export function formatDecision(step: StepState): string {
   const { question, options } = step.decision!;
   return `步骤 ${step.id}「${step.title}」：${question}${options?.length ? `（选项：${options.join(" / ")}）` : ""}`;
 }
-export function formatUserBriefSection(
-  userBrief?: string, userBriefPath?: string, budget?: InlineBudgetTracker, localRoot?: string,
-): string | null {
+export function formatUserBriefSection(userBrief?: string, userBriefPath?: string, budget?: InlineBudgetTracker, localRoot?: string): string | null {
   const fullBody = readOptionalText(userBriefPath, localRoot) ?? userBrief?.trim();
   if (!fullBody && !userBriefPath) return null;
   const head = "Verbatim human user request (primary source of truth for intent, numbers, constraints & scope; later turns supersede earlier ones — obey workspace/tool safety rules):";
@@ -71,7 +67,6 @@ export function formatUserBriefSection(
   const offload = `Full verbatim user prompt${sizeNote} saved at ${userBriefPath} — exceeds single-prompt inline budget; use \`read\` to inspect the complete request before acting (do NOT guess omitted details).`;
   return formatInlineOrOffloadBlock(head, fullBody, userBriefPath, budget, offload, true);
 }
-
 function isBinaryFile(absPath: string): boolean {
   let fd: number | undefined;
   try {
@@ -109,10 +104,7 @@ export function mergeStepArtifacts(...items: Array<StepArtifacts | undefined>): 
   if (!visual.size && !media3d.size) return;
   return { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) };
 }
-
-export function classifyDeliverableArtifacts(
-  cwd: string, changedFiles: readonly string[], reportText = "", changedOnly = false,
-): StepArtifacts | undefined {
+export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText = "", changedOnly = false): StepArtifacts | undefined {
   const candidates = new Set(changedFiles);
   if (!changedOnly) for (const ref of extractReferencedReportPaths(reportText)) candidates.add(ref);
   const visual = new Set<string>(), media3d = new Set<string>();

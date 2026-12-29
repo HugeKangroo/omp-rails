@@ -12,12 +12,10 @@ import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { inspectOvnfsReadiness } from "../runner/ovnfs-iso.ts";
 import { collectRunUnverifiedNotes } from "../runner/run-store.ts";
 import { resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
-
 const STATUS_KEY = "omp-rails";
 const ACTIVITY: Partial<Record<RunState["status"], string>> = { verifying: "集成校验中", applying: "写回中" };
 const NOTIFIED_SIGNATURES = new Map<string, Set<string>>();
 export const questionKey = (step: StepState) => JSON.stringify([step.id, step.decision]);
-
 interface HostStatus { line?: string; sig?: string[]; level?: "info" | "warning" | "error"; notice?: string; }
 interface SyncStatusUiOptions { liveTransition?: boolean; directMode?: DirectModeState; maxLanes?: number; }
 function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): HostStatus {
@@ -77,9 +75,7 @@ export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMo
 export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {
   syncHostPoolStatusUi(hostCtx, mode, run ? [run] : [], opts, run);
 }
-export function syncHostPoolStatusUi(
-  hostCtx: any, mode: RailsMode, runs: readonly RunState[], opts?: SyncStatusUiOptions, changedRun?: RunState | null,
-): void {
+export function syncHostPoolStatusUi(hostCtx: any, mode: RailsMode, runs: readonly RunState[], opts?: SyncStatusUiOptions, changedRun?: RunState | null): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
   const visible = runs.filter((r) => !["cancelled", "completed", "applied"].includes(r.status));
@@ -99,7 +95,6 @@ export function syncHostPoolStatusUi(
   const notice = visible.length > 1 || (runs.length > 1 && target.status === "applied") ? `[${target.runId}] ${toast}` : toast;
   try { ui.notify(notice, single.level ?? "info"); } catch (err) { void err; }
 }
-
 export function needsRetryApproval(step: StepState): boolean {
   return requiresExternalConfirmation(step) || requiresReconciliation(step);
 }
@@ -212,9 +207,7 @@ export function formatHostBrainModelHint(pi: any, legacyBrainModel?: string): st
   if (!stronger) return null;
   return `后台盲审模型提示（只读）：当前已配置强评审/顾问角色（${stronger}），但未绑定 rails-brain；后台独立盲审暂继承主会话活跃模型。建议在 /model 中将 rails-brain 绑定为同级强模型，避免弱模型盲审漏检后再由 advisor 补洞。`;
 }
-export function formatAuditOutput(
-  pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[], legacyBrainModel?: string,
-): string {
+export function formatAuditOutput(pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[], legacyBrainModel?: string): string {
   const brain = legacyBrainModel ?? loadRailsSettings({ cwd: process.cwd(), isProjectTrusted: false }).brainModel;
   const parts = [
     formatKnowledgeAuditReport(report),

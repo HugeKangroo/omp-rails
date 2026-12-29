@@ -1,12 +1,7 @@
-import {
-  chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync,
-  readlinkSync, readSync, rmSync, symlinkSync, writeFileSync,
-} from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readlinkSync, readSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import {
-  cleanDiskRelPath, everyDescendant, hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath,
-  parentEscapesWorkspace, pruneEmptyParents, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic,
-} from "../core/paths.ts";
+import { cleanDiskRelPath, everyDescendant, hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents,
+  resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
 import { resolveCowProjectCacheBase } from "./iso-clone.ts";
 import { gitPathAbsentAtCommit, readGitBlobAtCommit } from "./worktree.ts";
 export const COPY_MAX_BYTES = 512 * 1024 * 1024;
@@ -140,9 +135,7 @@ function findDeepestExistingParentDir(cwd: string, relPath: string): string | un
   }
   return undefined;
 }
-export function capturePreApplyBackups(
-  cwd: string, targetFiles: readonly string[], options?: { baseCommit?: string; runId?: string; cowUndoCapBytes?: number },
-): UndoFileBackup[] {
+export function capturePreApplyBackups(cwd: string, targetFiles: readonly string[], options?: { baseCommit?: string; runId?: string; cowUndoCapBytes?: number }): UndoFileBackup[] {
   const blobDir = options?.runId && path.join(resolveCowProjectCacheBase(cwd), "undo-blobs", options.runId);
   const backups = targetFiles.map((raw): UndoFileBackup => {
     const relPath = cleanDiskRelPath(raw), abs = path.join(cwd, relPath);
@@ -241,9 +234,7 @@ function failUndo(error: string, skippedFiles: string[] = [], driftedFiles: stri
 function hasUnexpectedDirChildren(cwd: string, dirRel: string, knownPaths: ReadonlySet<string>): boolean {
   return !everyDescendant(cwd, dirRel, (rel, entry) => entry.isDirectory() || knownPaths.has(rel));
 }
-function verifyRestorableBackupSource(
-  targetRoot: string, baseCommit: string | undefined, entry: UndoFileBackup, safeBlobDir?: string, gitBlobs?: Map<string, Buffer>,
-): boolean {
+function verifyRestorableBackupSource(targetRoot: string, baseCommit: string | undefined, entry: UndoFileBackup, safeBlobDir?: string, gitBlobs?: Map<string, Buffer>): boolean {
   if (!entry.existed || entry.isDir) return true;
   if (entry.isSymlink) return typeof entry.symlinkTarget === "string" && entry.symlinkTarget === entry.pre?.symlinkTarget;
   const hash = entry.pre?.sha256;

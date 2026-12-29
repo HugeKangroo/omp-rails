@@ -5,25 +5,21 @@ import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import { SAFE_RUN_ID_RE, safeLstat, toLocalRailUri } from "../core/paths.ts";
 import { blockingReceipt, isOneShotIrreversible, requiresReconciliation } from "../core/receipts.ts";
-import {
-  CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
-  extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
-} from "../core/repair-policy.ts";
+import { CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
+  extractFeedbackIssues, recordRepairRound, type RepairProgressDecision } from "../core/repair-policy.ts";
 import { computeInnerSubagentQuota, resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
 import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
+import { applyReplanExpansionIfNeeded, commitReplanAdditions } from "./agent-method.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";
 import { briefVersion, changesSince, ensureRunLocalRoot, offloadStepSummary, planContext, removeStepRepairDraft, safeReportStem, saveStepRepairDraft, upstreamEvidence } from "./reports.ts";
 import { disposeSessionSlot, getActiveInnerSubagentCount, type StepSessionSlot } from "./child-scope.ts";
 import { executeStepTurn } from "./step-executor.ts";
 import { buildDeltaRevisionPrompt, pickModelSpec, type ExecuteStepTurnResult, type ExternalSideEffectEvent, type SteerHandler } from "./step-prompt.ts";
-import {
-  isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
-  type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel,
-} from "./step-verify.ts";
+import { isStepAbortedOrStopped, recordStepSteerBrief, verifyAndReviewDeliverableStep, verifyAndReviewWriteStep,
+  type AgentLaneCallbacks, type SchedulerRuntime, type StepGateOutcome, type StepSteerChannel } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
-
 function assertActionPrerequisites(run: RunState, step: StepState): void {
   step.blockedByReceipt = blockingReceipt(run.steps, step)?.id;
   if (step.blockedByReceipt) throw new Error(`外部操作未启动。请先核对上游 ${step.blockedByReceipt} 的外部回执，勿重复提交。`);
@@ -373,7 +369,10 @@ export async function runStepPipeline(input: PipelineInput): Promise<void> {
         const fastSteer = applySteerInterruptRound(step, attempt, gate, steered.steerNote, persist, lane);
         if (fastSteer) { warmDelta = fastSteer; attempt -= 1; continue; }
       }
+      const replanOut = applyReplanExpansionIfNeeded(run, runtime, step, gate);
+      gate = replanOut.gate;
       const outcome = settleGateOutcome(run, step, gate, assistantText, attempt, policy, signal);
+      if (step.status === "passed") commitReplanAdditions(run, runtime, replanOut.additions);
       persist();
       if (outcome.settled) return;
       const omp = runtime.pi?.pi?.settings;

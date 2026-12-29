@@ -1,24 +1,25 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { intersectCapabilityGrants, parseCapabilityGrantOverride, resolveHostConfigCeiling } from "../core/capability-grant.ts";
+import { assertValidVerifyCommands, cleanStringList, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
+import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
+import { loadProjectFlowTemplate } from "../core/flow-loader.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
-import { isGuidedMode, type RailsMode, type RailsSettings, type RunState } from "../core/types.ts";
+import { modelIdentity, RAILS_BRAIN_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
+import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
+import { isGuidedMode, TEMPLATE_NAMES, type RailsMode, type RailsSettings, type RunState, type StepInput } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
 import { offloadDiffPatch } from "../runner/reports.ts";
 import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
 import { collectRunUnverifiedNotes, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
-import { resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
-import {
-  checkSensitiveApplyBarrier, confirmCandidateApply, formatApplyApprovalDetails, formatFallbackUnlockNote, formatFileList, recordSensitivePreview,
-  type DirectModeController, type SensitivePreviewRecord,
-} from "./approval.ts";
+import { probeWorkspace, resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
+import { checkSensitiveApplyBarrier, confirmCandidateApply, formatApplyApprovalDetails, formatFallbackUnlockNote,
+  formatFileList, recordSensitivePreview, type DirectModeController, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostPoolStatusUi, syncHostStatusUi } from "./status-ui.ts";
-
-export interface ApplySchemaKit {
-  str?: (d?: string) => any;
-  en: (vals: readonly string[], d?: string) => any;
-  obj: (props: Record<string, any>, required: string[]) => any;
-}
+export interface ApplySchemaKit { str?: (d?: string) => any; en: (vals: readonly string[], d?: string) => any; obj: (props: Record<string, any>, required: string[]) => any; }
 export function makeSchemaKit(tb: any) {
   const T = tb?.Type;
   const options = (description?: string) => description ? { description } : undefined;
@@ -26,6 +27,7 @@ export function makeSchemaKit(tb: any) {
     T ? T[name](options(description)) : { type: name.toLowerCase(), ...options(description) };
   return {
     str: scalar("String"), num: scalar("Number"), bool: scalar("Boolean"),
+    any: (description?: string) => T ? T.Unknown(options(description)) : { ...(options(description) ?? {}) },
     arr: (items: unknown, description?: string) =>
       T ? T.Array(items, options(description)) : { type: "array", items, ...options(description) },
     en: (vals: readonly string[], description?: string) =>
@@ -37,6 +39,83 @@ export function makeSchemaKit(tb: any) {
       return T.Object(shaped);
     },
   };
+}
+export function parseEnumParam<T extends string>(raw: unknown, allowed: readonly T[], label: string): T | undefined {
+  if (raw == null || (typeof raw === "string" && !raw.trim())) return;
+  const value = typeof raw === "string" ? raw.trim().replace(/^"([^"]*)"$/, "$1").trim().toLowerCase() : null;
+  const match = allowed.find(item => item.toLowerCase() === value);
+  if (!match) throw new Error(`未知${label} "${raw}"，可选值：${allowed.join(", ")}。`);
+  return match;
+}
+export function parseStepsParam(raw: unknown): StepInput[] {
+  if (!Array.isArray(raw)) throw new Error("参数 steps 必须是步骤数组。");
+  if (!raw.length) throw new Error("参数 steps 不能为空数组，请至少提供 1 个步骤。");
+  const invalidIdx = raw.findIndex((item) => !item || typeof item !== "object" || Array.isArray(item));
+  if (invalidIdx >= 0) throw new Error(`参数 steps[${invalidIdx}] 必须是步骤对象。`);
+  return raw;
+}
+export function parseMaxConcurrency(raw: unknown): number | undefined {
+  if (raw == null || raw === "") return undefined;
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_OUTER_LANES_CEILING) {
+    throw new Error(`maxConcurrency 必须是 1-${MAX_OUTER_LANES_CEILING} 之间的整数（收到 ${String(raw)}）。`);
+  }
+  return n;
+}
+export function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
+  const goal = typeof params?.goal === "string" ? params.goal.trim() : "";
+  if (!goal) throw new Error("请提供清晰的 goal。");
+  return {
+    goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
+    scopeDir: typeof params.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined,
+    flow: typeof params.flow === "string" && params.flow.trim() ? params.flow.trim() : undefined,
+    replan: params.replan === true, template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
+    branchMode: parseEnumParam(params.branchMode, ["read", "check", "action", "write"], " branchMode"),
+    applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
+    deliveryPolicy: parseEnumParam(params.deliveryPolicy, ["merge", "select"], " deliveryPolicy"),
+    maxConcurrency: parseMaxConcurrency(params.maxConcurrency),
+    immutablePaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.immutablePaths)),
+    authorizedProtectedPaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.authorizedProtectedPaths)),
+    grant: parseCapabilityGrantOverride(params?.grant, cwd),
+    acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
+    context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
+  };
+}
+function shouldPlanWithDistinctBrain(pi: any, settings: RailsSettings, ctx: any): boolean {
+  const omp = pi?.pi?.settings, brainSpec = resolveRailsRoleModelSpec(omp, RAILS_BRAIN_ROLE, settings.brainModel);
+  if (!brainSpec) return false;
+  const hostId = modelIdentity(ctx?.model), brainId = modelIdentity(resolveModelSpec(brainSpec, ctx, omp).model);
+  return Boolean(brainId && brainId !== hostId);
+}
+function loadCustomFlowPlan(deps: HostBindings & { pi: any }, opt: ReturnType<typeof parseDagRunOptions>, flowBaseDir: string, cleanFlow: string, ctx: any) {
+  const trusted = deps.resolveTrust(ctx, flowBaseDir), loaded = loadProjectFlowTemplate(flowBaseDir, cleanFlow, trusted);
+  const deliveryPolicy = opt.deliveryPolicy ?? loaded.deliveryPolicy;
+  const context = [loaded.body, opt.context].filter(Boolean).join("\n\n") || undefined;
+  const acceptance = [...new Set([...(loaded.acceptance ?? []), ...(opt.acceptance ?? [])])];
+  const verify = loaded.verify?.length || opt.verify?.length ? [...(loaded.verify ?? []), ...(opt.verify ?? [])] : undefined;
+  let flowGrant = opt.grant;
+  if (loaded.grant) {
+    const bound = intersectCapabilityGrants(resolveHostConfigCeiling(deps.pi, flowBaseDir, trusted), loaded.grant);
+    flowGrant = opt.grant ? intersectCapabilityGrants(bound, opt.grant) : bound;
+  }
+  const steps = normalizeCustomPlanSteps(loaded.nodes, acceptance, verify, deliveryPolicy);
+  return { opt: { ...opt, context, acceptance, verify, grant: flowGrant, flowName: loaded.name, deliveryPolicy }, template: opt.template ?? "implement", steps };
+}
+export function resolveDagLaunchPlan(deps: HostBindings & { pi: any }, opt: ReturnType<typeof parseDagRunOptions>, cwd: string, settings: RailsSettings, ctx: any) {
+  const cleanFlow = opt.flow?.replace(/\.md$/i, "");
+  const flowBaseDir = cleanFlow && existsSync(path.join(cwd, ".omp", "flows", `${cleanFlow}.md`)) ? cwd : deps.resolveRepoRoot(cwd);
+  const isCustomFlow = Boolean(!opt.customSteps && cleanFlow && (existsSync(path.join(flowBaseDir, ".omp", "flows", `${cleanFlow}.md`)) || !(TEMPLATE_NAMES as readonly string[]).includes(cleanFlow)));
+  if (isCustomFlow) return loadCustomFlowPlan(deps, opt, flowBaseDir, cleanFlow!, ctx);
+  const template = (opt.template ?? (!opt.customSteps && cleanFlow ? cleanFlow : "implement")) as NonNullable<typeof opt.template>;
+  const deliveryPolicy = opt.deliveryPolicy ?? (!opt.customSteps && template === "swarm_explore" && opt.branchMode === "write" ? "select" : undefined);
+  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
+  let steps: StepInput[];
+  if (opt.customSteps) steps = normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy);
+  else if (!cleanFlow && opt.replan && shouldPlanWithDistinctBrain(deps.pi, settings, ctx)) {
+    assertValidVerifyCommands(opt.verify, "Top-level plan");
+    steps = [{ id: "brain-plan", title: "Brain 动态探测与拆解", kind: "replan", mode: "read", goal: `围绕目标核查关键代码/文档约束并通过 yield 输出最小并行执行子图 steps[]。\n\n目标：${opt.goal}` }];
+  } else steps = expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
+  return { opt: { ...opt, deliveryPolicy }, template, steps };
 }
 export function buildGrantSchema(kit: ReturnType<typeof makeSchemaKit>) {
   return kit.obj({
@@ -69,6 +148,9 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     mode: kit.en(["read", "check", "action", "write"],
       "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), "
       + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops). Optional when grant is specified."),
+    kind: kit.en(["step", "replan"], "Optional: 'step' (default) or 'replan' (read-only Brain node that dynamically appends downstream steps via yield)."),
+    when: kit.obj({ step: kit.str(), path: kit.str(), equals: kit.any(), notEquals: kit.any(), in: kit.arr(kit.any()), exists: kit.bool() }, ["step"]),
+    workflows: kit.arr(kit.str(), "Optional .omp/workflows/*.js|py scripts for inner eval %load."),
     grant: buildGrantSchema(kit),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids that MUST finish first. Omit or leave [] to run IN PARALLEL with sibling steps; "
       + "add ids ONLY for true upstream dependencies or final synthesis/verification."),
@@ -104,22 +186,17 @@ export interface HostBindings {
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });
-export function resolveHostTarget(
-  deps: HostBindings, cwd: string, ctx: any, kind: PoolTargetKind, runId?: string, stepId?: string,
-): DagScheduler | null {
+export function resolveHostTarget(deps: HostBindings, cwd: string, ctx: any, kind: PoolTargetKind, runId?: string, stepId?: string): DagScheduler | null {
   const pool = deps.getPlanPool?.(cwd, ctx);
   if (pool) return pool.resolveTarget(kind, cwd, runId, stepId);
   const s = deps.getScheduler(cwd, ctx); s.hydrate(cwd); return s;
 }
-export function syncDepsStatusUi(
-  deps: HostBindings, ctx: any, cwd: string, mode: RailsMode, changed?: RunState | null, liveTransition = false,
-): void {
+export function syncDepsStatusUi(deps: HostBindings, ctx: any, cwd: string, mode: RailsMode, changed?: RunState | null, liveTransition = false): void {
   const pool = deps.getPlanPool?.(cwd, ctx), settings = deps.loadSettings(ctx, cwd, deps.resolveTrust(ctx, cwd));
   const opts = { liveTransition, directMode: deps.directMode?.state(), maxLanes: resolveRunLaneCap({ pi: (deps as { pi?: any }).pi, settings, hostCtx: ctx }) };
   if (pool) syncHostPoolStatusUi(ctx, mode, pool.listRuns(), opts, changed);
   else syncHostStatusUi(ctx, mode, changed ?? null, opts);
 }
-
 function collectPreviewVisualPaths(run: RunState): string[] {
   const out = new Set<string>();
   for (const s of run.steps) {
@@ -129,10 +206,8 @@ function collectPreviewVisualPaths(run: RunState): string[] {
   return [...out];
 }
 function formatPreviewDiffLines(
-  run: RunState,
-  preview: NonNullable<ReturnType<DagScheduler["previewApply"]>["preview"]>,
-  governance: ReturnType<DagScheduler["previewApply"]>["governance"],
-  hostCtx?: any,
+  run: RunState, preview: NonNullable<ReturnType<DagScheduler["previewApply"]>["preview"]>,
+  governance: ReturnType<DagScheduler["previewApply"]>["governance"], hostCtx?: any,
 ): string[] {
   const out = [`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`];
   if (preview.diffStat) out.push(`变更统计:\n${preview.diffStat}`);
@@ -144,10 +219,7 @@ function formatPreviewDiffLines(
   if (patchPath) out.push(`完整差异文件（普通文件已通过独立复核，直接将此路径提供给用户按需查阅，主会话无需通读全文）：${patchPath}`);
   return out;
 }
-function handleApplyPreview(
-  deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean,
-  previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any,
-) {
+function handleApplyPreview(deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
   const runPreviewKey = `${previewKey}::${run.runId}`;
   const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), runPreviewKey, run, governance, preview?.changedFiles ?? []);

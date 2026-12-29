@@ -11,7 +11,6 @@ import { offloadMarkdownReport } from "./reports.ts";
 import { appendExtendedSteps, clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
 import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
-
 export interface IntegratedVerifyResult {
   ok: boolean; repairable?: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
   configHash?: string; verifyRuns?: FastVerifyOutcome["ran"];
@@ -133,7 +132,6 @@ async function maybeReviewIntegratedCandidate(
     ? { ok: true, reviewResult: rev.result }
     : { ok: false, repairable: true, reviewResult: rev.result, reason: `候选合并后的独立盲审发现问题：\n- ${rev.result.issues.join("\n- ")}` };
 }
-
 function resolveReusableIntegratedVerify(
   run: RunState, candidateCommit: string, hash: string,
 ): { reused: boolean; runs: FastVerifyOutcome["ran"]; retriesUsed: number } {
@@ -184,11 +182,8 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   } finally { workspace.removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
 }
 export function trySpawnIntegratedAutoRepair(
-  run: RunState,
-  input: {
-    reason: string; dependsOn: readonly string[]; isProjectTrusted: boolean; ompSettings?: any;
-    reviewResult?: StepReviewResult; verifyRuns?: FastVerifyOutcome["ran"];
-  },
+  run: RunState, input: { reason: string; dependsOn: readonly string[]; isProjectTrusted: boolean; ompSettings?: any;
+  reviewResult?: StepReviewResult; verifyRuns?: FastVerifyOutcome["ran"]; },
 ): boolean {
   if (run.rigor === "fast" || run.deliveryPolicy === "select" || (run.integratedRepairRounds ?? 0) >= 1 || !input.dependsOn.length) {
     return false;
@@ -208,9 +203,7 @@ export function trySpawnIntegratedAutoRepair(
     return true;
   } catch (err) { void err; return false; }
 }
-export function applyIntegratedVerifyOutcome(
-  run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false, ompSettings?: any,
-): void {
+export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: string, check: IntegratedVerifyResult, isProjectTrusted = false, ompSettings?: any): void {
   const savedVerify = check.verifyRuns?.length ? check.verifyRuns : undefined;
   if (check.ok) {
     const currentHash = computeRunVerifyConfigHash(run, isProjectTrusted);

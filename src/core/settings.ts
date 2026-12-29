@@ -2,11 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
-import { resolveSafeTargetRealpath, safeLstat, writeFileAtomic } from "./paths.ts";
-import {
-  PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES,
-  type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary,
-} from "./types.ts";
+import { asRecord, resolveSafeTargetRealpath, safeLstat, writeFileAtomic } from "./paths.ts";
+import { PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES, type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary } from "./types.ts";
 export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
@@ -35,7 +32,6 @@ export function resolveDefaultPluginLockPath(explicitProfile?: string): string {
   }
   return path.join(homedir(), ".omp", "plugins", "omp-plugins.lock.json");
 }
-const asRecord = (v: unknown): Record<string, unknown> | null => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
 export function getOmpSettings(raw: any): any {
   try {
     const s = raw && typeof raw === "object" && "pi" in raw ? raw.pi?.settings : raw;
@@ -106,9 +102,7 @@ function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const parVal = parseParallelismSetting(rec.parallelism);
   if (parVal !== undefined) target.parallelism = parVal;
 }
-export function persistParallelismSetting(
-  value: Exclude<ParallelismMode, "calibrate">, options?: { pluginLockPath?: string; profile?: string },
-): string {
+export function persistParallelismSetting(value: Exclude<ParallelismMode, "calibrate">, options?: { pluginLockPath?: string; profile?: string }): string {
   const lockPath = options?.pluginLockPath ?? resolveDefaultPluginLockPath(options?.profile);
   const existing = readJsonRecord(lockPath) ?? {};
   const settingsObj = { ...(asRecord(existing.settings) ?? {}) };

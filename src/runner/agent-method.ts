@@ -1,19 +1,78 @@
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { parseCapabilityGrantOverride } from "../core/capability-grant.ts";
+import { MAX_REPLANS_PER_RUN } from "../core/dag-graph.ts";
+import { normalizeDynamicStepInputs } from "../core/flow-loader.ts";
+import { cleanStringList, parseYamlFrontmatter, resolveSafeTargetRealpath } from "../core/paths.ts";
 import { addUsage, normalizeUsageSummary, ZERO_USAGE } from "../core/settings.ts";
+import { planExtendedSteps } from "../core/templates.ts";
 import { extractContentText } from "../core/tool-observation.ts";
-import type { StepDecisionRequest, UsageSummary } from "../core/types.ts";
+import { errText, type RunState, type StepDecisionRequest, type StepInput, type StepState, type UsageSummary } from "../core/types.ts";
+import { syncRunContract } from "./reports.ts";
+import { appendExtendedSteps } from "./run-store.ts";
 import type { DiscoveredAgentSpec, ExecuteStepTurnInput, ExecuteStepTurnResult, StructuredTurnOutput } from "./step-prompt.ts";
-
+import type { SchedulerRuntime, StepGateOutcome } from "./step-verify.ts";
+export function applyReplanExpansionIfNeeded(run: RunState, runtime: SchedulerRuntime, step: StepState, gate: StepGateOutcome): { gate: StepGateOutcome; additions?: StepInput[] } {
+  if (!gate.passed || step.kind !== "replan") return { gate };
+  const rawSteps = (step.structuredOutput as { steps?: unknown } | undefined)?.steps;
+  if (rawSteps === undefined || (Array.isArray(rawSteps) && rawSteps.length === 0)) return { gate };
+  if (!Array.isArray(rawSteps)) return { gate: { passed: false, failureKind: "verify", feedback: "动态重规划产出的 steps 必须是数组。" } };
+  if ((run.replanCount ?? 0) >= MAX_REPLANS_PER_RUN) {
+    return { gate: { passed: false, failureKind: "verify", feedback: `已达动态重规划上限 (${MAX_REPLANS_PER_RUN} 次)，请勿继续追加新步骤。` } };
+  }
+  try {
+    const additions = normalizeDynamicStepInputs(rawSteps, run.launchCwd ?? run.cwd, step.id);
+    if ((run.replanCount ?? 0) + 1 >= MAX_REPLANS_PER_RUN && additions.some((s) => s.kind === "replan")) {
+      return { gate: { passed: false, failureKind: "verify", feedback: "已达最后一次动态重规划配额，不可再嵌套 kind=\"replan\" 节点。" } };
+    }
+    planExtendedSteps(run, additions, runtime.settings.actionRetry);
+    return { gate, additions };
+  } catch (err) {
+    return { gate: { passed: false, failureKind: "verify", feedback: `动态重规划子图校验未通过：${errText(err)}` } };
+  }
+}
+export function commitReplanAdditions(run: RunState, runtime: SchedulerRuntime, additions: readonly StepInput[] | undefined): void {
+  if (!additions?.length) return;
+  appendExtendedSteps(run, additions, undefined, runtime.settings.actionRetry, runtime.isProjectTrusted, runtime.pi?.pi?.settings);
+  run.replanCount = (run.replanCount ?? 0) + 1;
+  syncRunContract(run, runtime.hostCtx);
+}
+export function enrichAgentFrontmatter(match: DiscoveredAgentSpec, cwd: string, isTrusted: boolean): DiscoveredAgentSpec {
+  if (!match.filePath || (match.source !== "bundled" && !isTrusted) || !existsSync(match.filePath)) return match;
+  try {
+    const fm = parseYamlFrontmatter(readFileSync(match.filePath, "utf8"))?.frontmatter;
+    if (!fm) return match;
+    const grant = match.grant ?? parseCapabilityGrantOverride(fm.grant, cwd);
+    const workflows = cleanStringList(fm.workflows)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w)) ?? match.workflows;
+    return { ...match, ...(grant ? { grant } : {}), ...(workflows?.length ? { workflows } : {}) };
+  } catch (err) { void err; return match; }
+}
 interface NativeSkill { name: string; filePath: string; hide?: boolean; }
-
+function resolveValidatedWorkflows(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null): string[] {
+  const combined = [...new Set([...(agent?.workflows ?? []), ...(input.step.workflows ?? [])])];
+  if (!combined.length) return [];
+  if (!input.isProjectTrusted || input.noContextFiles) {
+    if (input.step.workflows?.length) throw new Error("当前会话不允许加载指定的工作流脚本。");
+    return [];
+  }
+  for (const wf of combined) {
+    const inWork = resolveSafeTargetRealpath(input.workDir, path.resolve(input.workDir, wf));
+    const inRepo = resolveSafeTargetRealpath(input.repoRoot, path.resolve(input.repoRoot, wf));
+    const ok = (!inWork.escapesWorkspace && existsSync(inWork.resolvedPath)) || (!inRepo.escapesWorkspace && existsSync(inRepo.resolvedPath));
+    if (!ok) throw new Error(`未找到指定的工作流脚本 "${wf}"。`);
+  }
+  return combined;
+}
 export function prepareMethod(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null) {
   const { step, hostCtx, pi, isProjectTrusted, noContextFiles } = input;
   const source = agent?.filePath ?? agent?.source;
   const profile = agent?.systemPrompt ?? agent?.prompt ?? "";
+  const workflows = resolveValidatedWorkflows(input, agent);
   const explicitNames = new Set(step.useSkills ?? []);
   const selected = [...new Set([...(agent?.autoloadSkills ?? []), ...explicitNames])];
   if (!isProjectTrusted || noContextFiles) {
     if (step.useSkills?.length) throw new Error("当前会话不允许采用此前指定的方法。");
-    return { skills: [], profile, output: undefined };
+    return { skills: [], profile, output: undefined, workflows };
   }
   const output = agent?.structured ? agent.output : undefined;
   const available: readonly NativeSkill[] | undefined = hostCtx?.skills;
@@ -40,9 +99,8 @@ export function prepareMethod(input: ExecuteStepTurnInput, agent: DiscoveredAgen
       await session.sendCustomMessage({ customType: pi.pi.SKILL_PROMPT_MESSAGE_TYPE, content: message, display: false, details: { name: skill.name, path: details.path } }, { triggerTurn: false });
     }
   }
-  return { skills, profile, output, load };
+  return { skills, profile, output, workflows, load };
 }
-
 export function buildYieldCustomTool(pi: any, outputSchema: unknown) {
   if (outputSchema === undefined || typeof pi?.pi?.YieldTool !== "function") return null;
   const yt = new pi.pi.YieldTool({ outputSchema, outputSchemaMode: "strict" });
@@ -57,7 +115,6 @@ export function buildYieldCustomTool(pi: any, outputSchema: unknown) {
     },
   };
 }
-
 function extractMockYieldData(items: readonly any[]): StructuredTurnOutput {
   const last = items.at(-1);
   if (!last) return { status: "invalid", error: "Missing yield tool call.", hasYield: false };
@@ -66,7 +123,6 @@ function extractMockYieldData(items: readonly any[]): StructuredTurnOutput {
     ? { status: "valid", data: last.data, hasYield: true }
     : { status: "invalid", error: "Subagent exited without valid yield data.", hasYield: true };
 }
-
 function finalizeYieldOutput(messages: readonly any[], assistantText: string, pi: any, outputSchema: unknown): StructuredTurnOutput {
   const yieldItems = messages
     .filter((m) => m?.role === "toolResult" && m?.toolName === "yield" && m?.details && typeof m.details === "object")
@@ -83,7 +139,6 @@ function finalizeYieldOutput(messages: readonly any[], assistantText: string, pi
   }
   return extractMockYieldData(yieldItems);
 }
-
 function sumSessionUsage(messages: readonly any[]): UsageSummary {
   let total = ZERO_USAGE;
   for (const m of messages) if (m?.role === "assistant") { const u = normalizeUsageSummary(m.usage); if (u) total = addUsage(total, u); }
@@ -110,12 +165,8 @@ function recoverPreTodoCompletedText(messages: readonly any[], lastIdx: number, 
   return finalText;
 }
 export function classifyTurnOutcome(
-  messages: readonly any[],
-  flags: {
-    decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean;
-    thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean;
-    pi?: any; outputSchema?: unknown;
-  },
+  messages: readonly any[], flags: { decision?: StepDecisionRequest; loopStopReason?: string; externalAborted: boolean;
+  thrownErr?: unknown; readPaths?: string[]; hadExternalSideEffect?: boolean; pi?: any; outputSchema?: unknown; },
 ): ExecuteStepTurnResult {
   const usage = sumSessionUsage(messages);
   let lastAssistant, lastAssistantIdx = -1, unanswered = false;

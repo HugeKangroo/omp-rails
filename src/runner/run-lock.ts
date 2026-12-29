@@ -9,7 +9,6 @@ import type { RunState } from "../core/types.ts";
 import { isAllowedCowCacheDir, pruneOrphanCacheDirs } from "./iso-clone.ts";
 import { isAllowedOvnfsWorkPath, isValidOvnfsSnapRef, pruneOrphanOvnfsCheckouts } from "./ovnfs-iso.ts";
 import { inspectGitRepo } from "./worktree.ts";
-
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
 const LOCK_WAIT_MS = 1_500, STALE_MALFORMED_LOCK_MS = 2_000;
 const MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -17,7 +16,6 @@ export { normalizeSessionId, SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
 const HELD_LOCKS = new Set<string>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-
 export class StaleRunStateError extends Error {
   constructor(message: string) { super(message); this.name = "StaleRunStateError"; }
 }
@@ -38,7 +36,6 @@ const sessionFilePath = (repoRoot: string, sessionId: string | undefined, ext: s
 };
 export const runStateFilePath = (repoRoot: string, sessionId?: string): string => sessionFilePath(repoRoot, sessionId, "json", RUN_FILE_REL);
 const runLockFilePath = (repoRoot: string, sessionId?: string): string => sessionFilePath(repoRoot, sessionId, "lock", LOCK_FILE_REL);
-
 const safeUnlink = (filePath: string): void => { try { unlinkSync(filePath); } catch (err) { void err; } };
 function tryCreateLockFile(lockFile: string, payload: string): boolean {
   const tmp = `${lockFile}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
@@ -97,7 +94,6 @@ export function withRunLock<T>(repoRoot: string, fn: () => T, sessionId?: string
   HELD_LOCKS.add(key);
   try { return fn(); } finally { HELD_LOCKS.delete(key); releaseOwnedLock(lockFile, payload); }
 }
-
 function hasValidPersistedWorkspace(parsed: RunState): boolean {
   if (parsed.scopeDir !== undefined) {
     if (typeof parsed.scopeDir !== "string" || isProtectedRepoRelPath(parsed.scopeDir)) return false;
@@ -120,7 +116,6 @@ function hasValidPersistedWorkspace(parsed: RunState): boolean {
   const legacyPrefix = path.join(safeRealpath(parsed.cwd), ".omp-rails", "worktrees") + path.sep;
   return checkPathIn(parsed.candidateWorktree, legacyPrefix) && parsed.steps.every((s) => checkPathIn(s.worktreePath, legacyPrefix));
 }
-
 type PersistedRunEnvelope = RunState & { peerRuns?: RunState[] };
 function validateRunRecord(raw: unknown, repoRoot: string, expectedSessionId?: string): RunState | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -212,16 +207,13 @@ export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
 const isDriftedReadyGitRun = (run: RunState, currentBaseline?: string): boolean =>
   run.status === "ready_to_apply" && Boolean(run.isGitRepo && run.gitBaseline && currentBaseline && run.gitBaseline !== currentBaseline);
-
 function removeStaleSessionRecord(file: string, run: RunState, onRemove?: (run: RunState) => void): void {
   try { onRemove?.(run); } catch (err) { void err; }
   safeUnlink(file);
 }
-
 function readCurrentGitBaseline(repoRoot: string): string | undefined {
   try { return inspectGitRepo(repoRoot, true).gitBaseline; } catch (err) { void err; return undefined; }
 }
-
 export function pruneStaleSessionRuns(
   repoRoot: string, currentSessionId?: string, onRemove?: (run: RunState) => void,
   opts?: { maxRetained?: number; ttlMs?: number; now?: number },

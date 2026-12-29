@@ -4,7 +4,6 @@ import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSaf
 import { forEachProjectOverride, readPluginOverrideSettings } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
-
 export interface FastVerifyRule { id: string; command: string; when?: readonly string[]; inputs?: readonly string[]; label?: string; timeoutSec: number; }
 export interface FastVerifyFailure {
   id: string; label?: string; command: string; exitCode: number; timedOut: boolean; timeoutSec?: number; aborted?: boolean; configError?: boolean; outputTail: string;
@@ -132,9 +131,7 @@ export interface RunFastVerifyInput {
 export interface VerifyConfigSnapshot { hash: string; rules: FastVerifyRule[]; error?: string; }
 const VERIFY_ENGINE_VERSION = 8;
 const orderedCommands = (xs?: readonly string[]) => (xs ?? []).map((x) => typeof x === "string" ? x.trim() : "").filter(Boolean);
-export function snapshotVerifyConfig(
-  configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[],
-): VerifyConfigSnapshot {
+export function snapshotVerifyConfig(configCwd: string, isProjectTrusted: boolean, rigor: string, extraCommands?: readonly string[]): VerifyConfigSnapshot {
   const loaded = loadProjectFastVerifyRulesStrict(configCwd, isProjectTrusted);
   const payload = JSON.stringify({
     v: VERIFY_ENGINE_VERSION, trusted: isProjectTrusted, rigor, error: loaded.error ?? null,
@@ -164,7 +161,6 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
   const entries = [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))];
   return { entries };
 }
-
 export function hasVerifiedCommands(input: RunFastVerifyInput, checks: readonly StepVerifyEntry[]): boolean {
   const { entries } = resolveDueVerifyEntries(input);
   return entries?.length === checks.length && entries.every(({ rule }, i) => checks[i]?.command === rule.command && checks[i]!.exitCode === 0);

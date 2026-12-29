@@ -1,29 +1,19 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import {
-  chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readlinkSync,
-  renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync,
-} from "node:fs";
+import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync, readlinkSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import {
-  hasSymlinkAncestor, matchesGlobList, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents,
-  readOptionalText, readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree,
-} from "../core/paths.ts";
+import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents, readOptionalText,
+  readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
-
 const SKIP_BRIDGE_NAMES = new Set([
   ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
   ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage",
 ]);
 const SMALL_BRIDGE_FILE_BYTES = 16 * 1024 * 1024, MAX_BRIDGE_ENTRIES = 4_096, MAX_BRIDGE_DIR_CHILDREN = 2_048;
 export const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;
-
 export interface WorkspaceBridgeOptions { stripSecrets?: boolean; }
-export interface OvnfsReadiness {
-  configuredBackend: string; configuredPath?: string; resolvedBin?: string; viaFallbackPath: boolean;
-  brokenBin?: string; brokenReason?: string;
-}
+export interface OvnfsReadiness { configuredBackend: string; configuredPath?: string; resolvedBin?: string; viaFallbackPath: boolean; brokenBin?: string; brokenReason?: string; }
 const OVNFS_OK_CACHE = new Set<string>();
 function readOmpSetting(ompSettings: any, key: string): string | undefined {
   try {
@@ -95,7 +85,6 @@ export function copyEntryAtomic(
     apply?.touched.add(rel);
   } catch (err) { rmSync(tmp, { force: true }); throw err; }
 }
-
 export function resolveWorkspaceTargetRoot(cwd: string, scopeDir?: string): { ok: true; root: string; scopeRel?: string } | { ok: false; error: string } {
   const absCwd = path.resolve(cwd);
   if (!existsSync(absCwd)) return { ok: false, error: `工作目录不存在：${absCwd}` };

@@ -1,13 +1,9 @@
 import { inferStepModeFromGrant } from "./capability-grant.ts";
 import { assertAcyclicAndBounded, assertValidVerifyCommands, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, DeliveryPolicy, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
-
 const EXEC_MODES = new Set(["check", "action", "write"]);
 const WRITE_MODES = new Set(["write"]);
-
-export function normalizeCustomPlanSteps(
-  steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[], deliveryPolicy?: DeliveryPolicy,
-): StepInput[] {
+export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[], deliveryPolicy?: DeliveryPolicy): StepInput[] {
   assertValidVerifyCommands(cleanStringList(verify), "Top-level plan");
   const resolved = steps.map((s) => ({ ...s, mode: s.mode ?? inferStepModeFromGrant(s.grant) }));
   if (verify?.length && !resolved.some(s => Boolean(s.mode && EXEC_MODES.has(s.mode)))) {
@@ -27,7 +23,6 @@ export function normalizeCustomPlanSteps(
     return step;
   });
 }
-
 export function planExtendedSteps(run: RunState, additions: readonly StepInput[], retry?: ActionRetry): StepState[] {
   const steps = extendDagSteps(run.steps, additions, retry);
   const added = steps.slice(run.steps.length);
@@ -61,7 +56,6 @@ export function planExtendedSteps(run: RunState, additions: readonly StepInput[]
   assertAcyclicAndBounded(steps);
   return steps;
 }
-
 export function restoreSkippedDependents(steps: StepState[], restored: Set<string>, status: "pending" | "paused"): void {
   for (const parent of restored) {
     for (const [i, step] of steps.entries()) {
@@ -71,13 +65,11 @@ export function restoreSkippedDependents(steps: StepState[], restored: Set<strin
     }
   }
 }
-
 export interface ExpandTemplateInput {
   template: TemplateName; goal: string; context?: string; rigor: RigorMode;
   acceptance?: string[]; verify?: string[]; branches?: string[]; branchMode?: "read" | "check" | "action" | "write";
   retryable?: boolean; canWrite?: boolean;
 }
-
 function expandSwarmExploreSteps(input: ExpandTemplateInput, fullGoal: string, retryOpt: { retryable?: boolean }): StepInput[] {
   const branchGoals = (input.branches ?? []).map((b) => b.trim()).filter(Boolean);
   if (branchGoals.length === 1) throw new Error('template="swarm_explore" 的 branches 至少需提供 2 路（或省略 branches 使用默认 2 路对比）；单路探索请用 template="investigate" 或 "action"。');
@@ -109,7 +101,6 @@ function expandSwarmExploreSteps(input: ExpandTemplateInput, fullGoal: string, r
   });
   return steps;
 }
-
 export function expandTemplateSteps(input: ExpandTemplateInput): StepInput[] {
   const fullGoal = `${input.goal.trim()}${input.context?.trim() ? `\n\n背景与约束：\n${input.context.trim()}` : ""}`;
   const review = input.rigor === "strict" ? true : undefined;

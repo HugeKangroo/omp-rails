@@ -130,9 +130,7 @@ export function collectRunImmutableViolations(
 ): string[] {
   return findImmutableViolations(projectRelFiles, resolveEffectiveImmutablePaths(configCwd, isProjectTrusted, runPatterns), scopeDir);
 }
-export function findWritablePathViolations(
-  changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string,
-): string[] {
+export function findWritablePathViolations(changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string): string[] {
   if (writablePatterns === undefined || !changedFiles.length) return [];
   const pfx = scopeDir ? `${normalizeRelPath(scopeDir).replace(/\/+$/, "")}/` : "";
   const hits: string[] = [];

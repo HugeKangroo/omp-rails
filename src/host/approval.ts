@@ -9,7 +9,6 @@ import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run
 import { isCandidateVerified } from "../runner/run-store.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
 import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
-
 interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[]; summary?: string;
   docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
@@ -72,7 +71,6 @@ export function checkSensitiveApplyBarrier(
   if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
 }
-
 export async function promptHostConfirm(
   ctx: any,
   spec: { title: string; body: string; noUiReason: string; cancelReason: string; errorReason: string },
@@ -82,7 +80,6 @@ export async function promptHostConfirm(
     return (await ctx.ui.confirm(spec.title, spec.body)) === true ? { approved: true } : { approved: false, reason: spec.cancelReason };
   } catch { return { approved: false, reason: spec.errorReason }; }
 }
-
 function actionPauseDetail(step: StepState): string {
   return (step.repair?.feedback?.trim() || step.decision?.question?.trim() || "").replace(/\s+/g, " ").slice(0, 140);
 }

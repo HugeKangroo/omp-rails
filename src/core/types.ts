@@ -10,6 +10,8 @@ export type RigorMode = (typeof RIGOR_MODES)[number];
 export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor", "swarm_explore"] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "check" | "action" | "write";
+export type StepKind = "step" | "replan";
+export interface StepWhenCondition { step: string; path?: string; equals?: unknown; notEquals?: unknown; in?: unknown[]; exists?: boolean; }
 export type FsCapability = "none" | "read" | "write";
 export type ExecCapability = "none" | "probe_or_verify" | "full";
 export type ExternalCapability = "none" | "read_only" | "mutating";
@@ -38,21 +40,17 @@ export type RunStatus = "running" | "verifying" | "applying" | "paused" | "waiti
 export const PARALLELISM_MODES = ["auto", "25%", "50%", "75%", "100%", "calibrate"] as const;
 export type ParallelismMode = (typeof PARALLELISM_MODES)[number];
 export type ActionRetry = "auto" | "hold";
-export interface RailsSettings {
-  actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string;
-  parallelism?: ParallelismMode;
-}
+export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigor: RigorMode; brainModel: string; workerModel: string; parallelism?: ParallelismMode; }
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
-  id: string; title: string; goal: string; mode?: StepMode; grant?: CapabilityGrantOverride; dependsOn?: string[]; join?: JoinPolicy;
+  id: string; title: string; goal: string; mode?: StepMode; kind?: StepKind; when?: StepWhenCondition;
+  grant?: CapabilityGrantOverride; output?: unknown; workflows?: string[]; dependsOn?: string[]; join?: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
   useSkills?: string[]; requiredTools?: string[];
   handoff?: { acceptance?: string[]; verify?: string[] };
   review?: boolean; retryable?: boolean;
 }
-export interface StepDecisionRequest {
-  question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; timing?: "now" | "batch";
-}
+export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; timing?: "now" | "batch"; }
 interface StepDecisionRecord extends Partial<StepDecisionRequest> { question: string; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; revise?: boolean; verdict: string; issues: string[]; unverified?: string[]; }
@@ -64,10 +62,7 @@ export interface PendingReviewState {
 interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }
-export interface RecentDeliveryAnchor {
-  runId: string; goal: string; status: "completed" | "applied"; summary: string;
-  appliedCount?: number; reportDir?: string; finishedAt: number;
-}
+export interface RecentDeliveryAnchor { runId: string; goal: string; status: "completed" | "applied"; summary: string; appliedCount?: number; reportDir?: string; finishedAt: number; }
 export interface RepairRoundRecord { issueCount: number; issueKeys: string[]; tried?: string; zeroChange?: boolean; }
 export type RepairFailureKind = "verify" | "review" | "other";
 interface StepRepairState {
@@ -82,7 +77,7 @@ export interface StepState extends StepInput {
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
   baselineIgnoredFiles?: string[]; omittedFiles?: string[];
   summary?: string; reportPath?: string; artifacts?: StepArtifacts;
-  conflictSources?: ConflictSources; originalDependsOn?: string[]; error?: string; conflictFiles?: string[];
+  conflictSources?: ConflictSources; originalDependsOn?: string[]; skippedByWhen?: boolean; error?: string; conflictFiles?: string[];
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[]; steerNotes?: string[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult; allowConflictWorktree?: boolean;
   pendingReview?: PendingReviewState; modelFallbackNote?: string; priorReceipt?: string;
@@ -106,4 +101,5 @@ export interface RunState {
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string; autoResumedTurn?: number;
   deliveryPolicy?: DeliveryPolicy; selectedWinnerStepId?: string; maxConcurrency?: number; immutablePaths?: string[];
   previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[]; grant?: CapabilityGrantOverride;
+  flowName?: string; replanCount?: number;
 }

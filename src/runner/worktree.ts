@@ -158,9 +158,7 @@ export function sealDirtyBaseCommit(workDir: string): string {
   if (!commit.ok) throw new Error(`封存脏仓基线失败：${commit.stderr.trim()}`);
   return runGit(workDir, ["rev-parse", "HEAD"]).stdout.trim();
 }
-export function buildCandidatePreview(
-  repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[], omitPatch = false,
-): CandidatePreview {
+export function buildCandidatePreview(repoOrGitDir: string, baseCommit: string, candidateCommit: string, inputEdits?: readonly string[], omitPatch = false): CandidatePreview {
   const changedFiles = listChangedFilesBetween(repoOrGitDir, baseCommit, candidateCommit);
   const editSet = new Set(inputEdits ?? []);
   const overlapped = changedFiles.filter((file) => editSet.has(file));

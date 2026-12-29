@@ -2,14 +2,10 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import {
-  buildTierPreviewTable, computeAutoPoolBaseline, readHostConcurrencyCaps,
-  saveCalibrationRecord, type CalibrationRecord, type PoolSharePct,
-} from "../core/resource-pool.ts";
+import { buildTierPreviewTable, computeAutoPoolBaseline, readHostConcurrencyCaps, saveCalibrationRecord, type CalibrationRecord, type PoolSharePct } from "../core/resource-pool.ts";
 import { loadRailsSettings, modelIdentity, persistParallelismSetting } from "../core/settings.ts";
 import { inspectOvnfsReadiness } from "./ovnfs-iso.ts";
 import { withChildReentryGuard } from "./child-scope.ts";
-
 interface WaveStats { wave: number; p90Ms: number; medMs: number; errors: number; rateLimited: boolean; }
 interface ProbeItem { ok: boolean; ms: number; rateLimited?: boolean; }
 export interface CalibrationOutcome { record: CalibrationRecord; localWaves: WaveStats[]; apiWaves: WaveStats[]; usedOvnfs: boolean; }
@@ -18,7 +14,6 @@ const RATE_LIMIT_RE = /429|rate[_\s-]limit|too many requests|overloaded/i;
 const CALIBRATION_SYSTEM_PROMPT = "You are an isolated engineering worker calibrating concurrent token throughput.\n"
   + Array.from({ length: 96 }, (_, i) => `Module-${i + 1}: verify interface contracts, error boundaries, and deterministic outputs before returning.`).join("\n")
   + "\nReply with exactly: OK";
-
 const pctile = (vals: readonly number[], p: number): number => {
   if (!vals.length) return 0;
   const s = [...vals].sort((a, b) => a - b);

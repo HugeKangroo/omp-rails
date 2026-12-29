@@ -12,7 +12,6 @@ import { changesSince, collectAndStageStepArtifacts, offloadStepSummary, syncRun
 import type { StepSessionSlot } from "./child-scope.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
-
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
   return {
     isTerminalStep: !run.steps.some(other => other.dependsOn.includes(step.id)),
@@ -22,11 +21,7 @@ export function getStepReviewTopology(run: RunState, step: StepState): { isTermi
 export interface LaneIncomingMessage { from: string; text: string; operator?: boolean; broadcast?: boolean; }
 export interface SteerStepOptions { deliverAs?: SteerDeliveryMode; from?: string; operator?: boolean; }
 export interface SteerStepResult { run: RunState; live: string[]; queued: string[]; }
-export interface StepSteerChannel {
-  register: (handler: SteerHandler | null) => void;
-  registerGateAbort?: (abort: (() => void) | null) => void;
-  drainQueued: () => string[];
-}
+export interface StepSteerChannel { register: (handler: SteerHandler | null) => void; registerGateAbort?: (abort: (() => void) | null) => void; drainQueued: () => string[]; }
 export function recordStepSteerBrief(
   run: RunState, stepIds: readonly string[], rawText: string,
   options: Pick<SteerStepOptions, "from" | "operator"> | undefined, persist: () => void,
@@ -112,9 +107,7 @@ export interface AgentLaneLauncher {
     work: (lane: AgentLaneCallbacks) => Promise<string>,
   ): Promise<{ id: string; done: Promise<void>; cancel?: () => Promise<void> | void }>;
 }
-interface VerifyRequest {
-  cwd: string; configCwd: string; repoRoot: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal;
-}
+interface VerifyRequest { cwd: string; configCwd: string; repoRoot: string; changedFiles: readonly string[]; extraCommands?: readonly string[]; signal?: AbortSignal; }
 export interface SchedulerRuntime {
   pi?: any; hostCtx?: any; isProjectTrusted: boolean; settings: RailsSettings;
   canAutoApply?: (run: RunState) => boolean;
@@ -244,7 +237,7 @@ function checkWorkerOutcome({ step, structuredError }: VerifyAttempt): StepGateO
     if (step.mode === "action" && step.lastExternalFailed) {
       return { passed: false, feedback: "上一次外部工具调用返回错误，请根据回执调整参数或改用备用方式重试。" };
     }
-    if (step.method?.output !== undefined && step.structuredOutput === undefined) {
+    if ((step.kind === "replan" || step.output !== undefined || step.method?.output !== undefined) && step.structuredOutput === undefined) {
       return { passed: false, feedback: `请调用 yield 工具按专员 output schema 提交有效的结构化结果。${structuredError ? `\n${structuredError}` : ""}` };
     }
     return null;

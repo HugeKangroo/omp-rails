@@ -5,7 +5,6 @@ import { countSessionActiveLanes, formatDecision, isPlanSlotOccupied, runProgres
 import { extractContentText } from "../core/tool-observation.ts";
 import { isGuidedMode, usesRailsPrompt, type RailsMode, type RunState } from "../core/types.ts";
 import { formatDeliveryOutcome } from "../runner/run-store.ts";
-
 export const PLAYBOOK_OPEN_TAG = "<omp-rails-playbook>";
 export const PLAYBOOK_CLOSE_TAG = "</omp-rails-playbook>";
 export const STATE_OPEN_TAG = "<omp-rails-state>";
@@ -101,7 +100,6 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
   },
 ];
 export const HOST_PROMPT_ANCHOR_IDS = HOST_PROMPT_PATCH_RULES.map((r) => r.id);
-
 const toRunList = (raw: RunState | readonly RunState[] | null): RunState[] => Array.isArray(raw) ? [...raw] : (raw ? [raw as RunState] : []);
 const promptStringParts = (raw: unknown): string[] =>
   Array.isArray(raw) ? raw.filter((p): p is string => typeof p === "string") : (typeof raw === "string" ? [raw] : []);
@@ -177,11 +175,7 @@ export function isWakeupTailMessage(messages: unknown): boolean {
   const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
   return Boolean(last && (last.role === "custom" || extractContentText(last.content).includes("<system-notice>")));
 }
-
-export function buildStaticPlaybookBlock(
-  mode: RailsMode, specPath?: string | null,
-  capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null,
-): string | null {
+export function buildStaticPlaybookBlock(mode: RailsMode, specPath?: string | null, capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null): string | null {
   if (!usesRailsPrompt(mode)) return null;
   const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；未拍板分叉先对齐或标 [待确认]，禁擅自脑补硬规则）。` : "";
   const capLine = capacity
@@ -235,9 +229,7 @@ export function buildDynamicRunStateBlock(
   }
   return sections.length ? `${STATE_OPEN_TAG}\n${sections.join("\n\n")}\n${STATE_CLOSE_TAG}` : null;
 }
-export function buildPlaybookBlock(
-  mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null, directReason?: string | null,
-): string | null {
+export function buildPlaybookBlock(mode: RailsMode, run: RunState | null, maintenanceHint?: string | null, specPath?: string | null, directReason?: string | null): string | null {
   if (mode === "off") return null;
   return [buildStaticPlaybookBlock(mode, specPath), buildDynamicRunStateBlock(mode, run, maintenanceHint, directReason)].filter(Boolean).join("\n\n") || null;
 }

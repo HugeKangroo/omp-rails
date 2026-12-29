@@ -1,49 +1,23 @@
-import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { buildYieldCustomTool, classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
-import {
-  hasExplicitExternalMutatingGrant, intersectCapabilityGrants, parseCapabilityGrantOverride, resolveEffectiveStepGrant,
-} from "../core/capability-grant.ts";
+import { buildYieldCustomTool, classifyTurnOutcome, enrichAgentFrontmatter, prepareMethod } from "./agent-method.ts";
+import { hasExplicitExternalMutatingGrant, intersectCapabilityGrants, resolveEffectiveStepGrant } from "../core/capability-grant.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
+import { REPLAN_OUTPUT_SCHEMA } from "../core/flow-loader.ts";
 import { isLocalUri, resolveSafeTargetRealpath, stripUriSelectors } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
-import {
-  addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
-  resetModelAvailabilityCache, ZERO_USAGE,
-} from "../core/settings.ts";
-import {
-  createToolLifecycleTracker, extractContentText, isToolAllowedByGrant, isToolAllowedInMode,
-  isUnexecutedToolResult, queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker,
-} from "../core/tool-observation.ts";
+import { addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity, resetModelAvailabilityCache, ZERO_USAGE } from "../core/settings.ts";
+import { createToolLifecycleTracker, extractContentText, isToolAllowedByGrant, isToolAllowedInMode, isUnexecutedToolResult,
+  queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker } from "../core/tool-observation.ts";
 import type { CapabilityGrant, StepDecisionRequest, StepMode } from "../core/types.ts";
+import { clearActiveChildScope, disposeSessionSlot, drainInnerLeases, reapChildExecutionTree, registerActiveChildScope, releaseInnerLease,
+  settleChildSession, trackInnerLease, withChildReentryGuard, type StepSessionHandle, type StepSessionSlot } from "./child-scope.ts";
 import {
-  clearActiveChildScope, disposeSessionSlot, drainInnerLeases, reapChildExecutionTree, registerActiveChildScope, releaseInnerLease,
-  settleChildSession, trackInnerLease, withChildReentryGuard, type StepSessionHandle, type StepSessionSlot,
-} from "./child-scope.ts";
-import {
-  appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildPromptForModel,
-  buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer,
-  pickModelSpec, reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock,
-  type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult, type SteerDeliveryMode,
+  appendStepSystemPrompt, buildChildAgentIdentity, buildNeedDecisionTool, buildPromptForModel, buildStepSystemPrompt, buildStepUserPrompt, classifyDirectUserSteer, pickModelSpec,
+  reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock, type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
+  type SteerDeliveryMode,
 } from "./step-prompt.ts";
-
 export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
-function enrichAgentFrontmatter(match: DiscoveredAgentSpec, cwd: string, isTrusted: boolean): DiscoveredAgentSpec {
-  if (!match.filePath || (match.source !== "bundled" && !isTrusted) || !existsSync(match.filePath)) return match;
-  try {
-    const raw = readFileSync(match.filePath, "utf8").replace(/^\uFEFF/, "");
-    const fmText = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw)?.[1];
-    if (!fmText) return match;
-    const fm = Bun.YAML.parse(fmText) as Record<string, unknown> | null;
-    if (!fm || typeof fm !== "object" || Array.isArray(fm)) return match;
-    const grant = match.grant ?? parseCapabilityGrantOverride(fm.grant, cwd);
-    const workflows = Array.isArray(fm.workflows)
-      ? fm.workflows.filter((w): w is string => typeof w === "string" && w.trim().length > 0 && !/(?:^|\/)\.\.(?:\/|$)/.test(w.trim())).map((w) => w.trim())
-      : match.workflows;
-    return { ...match, ...(grant ? { grant } : {}), ...(workflows?.length ? { workflows } : {}) };
-  } catch (err) { void err; return match; }
-}
 export async function resolveNativeAgentSpec(input: {
   pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean;
 }): Promise<DiscoveredAgentSpec | null> {
@@ -299,11 +273,14 @@ async function openAndRunAttempt(
   };
   try {
     const method = prepareMethod(input, agentSpec);
-    effectiveOutputSchema = input.outputSchema ?? method.output;
+    effectiveOutputSchema = input.outputSchema ?? (input.step.kind === "replan" ? REPLAN_OUTPUT_SCHEMA : (input.step.output ?? method.output));
     yieldTool = buildYieldCustomTool(input.pi, effectiveOutputSchema);
     const customTools = [...(allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : []), ...(yieldTool ? [yieldTool] : [])];
     const inMem = createSharedChildSessionManager(input.pi, input.hostCtx, input.workDir, input.localArtifactsDir);
-    const stepPromptBlock = await buildStepSystemPrompt({ ...effectiveInput, grant: effectiveGrant }, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
+    const promptAgent = agentSpec
+      ? { ...agentSpec, systemPrompt: method.profile, output: effectiveOutputSchema, workflows: method.workflows }
+      : (method.workflows.length ? { name: "step", workflows: method.workflows } : null);
+    const stepPromptBlock = await buildStepSystemPrompt({ ...effectiveInput, grant: effectiveGrant }, promptAgent);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
       ...(inMem ? { sessionManager: inMem } : {}), ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}),
@@ -379,9 +356,7 @@ async function maybeFallbackInfraAttempt(
   if (fb.handle) fb.handle.modelFallbackNote = note;
   return { handle: fb.handle, res: { ...fb.res, usage: addUsage(res.usage, fb.res.usage), modelFallbackNote: note } };
 }
-export async function executeStepTurn(
-  input: ExecuteStepTurnInput, slot?: StepSessionSlot, customPrompt?: string,
-): Promise<ExecuteStepTurnResult> {
+export async function executeStepTurn(input: ExecuteStepTurnInput, slot?: StepSessionSlot, customPrompt?: string): Promise<ExecuteStepTurnResult> {
   if (input.signal?.aborted) { await disposeSessionSlot(slot); return { outcome: "aborted", assistantText: "", usage: ZERO_USAGE }; }
   const { repairLock } = resolveRepairLock(input);
   if (slot?.handle && slot.handle.readOnlyRepair !== repairLock) await disposeSessionSlot(slot);

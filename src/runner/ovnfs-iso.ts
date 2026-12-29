@@ -5,10 +5,8 @@ import path from "node:path";
 import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
 import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
-import {
-  commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree,
-  runGit, runGitBuffer, sealDirtyBaseCommit, TOOLCHAIN_CACHE_DIRS, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle,
-} from "./worktree.ts";
+import { commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, runGitBuffer,
+  sealDirtyBaseCommit, TOOLCHAIN_CACHE_DIRS, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
 export { inspectOvnfsReadiness, resolveOvnfsCommand, type OvnfsReadiness } from "./iso-clone.ts";
 export const OVNFS_SNAP_PREFIX = "ovnfs-";
 const VALID_OVNFS_SNAP_RE = /^ovnfs-s\d+$/;
@@ -193,9 +191,7 @@ export function ovnfsCreateWorkspace(input: {
   const branchName = input.kind === "step" ? `ovnfs:${coName}` : `/_internal/${input.kind}/ovnfs:${coName}`;
   return { worktreePath, ...(meta.mountScopeRel ? { stageRoot: coRoot } : {}), branchName, baseCommit: input.baseRef };
 }
-export function ovnfsSealStepChanges(
-  cacheDir: string, workDir: string, stepId: string, title: string, baseRef: string, isMerge = false, prevRef?: string,
-): CommitStepResult {
+export function ovnfsSealStepChanges(cacheDir: string, workDir: string, stepId: string, title: string, baseRef: string, isMerge = false, prevRef?: string): CommitStepResult {
   const meta = loadCheckedOvnfsMeta(cacheDir);
   const { coName, coRoot } = resolveCheckoutIdentity(meta, workDir);
   if (meta.isGit) {
@@ -240,9 +236,7 @@ function mergeGitTrackedParent(
   const gm = mergeCommitsIntoWorktree(coRoot, ["FETCH_HEAD"], options);
   return gm.ok ? new Set(paths.filter((p) => inTheirs.has(p) || inBase.has(p))) : gm;
 }
-export function ovnfsMergeSnapshots(
-  cacheDir: string, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options: { keepConflicts?: boolean } = {},
-): MergeResult {
+export function ovnfsMergeSnapshots(cacheDir: string, workDir: string, commonBaseRef: string, parentRefs: readonly string[], options: { keepConflicts?: boolean } = {}): MergeResult {
   const meta = loadCheckedOvnfsMeta(cacheDir), { coName, coRoot } = resolveCheckoutIdentity(meta, workDir), lcaSnap = unwrapOvnfsSnap(commonBaseRef);
   for (const ref of parentRefs) {
     const res = withEphemeralCheckout(meta, ref, "merge", ({ coName: theirsName, coRoot: theirsRoot, workDir: theirsWork }) => {
@@ -278,9 +272,7 @@ export const ovnfsListChangedFilesBetween = (cacheDir: string, baseRef: string, 
   return withEphemeralCheckout(meta, headRef, "diff", ({ coName }) =>
     diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false).changes.map((c) => c.path), candidateDir);
 };
-export function ovnfsBuildPreview(
-  cacheDir: string, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string },
-): CandidatePreview {
+export function ovnfsBuildPreview(cacheDir: string, baseRef: string, candidateRef: string, options?: { omitPatch?: boolean; candidateDir?: string }): CandidatePreview {
   const meta = readOvnfsRunMeta(cacheDir), withPreview = !options?.omitPatch;
   return withEphemeralCheckout(meta, candidateRef, "prev", ({ coName }) => {
     const { changes, stat, patch } = diffScoped(meta, coName, unwrapOvnfsSnap(baseRef), false, withPreview);

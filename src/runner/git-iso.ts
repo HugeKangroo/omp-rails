@@ -2,28 +2,21 @@ import { randomUUID } from "node:crypto";
 import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { hasSymlinkAncestor, normalizeRelPath, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
-import {
-  bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir,
-  normalizeInRootSymlink, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir,
-} from "./iso-clone.ts";
+import { bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir, normalizeInRootSymlink,
+  parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir } from "./iso-clone.ts";
 import { ensureExcludeFileHasRails, listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
-
-export interface GitRunMeta {
-  targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string;
-}
+export interface GitRunMeta { targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string; }
 export const gitStorePath = (cacheDir: string): string => path.join(cacheDir, "repo.git");
 const gitMetaPath = (cacheDir: string): string => path.join(cacheDir, "meta.json");
 export const hasGitRunStore = (cacheDir?: string): boolean => Boolean(cacheDir && existsSync(gitStorePath(cacheDir)));
 export const resolveGitStoreDir = (repoRoot: string, cacheDir?: string): string =>
   hasGitRunStore(cacheDir) ? gitStorePath(cacheDir!) : repoRoot;
-
 export function readGitRunMeta(cacheDir?: string): GitRunMeta {
   const base = cacheDir ? parseBaseRunMeta(gitMetaPath(cacheDir)) : null;
   return base && base.targetRoot
     ? { targetRoot: base.targetRoot, isProjectTrusted: base.isProjectTrusted, inputEdits: base.inputEdits, ...(base.hostBaseCommit ? { hostBaseCommit: base.hostBaseCommit } : {}) }
     : { targetRoot: "", isProjectTrusted: false, inputEdits: [] };
 }
-
 function wireDetachedWorktreeMeta(store: string, leaf: string, workDir: string, headRef: string): string {
   const wtMeta = path.join(store, "worktrees", leaf);
   safeRemoveTree(wtMeta);
@@ -34,7 +27,6 @@ function wireDetachedWorktreeMeta(store: string, leaf: string, workDir: string, 
   writeFileSync(path.join(workDir, ".git"), `gitdir: ${wtMeta}\n`, "utf8");
   return wtMeta;
 }
-
 function copyNonCowGitFiles(repoRoot: string, dstRoot: string, files: readonly string[]): void {
   mkdirSync(dstRoot, { recursive: true });
   for (const raw of filterOmpIgnoredPaths(repoRoot, files)) {
@@ -47,10 +39,7 @@ function copyNonCowGitFiles(repoRoot: string, dstRoot: string, files: readonly s
     else if (st.isFile()) copyFileSync(src, dst, constants.COPYFILE_FICLONE);
   }
 }
-
-function sealDirtyGitBaseline(
-  repoRoot: string, cacheDir: string, store: string, headSha: string | undefined, gitFiles: readonly string[],
-): string {
+function sealDirtyGitBaseline(repoRoot: string, cacheDir: string, store: string, headSha: string | undefined, gitFiles: readonly string[]): string {
   const stageDir = path.join(cacheDir, "_internal", "base-stage");
   safeRemoveTree(stageDir);
   copyNonCowGitFiles(repoRoot, stageDir, gitFiles);
@@ -62,7 +51,6 @@ function sealDirtyGitBaseline(
     return sealDirtyBaseCommit(stageDir);
   } finally { safeRemoveTree(stageDir); safeRemoveTree(wtMeta); }
 }
-
 export function initGitRunStore(input: {
   repoRoot: string; runId: string; headSha?: string; isProjectTrusted: boolean;
   dirtyInputs?: { gitFiles: string[]; edits: string[] };
@@ -94,7 +82,6 @@ export function initGitRunStore(input: {
   writeFileAtomic(gitMetaPath(cacheDir), JSON.stringify(meta));
   return { baseCommit, cacheDir };
 }
-
 export function attachGitIsoWorkspace(input: {
   cacheDir: string; kind: "step" | "clean" | "verify" | "integrate"; id: string; baseCommit: string; skipFullClone?: boolean;
 }): WorktreeHandle {
@@ -115,7 +102,6 @@ export function attachGitIsoWorkspace(input: {
   if (needsFull && meta.targetRoot) bridgeIgnoredEntries(meta.targetRoot, worktreePath, listGitIgnoredRoots(meta.targetRoot), { stripSecrets });
   return { worktreePath, branchName: input.kind === "step" ? "" : `/_internal/${input.kind}/${leaf}`, baseCommit: input.baseCommit };
 }
-
 export function removeGitIsoWorkspace(cacheDir: string, worktreePath?: string): void {
   if (!cacheDir || !worktreePath || !isAllowedCowCacheDir(cacheDir) || !safeLstat(worktreePath)) return;
   const realWork = safeRealpath(worktreePath);
@@ -132,9 +118,7 @@ export function removeGitIsoWorkspace(cacheDir: string, worktreePath?: string): 
   }
   safeRemoveTree(realWork);
 }
-
 export const cleanupGitIsoRun = (cacheDir?: string): void => removeCacheRunDir(cacheDir);
-
 function isDiskEntryMatchingGitBase(repoRoot: string, store: string, baseCommit: string, rel: string): boolean {
   if (hasSymlinkAncestor(repoRoot, rel)) return false;
   const tree = runGitBuffer(store, ["--literal-pathspecs", "ls-tree", "-z", baseCommit, "--", rel]);
@@ -156,7 +140,6 @@ function isDiskEntryMatchingGitBase(repoRoot: string, store: string, baseCommit:
   const blob = readGitBlobAtCommit(store, baseCommit, rel);
   return Boolean(blob && blob.equals(readFileSync(liveAbs)));
 }
-
 export function checkGitIsoBaselineDrift(repoRoot: string, cacheDir: string, baseCommit: string, files: readonly string[]): string[] {
   const meta = readGitRunMeta(cacheDir), store = gitStorePath(cacheDir);
   if (!existsSync(store)) return [...files];

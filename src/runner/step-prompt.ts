@@ -7,11 +7,8 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
 import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { extractContentText } from "../core/tool-observation.ts";
-import {
-  type CapabilityGrant, type CapabilityGrantOverride, type RailsMode, type RailsSettings,
-  type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary,
-} from "../core/types.ts";
-
+import { type CapabilityGrant, type CapabilityGrantOverride, type RailsMode, type RailsSettings, type RepairRoundRecord,
+  type StepDecisionRequest, type StepMode, type StepState, type UsageSummary } from "../core/types.ts";
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
   filePath?: string; skills?: string[]; autoloadSkills?: string[]; mcp?: string[]; spawns?: string[] | "*";
@@ -87,9 +84,7 @@ export interface StepTurnRequest extends PlanContext {
   onDirectUserSteer?: (text: string) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
-export interface StructuredTurnOutput {
-  status: "valid" | "invalid"; data?: unknown; error?: string; hasYield: boolean;
-}
+export interface StructuredTurnOutput { status: "valid" | "invalid"; data?: unknown; error?: string; hasYield: boolean; }
 export interface ExecuteStepTurnResult {
   outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error"; assistantText: string; truncated?: boolean;
   structuredOutput?: StructuredTurnOutput;
@@ -142,9 +137,7 @@ function patchChildBasePart(text: string, stepMode: StepMode, isReviewer: boolea
     .replace(CHILD_NO_GIT_VALIDATE_RE, "- Use read-only git inspection (`git diff`/`git log`) only when needed for the task; skip redundant re-reads after clean edits.")
     .replace(CHILD_CRITICAL_RE, critical);
 }
-export function reconcileChildSystemPrompt(
-  base: unknown, railsMode: RailsMode, stepMode: StepMode, stepBlock: string, isReviewer = false,
-): unknown {
+export function reconcileChildSystemPrompt(base: unknown, railsMode: RailsMode, stepMode: StepMode, stepBlock: string, isReviewer = false): unknown {
   if (railsMode === "off") return appendStepSystemPrompt(base, stepBlock);
   const patched = Array.isArray(base)
     ? base.map((part) => (typeof part === "string" ? patchChildBasePart(part, stepMode, isReviewer) : part))
@@ -183,6 +176,27 @@ const STEP_MODE_GUIDANCE: Record<StepMode, string> = {
     + "keep source code free of redundant narrating comments and report concrete changes, check results, preview/media paths, and unverified scope.",
 };
 const HOST_PATH_GUARD = "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
+function buildWorkflowzPromptBlock(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
+  const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && input.step.mode !== "read";
+  const spawnScope = input.step.mode === "write"
+    ? 'prefer read-only `agent: "scout"` while this parent session edits shared/barrel files; omit `agent` only for strictly disjoint leaf-file slices (never `isolated: true`)'
+    : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
+  const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
+    ? `Inner subagent budget: up to **M=${input.innerSubagentQuota}** concurrent subagents. `
+    : "";
+  const wfList = [...new Set([...(agentSpec?.workflows ?? []), ...(input.step.workflows ?? [])])];
+  const workflowNote = wfList.length && !input.noContextFiles && (input.grant ? input.grant.exec !== "none" : input.step.mode !== "read")
+    ? `Configured inner workflow scripts (\`%load\` in \`eval\`): ${wfList.join(", ")}.`
+    : "";
+  if (!enableWorkflowz) return workflowNote;
+  return "# Intra-Step Parallelism & Workflowz\n"
+    + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
+    + `- For 2+ independent directories, audit angles, or disjoint leaf slices: `
+    + `inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
+    + "- For programmatic waves or bulk rubric scoring via `eval` "
+    + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
+    + "`read` `help://eval/agents` or `help://eval/judge` before first use." + (workflowNote ? `\n- ${workflowNote}` : "");
+}
 export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {
   const orient = await buildProjectOrientation(input.workDir);
   const customBody = (agentSpec?.systemPrompt ?? agentSpec?.prompt ?? "").trim();
@@ -201,25 +215,7 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
       + `Save disposable visual/render verification captures under .omp-rails/ui-verify/ (auto-archived for blind review without polluting the repo). ${HOST_PATH_GUARD}`
     : "Your final assistant reply IS the sole deliverable (temporary workspace files are discarded and never delivered; output your complete findings and evidence directly in your final reply). "
       + HOST_PATH_GUARD;
-  const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && input.step.mode !== "read";
-  const spawnScope = input.step.mode === "write"
-    ? 'prefer read-only `agent: "scout"` while this parent session edits shared/barrel files; omit `agent` only for strictly disjoint leaf-file slices (never `isolated: true`)'
-    : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
-  const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
-    ? `Inner subagent budget: up to **M=${input.innerSubagentQuota}** concurrent subagents. `
-    : "";
-  const workflowNote = agentSpec?.workflows?.length && (input.grant ? input.grant.exec !== "none" : true)
-    ? `\n- Configured inner workflow scripts (\`%load\` in \`eval\`): ${agentSpec.workflows.join(", ")}.`
-    : "";
-  const workflowzBlock = enableWorkflowz
-    ? "# Intra-Step Parallelism & Workflowz\n"
-      + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
-      + `- For 2+ independent directories, audit angles, or disjoint leaf slices: `
-      + `inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
-      + "- For programmatic waves or bulk rubric scoring via `eval` "
-      + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
-      + "`read` `help://eval/agents` or `help://eval/judge` before first use." + workflowNote
-    : "";
+  const workflowzBlock = buildWorkflowzPromptBlock(input, agentSpec);
   const blockerBlock = input.noContextFiles === true || input.readOnlyRepair
     ? ""
     : "# Blocker & anti-spin research\n"
@@ -240,7 +236,15 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
   if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
-  if (agentSpec?.output !== undefined) blocks.push(`Submit your structured result via the \`yield\` tool matching the configured output schema (incremental section yields or a complete yield payload):\n${JSON.stringify(agentSpec.output)}`);
+  if (input.step.kind === "replan") {
+    blocks.push(
+      "# Dynamic Replanning Contract\nInspect upstream deliverables, `local://` contracts/receipts, and workspace files read-only, "
+        + "then submit `yield({ data: { summary, steps } })` to append bounded downstream steps (`steps: []` if nothing further is needed). "
+        + "Omit `dependsOn` on parallel sibling steps so they fan out immediately after this step; keep `verify` strictly to shell commands.",
+    );
+  }
+  const outSchema = agentSpec?.output ?? (input.step.kind !== "replan" ? input.step.output : undefined);
+  if (outSchema !== undefined) blocks.push(`Submit your structured result via the \`yield\` tool matching the configured output schema (incremental section yields or a complete yield payload):\n${JSON.stringify(outSchema)}`);
   return blocks.join("\n\n");
 }
 function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boolean {
@@ -273,8 +277,7 @@ function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker,
   return formatInlineOrOffloadBlock(head, draftText, draftPath, budget, offload, true);
 }
 export function assignmentSections(
-  input: PlanContext & { step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer"> },
-  upstream?: readonly UpstreamDeliverable[],
+  input: PlanContext & { step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer"> }, upstream?: readonly UpstreamDeliverable[],
   budget?: InlineBudgetTracker,
 ): string[] {
   const { step, runGoal, runContext, runAcceptance, runVerify } = input;
@@ -360,7 +363,6 @@ export function buildDeltaRevisionPrompt(stepMode: StepState["mode"], feedback: 
       + "(preserving all already-verified sections intact — do NOT reply with only a diff or file pointer).";
   return `${DELTA_LEAD[kind]}\n\n${feedback}\n\n${medium}`;
 }
-
 export function buildChildAgentIdentity(input: Pick<ExecuteStepTurnInput, "step" | "hostCtx" | "parentAgentId" | "rootSessionId">) {
   const safeId = input.step.id.replace(/[^a-zA-Z0-9_-]/g, "-");
   const agentId = `rails-v2-${safeId}${input.step.attempt > 1 ? `-a${input.step.attempt}` : ""}`;
@@ -388,7 +390,7 @@ export function pickModelSpec(
   if (input.escalateModel) return brain;
   const customModel = normalizeCustomAgentModel(agentSpec);
   if (customModel) return customModel;
-  return input.step.mode === "read" || input.noContextFiles
+  return input.step.mode === "read" || input.step.kind === "replan" || input.noContextFiles
     ? brain
     : resolveRailsRoleModelSpec(ompSettings, RAILS_WORKER_ROLE, input.settings.workerModel);
 }

@@ -2,23 +2,17 @@ import path from "node:path";
 import { resolveEffectiveStepGrant, resolveReviewerGrant } from "../core/capability-grant.ts";
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
-import {
-  collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules,
-} from "../core/doc-governance.ts";
+import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
 import { isOneShotIrreversible } from "../core/receipts.ts";
-import {
-  addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
-  resolveExplicitModelSpec, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
-} from "../core/settings.ts";
+import { addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
+  resolveExplicitModelSpec, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE } from "../core/settings.ts";
 import type { CapabilityGrantOverride, RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { ensureRunLocalRoot, offloadDiffPatch, planContext, safeReportStem, upstreamEvidence } from "./reports.ts";
 import { disposeSessionSlot, type StepSessionSlot } from "./child-scope.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
-
 const MIN_OFFLOAD_DIFF_CHARS = 16_000;
-
 export const BLIND_REVIEW_OUTPUT_SCHEMA = {
   properties: { verdict: { enum: ["pass", "revise", "fail"] }, summary: { type: "string" } },
   optionalProperties: {
@@ -26,7 +20,6 @@ export const BLIND_REVIEW_OUTPUT_SCHEMA = {
     unverified: { elements: { type: "string" } },
   },
 } as const;
-
 export function assembleBlindReviewVerdict(raw: unknown): StepReviewResult | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const { verdict, summary: rawSum, findings: rawFind, unverified: rawUnv } = raw as Record<string, unknown>;
@@ -167,10 +160,8 @@ function appendDeliverableReviewSections(
   }
 }
 function appendReceiptReviewSection(
-  sections: string[],
-  step: Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger">>,
-  budget: InlineBudgetTracker,
-  localRoot?: string,
+  sections: string[], step: Partial<Pick<StepState, "mode" | "priorReceipt" | "receiptPath" | "actionLedger">>,
+  budget: InlineBudgetTracker, localRoot?: string,
 ): void {
   const { receiptPath, actionLedger } = step;
   const fullReceipt = readOptionalText(receiptPath, localRoot) ?? step.priorReceipt?.trim();
@@ -205,7 +196,6 @@ const YIELD_VERDICT_GUIDE =
   + '- `verdict: "pass"` when all required criteria and factual checks hold (include `unverified` ONLY for genuine human-only visual/subjective/external sign-off items; omit `unverified` when none).\n'
   + '- `verdict: "revise"` with bounded `findings` (expected vs observed, exact file:line) when the core approach/conclusion is sound and only localized fixes are needed.\n'
   + '- `verdict: "fail"` with blocking `findings` (expected vs observed, exact evidence or file:line, reproducible check) when core behavior/claims are wrong, fabricated, or miss required acceptance.';
-
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
     & Partial<Pick<StepState, "mode" | "retryable" | "grant" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
@@ -306,7 +296,6 @@ function buildDeltaReviewPrompt(input: RunBlindReviewInput, inlineBudget: number
   return sections.join("\n\n");
 }
 const YIELD_REMINDER = 'IMPORTANT: You exited without calling the `yield` tool with a valid structured review object. Call `yield({ data: { verdict: "pass" | "revise" | "fail", summary: "...", findings?: [...], unverified?: [...] } })`.';
-
 function createReviewerStep(step: StepState, canProbe: boolean, goal: string, modelSpec?: string): StepState {
   const probeHint = canProbe
     ? " You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) or read-only MCP/remote checks "

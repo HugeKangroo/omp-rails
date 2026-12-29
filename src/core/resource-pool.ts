@@ -4,21 +4,14 @@ import { MAX_CONCURRENT_LANES, MAX_OUTER_LANES_CEILING } from "./dag-graph.ts";
 import { safeLstat, writeFileAtomic } from "./paths.ts";
 import { getOmpSettings, modelIdentity, readJsonRecord } from "./settings.ts";
 import type { ParallelismMode } from "./types.ts";
-
 export type PoolSharePct = "25%" | "50%" | "75%" | "100%";
 export const POOL_SHARE_OPTIONS: readonly PoolSharePct[] = ["25%", "50%", "75%", "100%"];
 export const MAX_INNER_SUBAGENTS_CEILING = 12;
 const MAX_POOL_CEILING = 32;
 const SHARE_RATIOS: Readonly<Record<PoolSharePct, number>> = { "25%": 0.25, "50%": 0.5, "75%": 0.75, "100%": 1 };
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(max, n));
-
-export interface HardwareInput {
-  cpus?: number; totalMemGb?: number; hostMaxConcurrency?: number; providerMaxConcurrency?: number; loadAvg1m?: number;
-}
-export interface AutoPoolBaseline {
-  cpus: number; totalMemGb: number; hostCap: number; machineSig: string;
-  outer100: number; pool100: number; defaultAutoShare: PoolSharePct;
-}
+export interface HardwareInput { cpus?: number; totalMemGb?: number; hostMaxConcurrency?: number; providerMaxConcurrency?: number; loadAvg1m?: number; }
+export interface AutoPoolBaseline { cpus: number; totalMemGb: number; hostCap: number; machineSig: string; outer100: number; pool100: number; defaultAutoShare: PoolSharePct; }
 export interface CalibrationRecord {
   machineSig: string; modelId: string; calibratedAt: number;
   localOuter100: number; apiPool100: number; recommendedShare: PoolSharePct;
@@ -142,9 +135,7 @@ export function resolvePoolBudget(input: {
 export const resolveHostPoolBudget = (
   pi: any, parallelism: ParallelismMode | undefined, model: unknown, options?: { ignoreLoad?: boolean },
 ): PoolBudget => resolvePoolBudget({ parallelism, pi, modelId: modelIdentity(model), ignoreLoad: options?.ignoreLoad });
-export function resolveRunLaneCap(
-  runtime?: LaneRuntimeLike | null, maxConcurrency?: number, options?: { ignoreLoad?: boolean },
-): number {
+export function resolveRunLaneCap(runtime?: LaneRuntimeLike | null, maxConcurrency?: number, options?: { ignoreLoad?: boolean }): number {
   const poolCap = runtime?.pi
     ? resolveHostPoolBudget(runtime.pi, runtime.settings?.parallelism, runtime.hostCtx?.model, options).maxOuterLanes
     : MAX_CONCURRENT_LANES;

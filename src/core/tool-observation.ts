@@ -3,9 +3,7 @@ import { modeToCapabilityGrant } from "./capability-grant.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { HARNESS_TOOL_SET, type CapabilityGrant, type StepMode } from "./types.ts";
 export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
-interface ToolResultObservationInput {
-  toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
-}
+interface ToolResultObservationInput { toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean; }
 type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
 const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
@@ -81,9 +79,7 @@ export function isToolAllowedByGrant(
   if (cls === "local_compute") return low === "lsp" ? (grant.exec !== "none" || Boolean(grant.tools?.allow?.some((a) => a.toLowerCase() === "lsp"))) : grant.exec !== "none";
   return isExternalToolAllowedByGrant(pi, grant, rawName, low);
 }
-export function isToolAllowedInMode(
-  pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false,
-): boolean {
+export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false): boolean {
   return isToolAllowedByGrant(pi, modeToCapabilityGrant(mode, { readOnlyRepair }), rawName, enableWorkflowz && mode !== "read" && !readOnlyRepair);
 }
 export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string, grant?: CapabilityGrant): boolean {
@@ -171,9 +167,7 @@ export function queryHint(input: any): string {
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
 }
 interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
-interface ObservedSideEffectEvent extends ObservedSideEffectPayload {
-  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; sideEffect?: boolean;
-}
+interface ObservedSideEffectEvent extends ObservedSideEffectPayload { toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; sideEffect?: boolean; }
 export interface ToolLifecycleTracker {
   onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
   onResult: (toolName: string, callId: string | undefined, input: unknown, details: Record<string, unknown> | undefined, build: () => ObservedSideEffectPayload) => void;

@@ -1,6 +1,5 @@
 import { sanitizeReceiptText } from "../core/tool-observation.ts";
 import type { AgentLaneCallbacks, AgentLaneLauncher, LaneIncomingMessage, SteerStepResult } from "../runner/step-verify.ts";
-
 interface StartAgentCtxLike { id?: string; signal?: AbortSignal; setActivity?: (label: string) => void; append?: (msg: unknown) => void; }
 const HUB_TOOL_RESULT_CAP = 12_000;
 function isAppendableMessage(msg: unknown): boolean {

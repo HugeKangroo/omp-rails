@@ -1,13 +1,11 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
-
 const MAX_ORIENTATION_CHARS = 1_200, MAX_TOP_ENTRIES = 14, MAX_MANIFEST_READ_BYTES = 64 * 1024;
 const KEY_ENTRY_FILES = [
   "AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "docs/SPEC.md", "docs/spec.md", "README.md",
   "package.json", "pyproject.toml", "requirements.txt", "Cargo.toml", "go.mod",
   "Makefile", "CMakeLists.txt", "Dockerfile", "docker-compose.yml", "compose.yaml",
 ] as const;
-
 async function readSmallUtf8(absPath: string): Promise<string | null> {
   try {
     const file = await lstat(absPath);

@@ -7,14 +7,11 @@ import { applyUserBrief, cleanupReports, syncRunContract } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
-import {
-  collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, resolveDeliverableWriteSteps, stepCommands, winnerLineageIds,
-  isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
-} from "../core/dag-graph.ts";
+import { collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, isConditionallySkipped, resolveDeliverableWriteSteps, stepCommands,
+  winnerLineageIds, isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, CapabilityGrantOverride, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
 import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveDisplayArtifactPaths } from "./workspace-driver.ts";
-
 export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
   humanPrompts?: readonly string[]; reconciliationDecision?: ReconciliationDecision;
@@ -25,7 +22,7 @@ export interface StartRunInputBase {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
   acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
   applyMode?: ApplyMode; autoApplySession?: string; deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number;
-  immutablePaths?: readonly string[]; authorizedProtectedPaths?: readonly string[]; grant?: CapabilityGrantOverride; steps: StepInput[];
+  immutablePaths?: readonly string[]; authorizedProtectedPaths?: readonly string[]; grant?: CapabilityGrantOverride; flowName?: string; steps: StepInput[];
 }
 export function hasUnfinishedWork(run: RunState): boolean {
   if (run.deliveryPolicy !== "select") return run.steps.some(isUnfinishedStep);
@@ -114,7 +111,7 @@ export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "s
     ...(params.maxConcurrency ? { maxConcurrency: params.maxConcurrency } : {}),
     ...(params.immutablePaths?.length ? { immutablePaths: [...params.immutablePaths] } : {}),
     ...(params.authorizedProtectedPaths?.length ? { authorizedProtectedPaths: [...params.authorizedProtectedPaths] } : {}),
-    ...(params.grant ? { grant: params.grant } : {}),
+    ...(params.grant ? { grant: params.grant } : {}), ...(params.flowName ? { flowName: params.flowName } : {}),
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir,
     status: "running", steps: params.steps, spentUsd: 0,
@@ -151,7 +148,8 @@ export function markUnsatisfiableRunSteps(run: RunState): void {
       const blocker = step.dependsOn.map(id => byId.get(id)?.blockedByReceipt).find(Boolean);
       if (blocker && step.status === "paused") continue;
       step.blockedByReceipt = blocker;
-      Object.assign(step, skippedStepOutcome(step, Date.now()));
+      const whenSkip = isConditionallySkipped(step, byId);
+      Object.assign(step, skippedStepOutcome(step, Date.now()), whenSkip ? { skippedByWhen: true } : {});
       changed = true;
     }
   }
@@ -285,9 +283,7 @@ export function collectRunUnverifiedNotes(run: RunState): string[] {
   for (const item of run.integratedReview?.unverified ?? []) push("集成复核", item);
   return out;
 }
-export function assertRunMutable(
-  run: RunState | null, verb: string, options: { blockCompleted?: boolean; allowApplyFailed?: boolean } | boolean = true,
-): RunState {
+export function assertRunMutable(run: RunState | null, verb: string, options: { blockCompleted?: boolean; allowApplyFailed?: boolean } | boolean = true): RunState {
   if (!run) throw new Error(`当前项目没有可${verb}的任务计划。`);
   const s = run.status, blockCompleted = typeof options === "boolean" ? options : (options.blockCompleted ?? true);
   const blockApplyFailed = typeof options === "boolean" ? true : !options.allowApplyFailed;

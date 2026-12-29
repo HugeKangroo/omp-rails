@@ -1,22 +1,16 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { findImmutableViolations, findWritablePathViolations, loadProjectImmutablePaths, normalizeImmutablePatterns } from "./doc-governance.ts";
-import { matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
+import { asRecord, cleanStringList, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath } from "./paths.ts";
 import { forEachProjectOverride, getOmpSettings, readPluginOverrideSettings } from "./settings.ts";
-import type {
-  AllowedAgentsSpec, CapabilityGrant, CapabilityGrantOverride,
-  ExecCapability, ExternalCapability, FsCapability, LocalUriAccess, StepInput, StepMode,
-} from "./types.ts";
-
-const FS_RANK: Record<FsCapability, number> = { none: 0, read: 1, write: 2 };
-const EXEC_RANK: Record<ExecCapability, number> = { none: 0, probe_or_verify: 1, full: 2 };
-const EXT_RANK: Record<ExternalCapability, number> = { none: 0, read_only: 1, mutating: 2 };
+import type { AllowedAgentsSpec, CapabilityGrant, CapabilityGrantOverride, ExecCapability, ExternalCapability, FsCapability, LocalUriAccess, StepInput, StepMode } from "./types.ts";
+export const FS_RANK: Record<FsCapability, number> = { none: 0, read: 1, write: 2 };
+export const EXEC_RANK: Record<ExecCapability, number> = { none: 0, probe_or_verify: 1, full: 2 };
+export const EXT_RANK: Record<ExternalCapability, number> = { none: 0, read_only: 1, mutating: 2 };
 const LOCAL_URI_RANK: Record<LocalUriAccess, number> = { none: 0, read_shared: 1, write_flow: 2 };
 const SENSITIVE_HOME_DIRS = [".omp", ".ssh", ".gnupg", ".aws"];
 const minBy = <T extends string>(a: T, b: T, rank: Record<T, number>): T => (rank[a] <= rank[b] ? a : b);
 const uniqStrings = (items: readonly string[]): string[] => [...new Set(items.filter(Boolean))];
-const asRecord = (raw: unknown): Record<string, unknown> | null => (raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null);
-const toStringList = (raw: unknown): string[] | undefined => Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean) : undefined;
 const expandHome = (raw: string): string => raw === "~" ? homedir() : (raw.startsWith("~/") ? path.join(homedir(), raw.slice(2)) : raw);
 const globBase = (pattern: string): string => {
   const segs: string[] = [];
@@ -120,14 +114,14 @@ function parseDelegate(raw: unknown): CapabilityGrant["delegate"] | undefined {
   if (!rec) return undefined;
   const depth = rec.maxDepth === 0 || rec.maxDepth === 1 || rec.maxDepth === 2 ? rec.maxDepth : undefined;
   const maxConc = typeof rec.maxConcurrency === "number" && Number.isInteger(rec.maxConcurrency) && rec.maxConcurrency >= 1 ? rec.maxConcurrency : undefined;
-  const aa = rec.allowedAgents === "read_only" || rec.allowedAgents === "*" ? rec.allowedAgents : toStringList(rec.allowedAgents);
+  const aa = rec.allowedAgents === "read_only" || rec.allowedAgents === "*" ? rec.allowedAgents : cleanStringList(rec.allowedAgents);
   if (depth === undefined && maxConc === undefined && aa === undefined) return undefined;
   return { maxDepth: depth ?? 1, ...(maxConc !== undefined ? { maxConcurrency: maxConc } : {}), ...(aa !== undefined ? { allowedAgents: aa } : {}) };
 }
 function parseToolsOverride(raw: unknown): CapabilityGrant["tools"] | undefined {
   const toolsRec = asRecord(raw);
   if (!toolsRec) return undefined;
-  const allow = toStringList(toolsRec.allow), deny = toStringList(toolsRec.deny), mcpServers = toStringList(toolsRec.mcpServers);
+  const allow = cleanStringList(toolsRec.allow), deny = cleanStringList(toolsRec.deny), mcpServers = cleanStringList(toolsRec.mcpServers);
   const allowMutatingMcp = typeof toolsRec.allowMutatingMcp === "boolean" ? toolsRec.allowMutatingMcp : undefined;
   if (allow === undefined && deny === undefined && mcpServers === undefined && allowMutatingMcp === undefined) return undefined;
   return {
@@ -251,7 +245,7 @@ export function deriveSubagentGrant(parent: CapabilityGrant, subOverride?: Capab
 export function resolveHostConfigCeiling(pi: any, cwd: string, isProjectTrusted: boolean, isolatedWrite = false): CapabilityGrant {
   const global = asRecord(getOmpSettings(pi)?.getGlobalSettings?.());
   const toolsCfg = asRecord(global?.tools), approvalMap = asRecord(toolsCfg?.approval);
-  const deniedPaths = uniqStrings((toStringList(toolsCfg?.restrictedFolders) ?? []).map((x) => normalizeDeniedPathEntry(x, cwd)).filter((x): x is string => x !== null));
+  const deniedPaths = uniqStrings((cleanStringList(toolsCfg?.restrictedFolders) ?? []).map((x) => normalizeDeniedPathEntry(x, cwd)).filter((x): x is string => x !== null));
   const deniedTools = approvalMap ? Object.entries(approvalMap).filter(([, v]) => v === "deny").map(([k]) => k) : [];
   if (!isProjectTrusted) {
     return {
@@ -307,9 +301,7 @@ export function resolveEffectiveStepGrant(input: {
 export const hasExplicitExternalMutatingGrant = (
   step?: Pick<StepInput, "grant">, runGrant?: CapabilityGrantOverride, agentGrant?: CapabilityGrantOverride,
 ): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
-export function resolveReviewerGrant(
-  stepGrant: CapabilityGrant, oneShotIrreversible = false, readOnlyAgents?: ReadonlySet<string>, allowDelegate = false,
-): CapabilityGrant {
+export function resolveReviewerGrant(stepGrant: CapabilityGrant, oneShotIrreversible = false, readOnlyAgents?: ReadonlySet<string>, allowDelegate = false): CapabilityGrant {
   const canDelegate = allowDelegate && !oneShotIrreversible;
   return intersectCapabilityGrants(stepGrant, {
     fs: "read", writablePaths: [],
@@ -376,9 +368,7 @@ function checkSingleWorkerTarget(file: string, cwd: string, isWrite: boolean, gr
     ? "请使用当前副本内的文件路径，交付由主会话处理。"
     : null;
 }
-export function checkWorkerTargetPaths(
-  targets: readonly string[], cwd: string, isWrite: boolean, grant?: CapabilityGrant, fallbackImmutable?: readonly string[],
-): string | null {
+export function checkWorkerTargetPaths(targets: readonly string[], cwd: string, isWrite: boolean, grant?: CapabilityGrant, fallbackImmutable?: readonly string[]): string | null {
   for (const file of targets) { const hit = checkSingleWorkerTarget(file, cwd, isWrite, grant); if (hit) return hit; }
   if (!isWrite) return null;
   const base = safeRealpath(cwd), prefix = path.resolve(cwd) + path.sep;

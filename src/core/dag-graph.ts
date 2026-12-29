@@ -1,6 +1,10 @@
 import { inferStepModeFromGrant } from "./capability-grant.ts";
-import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState, type RunStatus, type StepInput, type StepMode, type StepState } from "./types.ts";
+import { cleanStringList } from "./paths.ts";
+export { cleanStringList } from "./paths.ts";
+import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState,
+  type RunStatus, type StepInput, type StepMode, type StepState, type StepWhenCondition } from "./types.ts";
 const MAX_STEPS_PER_RUN = 24;
+export const MAX_REPLANS_PER_RUN = 2;
 export const MAX_CONCURRENT_LANES = 4;
 export const MAX_OUTER_LANES_CEILING = 12;
 export const MAX_CONCURRENT_PLANS = 3;
@@ -28,35 +32,48 @@ export function assertValidVerifyCommands(commands: readonly string[] | undefine
     }
   }
 }
-export const cleanStringList = (raw: unknown): string[] | undefined => {
-  if (!Array.isArray(raw)) return undefined;
-  const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
-  return out.length > 0 ? out : undefined;
-};
 export function stepCommands(step: Pick<StepInput, "verify" | "handoff">) {
   const extra = step.handoff?.verify?.filter(command => !step.verify?.includes(command));
   return extra?.length ? [...(step.verify ?? []), ...new Set(extra)] : step.verify;
 }
+export function parseWhenCondition(raw: unknown): StepWhenCondition {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error('Invalid step "when" condition: expected an object with non-empty "step".');
+  const rec = raw as Record<string, unknown>, step = typeof rec.step === "string" ? rec.step.trim() : "";
+  if (!step) throw new Error('Invalid step "when" condition: expected an object with non-empty "step".');
+  return {
+    step,
+    ...(typeof rec.path === "string" && rec.path.trim() ? { path: rec.path.trim() } : {}),
+    ...(Object.hasOwn(rec, "equals") ? { equals: rec.equals } : {}),
+    ...(Object.hasOwn(rec, "notEquals") ? { notEquals: rec.notEquals } : {}),
+    ...(Array.isArray(rec.in) ? { in: rec.in } : {}),
+    ...(typeof rec.exists === "boolean" ? { exists: rec.exists } : {}),
+  };
+}
+const trimOpt = (raw: unknown): string | undefined => typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
 function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): StepState {
   if (!input || typeof input !== "object") throw new Error("Each step must be an object.");
-  const id = typeof input.id === "string" ? input.id.trim() : "";
-  const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
-  const goal = typeof input.goal === "string" ? input.goal.trim() : "";
-  const grant = input.grant, mode = (input.mode ?? inferStepModeFromGrant(grant) ?? "") as StepMode;
-  const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
+  const id = trimOpt(input.id) ?? "", title = trimOpt(input.title) ?? id, goal = trimOpt(input.goal) ?? "";
+  const kind = input.kind === "replan" ? "replan" : undefined;
+  const grant = input.grant, mode = (input.mode ?? inferStepModeFromGrant(grant) ?? (kind === "replan" ? "read" : "")) as StepMode;
+  const when = input.when !== undefined ? parseWhenCondition(input.when) : undefined;
+  const depList = cleanStringList(input.dependsOn) ?? [];
+  if (when && !depList.includes(when.step)) depList.push(when.step);
+  const workflows = cleanStringList(input.workflows)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w));
+  const agent = trimOpt(input.agent), instructions = trimOpt(input.instructions), model = trimOpt(input.model);
   const handoff = input.handoff && { acceptance: cleanStringList(input.handoff.acceptance), verify: cleanStringList(input.handoff.verify) };
   const retryable = grant?.oneShotIrreversible === true
     ? false
     : (typeof input.retryable === "boolean" ? input.retryable : mode === "action" && (grant?.oneShotIrreversible === false || retry === "auto"));
+  const review = typeof input.review === "boolean" ? input.review : (kind === "replan" ? false : undefined);
   const join: JoinPolicy = input.join === "settled" ? "settled" : "all";
   return {
-    id, title, goal, mode, ...(grant ? { grant } : {}), dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join,
-    ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
-    ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
-    ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
-    acceptance, verify, handoff, useSkills: cleanStringList(input.useSkills), requiredTools: cleanStringList(input.requiredTools),
-    ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(mode === "action" ? { retryable } : {}),
+    id, title, goal, mode, ...(kind ? { kind } : {}), ...(when ? { when } : {}), ...(grant ? { grant } : {}),
+    ...(input.output !== undefined ? { output: input.output } : {}), ...(workflows?.length ? { workflows } : {}),
+    dependsOn: [...new Set(depList)], join,
+    ...(agent ? { agent } : {}), ...(instructions ? { instructions } : {}), ...(model ? { model } : {}),
+    acceptance: cleanStringList(input.acceptance), verify: cleanStringList(input.verify), handoff,
+    useSkills: cleanStringList(input.useSkills), requiredTools: cleanStringList(input.requiredTools),
+    ...(review !== undefined ? { review } : {}), ...(mode === "action" ? { retryable } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
@@ -92,7 +109,35 @@ function assertAcyclic(steps: readonly StepState[]): void {
 const ACTIVE_STEP_STATUSES = new Set<string>(["pending", "running", "paused", "waiting_decision"]);
 export const isStepActive = (step: Pick<StepState, "status">): boolean => ACTIVE_STEP_STATUSES.has(step.status);
 export const endedWithoutPassing = (step: StepState) => step.status === "failed" || step.status === "cancelled" || step.status === "skipped";
-export const isUnfinishedStep = (step: StepState) => endedWithoutPassing(step);
+export const isUnfinishedStep = (step: StepState) => step.status === "failed" || step.status === "cancelled" || (step.status === "skipped" && !step.skippedByWhen);
+const isWhenSkipped = (step: StepState) => step.status === "skipped" && step.skippedByWhen === true;
+export function evaluateStepWhen(when: StepWhenCondition, byId: ReadonlyMap<string, StepState>): "pending" | "true" | "false" {
+  const src = byId.get(when.step);
+  if (!src) return "false";
+  if (isStepActive(src)) return "pending";
+  if (src.status !== "passed") return "false";
+  let val: unknown = src.structuredOutput;
+  if (when.path) {
+    for (const seg of when.path.replace(/^\$\.?/, "").split(/[./]/).filter(Boolean)) {
+      val = val && typeof val === "object" && Object.hasOwn(val, seg) ? (val as Record<string, unknown>)[seg] : undefined;
+    }
+  }
+  const hasPred = Object.hasOwn(when, "exists") || Object.hasOwn(when, "equals") || Object.hasOwn(when, "notEquals") || Array.isArray(when.in);
+  if (!hasPred) return val ? "true" : "false";
+  if (Object.hasOwn(when, "exists") && (val !== undefined) !== when.exists) return "false";
+  if (Object.hasOwn(when, "equals") && JSON.stringify(val) !== JSON.stringify(when.equals)) return "false";
+  if (Object.hasOwn(when, "notEquals") && JSON.stringify(val) === JSON.stringify(when.notEquals)) return "false";
+  if (Array.isArray(when.in) && !when.in.some((x) => JSON.stringify(val) === JSON.stringify(x))) return "false";
+  return "true";
+}
+export function isConditionallySkipped(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
+  if (step.when) {
+    const src = byId.get(step.when.step);
+    if (src && !isStepActive(src) && (passed(src) || isWhenSkipped(src)) && evaluateStepWhen(step.when, byId) === "false") return true;
+  }
+  const deps = dependencies(step, byId);
+  return deps.length > 0 && deps.length === step.dependsOn.length && deps.every(isWhenSkipped);
+}
 export const skippedStepOutcome = (step: StepState, finishedAt: number): Partial<StepState> => ({
   status: step.status === "waiting_decision" ? "cancelled" : "skipped",
   decision: undefined, finishedAt,
@@ -137,18 +182,22 @@ export function extendDagSteps(existing: readonly StepState[], additions: readon
 const dependencies = (step: StepState, byId: ReadonlyMap<string, StepState>) =>
   step.dependsOn.map(id => byId.get(id)).filter((s): s is StepState => Boolean(s));
 const passed = (step: StepState) => step.status === "passed";
+const passedOrWhenSkipped = (step: StepState) => passed(step) || isWhenSkipped(step);
 export function isStepReady(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   const deps = dependencies(step, byId);
   if (step.status !== "pending" || deps.length !== step.dependsOn.length) return false;
+  if (step.when && evaluateStepWhen(step.when, byId) !== "true") return false;
   if (step.join === "settled") return deps.length > 0 && deps.every(d => !isStepActive(d)) && deps.some(passed);
-  return deps.every(passed);
+  return deps.length === 0 ? true : (deps.some(passed) && deps.every(passedOrWhenSkipped));
 }
 export function isStepUnsatisfiable(step: StepState, byId: ReadonlyMap<string, StepState>): boolean {
   if (step.status !== "pending" && step.status !== "paused") return false;
   const deps = dependencies(step, byId);
   if (deps.length !== step.dependsOn.length) return true;
+  if (step.when && evaluateStepWhen(step.when, byId) === "false") return true;
   if (step.join === "settled") return !deps.some(isStepActive) && !deps.some(passed);
-  return !deps.every(dep => passed(dep) || isStepActive(dep));
+  if (deps.length > 0 && deps.every(isWhenSkipped)) return true;
+  return !deps.every(dep => passedOrWhenSkipped(dep) || isStepActive(dep));
 }
 const indexById = <T extends { id: string }>(steps: readonly T[]): Map<string, T> => new Map(steps.map((s) => [s.id, s]));
 export const findReadySteps = (steps: readonly StepState[]): StepState[] => {
@@ -184,7 +233,7 @@ export function collectUpstreamWriteSteps(step: StepState, steps: readonly StepS
   const byId = indexById(steps), result: StepState[] = [], seen = new Set<string>();
   const walk = (cur: StepState): void => {
     for (const dep of dependencies(cur, byId)) {
-      if (!passed(dep) || seen.has(dep.id)) continue;
+      if ((!passed(dep) && !isWhenSkipped(dep)) || seen.has(dep.id)) continue;
       seen.add(dep.id);
       if (dep.commitSha) result.push(dep); else walk(dep);
     }
@@ -220,6 +269,7 @@ export function isAwaitingWinnerSelect(run: Pick<RunState, "steps" | "deliveryPo
   return run.deliveryPolicy === "select" && !run.selectedWinnerStepId && !run.steps.some(isStepActive) && collectTerminalWriteSteps(run.steps).length > 0;
 }
 export function isLinearPlan(steps: readonly StepState[]): boolean {
+  if (steps.some((s) => s.kind === "replan" || Boolean(s.when))) return false;
   if (steps.length <= 1) return true;
   const ids = new Set(steps.map(s => s.id));
   const parents = steps.flatMap(s => s.dependsOn);

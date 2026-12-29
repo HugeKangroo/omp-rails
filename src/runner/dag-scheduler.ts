@@ -375,7 +375,6 @@ export class DagScheduler {
       for (const info of this.activeTasks.values()) if (info.runningId === step.id) info.runningId = undefined;
     }
   }
-
   private async finalizeIfSettled(laneSignal?: AbortSignal): Promise<void> {
     while (this.finalizing) await this.finalizing;
     const run = this.run;

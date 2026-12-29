@@ -11,6 +11,19 @@ export const normalizeSessionId = (sessionId?: string): string | undefined => {
   const trimmed = sessionId?.trim();
   return trimmed && SAFE_SESSION_ID_RE.test(trimmed) ? trimmed : undefined;
 };
+export const asRecord = (raw: unknown): Record<string, unknown> | null =>
+  raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null;
+export const cleanStringList = (raw: unknown): string[] | undefined => {
+  if (!Array.isArray(raw)) return undefined;
+  const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
+  return out.length > 0 ? out : undefined;
+};
+export function parseYamlFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } | null {
+  const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n?([\s\S]*))?$/.exec(text);
+  if (!m) return null;
+  const frontmatter = asRecord(Bun.YAML.parse(m[1]!));
+  return frontmatter ? { frontmatter, body: (m[2] ?? "").trim() } : null;
+}
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 export const cleanDiskRelPath = (raw: string): string =>
   process.platform === "win32" ? normalizeRelPath(raw) : raw.replace(/^\.\//, "").replace(/\/+/g, "/");

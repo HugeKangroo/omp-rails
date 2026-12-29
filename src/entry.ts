@@ -5,19 +5,15 @@ import { appendTailBlocksToMessages } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath, loadProjectImmutablePaths } from "./core/doc-governance.ts";
 import { normalizeSessionId } from "./core/paths.ts";
-import {
-  evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand, isHarnessToolCall,
-  isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision,
-} from "./core/policy.ts";
+import { evaluateToolPolicy, fallbackReadOnlyAgentNames, isGitStageOrCommitCommand, isHarnessToolCall,
+  isMainVisibleTool, resolveReadOnlyAgentNames, type PolicyDecision } from "./core/policy.ts";
 import { resolveHostPoolBudget } from "./core/resource-pool.ts";
 import { ensureRailsModelTags, getOmpSettings, loadRailsSettings } from "./core/settings.ts";
 import { extractAskHumanAnswers, extractContentText } from "./core/tool-observation.ts";
 import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
-import {
-  buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES, detectHostPromptAnchorDrift,
-  isWakeupTailMessage, reconcileHostSystemPrompt,
-} from "./host/playbook.ts";
+import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES,
+  detectHostPromptAnchorDrift, isWakeupTailMessage, reconcileHostSystemPrompt } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostPoolStatusUi } from "./host/status-ui.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
 import { DagScheduler } from "./runner/dag-scheduler.ts";
@@ -189,9 +185,7 @@ function createExtensionRuntimeCaches() {
     getPlanPool(cwd, ctx).getScheduler() ?? new DagScheduler(resolveSessionId(ctx));
   return { pools, resolveRepoKey, scopeKeyOf, getPlanPool, getScheduler };
 }
-async function autoResumeIfInterrupted(
-  bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, runs: readonly RunState[],
-): Promise<RunState[]> {
+async function autoResumeIfInterrupted(bindings: ToolBindingDeps, ctx: any, cwd: string, settings: RailsSettings, runs: readonly RunState[]): Promise<RunState[]> {
   if (settings.mode === "off" || !runs.some((r) => r.status === "paused" && r.interrupted)) return [...runs];
   const pool = bindings.getPlanPool!(cwd, ctx);
   try {
@@ -301,7 +295,6 @@ export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { pools, resolveRepoKey, scopeKeyOf, getPlanPool, getScheduler } = createExtensionRuntimeCaches();
   const loadSettings = (ctx: any, cwd: string, isProjectTrusted = resolveProjectTrust(ctx, cwd)) => loadRailsSettings({ cwd, isProjectTrusted });
-
   if (isRecursiveExtensionReentry(pi)) {
     pi.on("tool_call", (ev: any, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoRoot = resolveRepoKey(cwd), trusted = resolveProjectTrust(ctx, cwd);
