@@ -1,8 +1,13 @@
 import { collectAncestorIds, isStepRetryable } from "./dag-graph.ts";
 import type { StepState } from "./types.ts";
 
+export function isOneShotIrreversible(step: Pick<StepState, "mode" | "retryable" | "grant">): boolean {
+  return step.grant?.oneShotIrreversible === true
+    || (step.mode === "action" && step.grant?.oneShotIrreversible !== false && !isStepRetryable(step));
+}
+
 export function externalIssue(step: StepState): "unknown" | "hold" | undefined {
-  if (step.mode !== "action" || isStepRetryable(step)) return undefined;
+  if (!isOneShotIrreversible(step)) return undefined;
   const ledger = step.actionLedger;
   if (step.externalOutcomeUnconfirmed || ledger?.unmatched || ledger?.inFlight.length) return "unknown";
   if (ledger?.failedCalls.length || step.lastExternalFailed) return "hold";
@@ -12,7 +17,7 @@ export function externalIssue(step: StepState): "unknown" | "hold" | undefined {
 export function requiresReconciliation(step: StepState): boolean {
   if (step.mode !== "action" && step.mode !== "write") return false;
   if (step.hadExternalSideEffect) return true;
-  if (step.mode !== "action" || isStepRetryable(step)) return false;
+  if (!isOneShotIrreversible(step)) return false;
   return externalIssue(step) !== undefined || Boolean(step.actionLedger?.succeededCalls);
 }
 

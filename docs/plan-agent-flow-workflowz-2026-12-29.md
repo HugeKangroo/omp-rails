@@ -271,7 +271,7 @@ OMP 原生 `task` 明确标注：`completed` 仅表示子代理已 `yield`，声
 
 ## 7. 模块增删改演进蓝图与四阶段实施路径
 
-严守 3 层单向依赖（`core -> runner -> host -> entry`）、零循环、零外部 npm 运行时依赖、单文件 `<= 420` 行、0 `src/` 注释、`src/` 总行数 `<= 11,300` LOC（预计净减 `700–1,000` LOC）：
+严守 3 层单向依赖（`core -> runner -> host -> entry`）、零循环、零外部 npm 运行时依赖、单文件 `<= 420` 行、0 `src/` 注释、`src/` 总行数 `<= 12,000` LOC（负责人已批准 Phase 2–4 `CapabilityGrant` + 受控动态 Flow Graph 演进上限）：
 
 | 动作 | 目标模块 | 变更要点 |
 | --- | --- | --- |
@@ -339,7 +339,7 @@ OMP 原生 `task` 明确标注：`completed` 仅表示子代理已 `yield`，声
 | `F-17` | 角色模型故障 60s 冷却回退主会话模型 + 全模型不可用/进程退出非破坏性断点封存（`paused`/`interrupted: true`，支持 `F5`/`Alt+R`、`omp --restore`、`/dag resume`、自然语言「继续」无损续审续跑） | [settings.ts](../src/core/settings.ts) · [step-executor.ts](../src/runner/step-executor.ts) · [status-ui.ts](../src/host/status-ui.ts) | `check:e2e` | 完整保留 |
 | `F-18` | 跨单近期交付锚点（`recentDeliveries` 保留最近 2 次已完成交付摘要供跨任务与 `/compact` 后承上启下） | [context-economy.ts](../src/core/context-economy.ts) · [playbook.ts](../src/host/playbook.ts) | 单元测试 | 改为引用会话级 `local://` 锚点 |
 | `F-19` | 零成本项目知识库体检（`project_audit` 与 `/audit`：活文档两层行数预算、死链、根目录野文档、`.omp/skills` 与 `.omp/agents` 卫生、宿主权限基线/`ovnfs`/`rails-brain`/提示词锚点只读诊断） | [knowledge-audit.ts](../src/core/knowledge-audit.ts) · [status-ui.ts](../src/host/status-ui.ts) | `core-settings-and-governance.test.ts` | 后续扩查声明式 `.omp/flows/*.md`（无环/写集/权限上限）与 `.omp/workflows/*` 卫生 |
-| `F-20` | 工程静态与发布门禁（3 层单向零循环、零外部 npm 运行时依赖、单文件 `<=420` 行、总行数 `<=11,300`、0 `src/` 注释、0 空 `catch`、`INV-1..7`、`check:omp` + `watch:omp`、16 组 `check:e2e`、`eval:live`） | [check-loc.ts](../scripts/check-loc.ts) · [check-quality.ts](../scripts/check-quality.ts) · [verify-release-gate.ts](../scripts/verify-release-gate.ts) · [eval-live.ts](../scripts/eval-live.ts) | `check`, `check:e2e`, `eval:live` | 全阶段持续强制执行 |
+| `F-20` | 工程静态与发布门禁（3 层单向零循环、零外部 npm 运行时依赖、单文件 `<=420` 行、总行数 `<=12,000`、0 `src/` 注释、0 空 `catch`、`INV-1..7`、`check:omp` + `watch:omp`、16 组 `check:e2e`、`eval:live`） | [check-loc.ts](../scripts/check-loc.ts) · [check-quality.ts](../scripts/check-quality.ts) · [verify-release-gate.ts](../scripts/verify-release-gate.ts) · [eval-live.ts](../scripts/eval-live.ts) | `check`, `check:e2e`, `eval:live` | 全阶段持续强制执行 |
 | `F-21` | **细粒度路径 / URI / 工具权限闭包与物理对账**：宿主 `config.yml` 天花板交集与后台 `prompt` 动作护栏；仓内 `writablePaths`/`immutablePaths` + `ovnfs` 封存真实 Diff 越界阻断；`deniedPaths` 衔接 `restrictedFolders`；仓外 `externalPaths` 按契约显式放行；`local://`（契约/回执只读）与 `ssh://` 分级；MCP/浏览器/LSP/Debug 元数据级 `read_only`/`mutating` 切分；`eval`/`task` 孙代理权限交集下传 | `[规划待实现]`（[policy.ts](../src/core/policy.ts), [step-executor.ts](../src/runner/step-executor.ts), [step-verify.ts](../src/runner/step-verify.ts)） | Phase 2 新增单测 + E2E | 随 Phase 2 落地并补正反例 |
 | `F-22` | **Agent 第一性反穷举 / 反正则退化门禁**：按第 1.5 节四问收益代价标尺逐项清除 6 处存量猜测正则/命令与后缀穷举；禁止后续新增自然语言/Shell 字符串猜测正则或行业后缀穷举表 | `[规划待实现]`（[AGENTS.md](../AGENTS.md) §2.1） | Phase 1–2 审查 + `eval:live` | 随各阶段重构逐项核销 |
 

@@ -1,10 +1,10 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { collectUpstreamWriteSteps, isStepRetryable } from "../core/dag-graph.ts";
+import { collectUpstreamWriteSteps } from "../core/dag-graph.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import { SAFE_RUN_ID_RE, safeLstat, toLocalRailUri } from "../core/paths.ts";
-import { blockingReceipt, requiresReconciliation } from "../core/receipts.ts";
+import { blockingReceipt, isOneShotIrreversible, requiresReconciliation } from "../core/receipts.ts";
 import {
   CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
   extractFeedbackIssues, recordRepairRound, type RepairProgressDecision,
@@ -36,7 +36,8 @@ export function prepareStepWorkDir(
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
   const skipCompetingMerge = step.mode === "read" && run.deliveryPolicy === "select" && upstreamWrites.length > 1;
-  if (step.mode === "read" && (!upstreamWrites.length || skipCompetingMerge)) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
+  const needsIsolation = step.mode !== "read" || Boolean(step.grant?.exec && step.grant.exec !== "none") || step.grant?.fs === "write";
+  if (!needsIsolation && (!upstreamWrites.length || skipCompetingMerge)) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
   workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");
   if (step.worktreePath && existsSync(step.worktreePath) && step.baseCommit) return { ok: true, workDir: step.worktreePath };
@@ -119,7 +120,7 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     const idx = tools.lastIndexOf(pending); if (idx >= 0) tools.splice(idx, 1);
     appendStepReceiptLog(run, step, { phase: "unexecuted", ...callMeta }, hostCtx);
   } else {
-    if (!isStepRetryable(step)) step.hadExternalSideEffect = true;
+    if (isOneShotIrreversible(step) || (step.mode === "write" && step.grant?.oneShotIrreversible !== false)) step.hadExternalSideEffect = true;
     if (ev.isError) ledger.failedCalls.push(ev.callId ? `${ev.toolName}:${ev.callId}` : ev.toolName);
     else ledger.succeededCalls++;
     step.lastExternalFailed = !!ev.isError;
@@ -156,7 +157,7 @@ async function invokeWorkerTurn(
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes: changesSince(run, step),
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}), ...planContext(run, step), localArtifactsDir, innerSubagentQuota,
+    ...(immutablePaths.length ? { immutablePaths } : {}), ...(run.grant ? { runGrant: run.grant } : {}), ...planContext(run, step), localArtifactsDir, innerSubagentQuota,
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
     onDirectUserSteer: (text: string) => {
@@ -272,7 +273,7 @@ async function runWorkerAttempt(
   step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
   if (turn.structuredOutput?.status === "valid") step.structuredOutput = turn.structuredOutput.data;
   if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
-  if (turn.hadExternalSideEffect && (step.mode === "write" || (step.mode === "action" && !isStepRetryable(step))) && !step.actionLedger) step.hadExternalSideEffect = true;
+  if (turn.hadExternalSideEffect && ((step.mode === "write" && step.grant?.oneShotIrreversible !== false) || isOneShotIrreversible(step)) && !step.actionLedger) step.hadExternalSideEffect = true;
   if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
   const structuredError = turn.structuredOutput?.status === "invalid" ? turn.structuredOutput.error : undefined;
   return { assistantText: turn.assistantText, ...(structuredError ? { structuredError } : {}), gate: workerInterruption(turn) };

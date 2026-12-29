@@ -1,3 +1,4 @@
+import { inferStepModeFromGrant } from "./capability-grant.ts";
 import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState, type RunStatus, type StepInput, type StepMode, type StepState } from "./types.ts";
 const MAX_STEPS_PER_RUN = 24;
 export const MAX_CONCURRENT_LANES = 4;
@@ -41,18 +42,21 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
   const id = typeof input.id === "string" ? input.id.trim() : "";
   const title = typeof input.title === "string" && input.title.trim() ? input.title.trim() : id;
   const goal = typeof input.goal === "string" ? input.goal.trim() : "";
+  const grant = input.grant, mode = (input.mode ?? inferStepModeFromGrant(grant) ?? "") as StepMode;
   const acceptance = cleanStringList(input.acceptance), verify = cleanStringList(input.verify);
   const handoff = input.handoff && { acceptance: cleanStringList(input.handoff.acceptance), verify: cleanStringList(input.handoff.verify) };
-  const retryable = typeof input.retryable === "boolean" ? input.retryable : input.mode === "action" && retry === "auto";
+  const retryable = grant?.oneShotIrreversible === true
+    ? false
+    : (typeof input.retryable === "boolean" ? input.retryable : mode === "action" && (grant?.oneShotIrreversible === false || retry === "auto"));
   const join: JoinPolicy = input.join === "settled" ? "settled" : "all";
   return {
-    id, title, goal, mode: input.mode, dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join,
+    id, title, goal, mode, ...(grant ? { grant } : {}), dependsOn: [...new Set(cleanStringList(input.dependsOn) ?? [])], join,
     ...(typeof input.agent === "string" && input.agent.trim() ? { agent: input.agent.trim() } : {}),
     ...(typeof input.instructions === "string" && input.instructions.trim() ? { instructions: input.instructions.trim() } : {}),
     ...(typeof input.model === "string" && input.model.trim() ? { model: input.model.trim() } : {}),
     acceptance, verify, handoff, useSkills: cleanStringList(input.useSkills), requiredTools: cleanStringList(input.requiredTools),
     ...(typeof input.review === "boolean" ? { review: input.review } : {}),
-    ...(input.mode === "action" ? { retryable } : {}),
+    ...(mode === "action" ? { retryable } : {}),
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
@@ -65,7 +69,7 @@ function validateStepFields(step: StepState, steps: readonly StepState[]): void 
   const count = commands.length;
   if (count > 20) throw new Error(`Step "${step.id}" has ${count} verify commands (max 20).`);
   for (const dep of step.dependsOn) if (!steps.some(s => s.id === dep)) throw new Error(`Step "${step.id}" depends on unknown step "${dep}".`);
-  if (step.mode === "read" && count) {
+  if (step.mode === "read" && count && (!step.grant?.exec || step.grant.exec === "none")) {
     throw new Error(`Read-only step "${step.id}" cannot run verify commands; use mode="check" for isolated local verification.`);
   }
   if (step.join === "settled" && step.mode !== "read") {
@@ -171,8 +175,8 @@ function pruneDominatedSteps(candidates: readonly StepState[], byId: ReadonlyMap
   const covered = collectAncestorDistances(candidates.flatMap(s => s.dependsOn), byId);
   return candidates.filter((s) => !covered.has(s.id));
 }
-export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
-  const relevant = steps.filter((s) => modes.has(s.mode));
+export function findTerminalModeIds(steps: ReadonlyArray<{ id: string; mode?: string; dependsOn?: readonly string[] }>, modes: ReadonlySet<string>): Set<string> {
+  const relevant = steps.filter((s) => Boolean(s.mode && modes.has(s.mode)));
   const ancestors = collectAncestorIds(relevant.flatMap((s) => s.dependsOn ?? []), indexById(steps));
   return new Set(relevant.filter((s) => !ancestors.has(s.id)).map((s) => s.id));
 }

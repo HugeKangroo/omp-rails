@@ -7,13 +7,17 @@ import { requiresReconciliation } from "../core/receipts.ts";
 import { formatNegativeKnowledgeHistory } from "../core/repair-policy.ts";
 import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { extractContentText } from "../core/tool-observation.ts";
-import { type RailsMode, type RailsSettings, type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary } from "../core/types.ts";
+import {
+  type CapabilityGrant, type CapabilityGrantOverride, type RailsMode, type RailsSettings,
+  type RepairRoundRecord, type StepDecisionRequest, type StepMode, type StepState, type UsageSummary,
+} from "../core/types.ts";
 
 export interface DiscoveredAgentSpec {
   name: string; source?: string; tools?: string[]; model?: string | string[];
   filePath?: string; skills?: string[]; autoloadSkills?: string[]; mcp?: string[]; spawns?: string[] | "*";
   structured?: boolean; output?: unknown; readSummarize?: boolean;
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
+  grant?: CapabilityGrantOverride; workflows?: string[];
 }
 export type SteerDeliveryMode = "steer" | "followUp";
 export type SteerHandler = (text: string, mode: SteerDeliveryMode) => Promise<void> | void;
@@ -75,6 +79,7 @@ export interface PlanContext {
 export interface StepTurnRequest extends PlanContext {
   step: StepState; workDir: string; repoRoot: string; launchCwd?: string;
   parentAgentId?: string; rootSessionId?: string; immutablePaths?: readonly string[];
+  grant?: CapabilityGrant; runGrant?: CapabilityGrantOverride; explicitExternalMutating?: boolean;
   upstreamSummaries: readonly UpstreamDeliverable[];
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; innerSubagentQuota?: number; signal?: AbortSignal;
   onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
@@ -203,6 +208,9 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
   const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
     ? `Inner subagent budget: up to **M=${input.innerSubagentQuota}** concurrent subagents. `
     : "";
+  const workflowNote = agentSpec?.workflows?.length && (input.grant ? input.grant.exec !== "none" : true)
+    ? `\n- Configured inner workflow scripts (\`%load\` in \`eval\`): ${agentSpec.workflows.join(", ")}.`
+    : "";
   const workflowzBlock = enableWorkflowz
     ? "# Intra-Step Parallelism & Workflowz\n"
       + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
@@ -210,7 +218,7 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
       + `inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
       + "- For programmatic waves or bulk rubric scoring via `eval` "
       + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
-      + "`read` `help://eval/agents` or `help://eval/judge` before first use."
+      + "`read` `help://eval/agents` or `help://eval/judge` before first use." + workflowNote
     : "";
   const blockerBlock = input.noContextFiles === true || input.readOnlyRepair
     ? ""
@@ -300,7 +308,7 @@ export function assignmentSections(
   return parts;
 }
 export function buildStepUserPrompt(
-  input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair" | "inlineBudget" | "immutablePaths">,
+  input: PlanContext & Pick<StepTurnRequest, "step" | "upstreamSummaries" | "repairFeedback" | "readOnlyRepair" | "inlineBudget" | "immutablePaths" | "grant">,
 ): string {
   const parts: string[] = [];
   const budget = createInlineBudget(input.inlineBudget);
@@ -308,6 +316,9 @@ export function buildStepUserPrompt(
     parts.push("[READ-ONLY REPAIR MODE: One-time external tools already ran in an earlier attempt. Ignore any phrasing below requesting bash/eval/browser mutations; do not repeat external actions.]");
   }
   parts.push(...assignmentSections(input, input.upstreamSummaries, budget));
+  if (input.step.mode === "write" && input.grant?.writablePaths?.length) {
+    parts.push(`Authorized writable paths (restrict all edits strictly inside these globs; out-of-scope edits fail verification):\n- ${input.grant.writablePaths.join("\n- ")}`);
+  }
   if (input.step.mode === "write" && input.immutablePaths?.length) {
     parts.push(`Frozen read-only paths (NEVER modify, delete, or overwrite during this run — any edit fails verification):\n- ${input.immutablePaths.join("\n- ")}`);
   }

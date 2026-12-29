@@ -85,7 +85,8 @@ export class DagScheduler {
   }
   startRun(input: StartRunInput): RunState {
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
-    const needsWorkspace = steps.some(s => s.mode !== "read"), probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
+    const needsWorkspace = steps.some(s => s.mode !== "read" || Boolean(s.grant?.exec && s.grant.exec !== "none") || s.grant?.fs === "write");
+    const probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
     if (!probe.canWrite && (needsWorkspace || input.scopeDir?.trim())) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     let prior: RunState | null = null;
     const nextRun = lock.withRunLock(probe.root, () => {

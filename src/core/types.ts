@@ -10,6 +10,25 @@ export type RigorMode = (typeof RIGOR_MODES)[number];
 export const TEMPLATE_NAMES = ["implement", "action", "investigate", "refactor", "swarm_explore"] as const;
 export type TemplateName = (typeof TEMPLATE_NAMES)[number];
 export type StepMode = "read" | "check" | "action" | "write";
+export type FsCapability = "none" | "read" | "write";
+export type ExecCapability = "none" | "probe_or_verify" | "full";
+export type ExternalCapability = "none" | "read_only" | "mutating";
+export type LocalUriAccess = "none" | "read_shared" | "write_flow";
+export type AllowedAgentsSpec = string[] | "read_only" | "*";
+export interface CapabilityGrant {
+  fs: FsCapability;
+  writablePaths?: string[];
+  immutablePaths?: string[];
+  deniedPaths?: string[];
+  externalPaths?: { read?: string[]; write?: string[] };
+  uris?: { local?: LocalUriAccess; ssh?: { read?: string[]; write?: string[] } };
+  exec: ExecCapability;
+  external: ExternalCapability;
+  oneShotIrreversible?: boolean;
+  tools?: { allow?: string[]; deny?: string[]; mcpServers?: string[]; allowMutatingMcp?: boolean };
+  delegate?: { maxDepth: 0 | 1 | 2; maxConcurrency?: number; allowedAgents?: AllowedAgentsSpec };
+}
+export type CapabilityGrantOverride = Partial<CapabilityGrant>;
 export type WorkspaceDriverKind = "ovnfs" | "git";
 export type DeliveryPolicy = "merge" | "select";
 export type JoinPolicy = "all" | "settled";
@@ -25,7 +44,7 @@ export interface RailsSettings {
 }
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
-  id: string; title: string; goal: string; mode: StepMode; dependsOn?: string[]; join?: JoinPolicy;
+  id: string; title: string; goal: string; mode?: StepMode; grant?: CapabilityGrantOverride; dependsOn?: string[]; join?: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
   useSkills?: string[]; requiredTools?: string[];
   handoff?: { acceptance?: string[]; verify?: string[] };
@@ -56,7 +75,7 @@ interface StepRepairState {
   history?: RepairRoundRecord[]; lastFailureKind?: RepairFailureKind; lastOutputHash?: string;
 }
 export interface StepState extends StepInput {
-  dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number; basisBrief?: string;
+  mode: StepMode; dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number; basisBrief?: string;
   method?: { source?: string; output?: unknown; skills: Array<{ name: string; path: string }> };
   structuredOutput?: unknown;
   repair?: StepRepairState; worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
@@ -86,5 +105,5 @@ export interface RunState {
   error?: string; appliedFiles?: string[]; integratedVerifyRuns?: StepVerifyEntry[];
   applyMode?: ApplyMode; autoApplySession?: string; undone?: boolean; autoApplied?: boolean; autoApplyHoldReason?: string; autoResumedTurn?: number;
   deliveryPolicy?: DeliveryPolicy; selectedWinnerStepId?: string; maxConcurrency?: number; immutablePaths?: string[];
-  previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[];
+  previewedCandidateSig?: string; recentDeliveries?: RecentDeliveryAnchor[]; grant?: CapabilityGrantOverride;
 }

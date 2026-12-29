@@ -1,15 +1,17 @@
 import path from "node:path";
+import { resolveEffectiveStepGrant, resolveReviewerGrant } from "../core/capability-grant.ts";
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
 import {
   collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules,
 } from "../core/doc-governance.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
+import { isOneShotIrreversible } from "../core/receipts.ts";
 import {
   addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
   resolveExplicitModelSpec, resolveModelSpec, resolveRailsRoleModelSpec, ZERO_USAGE,
 } from "../core/settings.ts";
-import type { RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
+import type { CapabilityGrantOverride, RailsSettings, RunState, StepArtifacts, StepReviewResult, StepState, StepVerifyEntry, UsageSummary } from "../core/types.ts";
 import { ensureRunLocalRoot, offloadDiffPatch, planContext, safeReportStem, upstreamEvidence } from "./reports.ts";
 import { disposeSessionSlot, type StepSessionSlot } from "./child-scope.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
@@ -84,6 +86,7 @@ interface ReviewRequest extends ReviewMaterials {
 export interface RunBlindReviewInput extends ReviewRequest {
   pi: any; hostCtx: any; settings: RailsSettings; launchCwd?: string; isProjectTrusted: boolean;
   verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; onUsage?: (usage: UsageSummary) => void;
+  runGrant?: CapabilityGrantOverride;
 }
 type ReviewWithDiff = ReviewRequest & { diffStat: string; diffPatch: string };
 export type ReviewStepCallback = (req: ReviewWithDiff) => Promise<BlindReviewExecutorResult>;
@@ -109,7 +112,7 @@ export async function invokeBlindReviewWithBilling(
     ? await host.reviewStep(request)
     : await runBlindReview({
         ...request, pi: host.pi, hostCtx: host.hostCtx, isProjectTrusted: host.isProjectTrusted, settings, launchCwd: run.launchCwd,
-        verifyRuns: step.verifyRuns, maxReviewAttempts, onUsage,
+        verifyRuns: step.verifyRuns, maxReviewAttempts, onUsage, ...(run.grant ? { runGrant: run.grant } : {}),
       });
   if (host.reviewStep) onUsage(review.usage);
   if (review.modelFallbackNote) {
@@ -118,7 +121,8 @@ export async function invokeBlindReviewWithBilling(
   }
   return review;
 }
-const canBlindReviewProbe = (mode?: StepState["mode"]): boolean => mode === "write" || mode === "check";
+const canBlindReviewProbe = (step: Pick<StepState, "mode" | "retryable" | "grant">): boolean =>
+  !isOneShotIrreversible(step) && (step.mode !== "read" || Boolean(step.grant?.exec && step.grant.exec !== "none"));
 function appendDeliverableReviewSections(
   sections: string[],
   input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; canProbe: boolean; visionCapable?: boolean; budget: InlineBudgetTracker },
@@ -204,11 +208,11 @@ const YIELD_VERDICT_GUIDE =
 
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
-    & Partial<Pick<StepState, "mode" | "retryable" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
+    & Partial<Pick<StepState, "mode" | "retryable" | "grant" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
   visionCapable?: boolean; specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
-  const canProbe = canBlindReviewProbe(input.step.mode), budget = createInlineBudget(input.inlineBudget);
+  const canProbe = canBlindReviewProbe({ mode: input.step.mode ?? "read", retryable: input.step.retryable, grant: input.step.grant }), budget = createInlineBudget(input.inlineBudget);
   const sections = [
     "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
     "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria, shared constraints & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
@@ -292,7 +296,7 @@ function resolveReviewerRouting(input: RunBlindReviewInput, reviewerSpec: Awaite
 }
 function buildDeltaReviewPrompt(input: RunBlindReviewInput, inlineBudget: number, visionCapable?: boolean): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
-  const canProbe = canBlindReviewProbe(input.step.mode), budget = createInlineBudget(inlineBudget);
+  const canProbe = canBlindReviewProbe(input.step), budget = createInlineBudget(inlineBudget);
   const sections = [
     "The worker applied targeted revisions to address your previous `revise` findings. Re-audit the updated deliverable/diff below: verify every cited item is resolved and check for any new regressions.",
   ];
@@ -305,7 +309,8 @@ const YIELD_REMINDER = 'IMPORTANT: You exited without calling the `yield` tool w
 
 function createReviewerStep(step: StepState, canProbe: boolean, goal: string, modelSpec?: string): StepState {
   const probeHint = canProbe
-    ? " You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) inside this disposable snapshot when static evidence leaves an edge case unproven; never modify workspace files or call external services."
+    ? " You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) or read-only MCP/remote checks "
+      + "when available inside this disposable snapshot; never modify workspace files or external state."
     : "";
   return {
     id: `${step.id}-review`, title: `${step.title} 独立复核`, goal,
@@ -316,13 +321,22 @@ function createReviewerStep(step: StepState, canProbe: boolean, goal: string, mo
     status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
+function resolveBlindReviewContext(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
+  const { routing, inlineBudget } = resolveReviewerRouting(input, reviewerSpec);
+  const stepGrant = resolveEffectiveStepGrant({
+    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
+    step: input.step, runGrant: input.runGrant, isolatedWorkspace: true,
+  });
+  const reviewerGrant = resolveReviewerGrant(stepGrant, isOneShotIrreversible(input.step), undefined, Boolean(reviewerSpec?.grant?.delegate?.maxDepth));
+  return { routing, inlineBudget, reviewerGrant, canProbe: reviewerGrant.exec !== "none" };
+}
 export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindReviewExecutorResult> {
   const { specPath, localSpecPath } = resolveReviewSpecPaths(input.workDir, input.repoRoot);
   const reviewerSpec = await resolveNativeAgentSpec({
     pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", customOnly: true,
   });
-  const { routing, inlineBudget } = resolveReviewerRouting(input, reviewerSpec);
-  const canProbe = canBlindReviewProbe(input.step.mode), localSlot: StepSessionSlot = input.sessionSlot ?? {};
+  const { routing, inlineBudget, reviewerGrant, canProbe } = resolveBlindReviewContext(input, reviewerSpec);
+  const localSlot: StepSessionSlot = input.sessionSlot ?? {};
   const warmDelta = Boolean(input.deltaRevision && localSlot.handle);
   const fullGoal = () => buildBlindReviewGoal({ ...input, inlineBudget, specPath, localSpecPath, visionCapable: routing.visionCapable });
   const reviewStep = createReviewerStep(input.step, canProbe, warmDelta ? "" : fullGoal(), routing.modelSpec);
@@ -337,7 +351,7 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
         repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
         ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
         ...(input.rootSessionId ? { rootSessionId: input.rootSessionId } : {}),
-        localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri,
+        localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri, grant: reviewerGrant,
         noContextFiles: true, reviewerSpec, outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA, upstreamSummaries: [],
         signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
       }, localSlot, deltaPrompt);

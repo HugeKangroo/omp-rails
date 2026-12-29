@@ -1,6 +1,7 @@
 import path from "node:path";
 import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import { forEachProjectOverride, readPluginOverrideSettings } from "./settings.ts";
+import type { CapabilityGrantOverride } from "./types.ts";
 const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
 interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 export interface GovernanceHighlight {
@@ -128,6 +129,37 @@ export function collectRunImmutableViolations(
   projectRelFiles: readonly string[], scopeDir?: string,
 ): string[] {
   return findImmutableViolations(projectRelFiles, resolveEffectiveImmutablePaths(configCwd, isProjectTrusted, runPatterns), scopeDir);
+}
+export function findWritablePathViolations(
+  changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string,
+): string[] {
+  if (writablePatterns === undefined || !changedFiles.length) return [];
+  const pfx = scopeDir ? `${normalizeRelPath(scopeDir).replace(/\/+$/, "")}/` : "";
+  const hits: string[] = [];
+  for (const file of changedFiles) {
+    const norm = normalizeRelPath(file);
+    if (!norm) continue;
+    const stripped = pfx && norm.startsWith(pfx) ? norm.slice(pfx.length) : norm;
+    const ok = writablePatterns.length > 0 && (matchesGlobList(norm, writablePatterns) || (stripped !== norm && matchesGlobList(stripped, writablePatterns)));
+    if (!ok) hits.push(norm);
+  }
+  return [...new Set(hits)].sort();
+}
+export function collectStepPathViolations(input: {
+  configCwd: string; isProjectTrusted: boolean; runImmutablePaths?: readonly string[];
+  stepGrant?: CapabilityGrantOverride; runGrant?: CapabilityGrantOverride;
+  projectRelFiles: readonly string[]; scopeDir?: string;
+}): { immutable: string[]; outOfWritable: string[] } {
+  const immPatterns = [...new Set([
+    ...resolveEffectiveImmutablePaths(input.configCwd, input.isProjectTrusted, input.runImmutablePaths),
+    ...normalizeImmutablePatterns(input.configCwd, input.runGrant?.immutablePaths),
+    ...normalizeImmutablePatterns(input.configCwd, input.stepGrant?.immutablePaths),
+  ])];
+  const immutable = findImmutableViolations(input.projectRelFiles, immPatterns, input.scopeDir);
+  const wp = input.stepGrant?.writablePaths ?? input.runGrant?.writablePaths;
+  const outOfWritable = wp === undefined ? [] : findWritablePathViolations(input.projectRelFiles, normalizeImmutablePatterns(input.configCwd, wp), input.scopeDir);
+  if (wp !== undefined && wp.length === 0) return { immutable, outOfWritable: findWritablePathViolations(input.projectRelFiles, [], input.scopeDir) };
+  return { immutable, outOfWritable };
 }
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
   return loadProjectOverrideArray(cwd, isProjectTrusted, "docSyncRules", onWarning, (raw, root) => raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null));

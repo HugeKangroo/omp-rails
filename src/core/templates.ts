@@ -1,3 +1,4 @@
+import { inferStepModeFromGrant } from "./capability-grant.ts";
 import { assertAcyclicAndBounded, assertValidVerifyCommands, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
 import type { ActionRetry, ConflictSources, DeliveryPolicy, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 
@@ -8,13 +9,14 @@ export function normalizeCustomPlanSteps(
   steps: readonly StepInput[], acceptance?: readonly string[], verify?: readonly string[], deliveryPolicy?: DeliveryPolicy,
 ): StepInput[] {
   assertValidVerifyCommands(cleanStringList(verify), "Top-level plan");
-  if (verify?.length && !steps.some(s => EXEC_MODES.has(s.mode))) {
+  const resolved = steps.map((s) => ({ ...s, mode: s.mode ?? inferStepModeFromGrant(s.grant) }));
+  if (verify?.length && !resolved.some(s => Boolean(s.mode && EXEC_MODES.has(s.mode)))) {
     throw new Error("顶层 verify 用于实际执行命令，需要 write、check 或 action 步骤。纯只读补查请省略 verify。");
   }
-  const referenced = new Set(steps.flatMap((s) => s.dependsOn ?? []));
-  const terminalExec = findTerminalModeIds(steps, EXEC_MODES);
-  const terminalWrites = findTerminalModeIds(steps, WRITE_MODES);
-  return steps.map((s) => {
+  const referenced = new Set(resolved.flatMap((s) => s.dependsOn ?? []));
+  const terminalExec = findTerminalModeIds(resolved, EXEC_MODES);
+  const terminalWrites = findTerminalModeIds(resolved, WRITE_MODES);
+  return resolved.map((s) => {
     const step = { ...s, verify: cleanStringList(s.verify), acceptance: cleanStringList(s.acceptance) };
     if (deliveryPolicy !== "select" && terminalWrites.size >= 2 && terminalWrites.has(s.id)) return step;
     if (terminalExec.has(s.id) && verify?.length) step.verify = [...verify, ...(step.verify ?? []).filter(v => !verify.includes(v))];

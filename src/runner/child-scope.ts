@@ -1,4 +1,4 @@
-import type { StepMode } from "../core/types.ts";
+import type { CapabilityGrant, StepMode } from "../core/types.ts";
 import type { ExecuteStepTurnInput, ExecuteStepTurnResult } from "./step-prompt.ts";
 
 export interface StepSessionHandle {
@@ -37,6 +37,7 @@ export async function withChildReentryGuard<T>(fn: () => Promise<T>): Promise<T>
 export interface ActiveChildScope {
   stepMode: StepMode; workDir: string; immutablePaths?: readonly string[];
   readOnlyRepair: boolean; readOnlyAgents?: ReadonlySet<string>;
+  grant?: CapabilityGrant; explicitExternalMutating?: boolean;
 }
 const activeChildScopes = new Map<string, ActiveChildScope>();
 let activeInnerSubagents = 0;

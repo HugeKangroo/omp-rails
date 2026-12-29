@@ -1,3 +1,4 @@
+import { inferStepModeFromGrant, parseCapabilityGrantOverride } from "../core/capability-grant.ts";
 import { runProgress } from "../core/deliverable.ts";
 import {
   cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ExplicitDecisionAction, type ReconciliationDecision,
@@ -20,7 +21,7 @@ import {
 } from "./approval.ts";
 import { formatAuditOutput, formatCompactStatus, formatCompactStatusAll, formatStepDetail, needsRetryApproval, questionKey } from "./status-ui.ts";
 import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
-import { buildDagApplyTool, buildStepSchema, makeSchemaKit, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
+import { buildDagApplyTool, buildGrantSchema, buildStepSchema, makeSchemaKit, resolveHostTarget, syncDepsStatusUi, textResult, type HostBindings } from "./tool-apply.ts";
 
 export interface ReplyScope {
   runId: string; questions: Set<string>; answering?: boolean; paused: Set<string | undefined>;
@@ -96,6 +97,7 @@ function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
     maxConcurrency: parseMaxConcurrency(params.maxConcurrency),
     immutablePaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.immutablePaths)),
     authorizedProtectedPaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.authorizedProtectedPaths)),
+    grant: parseCapabilityGrantOverride(params?.grant, cwd),
     acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
@@ -161,6 +163,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}, default from parallelism resource pool; set 1 or 2 for memory/GPU-heavy builds).`),
       immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
       authorizedProtectedPaths: kit.arr(kit.str(), "Optional explicit repo-relative protected rule/spec paths (e.g. 'AGENTS.md', 'SPEC.md', 'docs/spec/auth.md') authorized by the user for auto-apply after blind review."),
+      grant: buildGrantSchema(kit),
       retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
       scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),
       briefTurns: kit.num(BRIEF_TURNS),
@@ -173,7 +176,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       if ("blockedResult" in prepared && prepared.blockedResult) return prepared.blockedResult;
       const { opt, template, steps, brief } = prepared;
       try {
-        const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => s.mode === "write");
+        const auto = opt.applyMode !== "confirm" && runtime.isProjectTrusted && ctx?.hasUI === true && steps.some(s => (s.mode ?? inferStepModeFromGrant(s.grant)) === "write");
         const autoApplySession = auto ? currentSession(deps) : undefined;
         const startInput = {
           ...opt, cwd, template: opt.customSteps ? undefined : template, steps, runtime, humanPrompts: brief?.humanPrompts,

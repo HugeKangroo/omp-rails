@@ -1,3 +1,4 @@
+import { inferStepModeFromGrant } from "../core/capability-grant.ts";
 import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { interpretDecision, type ExplicitDecisionAction, type ReconciliationDecision } from "../core/decisions.ts";
 import { blockingReceipt, externalIssue, externalWarning, releasedByReceipt, requiresReconciliation } from "../core/receipts.ts";
@@ -10,7 +11,7 @@ import {
   collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, resolveDeliverableWriteSteps, stepCommands, winnerLineageIds,
   isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome,
 } from "../core/dag-graph.ts";
-import type { ActionRetry, ApplyMode, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
+import type { ActionRetry, ApplyMode, CapabilityGrantOverride, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
 import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
 import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveDisplayArtifactPaths } from "./workspace-driver.ts";
 
@@ -24,7 +25,7 @@ export interface StartRunInputBase {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
   acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
   applyMode?: ApplyMode; autoApplySession?: string; deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number;
-  immutablePaths?: readonly string[]; authorizedProtectedPaths?: readonly string[]; steps: StepInput[];
+  immutablePaths?: readonly string[]; authorizedProtectedPaths?: readonly string[]; grant?: CapabilityGrantOverride; steps: StepInput[];
 }
 export function hasUnfinishedWork(run: RunState): boolean {
   if (run.deliveryPolicy !== "select") return run.steps.some(isUnfinishedStep);
@@ -113,6 +114,7 @@ export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "s
     ...(params.maxConcurrency ? { maxConcurrency: params.maxConcurrency } : {}),
     ...(params.immutablePaths?.length ? { immutablePaths: [...params.immutablePaths] } : {}),
     ...(params.authorizedProtectedPaths?.length ? { authorizedProtectedPaths: [...params.authorizedProtectedPaths] } : {}),
+    ...(params.grant ? { grant: params.grant } : {}),
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir,
     status: "running", steps: params.steps, spentUsd: 0,
@@ -164,8 +166,8 @@ export function appendExtendedSteps(
   retry?: ActionRetry, isProjectTrusted = true, ompSettings?: any,
 ): void {
   const steps = planExtendedSteps(run, additions, retry);
-  if (additions.some(s => s.mode !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
-  const writes = additions.filter(s => s.mode === "write");
+  if (additions.some(s => (s.mode ?? inferStepModeFromGrant(s.grant)) !== "read")) ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
+  const writes = additions.filter(s => (s.mode ?? inferStepModeFromGrant(s.grant)) === "write");
   applyUserBrief(run, extraHumanPrompts);
   if (writes.length) {
     if (run.status !== "verifying") releaseInternalCandidateWorkspace(run);

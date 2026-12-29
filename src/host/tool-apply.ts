@@ -38,13 +38,38 @@ export function makeSchemaKit(tb: any) {
     },
   };
 }
+export function buildGrantSchema(kit: ReturnType<typeof makeSchemaKit>) {
+  return kit.obj({
+    fs: kit.en(["none", "read", "write"], "Local filesystem access."),
+    writablePaths: kit.arr(kit.str(), "Optional repo-relative glob allowlist for write steps (verified via physical diff)."),
+    immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs."),
+    deniedPaths: kit.arr(kit.str(), "Optional denied paths/globs."),
+    externalPaths: kit.obj({ read: kit.arr(kit.str()), write: kit.arr(kit.str()) }, []),
+    uris: kit.obj({
+      local: kit.en(["none", "read_shared", "write_flow"]),
+      ssh: kit.obj({ read: kit.arr(kit.str()), write: kit.arr(kit.str()) }, []),
+    }, []),
+    exec: kit.en(["none", "probe_or_verify", "full"], "Execution level."),
+    external: kit.en(["none", "read_only", "mutating"], "External/remote access level."),
+    oneShotIrreversible: kit.bool("Set true ONLY for one-time irreversible external mutations."),
+    tools: kit.obj({
+      allow: kit.arr(kit.str()), deny: kit.arr(kit.str()), mcpServers: kit.arr(kit.str()), allowMutatingMcp: kit.bool(),
+    }, []),
+    delegate: kit.obj({
+      maxDepth: kit.num("0, 1, or 2"), maxConcurrency: kit.num("Optional inner subagent cap"),
+      allowedAgents: kit.arr(kit.str(), "Optional explicit agent allowlist."),
+    }, []),
+  }, []);
+}
 export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
   return kit.obj({
     id: kit.str("Short step id (alphanumeric, '-', '_')."),
     title: kit.str("Short plain-language title."),
     goal: kit.str("Concrete goal for this step."),
     mode: kit.en(["read", "check", "action", "write"],
-      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), 'read' (static read-only, no verify), or 'action' (browser/MCP/external ops)."),
+      "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), "
+      + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops). Optional when grant is specified."),
+    grant: buildGrantSchema(kit),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids that MUST finish first. Omit or leave [] to run IN PARALLEL with sibling steps; "
       + "add ids ONLY for true upstream dependencies or final synthesis/verification."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
@@ -64,7 +89,7 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
       acceptance: kit.arr(kit.str(), "Advanced: handoff-only requirements (e.g. temporary draft), not required on final product."),
       verify: kit.arr(kit.str(), "Advanced: handoff-only checks (check/action/write; <=5 commands total per step)."),
     }, []),
-  }, ["id", "title", "goal", "mode"]);
+  }, ["id", "title", "goal"]);
 }
 export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;

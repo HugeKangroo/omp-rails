@@ -1,6 +1,6 @@
 import path from "node:path";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
-import { collectRunImmutableViolations } from "../core/doc-governance.ts";
+import { collectStepPathViolations } from "../core/doc-governance.ts";
 import { safeLstat } from "../core/paths.ts";
 import { externalIssue } from "../core/receipts.ts";
 import { shortHash } from "../core/tool-observation.ts";
@@ -371,13 +371,16 @@ export async function verifyAndReviewWriteStep(
   step.commitSha = (committed.changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
   const zeroChange = !isMergeRes && Boolean(step.repair && prevCommitSha && step.commitSha === prevCommitSha
     && (!prevOutputHash || shortHash(input.workerOutput.trim()) === prevOutputHash));
-  const violated = collectRunImmutableViolations(
-    run.launchCwd ?? run.cwd, input.runtime.isProjectTrusted, run.immutablePaths, workspace.toProjectRelPaths(run, committed.changedFiles), run.scopeDir,
-  );
-  if (violated.length > 0) {
+  const { immutable: violated, outOfWritable } = collectStepPathViolations({
+    configCwd: run.launchCwd ?? run.cwd, isProjectTrusted: input.runtime.isProjectTrusted,
+    runImmutablePaths: run.immutablePaths, stepGrant: step.grant, runGrant: run.grant,
+    projectRelFiles: workspace.toProjectRelPaths(run, committed.changedFiles), scopeDir: run.scopeDir,
+  });
+  if (violated.length > 0 || outOfWritable.length > 0) {
+    const why = violated.length > 0 ? `冻结只读路径（${violated.join(", ")}）` : `超出授权可写范围（${outOfWritable.join(", ")}）`;
     return {
       passed: false, failureKind: "verify", ...(zeroChange ? { zeroChange: true } : {}),
-      feedback: `步骤修改了冻结只读路径（${violated.join(", ")}），已拒绝在篡改状态下执行校验；请还原这些冻结文件并仅修改实现代码。`,
+      feedback: `步骤修改了${why}，已拒绝在越界状态下执行校验；请还原越界文件并仅修改允许范围。`,
     };
   }
   const newIgnored = workspace.listWorkspaceIgnoredFiles(run, workDir).filter((f) => !baselineIgnored.has(f));

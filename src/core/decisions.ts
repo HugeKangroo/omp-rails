@@ -67,6 +67,13 @@ function interpretVerifiedReconciliation(verified: ReconciliationDecision) {
   return { text, action: "accept", held: true, confirmed: false, failed: true } as const;
 }
 
+function interpretHeldDecision(raw: string, meaning: string, resolvedText: string | undefined, retry: boolean) {
+  if (isPauseOrQuestion(raw) || isPauseOrQuestion(meaning)) return undefined;
+  const failed = CONFIRMED_FAILED_RE.test(meaning), confirmed = EXPLICIT_CONFIRMED_RE.test(meaning);
+  if (cancelsRun(meaning) || (failed && !retry)) return { text: meaning, action: "cancel_run" } as const;
+  return !retry && !confirmed && !failed ? undefined : { text: resolvedText ?? raw, action: "accept", held: true, confirmed, failed } as const;
+}
+
 export function interpretDecision(
   step: StepState, answer: string, retry = false, verified?: ReconciliationDecision, decisionAction?: ExplicitDecisionAction,
 ) {
@@ -79,12 +86,7 @@ export function interpretDecision(
   if (decisionAction === "cancel_run") return { text: meaning, action: "cancel_run" } as const;
   if (!held && decisionAction === "accept") return { text: resolved?.text ?? raw, action: "accept", held: false, confirmed: false, failed: false } as const;
   if (ONLY_STEP_CANCEL_RE.test(meaning) || (!held && decisionAction === "cancel_step")) return { text: meaning, action: "cancel_step" } as const;
-  if (held) {
-    if (isPauseOrQuestion(raw) || isPauseOrQuestion(meaning)) return undefined;
-    const failed = CONFIRMED_FAILED_RE.test(meaning), confirmed = EXPLICIT_CONFIRMED_RE.test(meaning);
-    if (cancelsRun(meaning) || (failed && !retry)) return { text: meaning, action: "cancel_run" } as const;
-    return !retry && !confirmed && !failed ? undefined : { text: resolved?.text ?? raw, action: "accept", held: true, confirmed, failed } as const;
-  }
+  if (held) return interpretHeldDecision(raw, meaning, resolved?.text, retry);
   if (PAUSE_RE.test(meaning) || (!resolved && isPauseOrQuestion(raw))) return undefined;
   if (cancelsRun(meaning)) return { text: meaning, action: "cancel_run" } as const;
   return { text: resolved?.text ?? raw, action: "accept", held: false, confirmed: false, failed: false } as const;

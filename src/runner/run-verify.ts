@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, mergeStepArtifacts } from "../core/deliverable.ts";
-import { collectRunImmutableViolations } from "../core/doc-governance.ts";
+import { collectRunImmutableViolations, findWritablePathViolations } from "../core/doc-governance.ts";
 import { isLocalUri, resolveLocalUriPath } from "../core/paths.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
@@ -157,6 +157,8 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const configCwd = run.launchCwd ?? run.cwd;
   const violated = collectRunImmutableViolations(configCwd, options.isProjectTrusted, run.immutablePaths, projectChangedFiles, run.scopeDir);
   if (violated.length > 0) return { ok: false, reason: `候选改动触及冻结只读路径（${violated.join(", ")}），已阻止校验与写回。` };
+  const outOfScope = findWritablePathViolations(projectChangedFiles, run.grant?.writablePaths, run.scopeDir);
+  if (outOfScope.length > 0) return { ok: false, reason: `候选改动超出授权可写范围（${outOfScope.join(", ")}），已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
   const cached = resolveReusableIntegratedVerify(run, run.candidateCommit, verifySnap.hash);

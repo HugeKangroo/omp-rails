@@ -1672,7 +1672,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         expect(activeScoped).not.toContain("edit");
         expect(activeScoped).not.toContain("mcp_ext");
         expect(activeScoped).not.toContain("need_decision");
-        if (stepMode === "write" || stepMode === "check") {
+        if (stepMode !== "read") {
           expect(activeScoped).toContain("bash");
           expect(activeScoped).toContain("eval");
           expect(activeScoped).toContain("lsp");

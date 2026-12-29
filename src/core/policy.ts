@@ -1,14 +1,12 @@
 import path from "node:path";
+import { checkWorkerApprovalTier, checkWorkerTargetPaths } from "./capability-grant.ts";
 import { findHarnessToolInVerifyCommand } from "./dag-graph.ts";
-import { collectSensitiveGovernance, findImmutableViolations, loadProjectDocSyncRules } from "./doc-governance.ts";
+import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
 import { normalizeRelPath, resolveSafeTargetRealpath, safeLstat, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
-import { classifyToolCapability, extractDirectWritePaths } from "./tool-observation.ts";
-import { HARNESS_TOOL_SET, isGuidedMode, type RailsMode, type RunState, type StepMode } from "./types.ts";
+import { classifyToolCapability, extractDirectWritePaths, isDebugReadOnlyAction, isLspReadOnlyAction, isReadOnlyMcpTool } from "./tool-observation.ts";
+import { HARNESS_TOOL_SET, isGuidedMode, type CapabilityGrant, type RailsMode, type RunState, type StepMode } from "./types.ts";
 const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
-const URI_SCHEME_RE = /^[a-z][a-z\d+.-]*:\/\//i;
-const SAFE_WORKER_AGENT_URI_RE = /^agent:\/\/(?!all(?:$|\/|\?)|peers(?:$|\/|\?))\S+$/i;
-const SAFE_WORKER_LOCAL_FLOW_URI_RE = /^local:\/\/(?!rails(?:\/|$|\?))\S+$/i;
 const PROC_KILL_URI_RE = /proc:\/\/[^\s"'`]+\/kill\b/i;
 const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
 const PURE_LOCAL_GIT_SEG_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|-\S+))*\s+[a-z][a-z0-9-]*(?:$|\s)/;
@@ -16,7 +14,7 @@ const GIT_STAGE_OR_COMMIT_RE = new RegExp(`${GIT_CMD_PREFIX}(?:add|commit)\\b`);
 const GIT_REPO_SEARCH_CMD_RE = new RegExp(`${GIT_CMD_PREFIX}(?:ls-files|ls-tree|grep)\\b`);
 const GIT_DRIFT_CMD_RE = new RegExp(`${GIT_CMD_PREFIX}(commit|checkout|switch|merge|rebase|cherry-pick|stash(?!\\s+(?:list|show)\\b)|reset|revert|pull|am)\\b`);
 const LIVE_GIT_PUSH_RE = new RegExp(`${GIT_CMD_PREFIX}push\\b(?![^\\n;&|]*(?:\\s--dry-run\\b|\\s-[a-zA-Z]*n\\b))`);
-const BASH_FS_MUTATORS = new Set(["mv", "cp", "rm", "tee", "truncate", "ln", "install", "touch"]);
+const PURE_READ_BASH_CMDS = new Set(["cat", "head", "tail", "less", "more", "wc", "stat", "file", "ls", "grep", "rg", "echo", "printf", "true", "false"]);
 const INTERNAL_RUN_STATE_RE = /(?:^|[\s"'`=:/\\])\.omp-rails\/(?:runs|active-run\.(?:json|lock))(?:$|[\s"'`:/\\;,)])/;
 const INTERNAL_WORKSPACE_RE = /(?:^|[\s"'`=:/\\])(?:\.omp-rails\/worktrees|\.omp\/rails-workspaces)(?:$|[\s"'`:/\\;,)])/;
 const NON_FS_TOOLS = new Set(["ask", "web_search", "todo", "todo_write", "wait"]);
@@ -31,6 +29,7 @@ interface PolicyEvalInput {
   actor: PolicyActor; pi: any; ev: any; cwd: string; repoRoot: string; trusted: boolean; mode: RailsMode;
   directActive?: boolean; run?: RunState | null; runs?: readonly RunState[]; stepMode?: StepMode; readOnlyRepair?: boolean;
   immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>;
+  grant?: CapabilityGrant; explicitExternalMutating?: boolean; requiredTools?: readonly string[];
 }
 interface AgentDefLike { name?: unknown; source?: unknown; tools?: unknown; }
 export function readBundledAgents(pi: any): AgentDefLike[] {
@@ -112,23 +111,25 @@ function stripGitHeredocLines(command: string): string {
   }
   return kept.join("\n");
 }
-function collectSegmentProtectedTargets(trimmed: string, targets: string[]): void {
-  const parts = trimmed.match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
-  let idx = 0;
-  while (idx < parts.length && (/^[A-Za-z_]\w*=/.test(parts[idx]!) || parts[idx] === "env" || parts[idx] === "command")) idx += 1;
-  const cmd = path.posix.basename(unquoteToken(parts[idx] ?? "")).toLowerCase();
-  for (let i = idx; i < parts.length; i += 1) {
+function collectRedirectionTargets(parts: readonly string[], startIdx: number, targets: string[]): void {
+  for (let i = startIdx; i < parts.length; i += 1) {
     const m = /^(?:\d?|&)>>?(.*)$/.exec(parts[i]!);
     if (!m) continue;
     const rawTarget = unquoteToken(m[1] || parts[i + 1] || "");
     if (!m[1] && rawTarget) i += 1;
     if (rawTarget && !rawTarget.startsWith("&") && !/^\/dev\/(?:null|stdout|stderr)$/.test(rawTarget)) targets.push(rawTarget);
   }
+}
+function collectSegmentProtectedTargets(trimmed: string, targets: string[]): void {
+  const parts = trimmed.match(/'[^']*'|"[^"]*"|\S+/g) ?? [];
+  let idx = 0;
+  while (idx < parts.length && (/^[A-Za-z_]\w*=/.test(parts[idx]!) || parts[idx] === "env" || parts[idx] === "command")) idx += 1;
+  const cmd = path.posix.basename(unquoteToken(parts[idx] ?? "")).toLowerCase();
+  collectRedirectionTargets(parts, idx, targets);
   const isInPlace = (cmd === "sed" || cmd === "perl") && parts.slice(idx + 1).some((a) => a === "--in-place" || /^-[a-zA-Z]*i/.test(a));
-  if (BASH_FS_MUTATORS.has(cmd) || isInPlace) {
-    for (const a of parts.slice(idx + 1)) {
-      if (!a.startsWith("-") && !a.includes(">")) { const clean = unquoteToken(a); if (clean) targets.push(clean); }
-    }
+  if (!cmd || cmd === "git" || PURE_READ_BASH_CMDS.has(cmd) || ((cmd === "sed" || cmd === "perl") && !isInPlace)) return;
+  for (const a of parts.slice(idx + 1)) {
+    if (!a.startsWith("-") && !a.includes(">")) { const clean = unquoteToken(a); if (clean) targets.push(clean); }
   }
 }
 function extractBashProtectedTargets(command: string): string[] {
@@ -211,45 +212,51 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
   }
   return ALLOW;
 }
-function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, patterns?: readonly string[]): PolicyDecision | null {
-  if (!patterns?.length || !rawPaths.length) return null;
-  const rels = normalizeRepoTargets(rawPaths, cwd, cwd);
-  const hits = findImmutableViolations(rels, patterns);
-  if (!hits.length) return null;
-  return block("L2", `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`);
-}
-function checkWorkerLocalWriteTargets(targets: readonly string[], input: PolicyEvalInput): PolicyDecision | null {
-  if (targets.some((file) => /^local:\/\/rails(?:\/|$|\?)/i.test(file))) {
-    return block("L2", "local://rails/ 仅调度器可写（存放只读活契约与客观工具回执），共享草稿请写入 local://flow/。");
-  }
-  if (targets.some((file) => URI_SCHEME_RE.test(file) && !SAFE_WORKER_AGENT_URI_RE.test(file) && !SAFE_WORKER_LOCAL_FLOW_URI_RE.test(file))) {
-    return block("L2", "隔离步骤写工具仅允许修改当前副本内相对路径文件或 local://flow/ 交接空间，禁止写入 ssh://、proc:// 等外部或宿主 URI。");
-  }
-  const fsTargets = targets.filter((file) => !URI_SCHEME_RE.test(file));
-  if (fsTargets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
-    return block("L2", "请使用当前副本内的文件路径，交付由主会话处理。");
-  }
-  return checkWorkerImmutablePaths(fsTargets, input.cwd, input.immutablePaths);
-}
-function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
-  const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName);
+function checkWorkerToolAllowDeny(input: PolicyEvalInput, rawName: string, low: string): PolicyDecision | null {
+  const grant = input.grant;
   if (isHarnessToolCall(rawName, input.ev)) return block("L2", "后台步骤不可递归调用 dag_* 或 project_audit 调度工具。");
+  if (grant?.tools?.deny?.some((d) => d.toLowerCase() === low)) return block("L2", `当前授权已禁止调用工具 ${rawName}。`);
+  if (grant?.tools?.allow && low !== "need_decision" && low !== "yield" && !grant.tools.allow.some((a) => a.toLowerCase() === low)) {
+    return block("L2", `当前授权白名单未开放工具 ${rawName}。`);
+  }
+  const tierMsg = checkWorkerApprovalTier(input.pi, rawName, input.ev, grant, input.explicitExternalMutating, input.requiredTools);
+  return tierMsg ? block("L2", tierMsg) : null;
+}
+function checkWorkerActionRestriction(input: PolicyEvalInput, low: string, stepMode: StepMode): PolicyDecision | null {
+  const grant = input.grant, actionArg = input.ev?.input?.action ?? input.ev?.input?.op;
+  if (low === "lsp" && (grant ? grant.fs !== "write" : stepMode !== "write") && !isLspReadOnlyAction(input.pi, actionArg)) {
+    return block("L1", `当前步骤为只读文件权限，已阻止 lsp 修改动作 "${String(actionArg)}"。`);
+  }
+  if (low === "debug" && grant && grant.exec !== "full" && !isDebugReadOnlyAction(input.pi, actionArg)) {
+    return block("L1", `当前步骤仅为只读探针权限，已阻止 debug 动作 "${String(actionArg)}"。`);
+  }
+  if (low === "bash" && typeof input.ev?.input?.command === "string" && (stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
+    return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
+  }
+  return null;
+}
+const isExternalBlocked = (pi: any, rawName: string, grant: CapabilityGrant | undefined, stepMode: StepMode): boolean =>
+  grant ? (grant.external === "none" || (grant.external === "read_only" && !isReadOnlyMcpTool(pi, rawName))) : (stepMode === "check" || stepMode === "read");
+function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
+  const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName), grant = input.grant;
+  const preBlock = checkWorkerToolAllowDeny(input, rawName, low);
+  if (preBlock) return preBlock;
   const stepMode = input.stepMode ?? "write";
   if (low === "task") return evaluateWorkerTaskPolicy(input, stepMode);
-  if (low === "bash" && typeof input.ev?.input?.command === "string") {
-    if ((stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
-      return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
-    }
+  const actBlock = checkWorkerActionRestriction(input, low, stepMode);
+  if (actBlock) return actBlock;
+  if (cls === "read_only" || cls === "control") {
+    const rt = extractReadTarget(input.ev);
+    const msg = rt && (grant?.deniedPaths?.length || grant?.uris?.local === "none" || /^ssh:\/\//i.test(rt)) ? checkWorkerTargetPaths([rt], input.cwd, false, grant) : null;
+    return msg ? block("L2", msg) : ALLOW;
   }
-  if (stepMode === "read" || cls === "control" || cls === "read_only") return ALLOW;
   if (cls === "local_file_mutate") {
-    if (stepMode === "action" || stepMode === "check") {
-      return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。`);
-    }
-    const targetBlock = checkWorkerLocalWriteTargets(extractDirectWritePaths(input.ev), input);
-    if (targetBlock) return targetBlock;
-  } else if (stepMode === "check" && cls === "external") {
-    return block("L1", `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。`);
+    if (grant ? grant.fs !== "write" : stepMode !== "write") return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。`);
+    const msg = checkWorkerTargetPaths(extractDirectWritePaths(input.ev), input.cwd, true, grant, input.immutablePaths);
+    return msg ? block("L2", msg) : ALLOW;
+  }
+  if (cls === "external" && isExternalBlocked(input.pi, rawName, grant, stepMode)) {
+    return block("L1", `当前步骤权限（mode="${stepMode}"）已阻止外部工具 ${rawName}；如需外部变更请显式授权 external="mutating"。`);
   }
   if (!input.readOnlyRepair || (stepMode === "write" && cls !== "external")) return ALLOW;
   return block("L2", `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`);
@@ -268,13 +275,20 @@ function isAllowedTaskAgent(item: unknown, allowed: ReadonlySet<string>): boolea
   return Boolean(agent && allowed.has(agent));
 }
 function evaluateWorkerTaskPolicy(input: PolicyEvalInput, stepMode: StepMode): PolicyDecision {
-  if (!input.trusted || stepMode === "read" || input.readOnlyRepair) {
+  const grant = input.grant;
+  if (!input.trusted || (grant ? (grant.delegate?.maxDepth ?? 0) < 1 : stepMode === "read") || input.readOnlyRepair) {
     return block("L1", "当前步骤为只读或补证锁定模式，已阻止派生子代理 task。");
   }
   const parsed = parseTaskDispatch(input.ev?.input);
   if (!parsed || !parsed.items.length) return block("L1", "task 参数无效，请提供非空任务项。");
   if (parsed.hasIsolated) return block("L1", "当前步骤已处于独立隔离工作区内，子 task 请勿传 isolated=true，直接共享当前步骤副本。");
-  if (stepMode === "check" || stepMode === "action") {
+  const aa = grant?.delegate?.allowedAgents;
+  if (Array.isArray(aa)) {
+    const allowed = new Set(aa.map((n) => n.toLowerCase()));
+    if (parsed.hasCustomTools || !parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
+      return block("L1", `当前步骤子 task 仅允许指定授权专员 [${aa.join(", ")}]，且禁传自定义 tools。`);
+    }
+  } else if (grant ? (aa === "read_only" || grant.fs !== "write") : (stepMode === "check" || stepMode === "action")) {
     const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
     if (parsed.hasCustomTools || !parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
       return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），子 task 的 tasks[] 每项须显式指定只读专员（如 agent: "scout"）且禁传自定义 tools。`);

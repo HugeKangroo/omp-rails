@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { deriveSubagentGrant } from "./core/capability-grant.ts";
 import { appendTailBlocksToMessages } from "./core/context-economy.ts";
 import { runProgress } from "./core/deliverable.ts";
 import { findProjectSpecPath, loadProjectImmutablePaths } from "./core/doc-governance.ts";
@@ -229,9 +230,11 @@ function guardGrandchildTool(pi: any, ev: any, ctx: any, cwd: string, trusted: b
   const live = lookupActiveChildScope(ctx);
   const workDir = live?.workDir ?? cwd;
   const immutablePaths = live?.immutablePaths ?? loadProjectImmutablePaths(cwd, trusted);
+  const grant = live?.grant ? deriveSubagentGrant(live.grant, undefined, live.readOnlyAgents) : undefined;
   return dispatchPolicyDecision(evaluateToolPolicy({
     actor: "worker", pi, ev, cwd: workDir, repoRoot: workDir, trusted, mode: "rails", directActive: true,
     stepMode: live?.stepMode ?? "write", readOnlyRepair: live?.readOnlyRepair, immutablePaths, readOnlyAgents: live?.readOnlyAgents,
+    ...(grant ? { grant, explicitExternalMutating: live?.explicitExternalMutating } : {}),
   }));
 }
 function maybeNativeAsyncTaskHint(ev: any, ctx: any, deps: { isDirectActive: () => boolean; loadSettings: (ctx: any, cwd: string, trusted?: boolean) => RailsSettings }, cwd: string) {

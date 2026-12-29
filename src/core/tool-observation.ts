@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
+import { modeToCapabilityGrant } from "./capability-grant.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
-import { HARNESS_TOOL_SET, type StepMode } from "./types.ts";
+import { HARNESS_TOOL_SET, type CapabilityGrant, type StepMode } from "./types.ts";
 export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
 interface ToolResultObservationInput {
   toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean;
@@ -8,7 +9,12 @@ interface ToolResultObservationInput {
 type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
 const LOCAL_COMPUTE_TOOLS = new Set(["bash", "eval", "lsp", "debug", "python"]);
-interface HostToolDescriptor { name?: string; mcpServerName?: string; sourceInfo?: { source?: string }; approval?: string | { tier?: string }; }
+const FALLBACK_LSP_READONLY = new Set(["diagnostics", "definition", "type_definition", "implementation", "references", "hover", "symbols", "status", "capabilities"]);
+const FALLBACK_DEBUG_READONLY = new Set(["output", "threads", "stack_trace", "scopes", "variables", "disassemble", "read_memory", "loaded_sources", "modules", "sessions"]);
+interface HostToolDescriptor {
+  name?: string; mcpServerName?: string; sourceInfo?: { source?: string };
+  approval?: string | { tier?: string }; annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+}
 function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | undefined {
   const all = pi?.getAllTools?.();
   if (!Array.isArray(all)) return undefined;
@@ -16,6 +22,27 @@ function findHostToolDescriptor(pi: any, rawName: string): HostToolDescriptor | 
   return all.find((t: HostToolDescriptor) => t?.name === rawName)
     ?? all.find((t: HostToolDescriptor) => typeof t?.name === "string" && t.name.toLowerCase() === low);
 }
+export function resolveMcpServerName(pi: any, rawName: string): string | undefined {
+  const desc = findHostToolDescriptor(pi, rawName);
+  if (typeof desc?.mcpServerName === "string" && desc.mcpServerName.trim()) return desc.mcpServerName.trim().toLowerCase();
+  const m = /^mcp_([^_]+)_/i.exec(rawName.trim());
+  return m?.[1]?.toLowerCase();
+}
+export function isReadOnlyMcpTool(pi: any, rawName: string): boolean {
+  const low = rawName.trim().toLowerCase(), desc = findHostToolDescriptor(pi, rawName);
+  if (!desc?.mcpServerName && !low.startsWith("mcp_")) return false;
+  if (desc?.annotations?.destructiveHint === true) return false;
+  const declaredTier = typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
+  return declaredTier === "read" || desc?.annotations?.readOnlyHint === true;
+}
+const actionInList = (rawList: unknown, fallback: ReadonlySet<string>, action: unknown): boolean => {
+  if (typeof action !== "string" || !action.trim()) return true;
+  const target = action.trim().toLowerCase();
+  if (Array.isArray(rawList) || rawList instanceof Set) return [...rawList].some((x) => typeof x === "string" && x.toLowerCase() === target);
+  return fallback.has(target);
+};
+export const isLspReadOnlyAction = (pi: any, action: unknown): boolean => actionInList(pi?.pi?.LSP_READONLY_ACTIONS, FALLBACK_LSP_READONLY, action);
+export const isDebugReadOnlyAction = (pi: any, action: unknown): boolean => actionInList(pi?.pi?.DEBUG_READONLY_ACTIONS, FALLBACK_DEBUG_READONLY, action);
 export function classifyToolCapability(pi: any, rawName: string): ToolCapabilityClass {
   const low = rawName.trim().toLowerCase();
   if (!low) return "external";
@@ -29,23 +56,41 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";
   return "external";
 }
-export function isToolAllowedInMode(
-  pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false,
+function isExternalToolAllowedByGrant(pi: any, grant: CapabilityGrant, rawName: string, low: string): boolean {
+  if (grant.external === "none") return false;
+  const desc = findHostToolDescriptor(pi, rawName), isMcp = Boolean(desc?.mcpServerName || low.startsWith("mcp_"));
+  if (isMcp && grant.tools?.mcpServers !== undefined) {
+    const srv = resolveMcpServerName(pi, rawName);
+    if (!srv || !grant.tools.mcpServers.some((s) => s.toLowerCase() === srv)) return false;
+  }
+  if (grant.external === "read_only") return isReadOnlyMcpTool(pi, rawName);
+  return isMcp && grant.tools?.allowMutatingMcp === false ? isReadOnlyMcpTool(pi, rawName) : true;
+}
+export function isToolAllowedByGrant(
+  pi: any, grant: CapabilityGrant, rawName: string, enableWorkflowz = (grant.delegate?.maxDepth ?? 0) >= 1,
 ): boolean {
   const low = rawName.trim().toLowerCase();
   if (low === "manage_skill" || HARNESS_TOOL_SET.has(low)) return false;
-  if (low === "task" || low === "wait") return enableWorkflowz && mode !== "read" && !readOnlyRepair;
+  if (grant.tools?.deny?.some((d) => d.toLowerCase() === low)) return false;
+  if (grant.tools?.allow && !grant.tools.allow.some((a) => a.toLowerCase() === low)) return false;
+  if (low === "task" || low === "wait") return Boolean(enableWorkflowz && (grant.delegate?.maxDepth ?? 0) >= 1);
   const cls = classifyToolCapability(pi, rawName);
   if (cls === "control") return false;
-  if (mode === "read") return cls === "read_only";
-  if (mode === "check") return cls === "read_only" || cls === "local_compute";
-  if (mode === "action") return readOnlyRepair ? cls === "read_only" : cls !== "local_file_mutate";
-  return readOnlyRepair ? cls !== "external" : true;
+  if (cls === "read_only") return low === "web_search" ? (grant.fs !== "none" || grant.external !== "none") : (grant.fs !== "none" || Boolean(grant.externalPaths?.read?.length));
+  if (cls === "local_file_mutate") return grant.fs === "write";
+  if (cls === "local_compute") return low === "lsp" ? (grant.exec !== "none" || Boolean(grant.tools?.allow?.some((a) => a.toLowerCase() === "lsp"))) : grant.exec !== "none";
+  return isExternalToolAllowedByGrant(pi, grant, rawName, low);
 }
-export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string): boolean {
+export function isToolAllowedInMode(
+  pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false,
+): boolean {
+  return isToolAllowedByGrant(pi, modeToCapabilityGrant(mode, { readOnlyRepair }), rawName, enableWorkflowz && mode !== "read" && !readOnlyRepair);
+}
+export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string, grant?: CapabilityGrant): boolean {
   if (mode === "read" || mode === "check") return false;
+  if (grant && grant.external !== "mutating") return false;
   const low = rawName.trim().toLowerCase();
-  if (low === "lsp" || low === "task" || low === "wait") return false;
+  if (low === "lsp" || low === "task" || low === "wait" || isReadOnlyMcpTool(pi, rawName)) return false;
   const cls = classifyToolCapability(pi, rawName);
   if (mode === "write") return cls === "external";
   return cls === "external" || cls === "local_compute";
@@ -136,7 +181,7 @@ export interface ToolLifecycleTracker {
   hadExternalSideEffect: () => boolean;
 }
 export function createToolLifecycleTracker(
-  pi: any, mode: StepMode, emit?: (ev: ObservedSideEffectEvent) => void,
+  pi: any, mode: StepMode, emit?: (ev: ObservedSideEffectEvent) => void, grant?: CapabilityGrant,
 ): ToolLifecycleTracker {
   const pending: Array<{ toolName: string; callId?: string; sideEffect: boolean }> = [];
   let executed = false;
@@ -162,7 +207,7 @@ export function createToolLifecycleTracker(
   return {
     onStart(toolName, callId) {
       if (!shouldCaptureToolReceipt(pi, mode, toolName)) return;
-      const sideEffect = shouldObserveToolSideEffect(pi, mode, toolName);
+      const sideEffect = shouldObserveToolSideEffect(pi, mode, toolName, grant);
       pending.push({ toolName, callId, sideEffect });
       emit?.({ toolName, phase: "start", ...(callId ? { callId: callId } : {}), sideEffect });
     },
@@ -170,7 +215,7 @@ export function createToolLifecycleTracker(
       if (isUnexecutedToolResult(details)) { emitUnexecuted(toolName, callId); return; }
       if (!shouldCaptureToolReceipt(pi, mode, toolName)) return;
       const tracked = take(toolName, callId);
-      const sideEffect = tracked ? tracked.sideEffect : shouldObserveToolSideEffect(pi, mode, toolName);
+      const sideEffect = tracked ? tracked.sideEffect : shouldObserveToolSideEffect(pi, mode, toolName, grant);
       if (sideEffect) executed = true;
       emit?.({ toolName, phase: "result", ...(callId ? { callId } : {}), sideEffect, ...build() });
     },

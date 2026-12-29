@@ -1,0 +1,511 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import {
+  deriveSubagentGrant, intersectCapabilityGrants, modeToCapabilityGrant,
+  parseCapabilityGrantOverride, resolveEffectiveStepGrant, resolveHostConfigCeiling, resolveReviewerGrant,
+} from "../../src/core/capability-grant.ts";
+import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { findWritablePathViolations } from "../../src/core/doc-governance.ts";
+import { evaluateToolPolicy } from "../../src/core/policy.ts";
+import { externalIssue, isOneShotIrreversible, requiresReconciliation } from "../../src/core/receipts.ts";
+import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
+import {
+  isDebugReadOnlyAction, isLspReadOnlyAction, isReadOnlyMcpTool, isToolAllowedByGrant, shouldObserveToolSideEffect,
+} from "../../src/core/tool-observation.ts";
+import railsExtension from "../../src/entry.ts";
+import { runBlindReview } from "../../src/runner/blind-review.ts";
+import { clearActiveChildScope, registerActiveChildScope } from "../../src/runner/child-scope.ts";
+import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { executeStepTurn, resolveNativeAgentSpec } from "../../src/runner/step-executor.ts";
+
+function makeTempDir(prefix = "omp-rails-grant-"): string {
+  return realpathSync(mkdtempSync(path.join(tmpdir(), prefix)));
+}
+
+function makeGitRepo(prefix = "omp-rails-grant-git-"): string {
+  const dir = makeTempDir(prefix);
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Grant Test",
+    GIT_AUTHOR_EMAIL: "grant@test.local",
+    GIT_COMMITTER_NAME: "Grant Test",
+    GIT_COMMITTER_EMAIL: "grant@test.local",
+  };
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir, env });
+  mkdirSync(path.join(dir, "src", "auth"), { recursive: true });
+  mkdirSync(path.join(dir, "docs"), { recursive: true });
+  writeFileSync(path.join(dir, "src", "auth", "login.ts"), "export const ok = true;\n");
+  writeFileSync(path.join(dir, "docs", "note.md"), "v1\n");
+  execFileSync("git", ["add", "-A"], { cwd: dir, env });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: dir, env });
+  return dir;
+}
+
+describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical diff bounds", () => {
+  test("monotonic lattice intersection strictly narrows every dimension and derives grandchild scopes", () => {
+    const ro = new Set(["scout", "mapper"]);
+    const parent = modeToCapabilityGrant("write");
+    parent.writablePaths = ["src/**"];
+    parent.immutablePaths = ["scripts/eval/**"];
+    parent.deniedPaths = [".env*"];
+    parent.externalPaths = { read: ["/tmp/assets"], write: ["/tmp/out"] };
+    parent.uris = { local: "write_flow", ssh: { read: ["ssh://prod/var/log"], write: ["ssh://prod/srv/app"] } };
+    parent.tools = { allow: ["read", "edit", "bash", "mcp_ops_read"], deny: ["debug"], mcpServers: ["ops", "docs"], allowMutatingMcp: true };
+    parent.delegate = { maxDepth: 2, maxConcurrency: 4, allowedAgents: ["scout", "coder"] };
+
+    const narrowed = intersectCapabilityGrants(parent, {
+      fs: "write",
+      writablePaths: ["src/auth/**"],
+      immutablePaths: ["bench/**"],
+      deniedPaths: ["secrets/**"],
+      externalPaths: { read: ["/tmp/assets/sub", "/etc"], write: ["/tmp/other"] },
+      uris: { local: "read_shared", ssh: { read: ["ssh://prod/var/log/app", "ssh://evil/root"], write: ["ssh://other/x"] } },
+      exec: "probe_or_verify",
+      external: "read_only",
+      oneShotIrreversible: true,
+      tools: { allow: ["read", "edit", "write_secret"], deny: ["browser"], mcpServers: ["ops", "unlisted"], allowMutatingMcp: true },
+      delegate: { maxDepth: 2, maxConcurrency: 10, allowedAgents: "read_only" },
+    }, ro);
+
+    expect(narrowed.fs).toBe("write");
+    expect(narrowed.writablePaths).toEqual(["src/auth/**"]);
+    expect(narrowed.immutablePaths).toEqual(["scripts/eval/**", "bench/**"]);
+    expect(narrowed.deniedPaths).toEqual([".env*", "secrets/**"]);
+    expect(narrowed.externalPaths).toEqual({ read: ["/tmp/assets/sub"], write: [] });
+    expect(narrowed.uris).toEqual({ local: "read_shared", ssh: { read: ["ssh://prod/var/log/app"], write: [] } });
+    expect(narrowed.exec).toBe("probe_or_verify");
+    expect(narrowed.external).toBe("read_only");
+    expect(narrowed.oneShotIrreversible).toBe(true);
+    expect(narrowed.tools?.allow).toEqual(["read", "edit"]);
+    expect(narrowed.tools?.deny).toEqual(["debug", "browser"]);
+    expect(narrowed.tools?.mcpServers).toEqual(["ops"]);
+    expect(narrowed.tools?.allowMutatingMcp).toBe(false);
+    expect(narrowed.delegate).toEqual({ maxDepth: 2, maxConcurrency: 4, allowedAgents: ["scout"] });
+
+    const disjoint = intersectCapabilityGrants(parent, { writablePaths: ["docs/**"] }, ro);
+    expect(disjoint.writablePaths).toEqual([]);
+    expect(findWritablePathViolations(["src/auth/login.ts"], disjoint.writablePaths)).toEqual(["src/auth/login.ts"]);
+
+    const widened = intersectCapabilityGrants(narrowed, {
+      fs: "write", exec: "full", external: "mutating", oneShotIrreversible: false,
+      uris: { local: "write_flow", ssh: { write: ["ssh://prod/srv/app"] } },
+      tools: { allowMutatingMcp: true }, delegate: { maxDepth: 2, allowedAgents: "*" },
+    }, ro);
+    expect(widened.exec).toBe("probe_or_verify");
+    expect(widened.external).toBe("read_only");
+    expect(widened.oneShotIrreversible).toBe(true);
+    expect(widened.uris?.local).toBe("read_shared");
+    expect(widened.tools?.allowMutatingMcp).toBe(false);
+
+    const grand = deriveSubagentGrant(narrowed, undefined, ro);
+    expect(grand.delegate?.maxDepth).toBe(1);
+    const greatGrand = deriveSubagentGrant(grand, undefined, ro);
+    expect(greatGrand.delegate?.maxDepth).toBe(0);
+    expect(greatGrand.delegate?.allowedAgents).toEqual([]);
+  });
+
+  test("host ceiling honors restrictedFolders/deny/prompt-tier guard and project override ceiling", () => {
+    const dir = makeTempDir();
+    try {
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: {
+          "omp-rails": {
+            immutablePaths: ["scripts/eval/**"],
+            ceiling: { external: "read_only", tools: { allowMutatingMcp: false } },
+          },
+        },
+      }));
+      const pi = {
+        pi: {
+          settings: {
+            getGlobalSettings: () => ({
+              tools: { restrictedFolders: [path.join(dir, "private")], approval: { dangerous_tool: "deny", deploy_tool: "prompt" } },
+              bash: { patterns: [{ match: "terraform destroy *", approval: "prompt" }, { match: "mkfs*", approval: "deny" }] },
+            }),
+          },
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+        },
+        getAllTools: () => [
+          { name: "read", approval: "read" },
+          { name: "dangerous_tool", approval: "exec" },
+          { name: "deploy_tool", approval: "exec" },
+          { name: "bash", sourceInfo: { source: "builtin" } },
+        ],
+      };
+
+      const ceiling = resolveHostConfigCeiling(pi, dir, true);
+      expect(ceiling.external).toBe("read_only");
+      expect(ceiling.tools?.deny).toContain("dangerous_tool");
+      expect(ceiling.deniedPaths).toContain(path.join(dir, "private"));
+      expect(ceiling.immutablePaths).toContain("scripts/eval/**");
+
+      const implicitWrite = resolveEffectiveStepGrant({
+        pi, cwd: dir, isProjectTrusted: true, step: { mode: "write" },
+      });
+      expect(implicitWrite.external).toBe("read_only");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "read", input: { path: "private/secret.txt" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "write", grant: implicitWrite,
+      }).action).toBe("block");
+
+      const mutPi = {
+        pi: {
+          settings: {
+            getGlobalSettings: () => ({
+              tools: { approval: { deploy_tool: "prompt", dangerous_tool: "deny" } },
+              bash: { patterns: [{ match: "terraform destroy *", approval: "prompt" }, { match: "mkfs*", approval: "deny" }] },
+            }),
+          },
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+        },
+      };
+      const implicitMutGrant = modeToCapabilityGrant("action");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: mutPi, ev: { toolName: "bash", input: { command: "terraform destroy -auto-approve" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "action",
+        grant: implicitMutGrant, explicitExternalMutating: false,
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: mutPi, ev: { toolName: "bash", input: { command: "terraform destroy -auto-approve" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "action",
+        grant: implicitMutGrant, explicitExternalMutating: true,
+      }).action).toBe("allow");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: mutPi, ev: { toolName: "bash", input: { command: "mkfs.ext4 /dev/sda1" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "action",
+        grant: implicitMutGrant, explicitExternalMutating: true,
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: mutPi, ev: { toolName: "deploy_tool", input: {} },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "action",
+        grant: implicitMutGrant, explicitExternalMutating: false,
+      }).action).toBe("block");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("metadata-based tool grading splits read_only vs mutating MCP, LSP, and Debug without regex", () => {
+    const dir = makeTempDir();
+    try {
+      const pi = {
+        getAllTools: () => [
+          { name: "read", approval: "read" },
+          { name: "bash", sourceInfo: { source: "builtin" } },
+          { name: "lsp", sourceInfo: { source: "builtin" } },
+          { name: "debug", sourceInfo: { source: "builtin" } },
+          { name: "browser", sourceInfo: { source: "extension" } },
+          { name: "mcp_ssh_inspect", mcpServerName: "ssh", annotations: { readOnlyHint: true } },
+          { name: "mcp_ssh_exec", mcpServerName: "ssh", annotations: { readOnlyHint: false, destructiveHint: true } },
+          { name: "mcp_docs_get", mcpServerName: "docs", approval: "read" },
+        ],
+        pi: {
+          LSP_READONLY_ACTIONS: ["diagnostics", "hover"],
+          DEBUG_READONLY_ACTIONS: ["stack_trace", "variables"],
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+        },
+      };
+
+      expect(isReadOnlyMcpTool(pi, "mcp_ssh_inspect")).toBe(true);
+      expect(isReadOnlyMcpTool(pi, "mcp_docs_get")).toBe(true);
+      expect(isReadOnlyMcpTool(pi, "mcp_ssh_exec")).toBe(false);
+      expect(isLspReadOnlyAction(pi, "diagnostics")).toBe(true);
+      expect(isLspReadOnlyAction(pi, "rename")).toBe(false);
+      expect(isDebugReadOnlyAction(pi, "stack_trace")).toBe(true);
+      expect(isDebugReadOnlyAction(pi, "launch")).toBe(false);
+
+      const roGrant = resolveReviewerGrant(modeToCapabilityGrant("action"), false);
+      expect(isToolAllowedByGrant(pi, roGrant, "mcp_ssh_inspect")).toBe(true);
+      expect(isToolAllowedByGrant(pi, roGrant, "mcp_ssh_exec")).toBe(false);
+      expect(isToolAllowedByGrant(pi, roGrant, "browser")).toBe(false);
+      expect(shouldObserveToolSideEffect(pi, "action", "mcp_ssh_inspect", modeToCapabilityGrant("action"))).toBe(false);
+      expect(shouldObserveToolSideEffect(pi, "action", "mcp_ssh_exec", modeToCapabilityGrant("action"))).toBe(true);
+
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "lsp", input: { action: "diagnostics" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "check", grant: roGrant,
+      }).action).toBe("allow");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "lsp", input: { action: "rename" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "check", grant: roGrant,
+      }).action).toBe("block");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "debug", input: { action: "stack_trace" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "check", grant: roGrant,
+      }).action).toBe("allow");
+      expect(evaluateToolPolicy({
+        actor: "worker", pi, ev: { toolName: "debug", input: { action: "launch" } },
+        cwd: dir, repoRoot: dir, trusted: true, mode: "rails", directActive: true, stepMode: "check", grant: roGrant,
+      }).action).toBe("block");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("physical snapshot diff enforces writablePaths even against bash edits; .omp/flows & .omp/workflows are protected", async () => {
+    const repo = makeGitRepo();
+    try {
+      const sched = new DagScheduler();
+      sched.startRun({
+        cwd: repo,
+        goal: "Scoped edit in src/auth only",
+        steps: [{
+          id: "w", title: "Scoped write", goal: "Edit auth only",
+          grant: { fs: "write", writablePaths: ["src/auth/**"] },
+          review: false,
+        }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          isProjectTrusted: true,
+          executeTurn: async ({ workDir }) => {
+            writeFileSync(path.join(workDir, "docs", "note.md"), "escaped-via-bash\n");
+            return { outcome: "done", assistantText: "edited", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sched.waitForIdle();
+      const run = sched.getRun()!;
+      expect(run.status).toBe("failed");
+      expect(run.steps[0]!.error).toContain("超出授权可写范围");
+      expect(run.steps[0]!.error).toContain("docs/note.md");
+
+      const pi = { pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") } };
+      for (const cmd of ["echo hack > .omp/flows/release.md", "rm -rf .omp/workflows/check.py", "echo hack >> AGENTS.md"]) {
+        const res = evaluateToolPolicy({
+          actor: "main", pi, ev: { toolName: "bash", input: { command: cmd } },
+          cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true,
+        });
+        expect(res.action).toBe("block");
+        if (res.action === "block") expect(res.reason).toContain("受保护文件");
+      }
+      const catRes = evaluateToolPolicy({
+        actor: "main", pi, ev: { toolName: "bash", input: { command: "cat AGENTS.md" } },
+        cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: false,
+      });
+      expect(catRes.action).toBe("block");
+      if (catRes.action === "block") expect(catRes.reason).not.toContain("受保护文件");
+      const sedRes = evaluateToolPolicy({
+        actor: "main", pi, ev: { toolName: "bash", input: { command: "sed -n '1,5p' AGENTS.md" } },
+        cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: false,
+      });
+      expect(sedRes.action).toBe("block");
+      if (sedRes.action === "block") expect(sedRes.reason).not.toContain("受保护文件");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("agent frontmatter grant/workflows load cleanly and grandchild ActiveChildScope enforces narrowed grant", async () => {
+    const dir = makeTempDir();
+    try {
+      const agentsDir = path.join(dir, ".omp", "agents");
+      mkdirSync(agentsDir, { recursive: true });
+      const agentFile = path.join(agentsDir, "ops-scout.md");
+      writeFileSync(agentFile, [
+        "---",
+        "name: ops-scout",
+        "description: Read-only ops scout",
+        "grant:",
+        "  fs: read",
+        "  exec: probe_or_verify",
+        "  external: read_only",
+        "  uris:",
+        "    ssh:",
+        "      read: ['ssh://prod/var/log']",
+        "  delegate:",
+        "    maxDepth: 1",
+        "    allowedAgents: read_only",
+        "workflows:",
+        "  - .omp/workflows/log_check.py",
+        "  - ../escape.py",
+        "---",
+        "Inspect logs safely.",
+      ].join("\n"));
+
+      const spec = await resolveNativeAgentSpec({
+        pi: { pi: { discoverAgents: async () => ({ agents: [{ name: "ops-scout", source: "project", filePath: agentFile }] }) } },
+        cwd: dir, isProjectTrusted: true, agentName: "ops-scout",
+      });
+      expect(spec?.grant?.external).toBe("read_only");
+      expect(spec?.grant?.uris?.ssh?.read).toEqual(["ssh://prod/var/log"]);
+      expect(spec?.workflows).toEqual([".omp/workflows/log_check.py"]);
+
+      const handlers = new Map<string, (...args: any[]) => any>();
+      railsExtension({
+        pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") },
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "edit", "write", "task"],
+        setActiveTools: async () => undefined,
+      });
+      const call = handlers.get("tool_call")!;
+      registerActiveChildScope("rails-v2-parent", {
+        stepMode: "write", workDir: dir, readOnlyRepair: false,
+        grant: { fs: "write", writablePaths: ["src/auth/**"], exec: "full", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } },
+      });
+      try {
+        const gCtx = { cwd: dir, isProjectTrusted: true, agent: { kind: "sub", parentId: "rails-v2-parent", id: "rails-v2-parent.0" } };
+        expect(call({ toolName: "edit", input: { path: "src/auth/login.ts" } }, gCtx)).toBeUndefined();
+        expect(call({ toolName: "edit", input: { path: "docs/note.md" } }, gCtx)?.block).toBe(true);
+        expect(call({ toolName: "task", input: { agent: "scout", task: "nested" } }, gCtx)?.block).toBe(true);
+      } finally {
+        clearActiveChildScope("rails-v2-parent");
+      }
+
+      const [parsedGrant] = buildDagSteps([{
+        id: "p", title: "P", goal: "g",
+        grant: parseCapabilityGrantOverride({ fs: "read", external: "read_only", uris: { ssh: { read: ["ssh://prod/var/log"] } } }, dir),
+      }]);
+      expect(parsedGrant?.mode).toBe("read");
+      expect(parsedGrant?.grant?.uris?.ssh?.read).toEqual(["ssh://prod/var/log"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("read-only full-observation Reviewer gets read-only MCP + ssh:// read + probes; ordinary action query error never triggers lock", async () => {
+    const dir = makeTempDir();
+    try {
+      const pi = {
+        getAllTools: () => [
+          { name: "read", approval: "read" },
+          { name: "bash", sourceInfo: { source: "builtin" } },
+          { name: "eval", sourceInfo: { source: "builtin" } },
+          { name: "edit", sourceInfo: { source: "builtin" } },
+          { name: "mcp_ssh_inspect", mcpServerName: "ssh", annotations: { readOnlyHint: true } },
+          { name: "mcp_ssh_exec", mcpServerName: "ssh", annotations: { readOnlyHint: false } },
+        ],
+        pi: {
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+          discoverAgents: async () => ({ agents: [] }),
+          createSubagentSettings: (_b: unknown, ov: Record<string, unknown>) => ov,
+          createAgentSession: async (opts: any) => {
+            const custom = (opts.customTools ?? []).map((t: any) => t.name);
+            const all = ["read", "bash", "eval", "edit", "mcp_ssh_inspect", "mcp_ssh_exec", ...custom];
+            let active: string[] = [];
+            let guardFn: ((ev: any) => any) | undefined;
+            opts.preloadedPreparedExtensions?.[0]?.factory?.({ on: (ev: string, fn: any) => { if (ev === "tool_call") guardFn = fn; } });
+            return {
+              session: {
+                getAllToolNames: () => all,
+                getEnabledToolNames: () => all,
+                getActiveToolNames: () => active,
+                setActiveToolsByName: async (next: string[]) => { active = next; },
+                prompt: async () => {
+                  expect(active).toContain("mcp_ssh_inspect");
+                  expect(active).toContain("bash");
+                  expect(active).toContain("eval");
+                  expect(active).not.toContain("mcp_ssh_exec");
+                  expect(active).not.toContain("edit");
+                  expect(guardFn?.({ toolName: "read", input: { path: "ssh://prod/var/log/syslog" } })).toBeUndefined();
+                  expect(guardFn?.({ toolName: "read", input: { path: "ssh://prod/etc/shadow" } })?.block).toBe(true);
+                  expect(guardFn?.({ toolName: "mcp_ssh_exec", input: {} })?.block).toBe(true);
+                },
+                dispose: async () => undefined,
+                messages: [
+                  { role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Remote state confirmed." } } },
+                  { role: "assistant", content: "Yielded." },
+                ],
+              },
+            };
+          },
+        },
+      };
+
+      const revNormal = await runBlindReview({
+        pi, hostCtx: { model: { provider: "t", id: "m" } }, settings: DEFAULT_SETTINGS,
+        isProjectTrusted: true, workDir: dir, repoRoot: dir, verifyRuns: [],
+        step: {
+          id: "remote-q", title: "Remote check", goal: "Check service", mode: "action", retryable: true,
+          grant: { fs: "read", external: "mutating", uris: { ssh: { read: ["ssh://prod/var/log"], write: ["ssh://prod/srv/app"] } }, tools: { mcpServers: ["ssh"] } },
+          dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+        },
+      });
+      expect(revNormal.result.passed).toBe(true);
+
+      const [oneShotStep] = buildDagSteps([{
+        id: "pay", title: "Pay", goal: "Charge", mode: "action", grant: { oneShotIrreversible: true },
+      }]);
+      expect(oneShotStep?.retryable).toBe(false);
+      expect(isOneShotIrreversible(oneShotStep!)).toBe(true);
+      let oneShotActive: string[] = [];
+      const revOneShot = await runBlindReview({
+        pi: {
+          ...pi,
+          pi: {
+            ...pi.pi,
+            createAgentSession: async (opts: any) => {
+              const all = ["read", "bash", "eval", "edit", "mcp_ssh_inspect", "mcp_ssh_exec", ...(opts.customTools ?? []).map((t: any) => t.name)];
+              return {
+                session: {
+                  getAllToolNames: () => all,
+                  getEnabledToolNames: () => all,
+                  getActiveToolNames: () => oneShotActive,
+                  setActiveToolsByName: async (next: string[]) => { oneShotActive = next; },
+                  prompt: async () => undefined,
+                  dispose: async () => undefined,
+                  messages: [
+                    { role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "OK" } } },
+                    { role: "assistant", content: "OK" },
+                  ],
+                },
+              };
+            },
+          },
+        },
+        hostCtx: { model: { provider: "t", id: "m" } }, settings: DEFAULT_SETTINGS,
+        isProjectTrusted: true, workDir: dir, repoRoot: dir, verifyRuns: [],
+        step: oneShotStep!,
+      });
+      expect(revOneShot.result.passed).toBe(true);
+      expect(oneShotActive).not.toContain("bash");
+      expect(oneShotActive).not.toContain("eval");
+
+      const [queryStep] = buildDagSteps([{ id: "q", title: "Query", goal: "Search", mode: "action", retryable: true }]);
+      queryStep!.lastExternalFailed = true;
+      queryStep!.actionLedger = { inFlight: [], failedCalls: ["mcp_ssh_inspect:1"], succeededCalls: 0, seq: 1 };
+      expect(isOneShotIrreversible(queryStep!)).toBe(false);
+      expect(externalIssue(queryStep!)).toBeUndefined();
+      expect(requiresReconciliation(queryStep!)).toBe(false);
+
+      const sched = new DagScheduler();
+      sched.startRun({
+        cwd: dir, goal: "Query retryable",
+        steps: [{ id: "q", title: "Q", goal: "Q", mode: "action", retryable: true, review: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+          executeTurn: async ({ step, onExternalSideEffect }) => {
+            onExternalSideEffect?.({ toolName: "bash", callId: String(step.attempt), phase: "start" });
+            onExternalSideEffect?.({ toolName: "bash", callId: String(step.attempt), phase: "result", isError: step.attempt === 1, receipt: step.attempt === 1 ? "exit 1" : "exit 0" });
+            return { outcome: "done", assistantText: "Handled exit 1 cleanly.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sched.waitForIdle();
+      expect(sched.getRun()!.status).toBe("completed");
+      expect(sched.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
+      expect(existsSync(dir)).toBe(true);
+
+      let dummyErr = false;
+      const res = await executeStepTurn({
+        pi: {
+          pi: {
+            discoverAgents: async () => ({ agents: [] }),
+            createAgentSession: async () => { dummyErr = true; throw new Error("boom"); },
+          },
+        },
+        hostCtx: {}, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        step: { ...oneShotStep!, agent: "missing-agent" }, workDir: dir, repoRoot: dir, upstreamSummaries: [],
+      });
+      expect(dummyErr).toBe(false);
+      expect(res.outcome).toBe("error");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
