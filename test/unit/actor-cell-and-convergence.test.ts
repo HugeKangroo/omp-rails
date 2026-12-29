@@ -872,4 +872,71 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
       if (bgPid > 0) { try { process.kill(bgPid, "SIGKILL"); } catch (err) { void err; } }
     }
   });
+
+  test("mid-run linear extend spawns a dedicated Agent Hub lane with working onMessage steer and kill recovery", async () => {
+    const cwd = makeGitOrDirProject();
+    const hubs = new Map<string, { onMessage?: (m: any) => Promise<void>; ctrl: AbortController; kill: () => void }>();
+    const steeredNotes: string[] = [];
+    let releaseS1!: () => void;
+    const s1Gate = new Promise<void>((r) => { releaseS1 = r; });
+    let s2Started!: () => void;
+    const s2Gate = new Promise<void>((r) => { s2Started = r; });
+
+    const scheduler = new DagScheduler();
+    const runtime = {
+      settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
+      isProjectTrusted: true,
+      launcher: {
+        launch: async (opts: any, work: any) => {
+          const ctrl = new AbortController();
+          const id = `hub-${opts.label}`;
+          let resolveDone!: () => void;
+          const done = new Promise<void>((r) => { resolveDone = r; });
+          hubs.set(opts.label, {
+            onMessage: opts.onMessage, ctrl,
+            kill: () => { ctrl.abort(); resolveDone(); },
+          });
+          void work({ agentHubId: id, signal: ctrl.signal, setActivity: () => undefined, appendMessage: () => undefined })
+            .finally(resolveDone);
+          return { id, done, cancel: () => { ctrl.abort(); resolveDone(); } };
+        },
+      },
+      executeTurn: async (req: any) => {
+        if (req.step.id === "s1") {
+          await s1Gate;
+          return { outcome: "done" as const, assistantText: "## Summary\ns1 ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+        }
+        req.onRegisterSteer?.((text: string) => { steeredNotes.push(`${req.step.id}:${text}`); });
+        s2Started();
+        await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+        return { outcome: "aborted" as const, assistantText: "", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+      },
+    };
+
+    const run = scheduler.startRun({
+      cwd, goal: "Linear plan extended mid-flight",
+      steps: [{ id: "s1", title: "Step 1", goal: "Inspect", mode: "read", review: false }],
+      runtime,
+    });
+    await Bun.sleep(30);
+    expect(hubs.has(run.runId)).toBe(true);
+
+    scheduler.extendRun([{ id: "s2", title: "Step 2", goal: "Follow-up", mode: "read", dependsOn: ["s1"], review: false }], runtime);
+    releaseS1();
+    await s2Gate;
+
+    const s2Hub = hubs.get("s2");
+    expect(s2Hub).toBeDefined();
+    expect(scheduler.getRun()!.steps[1]!.agentHubId).toBe("hub-s2");
+
+    await s2Hub!.onMessage?.({ from: "user", text: "focus on auth edge case", operator: true });
+    expect(steeredNotes.some((n) => n.startsWith("s2:") && n.includes("focus on auth edge case"))).toBe(true);
+
+    s2Hub!.kill();
+    await scheduler.waitForIdle();
+    const settled = scheduler.getRun()!;
+    expect(settled.steps[0]!.status).toBe("passed");
+    expect(settled.steps[1]!.status).toBe("cancelled");
+    expect(settled.status).toBe("cancelled");
+  });
 });

@@ -291,6 +291,7 @@ export class DagScheduler {
     first.status = "running";
     if (!linear || !first.startedAt) first.startedAt = Date.now();
     if (!this.persist({ background: true })) return;
+    const laneKeys = linear ? run.steps.map(s => s.id) : [first.id];
     const laneWork = async (lane?: AgentLaneCallbacks): Promise<string> => {
       let current: StepState | undefined = first.status === "running" ? first : undefined;
       try {
@@ -302,13 +303,13 @@ export class DagScheduler {
             this.persist({ background: true });
           }
           if (!linear || current.status !== "passed" || !isLinearPlan(run.steps)) break;
-          current = this.readySteps(run)[0];
+          const next = this.readySteps(run)[0];
+          current = next && laneKeys.includes(next.id) ? next : undefined;
         }
       } finally { if (this.run === run) await this.kickSchedule(run, lane?.signal); }
-      return linear ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
+      return linear && !run.steps.some((s) => s.status === "running" || s.status === "pending") ? store.formatDeliveryReport(run) : store.formatStepLaneDelivery(run, first);
     };
     const agent = first.agent ?? (first.mode === "read" ? "scout" : first.mode === "check" ? "reviewer" : "task");
-    const laneKeys = linear ? run.steps.map(s => s.id) : [first.id];
     const onMessage = this.steers.bindLaneMessage(
       () => this.run === run,
       () => [...this.activeTasks.values()].find((v) => v.laneKeys === laneKeys)?.runningId
