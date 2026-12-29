@@ -1,8 +1,8 @@
-# omp-rails 下一代架构演进与完整性规划（外层受控动态 Flow Graph + 内层原生 `Workflowz`）
+# omp-rails 下一代架构演进与完整性规划（外层受控动态 `Agent Flow` + Agent 层原生 `Workflowz`）
 
 > **状态说明（区分约定与事实）**：本文为 **架构演进规划与防退化总账**。
 > - **重构前基线**：`omp-rails@0.16.3`（`8bd2f48`）。
-> - **已发布状态（v0.17.0）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 Flow Graph `when`/`Brain` `replan`/`.omp/flows/*.md` + 内层 `%load .omp/workflows/*` + 体检扩展）、Phase 4（`fe24b05` 活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）及收口补齐（`cfcec98` `output`/replan schema、`.omp/flows` 自动发现、`externalPaths.read` 门禁与孙代 `AgentGrant` 交集）已全部随 `omp-rails@0.17.0` 发布；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
+> - **已发布状态（v0.17.0 / v0.17.1）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 `Agent Flow` `when`/`Brain` `replan`/`.omp/flows/*.md` + `Agent` 层 `%load` `Workflowz` + 体检扩展）、Phase 4（`fe24b05` 活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）、收口补齐（`cfcec98`）及 `v0.17.1`（两层对称定名 `Agent Flow` + `Workflowz` `.omp/workflowz/`、打通只读专员 `Workflowz` 隔离编排与 `StepMode` 预设合并修复）已全部发布；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
 > - **重构铁律**：任一阶段动代码前与合入前，必须逐项核对第 1.5 节 **Agent 第一性收益代价标尺** 与第 8 节 **`P-01..P-16` 提示词契约表**、`F-01..F-22` 功能护栏表，先补齐等价正反回归测试再删旧实现，严禁静默偏移或丢失既有能力。
 
 相关真源：[AGENTS.md](../AGENTS.md) · [运行架构](architecture.md) · [OMP 宿主边界](omp-host-contract.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [OMP 推荐配置](omp-recommended-config.md) · [README.md](../README.md)
@@ -77,11 +77,11 @@ flowchart TB
 | **主会话（总秘书 Secretary）** | 对话入口与上下文守门人 | 保持低熵上下文；仓内事实先派 `scout`/`read`；事前对齐目标、边界、事前验尸风险与验收/审核标准（Rubric）；事中免打扰，仅在 `Human Checkpoint` 或不可逆外部核实处打断；事后自明人话交付 | 不做大范围代码/文件编辑、跑重测、长篇调研或重复核验 |
 | **`Rails Brain`（`rails-brain` 算力层）** | 规划与证伪大脑 | ① 当 `rails-brain` 与主会话活跃模型不同时，负责生成初始 Flow 图与探测后的 `replan` 动态子图展开；② 承担零历史独立 `Reviewer`、`Judge` 及多次失败后的升级破局。与主会话同模型时规划层零额外调用坍缩 | 不承担日常批量机械执行 |
 | **`Rails Worker`（`rails-worker` 算力层）** | 默认执行算力底座 | ① 未指定定制 `Agent` 时，直接作为通用 `Worker` 执行节点；② 指定定制 `Agent` 时作为其默认执行模型（专员 frontmatter 显式声明 `model` 时优先用专员模型） | 不代替独立盲审自证清白 |
-| **定制 `Agent`（`.omp/agents/*.md`）** | 可复用的节点行为模板 | 在 `Worker` 或 `Brain` 算力之上定制专属提示词、Skills、`.omp/workflows/*.js|py` 内层方法脚本、默认权限请求与驱动原生 `YieldTool` 的 `output` schema | 不可突破配置文件上限或上级动态收窄的授权 |
+| **定制 `Agent`（`.omp/agents/*.md`）** | 可复用的节点行为模板 | 在 `Worker` 或 `Brain` 算力之上定制专属提示词、Skills、`.omp/workflowz/*.{js,ts,py}`（兼容 `.omp/workflows/`）`Agent` 层 `Workflowz` 脚本、默认权限请求与驱动原生 `YieldTool` 的 `output` schema | 不可突破配置文件上限或上级动态收窄的授权 |
 
 ---
 
-## 3. 双层分层协同编排：外层独立受控 Flow Graph + 内层复用 OMP `eval` `workflowz`
+## 3. 两层对称协同编排：外层受控动态 `Agent Flow` + Agent 层复用 OMP `eval` `Workflowz`
 
 **关键区分**：概念上两层都是 **`Plan`（意图、Rubric、事前验尸风险）+ 编排**，但**运行时载体刻意分层**——**外层绝不用 OMP `eval` 直接取代受控持久化 DAG**。
 
@@ -159,7 +159,7 @@ interface CapabilityGrant {
    - MCP、浏览器、LSP/Debug 优先依据 OMP 原生工具元数据（`approval === "read"`、MCP `annotations.readOnlyHint`、`LSP_READONLY_ACTIONS`、`DEBUG_READONLY_ACTIONS`）及配置显式覆盖区分 `read_only` vs `mutating`（配合 `allowMutatingMcp` 开关），让只读 `Reviewer` 能安全调用只读 MCP 查验远端状态；
    - 内层 `eval`（`tool.<name>()` / `agent()`）与 `task` 孙代理强制继承父节点当前 `CapabilityGrant` 交集（含 `writablePaths` 子集下传），杜绝父节点借道子代理或 `eval` 越权提权。
 4. **新增编排配置目录纳入受保护治理路径**：
-   - **`.omp/flows/**`**（外层声明式流程与默认权限）与 **`.omp/workflows/**`**（内层可执行方法脚本）与 `.omp/agents/**`、`.omp/plugin-overrides.json` 一样列入受保护治理路径：全角色（含回退模式与子代理）禁直写，修改必经隔离盲审与披露/确认，防止执行期改流程自举提权。
+   - **`.omp/flows/**`**（外层声明式 `Agent Flow` 与默认权限）与 **`.omp/workflowz/**`**（兼容 `.omp/workflows/**`，`Agent` 层可执行 `Workflowz` 脚本）与 `.omp/agents/**`、`.omp/plugin-overrides.json` 一样列入受保护治理路径：全角色（含回退模式与子代理）禁直写，修改必经隔离盲审与披露/确认，防止执行期改流程自举提权。
 5. **最小配置文件 Schema 草案（统一字段口径）**：
    ```jsonc
    // .omp/plugin-overrides.json（项目权限天花板与路径边界）
@@ -196,12 +196,12 @@ interface CapabilityGrant {
    阶段意图说明与默认验收 Rubric 补充。
    ```
    ```yaml
-   # .omp/agents/asset-qa.md（内层 Agent 定制四要素）
+   # .omp/agents/asset-qa.md（Agent 层定制四要素）
    ---
    name: asset-qa
    description: 3D/影视资产只读技术质检专员
    grant: { fs: read, exec: probe_or_verify, externalPaths: { read: ["/Volumes/Assets"] } }
-   workflows: [".omp/workflows/mesh_check.py"]
+   workflowz: [".omp/workflowz/mesh_check.py"]
    output:
      properties:
        verdict: { enum: ["pass", "revise", "fail"] }
@@ -231,7 +231,7 @@ interface CapabilityGrant {
 
 复用 OMP 原生发现机制（`pi.pi.discoverAgents`），单个自定义 Agent 定义收敛为 4 个清晰维度：
 1. **角色指令与停止边界**：stance、工作方法、禁止事项与完成判据；
-2. **方法引用**：受控 `skills` / `autoloadSkills` 白名单，以及可在内层 `eval` 中 `%load` 的 `.omp/workflows/*` 脚本；
+2. **方法引用**：受控 `skills` / `autoloadSkills` 白名单，以及可在 `Agent` 层 `eval` 中 `%load` 的 `.omp/workflowz/*`（兼容 `.omp/workflows/*`）脚本；
 3. **默认 `CapabilityGrant` 与模型角色**：声明所需最小权限与默认算力（留空继承 `rails-worker` 或 `rails-brain`）；
 4. **结构化 `output` schema（JTD / JSON Schema）**：直接驱动 OMP 原生 `YieldTool` 增量分段提交与校验（同时供外层 `when` 条件边引用）。
 

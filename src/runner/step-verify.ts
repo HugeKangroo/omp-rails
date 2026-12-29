@@ -273,13 +273,14 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
   const verifySnap = step.mode !== "read" && commands?.length ? snapshotVerifyConfig(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.rigor, commands) : undefined;
   const needReview = !issue && Boolean(runtime.reviewStep || runtime.pi)
     && shouldTriggerBlindReview({ settings: effectiveSettings, step, changedFiles: [], ...getStepReviewTopology(run, step) });
-  return withCleanStepWorkspace(run, step.id, step.baseCommit, step.mode === "check" && (Boolean(verifySnap) || needReview), async (cleanWt) => {
-    if (step.mode === "check" && cleanWt && workDir !== cleanWt.worktreePath) {
+  const isolatedNonWrite = step.mode === "check" || (step.mode === "read" && Boolean(step.worktreePath));
+  return withCleanStepWorkspace(run, step.id, step.baseCommit, isolatedNonWrite && (Boolean(verifySnap) || needReview), async (cleanWt) => {
+    if (isolatedNonWrite && cleanWt && workDir !== cleanWt.worktreePath) {
       const stranded = findStrandedCheckFiles(workDir, cleanWt.worktreePath, workerOutput);
       if (stranded.length > 0) {
         return {
           passed: false, failureKind: "verify",
-          feedback: `当前步骤为 mode="check"（临时工作区不会保留或交付新文件）：检测到回复引用了仅写入临时副本的文件（${stranded.join(", ")}），该文件在干净复核副本与主会话中均不可见。请直接在最终回复正文中完整输出全部结论与证据（如需交付文件请改用 mode="write"）。`,
+          feedback: `当前步骤为 mode="${step.mode}"（临时工作区不会保留或交付新文件）：检测到回复引用了仅写入临时副本的文件（${stranded.join(", ")}），该文件在干净复核副本与主会话中均不可见。请直接在最终回复正文中完整输出全部结论与证据（如需交付文件请改用 mode="write"）。`,
         };
       }
     }

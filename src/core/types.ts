@@ -18,15 +18,10 @@ export type ExternalCapability = "none" | "read_only" | "mutating";
 export type LocalUriAccess = "none" | "read_shared" | "write_flow";
 export type AllowedAgentsSpec = string[] | "read_only" | "*";
 export interface CapabilityGrant {
-  fs: FsCapability;
-  writablePaths?: string[];
-  immutablePaths?: string[];
-  deniedPaths?: string[];
+  fs: FsCapability; writablePaths?: string[]; immutablePaths?: string[]; deniedPaths?: string[];
   externalPaths?: { read?: string[]; write?: string[] };
   uris?: { local?: LocalUriAccess; ssh?: { read?: string[]; write?: string[] } };
-  exec: ExecCapability;
-  external: ExternalCapability;
-  oneShotIrreversible?: boolean;
+  exec: ExecCapability; external: ExternalCapability; oneShotIrreversible?: boolean;
   tools?: { allow?: string[]; deny?: string[]; mcpServers?: string[]; allowMutatingMcp?: boolean };
   delegate?: { maxDepth: 0 | 1 | 2; maxConcurrency?: number; allowedAgents?: AllowedAgentsSpec };
 }
@@ -44,7 +39,7 @@ export interface RailsSettings { actionRetry: ActionRetry; mode: RailsMode; rigo
 export interface RigorPolicy { maxRepairRounds: number; blindReviewMode: "auto" | "always"; escalateAfterFailures: number; }
 export interface StepInput {
   id: string; title: string; goal: string; mode?: StepMode; kind?: StepKind; when?: StepWhenCondition;
-  grant?: CapabilityGrantOverride; output?: unknown; workflows?: string[]; dependsOn?: string[]; join?: JoinPolicy;
+  grant?: CapabilityGrantOverride; output?: unknown; workflowz?: string[]; workflows?: string[]; dependsOn?: string[]; join?: JoinPolicy;
   agent?: string; instructions?: string; model?: string; acceptance?: string[]; verify?: string[];
   useSkills?: string[]; requiredTools?: string[];
   handoff?: { acceptance?: string[]; verify?: string[] };

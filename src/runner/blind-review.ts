@@ -1,6 +1,7 @@
 import path from "node:path";
 import { resolveEffectiveStepGrant, resolveReviewerGrant } from "../core/capability-grant.ts";
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
+import { stepNeedsIsolation } from "../core/dag-graph.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
@@ -114,8 +115,8 @@ export async function invokeBlindReviewWithBilling(
   }
   return review;
 }
-const canBlindReviewProbe = (step: Pick<StepState, "mode" | "retryable" | "grant">): boolean =>
-  !isOneShotIrreversible(step) && (step.mode !== "read" || Boolean(step.grant?.exec && step.grant.exec !== "none"));
+const canBlindReviewProbe = (step: Pick<StepState, "mode" | "retryable" | "grant" | "workflowz" | "workflows">): boolean =>
+  !isOneShotIrreversible(step) && stepNeedsIsolation(step);
 function appendDeliverableReviewSections(
   sections: string[],
   input: ReviewMaterials & { verifyRuns: readonly StepVerifyEntry[]; hasDiff: boolean; canProbe: boolean; visionCapable?: boolean; budget: InlineBudgetTracker },

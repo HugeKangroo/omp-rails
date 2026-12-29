@@ -38,8 +38,8 @@ interface OvnfsDiffStat { path: string; added?: number; deleted?: number; binary
 interface OvnfsDiffReply { from?: string; changes?: OvnfsDiffChange[]; stat?: OvnfsDiffStat[]; patch?: string; }
 interface OvnfsListReply { checkouts?: Array<{ name?: string }>; snapshots?: Array<{ id?: string; checkout?: string; orphan?: boolean }>; }
 const EMPTY_META: OvnfsRunMeta = {
-  binary: "", targetRoot: "", mountSource: "", mountDir: "", prefix: "", baseCheckout: "",
-  baseCheckoutPath: "", baseSnap: "", isGit: false, isProjectTrusted: false, inputEdits: [], snapshots: [],
+  binary: "", targetRoot: "", mountSource: "", mountDir: "", prefix: "", baseCheckout: "", baseCheckoutPath: "",
+  baseSnap: "", isGit: false, isProjectTrusted: false, inputEdits: [], snapshots: [],
 };
 export const isValidOvnfsSnapRef = (ref?: string): boolean => Boolean(ref && VALID_OVNFS_SNAP_RE.test(ref));
 export const wrapOvnfsSnap = (snapId: string): string => `${OVNFS_SNAP_PREFIX}${snapId}`;
@@ -53,14 +53,10 @@ function runOvnfsJson<T = any>(binary: string, args: readonly string[]): T {
   const text = (res.stdout ?? "").trim();
   return text ? (JSON.parse(text) as T) : ({} as T);
 }
-function runOvnfsQuiet(binary: string, args: readonly string[]): void {
-  try { spawnSync(binary, ["--color", "never", ...args], { encoding: "utf8" }); } catch (err) { void err; }
-}
+const runOvnfsQuiet = (binary: string, args: readonly string[]): void => { try { spawnSync(binary, ["--color", "never", ...args], { encoding: "utf8" }); } catch (err) { void err; } };
 const ovnfsRmQuiet = (binary: string, name: string): void => runOvnfsQuiet(binary, ["rm", "--force", name]);
 const ovnfsDropQuiet = (binary: string, snap: string): void => runOvnfsQuiet(binary, ["drop", "--if-unused", snap]);
-function listOvnfsState(binary: string): OvnfsListReply {
-  try { return runOvnfsJson<OvnfsListReply>(binary, ["ls"]); } catch (err) { void err; return {}; }
-}
+const listOvnfsState = (binary: string): OvnfsListReply => { try { return runOvnfsJson<OvnfsListReply>(binary, ["ls"]); } catch (err) { void err; return {}; } };
 function buildOvnfsRules(targetRoot: string, isProjectTrusted: boolean): string[] {
   const ompGlobs = loadCowIgnoreGlobs(targetRoot);
   const hiddenOmp = ompGlobs.map((g) => g.replace(/^\*\*\/+/, "").trim()).filter((g) => g && !/[\r\n]/.test(g)).map((g) => `hidden ${g}`);
@@ -99,11 +95,8 @@ function resolveCheckoutIdentity(meta: OvnfsRunMeta, workDir: string): { coName:
   if (!coName || !coName.startsWith(`${meta.prefix}-`)) throw new Error(`非法 ovnfs checkout 名称：${coName}`);
   return { coName, coRoot: path.join(realMount, coName) };
 }
-const baseTargetDirOf = (meta: OvnfsRunMeta): string =>
-  meta.mountScopeRel ? path.join(meta.baseCheckoutPath, meta.mountScopeRel) : meta.baseCheckoutPath;
-function diffScoped(
-  meta: OvnfsRunMeta, coName: string, baseSnap: string, strictScope: boolean, withPreview = false,
-): { changes: OvnfsDiffChange[]; stat: OvnfsDiffStat[]; patch: string } {
+const baseTargetDirOf = (meta: OvnfsRunMeta): string => meta.mountScopeRel ? path.join(meta.baseCheckoutPath, meta.mountScopeRel) : meta.baseCheckoutPath;
+function diffScoped(meta: OvnfsRunMeta, coName: string, baseSnap: string, strictScope: boolean, withPreview = false): { changes: OvnfsDiffChange[]; stat: OvnfsDiffStat[]; patch: string } {
   const reply = runOvnfsJson<OvnfsDiffReply>(meta.binary, ["diff", coName, baseSnap, ...(withPreview ? ["--stat", "--patch"] : [])]);
   const out: OvnfsDiffChange[] = [], escaped: string[] = [];
   const pfx = meta.mountScopeRel ? `${meta.mountScopeRel}/` : "";

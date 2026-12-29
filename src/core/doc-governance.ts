@@ -12,7 +12,7 @@ interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: bo
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
 const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
   { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true },
-  { rel: ".omp/flows", isDir: true }, { rel: ".omp/workflows", isDir: true },
+  { rel: ".omp/flows", isDir: true }, { rel: ".omp/workflowz", isDir: true }, { rel: ".omp/workflows", isDir: true },
   { rel: ".omp/model-instructions", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
   { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
   { rel: "docs/SPEC.md", isDir: false }, { rel: "docs/spec", isDir: true }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
@@ -48,7 +48,7 @@ export function isHardApprovalGovernancePath(relPath: string): boolean {
 }
 export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflows)(?:\/|$)/.test(norm));
+  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(norm));
 }
 function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   if (!text) return false;

@@ -18,11 +18,22 @@ export const cleanStringList = (raw: unknown): string[] | undefined => {
   const out = raw.filter((v): v is string => typeof v === "string").map((v) => v.trim()).filter(Boolean);
   return out.length > 0 ? out : undefined;
 };
+export const parseWorkflowzList = (primary: unknown, legacy?: unknown): string[] | undefined =>
+  cleanStringList(primary ?? legacy)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w));
 export function parseYamlFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } | null {
   const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n?([\s\S]*))?$/.exec(text);
   if (!m) return null;
   const frontmatter = asRecord(Bun.YAML.parse(m[1]!));
   return frontmatter ? { frontmatter, body: (m[2] ?? "").trim() } : null;
+}
+export function parseNamedFrontmatter(text: string): { name: string; description: string } | null {
+  try {
+    const fm = parseYamlFrontmatter(text)?.frontmatter;
+    if (!fm) return null;
+    const low = Object.fromEntries(Object.entries(fm).map(([k, v]) => [k.toLowerCase(), v]));
+    const name = typeof low.name === "string" ? low.name.trim() : "", description = typeof low.description === "string" ? low.description.trim() : "";
+    return name && description ? { name, description } : null;
+  } catch (err) { void err; return null; }
 }
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 export const cleanDiskRelPath = (raw: string): string =>

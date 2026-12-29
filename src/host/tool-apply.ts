@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
 import { intersectCapabilityGrants, parseCapabilityGrantOverride, resolveHostConfigCeiling } from "../core/capability-grant.ts";
-import { assertValidVerifyCommands, cleanStringList, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
+import { assertValidVerifyCommands, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
+import { cleanStringList } from "../core/paths.ts";
 import { filterApprovalDiffPatch } from "../core/context-economy.ts";
 import { normalizeImmutablePatterns } from "../core/doc-governance.ts";
 import { loadProjectFlowTemplate } from "../core/flow-loader.ts";
@@ -124,20 +125,12 @@ export function buildGrantSchema(kit: ReturnType<typeof makeSchemaKit>) {
     immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs."),
     deniedPaths: kit.arr(kit.str(), "Optional denied paths/globs."),
     externalPaths: kit.obj({ read: kit.arr(kit.str()), write: kit.arr(kit.str()) }, []),
-    uris: kit.obj({
-      local: kit.en(["none", "read_shared", "write_flow"]),
-      ssh: kit.obj({ read: kit.arr(kit.str()), write: kit.arr(kit.str()) }, []),
-    }, []),
+    uris: kit.obj({ local: kit.en(["none", "read_shared", "write_flow"]), ssh: kit.obj({ read: kit.arr(kit.str()), write: kit.arr(kit.str()) }, []) }, []),
     exec: kit.en(["none", "probe_or_verify", "full"], "Execution level."),
     external: kit.en(["none", "read_only", "mutating"], "External/remote access level."),
     oneShotIrreversible: kit.bool("Set true ONLY for one-time irreversible external mutations."),
-    tools: kit.obj({
-      allow: kit.arr(kit.str()), deny: kit.arr(kit.str()), mcpServers: kit.arr(kit.str()), allowMutatingMcp: kit.bool(),
-    }, []),
-    delegate: kit.obj({
-      maxDepth: kit.num("0, 1, or 2"), maxConcurrency: kit.num("Optional inner subagent cap"),
-      allowedAgents: kit.arr(kit.str(), "Optional explicit agent allowlist."),
-    }, []),
+    tools: kit.obj({ allow: kit.arr(kit.str()), deny: kit.arr(kit.str()), mcpServers: kit.arr(kit.str()), allowMutatingMcp: kit.bool() }, []),
+    delegate: kit.obj({ maxDepth: kit.num("0, 1, or 2"), maxConcurrency: kit.num("Optional inner subagent cap"), allowedAgents: kit.arr(kit.str(), "Optional explicit agent allowlist.") }, []),
   }, []);
 }
 export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
@@ -148,11 +141,6 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
     mode: kit.en(["read", "check", "action", "write"],
       "'write' (isolated edits), 'check' (isolated tests/builds/recomputation, no edits/MCP), "
       + "'read' (static read-only, no verify), or 'action' (browser/MCP/external ops). Optional when grant is specified."),
-    kind: kit.en(["step", "replan"], "Optional: 'step' (default) or 'replan' (read-only Brain node that dynamically appends downstream steps via yield)."),
-    when: kit.obj({ step: kit.str(), path: kit.str(), equals: kit.any(), notEquals: kit.any(), in: kit.arr(kit.any()), exists: kit.bool() }, ["step"]),
-    output: kit.any("Optional JTD/JSON output schema enforced via yield (enables downstream when predicates)."),
-    workflows: kit.arr(kit.str(), "Optional .omp/workflows/*.js|py scripts for inner eval %load."),
-    grant: buildGrantSchema(kit),
     dependsOn: kit.arr(kit.str(), "Prerequisite step ids that MUST finish first. Omit or leave [] to run IN PARALLEL with sibling steps; "
       + "add ids ONLY for true upstream dependencies or final synthesis/verification."),
     acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria for this step."),
@@ -162,6 +150,11 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
       "Optional (action only, default true): set false ONLY for a dedicated, truly irreversible external mutation "
       + "(payment, sending external messages, remote destructive write/delete). NEVER set false on queries, probes, scripts, or idempotent ops. Ignored on write.",
     ),
+    when: kit.obj({ step: kit.str(), path: kit.str(), equals: kit.any(), notEquals: kit.any(), in: kit.arr(kit.any()), exists: kit.bool() }, ["step"]),
+    kind: kit.en(["step", "replan"], "Advanced: 'step' (default) or 'replan' (read-only Brain node that dynamically appends downstream steps via yield)."),
+    output: kit.any("Advanced: optional JTD/JSON output schema enforced via yield (enables downstream when predicates)."),
+    workflowz: kit.arr(kit.str(), "Advanced: optional .omp/workflowz/*.js|ts|py scripts for Agent-layer eval %load."),
+    grant: buildGrantSchema(kit),
     join: kit.en(["all", "settled"], "Advanced: 'all' (default, wait for all dependsOn to pass) or 'settled' (read-only comparison step: runs once all dependsOn settle with >=1 passed)."),
     agent: kit.str("Advanced: optional native agent name (bundled or .omp/agents/<name>.md)."),
     instructions: kit.str("Advanced: brief constraints, order, or fallback only (never include secrets or multi-KB line-by-line code/test specs — workers read the repo and SPEC directly)."),
@@ -176,14 +169,12 @@ export function buildStepSchema(kit: ReturnType<typeof makeSchemaKit>) {
 }
 export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
-  getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool;
-  resolveSessionId?: (ctx: any) => string | undefined;
+  getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool; resolveSessionId?: (ctx: any) => string | undefined;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
-  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number };
+  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number }; directMode?: DirectModeController;
   currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | readonly RunState[] | null) => {
     humanPrompts: string[]; consume: (runId?: string, dropHandoff?: boolean) => void;
   };
-  directMode?: DirectModeController;
 }
 export interface ApplyToolDeps extends HostBindings { formatCompactStatus: (run: RunState) => string; }
 export const textResult = (text: string, details?: Record<string, unknown>) => ({ content: [{ type: "text", text }], ...(details ? { details } : {}) });

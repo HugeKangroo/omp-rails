@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, statSync, type Dirent } from "node:fs";
 import path from "node:path";
-import { auditProjectFlowsAndWorkflows } from "./flow-loader.ts";
-import { normalizeRelPath, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
+import { auditProjectFlowsAndWorkflows, checkAgentWorkflowRefs } from "./flow-loader.ts";
+import { normalizeRelPath, parseNamedFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
 type KnowledgeAuditSeverity = "error" | "warn" | "info";
 type KnowledgeAuditCode =
   | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl" | "doc_oversized"
@@ -19,19 +19,14 @@ interface KnowledgeAuditReport {
   cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number;
   checkedFlows?: number; checkedWorkflows?: number; findings: KnowledgeAuditFinding[];
 }
-const STANDARD_ROOT_DOCS = new Set([
-  "readme.md", "agents.md", "claude.md", "spec.md", "changelog.md", "changes.md",
-  "history.md", "license.md", "contributing.md", "code_of_conduct.md", "security.md", "todo.md",
-]);
-const ENGINEERING_MARKERS = new Set([
-  ".git", "agents.md", "claude.md", "spec.md", "docs", "package.json", "pyproject.toml", "requirements.txt",
-  "cargo.toml", "go.mod", "makefile", "cmakelists.txt", "pom.xml", "build.gradle", "composer.json", "gemfile",
-]);
-const SKIP_DOC_DIRS = new Set(["archive", "adr", "adrs", "evidence", "node_modules", ".git", ".omp-rails", "dist", "build"]);
-const STOPWORDS = new Set([
-  "the", "and", "for", "with", "from", "into", "that", "this", "when", "use", "using", "used", "your", "our", "all",
-  "any", "not", "can", "will", "should", "must", "only", "skill", "skills", "project", "guide", "workflow", "tool", "tools", "file", "files",
-]);
+const STANDARD_ROOT_DOCS = new Set("readme.md agents.md claude.md spec.md changelog.md changes.md history.md license.md contributing.md code_of_conduct.md security.md todo.md".split(" "));
+const ENGINEERING_MARKERS = new Set(
+  ".git agents.md claude.md spec.md docs package.json pyproject.toml requirements.txt cargo.toml go.mod makefile cmakelists.txt pom.xml build.gradle composer.json gemfile".split(" "),
+);
+const SKIP_DOC_DIRS = new Set("archive adr adrs evidence node_modules .git .omp-rails dist build".split(" "));
+const STOPWORDS = new Set(
+  "the and for with from into that this when use using used your our all any not can will should must only skill skills project guide workflow tool tools file files".split(" "),
+);
 const MAX_DOC_BYTES = 256 * 1024, MAX_DOCS_SCAN = 60, MAX_SKILLS_SCAN = 50, MAX_LINK_FINDINGS = 40;
 function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: string; byteSize: number } | null {
   try {
@@ -84,15 +79,6 @@ function collectLivingDocs(cwd: string) {
   }
   return { docs, addIfNew };
 }
-function parseSkillFrontmatter(text: string): { name: string; description: string } | null {
-  try {
-    const fm = parseYamlFrontmatter(text)?.frontmatter;
-    if (!fm) return null;
-    const { name, description } = Object.fromEntries(Object.entries(fm).map(([key, value]) => [key.toLowerCase(), value]));
-    if (typeof name !== "string" || typeof description !== "string") return null;
-    return name.trim() && description.trim() ? { name, description } : null;
-  } catch { return null; }
-}
 function tokenizeSkill(name: string, description: string): Set<string> {
   const raw = `${name} ${description}`.toLowerCase(), tokens = new Set<string>();
   for (const m of raw.matchAll(/[a-z0-9]{3,}/g)) if (!STOPWORDS.has(m[0]!)) tokens.add(m[0]!);
@@ -139,7 +125,7 @@ function auditProjectDefinitions(
     if (text === undefined) continue;
     scanned += 1;
     onFile?.(rel, file, text);
-    const fm = parseSkillFrontmatter(text);
+    const fm = parseNamedFrontmatter(text);
     if (!fm) push("warn", `${kind}_missing_frontmatter`, rel, `${label} ${rel} is missing valid YAML frontmatter (name + description).`, spec.missing);
     else parsed.push({ relPath: rel, name: fm.name, tokens: tokenizeSkill(fm.name, fm.description) });
     const lines = text.split(/\r?\n/).length;
@@ -247,17 +233,13 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
   const docLimits = { spec: options.maxSpecLines ?? 300, entry: options.maxEntryDocLines ?? 400, doc: options.maxDocLines ?? 500 };
   const { checkedDocs, onSkill } = auditMarkdownDocs(cwd, docLimits, push);
   const checkedSkills = auditProjectDefinitions(cwd, "skill", maxSkillLines, push, options.compareSkills, onSkill);
-  const checkedAgents = auditProjectDefinitions(cwd, "agent", maxAgentDefLines, push);
+  const checkedAgents = auditProjectDefinitions(cwd, "agent", maxAgentDefLines, push, undefined, (rel, _f, txt) => checkAgentWorkflowRefs(cwd, rel, txt, push));
   const { checkedFlows, checkedWorkflows } = auditProjectFlowsAndWorkflows(cwd, push);
-  return {
-    cwd: path.resolve(cwd), checkedDocs, checkedSkills, checkedAgents,
-    ...(checkedFlows ? { checkedFlows } : {}), ...(checkedWorkflows ? { checkedWorkflows } : {}), findings,
-  };
+  return { cwd: path.resolve(cwd), checkedDocs, checkedSkills, checkedAgents, ...(checkedFlows ? { checkedFlows } : {}), ...(checkedWorkflows ? { checkedWorkflows } : {}), findings };
 }
 export function formatKnowledgeAuditReport(report: KnowledgeAuditReport): string {
   const count = (s: KnowledgeAuditSeverity) => report.findings.filter((f) => f.severity === s).length;
-  const extra = (report.checkedFlows ?? 0) > 0 || (report.checkedWorkflows ?? 0) > 0
-    ? ` · 流程 ${report.checkedFlows ?? 0} 个 · 工作流脚本 ${report.checkedWorkflows ?? 0} 个` : "";
+  const extra = (report.checkedFlows ?? 0) > 0 || (report.checkedWorkflows ?? 0) > 0 ? ` · Agent Flow ${report.checkedFlows ?? 0} 个 · Workflowz 脚本 ${report.checkedWorkflows ?? 0} 个` : "";
   const lines = [
     `项目知识库只读体检 (${report.cwd})`,
     `• 扫描范围: 文档 ${report.checkedDocs} 份 · 项目 Skill ${report.checkedSkills} 个 · 自定义 Agent ${report.checkedAgents} 个${extra} · 错误 ${count("error")} · 警告 ${count("warn")} · 提示 ${count("info")}`,

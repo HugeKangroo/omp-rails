@@ -274,7 +274,7 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
       expect(run.steps[0]!.error).toContain("docs/note.md");
 
       const pi = { pi: { isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read") } };
-      for (const cmd of ["echo hack > .omp/flows/release.md", "rm -rf .omp/workflows/check.py", "echo hack >> AGENTS.md"]) {
+      for (const cmd of ["echo hack > .omp/flows/release.md", "rm -rf .omp/workflowz/check.py", "rm -rf .omp/workflows/check.py", "echo hack >> AGENTS.md"]) {
         const res = evaluateToolPolicy({
           actor: "main", pi, ev: { toolName: "bash", input: { command: cmd } },
           cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true,
@@ -363,6 +363,49 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
       }]);
       expect(parsedGrant?.mode).toBe("read");
       expect(parsedGrant?.grant?.uris?.ssh?.read).toEqual(["ssh://prod/var/log"]);
+      const effSshRead = resolveEffectiveStepGrant({ cwd: dir, isProjectTrusted: true, step: parsedGrant! });
+      expect(effSshRead.external).toBe("read_only");
+      expect(effSshRead.uris?.ssh?.read).toEqual(["ssh://prod/var/log"]);
+
+      const bareRead = resolveEffectiveStepGrant({ cwd: dir, isProjectTrusted: true, step: { mode: "read" } });
+      expect(bareRead.exec).toBe("none");
+      expect(bareRead.delegate?.maxDepth).toBe(0);
+
+      const roWf = resolveEffectiveStepGrant({
+        cwd: dir, isProjectTrusted: true,
+        step: { mode: "read", workflowz: [".omp/workflowz/log_check.py"] },
+      });
+      expect(roWf.fs).toBe("read");
+      expect(roWf.writablePaths).toEqual([]);
+      expect(roWf.exec).toBe("probe_or_verify");
+      expect(roWf.delegate).toEqual({ maxDepth: 1, allowedAgents: "read_only" });
+
+      const roAgentGrant = resolveEffectiveStepGrant({
+        cwd: dir, isProjectTrusted: true,
+        step: { mode: "read" },
+        agentGrant: spec?.grant,
+        hasWorkflowz: Boolean(spec?.workflowz?.length),
+      });
+      expect(roAgentGrant.exec).toBe("probe_or_verify");
+      expect(roAgentGrant.external).toBe("read_only");
+      expect(roAgentGrant.uris?.ssh?.read).toEqual(["ssh://prod/var/log"]);
+      expect(roAgentGrant.delegate).toEqual({ maxDepth: 1, allowedAgents: "read_only" });
+
+      const clampedByFlow = resolveEffectiveStepGrant({
+        cwd: dir, isProjectTrusted: true,
+        step: { mode: "read", workflowz: [".omp/workflowz/log_check.py"] },
+        runGrant: { exec: "none", delegate: { maxDepth: 0 } },
+      });
+      expect(clampedByFlow.exec).toBe("none");
+      expect(clampedByFlow.delegate?.maxDepth).toBe(0);
+
+      const modeReadBlocksWrite = resolveEffectiveStepGrant({
+        cwd: dir, isProjectTrusted: true,
+        step: { mode: "read", grant: { fs: "write", writablePaths: ["src/**"], delegate: { maxDepth: 1, allowedAgents: "*" } } },
+      });
+      expect(modeReadBlocksWrite.fs).toBe("read");
+      expect(modeReadBlocksWrite.writablePaths).toEqual([]);
+      expect(modeReadBlocksWrite.delegate).toEqual({ maxDepth: 1, allowedAgents: "read_only" });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

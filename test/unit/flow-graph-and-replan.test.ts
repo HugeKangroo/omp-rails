@@ -499,13 +499,15 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
     expect(verdict?.unverified).toEqual(["Aesthetic lighting and camera pacing in out/shot.png"]);
   });
 
-  test("step/replan schemas expose output/when/grant, playbook surfaces flows & distinctBrain, and summarizeRunWriteScope reads writablePaths", () => {
+  test("step/replan schemas expose output/when/grant/workflowz, playbook surfaces flows & distinctBrain, and summarizeRunWriteScope reads writablePaths", () => {
     const stepSchema = buildStepSchema(makeSchemaKit(undefined)) as { properties: Record<string, unknown> };
     expect(stepSchema.properties.output).toBeDefined();
+    expect(stepSchema.properties.workflowz).toBeDefined();
     const replanStepProps = REPLAN_OUTPUT_SCHEMA.optionalProperties.steps.elements.optionalProperties as Record<string, unknown>;
     expect(replanStepProps.when).toBeDefined();
     expect(replanStepProps.grant).toBeDefined();
     expect(replanStepProps.output).toBeDefined();
+    expect(replanStepProps.workflowz).toBeDefined();
 
     const repo = makeGitRepo();
     try {
@@ -540,6 +542,61 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
       ]));
       expect(summarizeRunWriteScope(scopedRun)).toContain("packages/core/**");
       expect(summarizeRunWriteScope(scopedRun)).not.toContain("docs/foo.md");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("canonical .omp/workflowz & workflowz field work across Agent Flow, read-only Agent orchestration, and auditProjectKnowledge", async () => {
+    const repo = makeGitRepo();
+    try {
+      mkdirSync(path.join(repo, ".omp", "flows"), { recursive: true });
+      mkdirSync(path.join(repo, ".omp", "workflowz"), { recursive: true });
+      mkdirSync(path.join(repo, ".omp", "agents"), { recursive: true });
+      writeFileSync(path.join(repo, "AGENTS.md"), "# Agents\n");
+      writeFileSync(path.join(repo, ".omp", "workflowz", "scan.js"), "export const scan = () => 'ok';\n");
+      writeFileSync(path.join(repo, ".omp", "agents", "ro-auditor.md"), [
+        "---",
+        "name: ro-auditor",
+        "description: Read-only architecture auditor using workflowz",
+        "workflowz:",
+        "  - .omp/workflowz/scan.js",
+        "---",
+        "Audit modules read-only via workflowz.",
+      ].join("\n"));
+      writeFileSync(path.join(repo, ".omp", "flows", "arch-scan.md"), [
+        "---",
+        "name: arch-scan",
+        "description: Agent Flow invoking read-only workflowz node",
+        "nodes:",
+        "  - id: scan",
+        "    title: Scan modules",
+        "    goal: Inspect modules read-only",
+        "    mode: read",
+        "    workflowz:",
+        "      - .omp/workflowz/scan.js",
+        "---",
+        "Read-only Agent Flow.",
+      ].join("\n"));
+
+      const loaded = loadProjectFlowTemplate(repo, "arch-scan", true);
+      expect(loaded.nodes[0]!.workflowz).toEqual([".omp/workflowz/scan.js"]);
+      const report = auditProjectKnowledge(repo);
+      expect(report.checkedFlows).toBe(1);
+      expect(report.checkedWorkflows).toBe(1);
+      expect(report.findings).toEqual([]);
+
+      const roStep = buildDagSteps([{ id: "scan", title: "Scan", goal: "Inspect", mode: "read", workflowz: [".omp/workflowz/scan.js"] }])[0]!;
+      expect(roStep.workflowz).toEqual([".omp/workflowz/scan.js"]);
+      const prompt = await buildStepSystemPrompt({
+        pi: { pi: { settings: {} } }, hostCtx: { skills: [] }, settings: DEFAULT_SETTINGS,
+        isProjectTrusted: true, step: roStep, workDir: repo, repoRoot: repo, upstreamSummaries: [],
+        grant: { fs: "read", exec: "probe_or_verify", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } },
+      }, null);
+      expect(prompt).toContain("# Intra-Step Parallelism & Workflowz");
+      expect(prompt).toContain("Configured workflowz scripts");
+      expect(prompt).toContain(".omp/workflowz/scan.js");
+      expect(prompt).toContain('explicit read-only `agent: "scout"` only');
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

@@ -3,7 +3,7 @@ import path from "node:path";
 import { parseCapabilityGrantOverride } from "../core/capability-grant.ts";
 import { MAX_REPLANS_PER_RUN } from "../core/dag-graph.ts";
 import { normalizeDynamicStepInputs } from "../core/flow-loader.ts";
-import { cleanStringList, parseYamlFrontmatter, resolveSafeTargetRealpath } from "../core/paths.ts";
+import { parseWorkflowzList, parseYamlFrontmatter, resolveSafeTargetRealpath } from "../core/paths.ts";
 import { addUsage, normalizeUsageSummary, ZERO_USAGE } from "../core/settings.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { extractContentText } from "../core/tool-observation.ts";
@@ -43,16 +43,17 @@ export function enrichAgentFrontmatter(match: DiscoveredAgentSpec, cwd: string, 
     const fm = parseYamlFrontmatter(readFileSync(match.filePath, "utf8"))?.frontmatter;
     if (!fm) return match;
     const grant = match.grant ?? parseCapabilityGrantOverride(fm.grant, cwd);
-    const workflows = cleanStringList(fm.workflows)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w)) ?? match.workflows;
-    return { ...match, ...(grant ? { grant } : {}), ...(workflows?.length ? { workflows } : {}) };
+    const workflowz = parseWorkflowzList(fm.workflowz, fm.workflows) ?? match.workflowz ?? match.workflows;
+    return { ...match, ...(grant ? { grant } : {}), ...(workflowz?.length ? { workflowz, workflows: workflowz } : {}) };
   } catch (err) { void err; return match; }
 }
 interface NativeSkill { name: string; filePath: string; hide?: boolean; }
-function resolveValidatedWorkflows(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null): string[] {
-  const combined = [...new Set([...(agent?.workflows ?? []), ...(input.step.workflows ?? [])])];
+function resolveValidatedWorkflowz(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null): string[] {
+  const stepWf = input.step.workflowz ?? input.step.workflows ?? [];
+  const combined = [...new Set([...(agent?.workflowz ?? agent?.workflows ?? []), ...stepWf])];
   if (!combined.length) return [];
   if (!input.isProjectTrusted || input.noContextFiles) {
-    if (input.step.workflows?.length) throw new Error("当前会话不允许加载指定的工作流脚本。");
+    if (stepWf.length) throw new Error("当前会话不允许加载指定的工作流脚本。");
     return [];
   }
   for (const wf of combined) {
@@ -67,12 +68,12 @@ export function prepareMethod(input: ExecuteStepTurnInput, agent: DiscoveredAgen
   const { step, hostCtx, pi, isProjectTrusted, noContextFiles } = input;
   const source = agent?.filePath ?? agent?.source;
   const profile = agent?.systemPrompt ?? agent?.prompt ?? "";
-  const workflows = resolveValidatedWorkflows(input, agent);
+  const workflowz = resolveValidatedWorkflowz(input, agent);
   const explicitNames = new Set(step.useSkills ?? []);
   const selected = [...new Set([...(agent?.autoloadSkills ?? []), ...explicitNames])];
   if (!isProjectTrusted || noContextFiles) {
     if (step.useSkills?.length) throw new Error("当前会话不允许采用此前指定的方法。");
-    return { skills: [], profile, output: undefined, workflows };
+    return { skills: [], profile, output: undefined, workflowz, workflows: workflowz };
   }
   const output = agent?.structured ? agent.output : undefined;
   const available: readonly NativeSkill[] | undefined = hostCtx?.skills;
@@ -99,7 +100,7 @@ export function prepareMethod(input: ExecuteStepTurnInput, agent: DiscoveredAgen
       await session.sendCustomMessage({ customType: pi.pi.SKILL_PROMPT_MESSAGE_TYPE, content: message, display: false, details: { name: skill.name, path: details.path } }, { triggerTurn: false });
     }
   }
-  return { skills, profile, output, workflows, load };
+  return { skills, profile, output, workflowz, workflows: workflowz, load };
 }
 export function buildYieldCustomTool(pi: any, outputSchema: unknown) {
   if (outputSchema === undefined || typeof pi?.pi?.YieldTool !== "function") return null;

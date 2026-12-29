@@ -1,6 +1,5 @@
 import { inferStepModeFromGrant } from "./capability-grant.ts";
-import { cleanStringList } from "./paths.ts";
-export { cleanStringList } from "./paths.ts";
+import { cleanStringList, parseWorkflowzList } from "./paths.ts";
 import { HARNESS_TOOL_SET, type ActionRetry, type DeliveryPolicy, type JoinPolicy, type RunState,
   type RunStatus, type StepInput, type StepMode, type StepState, type StepWhenCondition } from "./types.ts";
 const MAX_STEPS_PER_RUN = 24;
@@ -58,7 +57,7 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
   const when = input.when !== undefined ? parseWhenCondition(input.when) : undefined;
   const depList = cleanStringList(input.dependsOn) ?? [];
   if (when && !depList.includes(when.step)) depList.push(when.step);
-  const workflows = cleanStringList(input.workflows)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w));
+  const workflowz = parseWorkflowzList(input.workflowz, input.workflows);
   const agent = trimOpt(input.agent), instructions = trimOpt(input.instructions), model = trimOpt(input.model);
   const handoff = input.handoff && { acceptance: cleanStringList(input.handoff.acceptance), verify: cleanStringList(input.handoff.verify) };
   const retryable = grant?.oneShotIrreversible === true
@@ -68,7 +67,7 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
   const join: JoinPolicy = input.join === "settled" ? "settled" : "all";
   return {
     id, title, goal, mode, ...(kind ? { kind } : {}), ...(when ? { when } : {}), ...(grant ? { grant } : {}),
-    ...(input.output !== undefined ? { output: input.output } : {}), ...(workflows?.length ? { workflows } : {}),
+    ...(input.output !== undefined ? { output: input.output } : {}), ...(workflowz?.length ? { workflowz, workflows: workflowz } : {}),
     dependsOn: [...new Set(depList)], join,
     ...(agent ? { agent } : {}), ...(instructions ? { instructions } : {}), ...(model ? { model } : {}),
     acceptance: cleanStringList(input.acceptance), verify: cleanStringList(input.verify), handoff,
@@ -77,6 +76,9 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
     status: "pending", attempt: 0, changedFiles: [], verifyRuns: [], spentUsd: 0,
   };
 }
+export const stepNeedsIsolation = (s: Pick<StepState, "mode" | "grant" | "workflowz" | "workflows">): boolean =>
+  s.mode !== "read" || Boolean(s.workflowz?.length || s.workflows?.length)
+  || Boolean(s.grant?.exec && s.grant.exec !== "none") || Boolean((s.grant?.delegate?.maxDepth ?? 0) >= 1) || s.grant?.fs === "write";
 function validateStepFields(step: StepState, steps: readonly StepState[]): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);

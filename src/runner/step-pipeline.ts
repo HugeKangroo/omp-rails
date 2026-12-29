@@ -1,6 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import path from "node:path";
-import { collectUpstreamWriteSteps } from "../core/dag-graph.ts";
+import { collectUpstreamWriteSteps, stepNeedsIsolation } from "../core/dag-graph.ts";
+import { agentRequestsIsolation } from "../core/flow-loader.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
 import { SAFE_RUN_ID_RE, safeLstat, toLocalRailUri } from "../core/paths.ts";
@@ -32,7 +33,7 @@ export function prepareStepWorkDir(
   if (step.mode === "action") assertActionPrerequisites(run, step);
   const upstreamWrites = collectUpstreamWriteSteps(step, run.steps);
   const skipCompetingMerge = step.mode === "read" && run.deliveryPolicy === "select" && upstreamWrites.length > 1;
-  const needsIsolation = step.mode !== "read" || Boolean(step.grant?.exec && step.grant.exec !== "none") || step.grant?.fs === "write";
+  const needsIsolation = stepNeedsIsolation(step) || (Boolean(run.baseCommit) && agentRequestsIsolation(run.launchCwd ?? run.cwd, step.agent, isProjectTrusted));
   if (!needsIsolation && (!upstreamWrites.length || skipCompetingMerge)) return { ok: true, workDir: workspace.resolveRunTargetDir(run) };
   workspace.ensureRunWorkspaceBaseline(run, isProjectTrusted, ompSettings);
   if (!run.baseCommit) throw new Error("无法准备执行副本，请指定可隔离的项目目录。");

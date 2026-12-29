@@ -14,7 +14,7 @@ export interface DiscoveredAgentSpec {
   filePath?: string; skills?: string[]; autoloadSkills?: string[]; mcp?: string[]; spawns?: string[] | "*";
   structured?: boolean; output?: unknown; readSummarize?: boolean;
   thinkingLevel?: string; systemPrompt?: string; prompt?: string;
-  grant?: CapabilityGrantOverride; workflows?: string[];
+  grant?: CapabilityGrantOverride; workflowz?: string[]; workflows?: string[];
 }
 export type SteerDeliveryMode = "steer" | "followUp";
 export type SteerHandler = (text: string, mode: SteerDeliveryMode) => Promise<void> | void;
@@ -177,24 +177,28 @@ const STEP_MODE_GUIDANCE: Record<StepMode, string> = {
 };
 const HOST_PATH_GUARD = "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
 function buildWorkflowzPromptBlock(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): string {
-  const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && input.step.mode !== "read";
-  const spawnScope = input.step.mode === "write"
+  const wfList = [...new Set([...(agentSpec?.workflowz ?? agentSpec?.workflows ?? []), ...(input.step.workflowz ?? input.step.workflows ?? [])])];
+  const canExec = input.grant ? input.grant.exec !== "none" : input.step.mode !== "read";
+  const canDelegate = input.grant ? (input.grant.delegate?.maxDepth ?? 0) >= 1 : input.step.mode !== "read";
+  const enableWorkflowz = input.isProjectTrusted && !input.noContextFiles && !input.readOnlyRepair && (canDelegate || (wfList.length > 0 && canExec));
+  const isWritable = input.grant ? input.grant.fs === "write" : input.step.mode === "write";
+  const spawnScope = isWritable
     ? 'prefer read-only `agent: "scout"` while this parent session edits shared/barrel files; omit `agent` only for strictly disjoint leaf-file slices (never `isolated: true`)'
     : 'explicit read-only `agent: "scout"` only (never omit `agent` or pass `isolated`/custom `tools`)';
   const quotaLine = input.innerSubagentQuota && input.innerSubagentQuota >= 1
     ? `Inner subagent budget: up to **M=${input.innerSubagentQuota}** concurrent subagents. `
     : "";
-  const wfList = [...new Set([...(agentSpec?.workflows ?? []), ...(input.step.workflows ?? [])])];
-  const workflowNote = wfList.length && !input.noContextFiles && (input.grant ? input.grant.exec !== "none" : input.step.mode !== "read")
-    ? `Configured inner workflow scripts (\`%load\` in \`eval\`): ${wfList.join(", ")}.`
+  const workflowNote = wfList.length && !input.noContextFiles && canExec
+    ? `Configured workflowz scripts (\`%load\` in \`eval\`): ${wfList.join(", ")}.`
     : "";
   if (!enableWorkflowz) return workflowNote;
   return "# Intra-Step Parallelism & Workflowz\n"
     + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
-    + `- For 2+ independent directories, audit angles, or disjoint leaf slices: `
-    + `inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
-    + "- For programmatic waves or bulk rubric scoring via `eval` "
-    + "(`agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
+    + (canDelegate
+      ? `- For 2+ independent directories, audit angles, or disjoint leaf slices: inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
+      : "")
+    + "- For programmatic phases, waves, or bulk rubric scoring via `eval` "
+    + "(`phase`, `agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
     + "`read` `help://eval/agents` or `help://eval/judge` before first use." + (workflowNote ? `\n- ${workflowNote}` : "");
 }
 export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {

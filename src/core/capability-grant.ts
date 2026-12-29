@@ -125,10 +125,8 @@ function parseToolsOverride(raw: unknown): CapabilityGrant["tools"] | undefined 
   const allowMutatingMcp = typeof toolsRec.allowMutatingMcp === "boolean" ? toolsRec.allowMutatingMcp : undefined;
   if (allow === undefined && deny === undefined && mcpServers === undefined && allowMutatingMcp === undefined) return undefined;
   return {
-    ...(allow !== undefined ? { allow: uniqStrings(allow) } : {}),
-    ...(deny !== undefined ? { deny: uniqStrings(deny) } : {}),
-    ...(mcpServers !== undefined ? { mcpServers: uniqStrings(mcpServers) } : {}),
-    ...(allowMutatingMcp !== undefined ? { allowMutatingMcp } : {}),
+    ...(allow !== undefined ? { allow: uniqStrings(allow) } : {}), ...(deny !== undefined ? { deny: uniqStrings(deny) } : {}),
+    ...(mcpServers !== undefined ? { mcpServers: uniqStrings(mcpServers) } : {}), ...(allowMutatingMcp !== undefined ? { allowMutatingMcp } : {}),
   };
 }
 export function parseCapabilityGrantOverride(raw: unknown, cwd: string): CapabilityGrantOverride | undefined {
@@ -226,14 +224,10 @@ export function intersectCapabilityGrants(parent: CapabilityGrant, child?: Capab
     ? { ...(extRead !== undefined ? { read: extRead } : {}), ...(extWrite !== undefined ? { write: extWrite } : {}) }
     : undefined;
   return {
-    fs, exec, external,
-    ...(parent.oneShotIrreversible || child.oneShotIrreversible ? { oneShotIrreversible: true } : {}),
-    ...(writablePaths !== undefined ? { writablePaths } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}),
-    ...(deniedPaths.length ? { deniedPaths } : {}),
-    ...(externalPaths ? { externalPaths } : {}),
-    uris: intersectGrantUris(parent, child, external),
-    tools: intersectGrantTools(parent, child, external),
+    fs, exec, external, ...(parent.oneShotIrreversible || child.oneShotIrreversible ? { oneShotIrreversible: true } : {}),
+    ...(writablePaths !== undefined ? { writablePaths } : {}), ...(immutablePaths.length ? { immutablePaths } : {}),
+    ...(deniedPaths.length ? { deniedPaths } : {}), ...(externalPaths ? { externalPaths } : {}),
+    uris: intersectGrantUris(parent, child, external), tools: intersectGrantTools(parent, child, external),
     delegate: intersectGrantDelegate(parent, child, readOnlyAgents),
   };
 }
@@ -275,40 +269,55 @@ export function resolveHostConfigCeiling(pi: any, cwd: string, isProjectTrusted:
   });
   return ceiling;
 }
+const maxBy = <T extends string>(a: T, b: T, rank: Record<T, number>): T => (rank[a] >= rank[b] ? a : b);
+function widenPresetForOverrides(base: CapabilityGrant, hasWf: boolean, ...overrides: (CapabilityGrantOverride | undefined)[]): CapabilityGrant {
+  let exec = hasWf && base.exec === "none" ? "probe_or_verify" : base.exec, external = base.external;
+  let local = base.uris?.local ?? "read_shared", maxDepth: number = hasWf && !(base.delegate?.maxDepth) ? 1 : (base.delegate?.maxDepth ?? 0);
+  for (const ov of overrides) {
+    if (ov?.exec) exec = maxBy(exec, ov.exec, EXEC_RANK);
+    if (ov?.external) external = maxBy(external, ov.external, EXT_RANK);
+    if (ov?.uris?.local) local = maxBy(local, ov.uris.local, LOCAL_URI_RANK);
+    if (ov?.delegate?.maxDepth !== undefined) maxDepth = Math.max(maxDepth, ov.delegate.maxDepth);
+  }
+  const allowedAgents = maxDepth === 0 ? [] : (base.fs === "write" ? "*" : "read_only");
+  return {
+    ...base, exec, external, uris: { ...base.uris, local },
+    tools: { ...base.tools, allowMutatingMcp: external === "mutating" },
+    delegate: { ...base.delegate, maxDepth: maxDepth as 0 | 1 | 2, allowedAgents },
+  };
+}
 export function resolveEffectiveStepGrant(input: {
-  pi?: any; cwd: string; isProjectTrusted: boolean; step: Pick<StepInput, "mode" | "retryable" | "grant">;
-  runGrant?: CapabilityGrantOverride; readOnlyRepair?: boolean; immutablePaths?: readonly string[];
-  readOnlyAgents?: ReadonlySet<string>; isolatedWorkspace?: boolean;
+  pi?: any; cwd: string; isProjectTrusted: boolean; step: Pick<StepInput, "mode" | "retryable" | "grant" | "workflowz" | "workflows">;
+  runGrant?: CapabilityGrantOverride; agentGrant?: CapabilityGrantOverride; hasWorkflowz?: boolean;
+  readOnlyRepair?: boolean; immutablePaths?: readonly string[]; readOnlyAgents?: ReadonlySet<string>; isolatedWorkspace?: boolean;
 }): CapabilityGrant {
   const mode = input.step.mode ?? inferStepModeFromGrant(input.step.grant) ?? "write";
   const oneShot = input.step.grant?.oneShotIrreversible === true || (mode === "action" && input.step.retryable === false);
   const ceiling = resolveHostConfigCeiling(input.pi, input.cwd, input.isProjectTrusted, Boolean(input.isolatedWorkspace && mode === "write"));
   const flowBound = intersectCapabilityGrants(ceiling, input.runGrant, input.readOnlyAgents);
-  const base = modeToCapabilityGrant(mode, { readOnlyRepair: input.readOnlyRepair, oneShotIrreversible: oneShot });
-  const stepBound = input.readOnlyRepair
-    ? intersectCapabilityGrants(base, input.step.grant, input.readOnlyAgents)
-    : intersectCapabilityGrants(base, {
-        ...input.step.grant,
-        ...(input.immutablePaths?.length ? { immutablePaths: uniqStrings([...(input.step.grant?.immutablePaths ?? []), ...input.immutablePaths]) } : {}),
-      }, input.readOnlyAgents);
-  const final = intersectCapabilityGrants(flowBound, stepBound, input.readOnlyAgents);
+  const rawBase = modeToCapabilityGrant(mode, { readOnlyRepair: input.readOnlyRepair, oneShotIrreversible: oneShot });
+  const hasWf = Boolean(input.hasWorkflowz || input.step.workflowz?.length || input.step.workflows?.length);
+  const base = input.readOnlyRepair ? rawBase : widenPresetForOverrides(rawBase, hasWf, input.agentGrant, input.step.grant);
+  const withAgent = !input.readOnlyRepair && input.agentGrant ? intersectCapabilityGrants(base, input.agentGrant, input.readOnlyAgents) : base;
+  const stepOverride = !input.readOnlyRepair && input.immutablePaths?.length
+    ? { ...input.step.grant, immutablePaths: uniqStrings([...(input.step.grant?.immutablePaths ?? []), ...input.immutablePaths]) }
+    : input.step.grant;
+  const final = intersectCapabilityGrants(flowBound, intersectCapabilityGrants(withAgent, stepOverride, input.readOnlyAgents), input.readOnlyAgents);
   return {
-    ...final,
-    externalPaths: final.externalPaths ?? { read: [], write: [] },
+    ...final, externalPaths: final.externalPaths ?? { read: [], write: [] },
     uris: { local: final.uris?.local ?? "read_shared", ssh: final.uris?.ssh ?? { read: [], write: [] } },
   };
 }
-export const hasExplicitExternalMutatingGrant = (step?: Pick<StepInput, "grant">, runGrant?: CapabilityGrantOverride, agentGrant?: CapabilityGrantOverride): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
+export const hasExplicitExternalMutatingGrant = (
+  step?: Pick<StepInput, "grant">, runGrant?: CapabilityGrantOverride, agentGrant?: CapabilityGrantOverride,
+): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
 export function resolveReviewerGrant(stepGrant: CapabilityGrant, oneShotIrreversible = false, readOnlyAgents?: ReadonlySet<string>, allowDelegate = false): CapabilityGrant {
   const canDelegate = allowDelegate && !oneShotIrreversible;
   return intersectCapabilityGrants(stepGrant, {
-    fs: "read", writablePaths: [],
-    externalPaths: { read: stepGrant.externalPaths?.read ?? [], write: [] },
+    fs: "read", writablePaths: [], externalPaths: { read: stepGrant.externalPaths?.read ?? [], write: [] },
     uris: { local: "read_shared", ssh: { read: stepGrant.uris?.ssh?.read ?? [], write: [] } },
-    exec: oneShotIrreversible ? "none" : "probe_or_verify",
-    external: "read_only",
-    tools: { allowMutatingMcp: false },
-    delegate: { maxDepth: canDelegate ? 1 : 0, allowedAgents: canDelegate ? "read_only" : [] },
+    exec: oneShotIrreversible ? "none" : "probe_or_verify", external: "read_only",
+    tools: { allowMutatingMcp: false }, delegate: { maxDepth: canDelegate ? 1 : 0, allowedAgents: canDelegate ? "read_only" : [] },
   }, readOnlyAgents);
 }
 const URI_SCHEME_RE = /^[a-z][a-z\d+.-]*:\/\//i;

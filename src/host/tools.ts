@@ -96,8 +96,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     formatApprovalDetails: formatRunApprovalDetails,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Overall objective. Bare goal is ONLY for a single focused task; split 2+ independent tracks/outputs into parallel steps[]."),
-      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/outputs/dimensions (omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[] instead of a shell-only check step). "
+      goal: kit.str("Overall objective. Bare goal (omitting steps) is ONLY for 1 file/module; for 2+ independent output files or subsystems, you MUST pass parallel steps[]."),
+      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/output files/subsystems (1 step per independent deliverable — NEVER pack 2+ distinct output files or subsystems into 1 step; omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[]). "
         + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read',dependsOn:['part-a','part-b']}]."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),

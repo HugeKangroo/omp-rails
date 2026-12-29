@@ -1,11 +1,11 @@
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { EXEC_RANK, EXT_RANK, FS_RANK, intersectCapabilityGrants, modeToCapabilityGrant, parseCapabilityGrantOverride } from "./capability-grant.ts";
 import { buildDagSteps, collectAncestorIds, parseWhenCondition } from "./dag-graph.ts";
-import { asRecord, cleanStringList, normalizeRelPath, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { asRecord, cleanStringList, normalizeRelPath, parseNamedFrontmatter, parseWorkflowzList, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import type { CapabilityGrantOverride, DeliveryPolicy, StepInput, StepState } from "./types.ts";
 const WORKFLOW_EXTS = new Set([".js", ".mjs", ".ts", ".py"]);
-const SAFE_FLOW_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
+const SAFE_FLOW_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, STR_LIST = { elements: { type: "string" } } as const;
 export const REPLAN_OUTPUT_SCHEMA = {
   properties: { summary: { type: "string" } },
   optionalProperties: {
@@ -13,12 +13,10 @@ export const REPLAN_OUTPUT_SCHEMA = {
       elements: {
         properties: { id: { type: "string" }, title: { type: "string" }, goal: { type: "string" } },
         optionalProperties: {
-          kind: { enum: ["step", "replan"] }, mode: { enum: ["read", "check", "action", "write"] },
+          kind: { enum: ["step", "replan"] }, mode: { enum: ["read", "check", "action", "write"] }, grant: {}, output: {},
           when: { properties: { step: { type: "string" } }, optionalProperties: { path: { type: "string" }, equals: {}, notEquals: {}, in: { elements: {} }, exists: { type: "boolean" } } },
-          grant: {}, output: {},
-          dependsOn: { elements: { type: "string" } }, acceptance: { elements: { type: "string" } },
-          verify: { elements: { type: "string" } }, agent: { type: "string" }, instructions: { type: "string" },
-          workflows: { elements: { type: "string" } }, retryable: { type: "boolean" },
+          dependsOn: STR_LIST, acceptance: STR_LIST, verify: STR_LIST, workflowz: STR_LIST, workflows: STR_LIST,
+          agent: { type: "string" }, instructions: { type: "string" }, retryable: { type: "boolean" },
         },
       },
     },
@@ -32,9 +30,9 @@ function normalizeSingleDynamicStep(raw: unknown, cwd: string, idx: number, defa
   const goal = asStr(rec.goal) ?? asStr(rec.title) ?? (id ? `Execute step ${id}` : "");
   const grant = parseCapabilityGrantOverride(rec.grant, cwd);
   const when = rec.when !== undefined ? parseWhenCondition(rec.when) : undefined;
-  const deps = cleanStringList(rec.dependsOn);
+  const deps = cleanStringList(rec.dependsOn), workflowz = parseWorkflowzList(rec.workflowz, rec.workflows);
   const dependsOn = deps ?? (defaultDepId && !when?.step ? [defaultDepId] : undefined);
-  return { ...(rec as unknown as StepInput), id, title, goal, grant, when, dependsOn, workflows: cleanStringList(rec.workflows) };
+  return { ...(rec as unknown as StepInput), id, title, goal, grant, when, dependsOn, workflowz, workflows: workflowz };
 }
 export function normalizeDynamicStepInputs(rawNodes: readonly unknown[], cwd: string, defaultDepId?: string): StepInput[] {
   return rawNodes.map((n, i) => normalizeSingleDynamicStep(n, cwd, i, defaultDepId));
@@ -55,11 +53,9 @@ export function parseFlowMarkdown(text: string, cwd: string): ParsedFlowTemplate
   buildDagSteps(nodes);
   const dp = fm.deliveryPolicy === "select" || fm.deliveryPolicy === "merge" ? fm.deliveryPolicy : undefined;
   return {
-    name, description, grant: parseCapabilityGrantOverride(fm.grant, cwd),
-    acceptance: cleanStringList(fm.acceptance), verify: cleanStringList(fm.verify),
-    ...(dp ? { deliveryPolicy: dp } : {}), nodes,
-    rawNodes: rawList.map((n) => asRecord(n)).filter((n): n is Record<string, unknown> => n !== null),
-    body,
+    name, description, grant: parseCapabilityGrantOverride(fm.grant, cwd), body,
+    acceptance: cleanStringList(fm.acceptance), verify: cleanStringList(fm.verify), ...(dp ? { deliveryPolicy: dp } : {}),
+    nodes, rawNodes: rawList.map((n) => asRecord(n)).filter((n): n is Record<string, unknown> => n !== null),
   };
 }
 export function listProjectFlowSummaries(cwd: string, isProjectTrusted: boolean): Array<{ name: string; description: string }> {
@@ -67,13 +63,20 @@ export function listProjectFlowSummaries(cwd: string, isProjectTrusted: boolean)
   const dir = path.join(cwd, ".omp", "flows"), out: Array<{ name: string; description: string }> = [];
   for (const e of readSortedDirEntries(dir)) {
     if (out.length >= 12 || !e.isFile() || e.isSymbolicLink() || !e.name.toLowerCase().endsWith(".md")) continue;
-    try {
-      const fm = parseYamlFrontmatter(readFileSync(path.join(dir, e.name), "utf8"))?.frontmatter;
-      const name = asStr(fm?.name), description = asStr(fm?.description);
-      if (name && description) out.push({ name, description });
-    } catch (err) { void err; }
+    const fm = parseNamedFrontmatter(readFileSync(path.join(dir, e.name), "utf8"));
+    if (fm) out.push(fm);
   }
   return out;
+}
+export function agentRequestsIsolation(cwd: string, agentName: string | undefined, isProjectTrusted: boolean): boolean {
+  const clean = agentName?.trim().replace(/\.md$/i, "");
+  if (!clean || !isProjectTrusted || !SAFE_FLOW_NAME_RE.test(clean)) return false;
+  const abs = path.join(cwd, ".omp", "agents", `${clean}.md`);
+  if (resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || safeLstat(abs)?.isSymbolicLink() || !existsSync(abs)) return false;
+  try {
+    const fm = parseYamlFrontmatter(readFileSync(abs, "utf8"))?.frontmatter, g = fm ? parseCapabilityGrantOverride(fm.grant, cwd) : undefined;
+    return Boolean(fm && (parseWorkflowzList(fm.workflowz, fm.workflows)?.length || (g?.exec && g.exec !== "none") || (g?.delegate?.maxDepth ?? 0) >= 1 || g?.fs === "write"));
+  } catch (err) { void err; return false; }
 }
 export function loadProjectFlowTemplate(cwd: string, flowName: string, isProjectTrusted: boolean): ParsedFlowTemplate {
   const clean = flowName.trim().replace(/\.md$/i, "");
@@ -124,15 +127,23 @@ function checkWorkflowRefs(cwd: string, rel: string, workflows: readonly string[
     }
   }
 }
+export function checkAgentWorkflowRefs(cwd: string, rel: string, text: string, push: AuditPush): void {
+  try {
+    const fm = parseYamlFrontmatter(text)?.frontmatter;
+    if (fm) checkWorkflowRefs(cwd, rel, parseWorkflowzList(fm.workflowz, fm.workflows), push);
+  } catch (err) { void err; }
+}
 export function auditProjectFlowsAndWorkflows(cwd: string, push: AuditPush): { checkedFlows: number; checkedWorkflows: number } {
   let checkedFlows = 0, checkedWorkflows = 0;
-  const wfDir = path.join(cwd, ".omp", "workflows");
-  for (const e of readSortedDirEntries(wfDir)) {
-    const file = path.join(wfDir, e.name);
-    if (!e.isFile() || e.isSymbolicLink() || !WORKFLOW_EXTS.has(path.extname(e.name).toLowerCase())) continue;
-    checkedWorkflows += 1;
-    const text = readFileSync(file, "utf8"), lines = text.split(/\r?\n/).length, rel = normalizeRelPath(path.relative(cwd, file));
-    if (lines > 400) push("warn", "workflow_oversized", rel, `Workflow script ${rel} has ${lines} lines (limit 400).`, "Split oversized workflow scripts.");
+  for (const sub of ["workflowz", "workflows"]) {
+    const wfDir = path.join(cwd, ".omp", sub);
+    for (const e of readSortedDirEntries(wfDir)) {
+      const file = path.join(wfDir, e.name);
+      if (!e.isFile() || e.isSymbolicLink() || !WORKFLOW_EXTS.has(path.extname(e.name).toLowerCase())) continue;
+      checkedWorkflows += 1;
+      const lines = readFileSync(file, "utf8").split(/\r?\n/).length, rel = normalizeRelPath(path.relative(cwd, file));
+      if (lines > 400) push("warn", "workflow_oversized", rel, `Workflowz script ${rel} has ${lines} lines (limit 400).`, "Split oversized workflowz scripts.");
+    }
   }
   const flowsDir = path.join(cwd, ".omp", "flows");
   for (const e of readSortedDirEntries(flowsDir)) {
@@ -144,20 +155,10 @@ export function auditProjectFlowsAndWorkflows(cwd: string, push: AuditPush): { c
     try {
       const parsed = parseFlowMarkdown(text, cwd);
       checkFlowCeilingAndOverlaps(rel, parsed, push);
-      for (const n of parsed.nodes) checkWorkflowRefs(cwd, rel, n.workflows, push);
+      for (const n of parsed.nodes) checkWorkflowRefs(cwd, rel, n.workflowz ?? n.workflows, push);
     } catch (err) {
       push("error", "flow_invalid_schema", rel, `Invalid flow template ${rel}: ${err instanceof Error ? err.message : String(err)}`);
     }
-  }
-  const agentsDir = path.join(cwd, ".omp", "agents");
-  for (const e of readSortedDirEntries(agentsDir)) {
-    if (!e.isFile() || !e.name.toLowerCase().endsWith(".md")) continue;
-    const file = path.join(agentsDir, e.name), rel = normalizeRelPath(path.relative(cwd, file));
-    try {
-      if (lstatSync(file).isSymbolicLink()) continue;
-      const fm = parseYamlFrontmatter(readFileSync(file, "utf8"))?.frontmatter;
-      if (fm && Array.isArray(fm.workflows)) checkWorkflowRefs(cwd, rel, cleanStringList(fm.workflows), push);
-    } catch (err) { void err; }
   }
   return { checkedFlows, checkedWorkflows };
 }

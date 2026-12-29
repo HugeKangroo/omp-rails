@@ -18,9 +18,9 @@ import {
 } from "./step-prompt.ts";
 export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
-export async function resolveNativeAgentSpec(input: {
-  pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean;
-}): Promise<DiscoveredAgentSpec | null> {
+export async function resolveNativeAgentSpec(
+  input: { pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean },
+): Promise<DiscoveredAgentSpec | null> {
   if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
   try {
     const discovered = await input.pi.pi.discoverAgents(input.cwd);
@@ -213,10 +213,13 @@ function createSharedChildSessionManager(pi: any, hostCtx: any, workDir: string,
   }
   return inMem;
 }
+const hasList = (a?: readonly string[], b?: readonly string[]): boolean => Boolean(a?.length || b?.length);
 const computeRuntimeFlags = (input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, grant: CapabilityGrant, repairLock: boolean) => {
   const allowReviewDelegate = Boolean(agentSpec?.grant?.delegate?.maxDepth);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && (grant.external !== "none" || grant.fs === "write" || Boolean(agentSpec?.mcp?.length));
-  const enableWorkflowz = input.isProjectTrusted && !repairLock && (grant.delegate?.maxDepth ?? 0) >= 1 && (input.noContextFiles !== true || allowReviewDelegate);
+  const hasWf = hasList(agentSpec?.workflowz, agentSpec?.workflows) || hasList(input.step.workflowz, input.step.workflows);
+  const enableWorkflowz = input.isProjectTrusted && !repairLock && ((grant.delegate?.maxDepth ?? 0) >= 1 || (hasWf && grant.exec !== "none"))
+    && (input.noContextFiles !== true || allowReviewDelegate);
   const wantsLsp = grant.fs === "write" || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp") || input.step.requiredTools?.includes("lsp"));
   return { fullOmp, enableWorkflowz, enableLsp: wantsLsp && (fullOmp || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp"))) };
 };
@@ -248,12 +251,15 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
   const allowReviewDelegate = Boolean(agentSpec?.grant?.delegate?.maxDepth);
   const needRo = input.isProjectTrusted && (input.noContextFiles !== true || allowReviewDelegate);
   const roAgents = needRo ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
-  const baseGrant = input.grant ?? resolveEffectiveStepGrant({
-    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
-    step: effectiveInput.step, runGrant: input.runGrant, readOnlyRepair: repairLock,
-    immutablePaths: input.immutablePaths, readOnlyAgents: roAgents, isolatedWorkspace,
-  });
-  const effectiveGrant = agentSpec?.grant ? intersectCapabilityGrants(baseGrant, agentSpec.grant, roAgents) : baseGrant;
+  const baseGrant = input.grant
+    ? (agentSpec?.grant ? intersectCapabilityGrants(input.grant, agentSpec.grant, roAgents) : input.grant)
+    : resolveEffectiveStepGrant({
+        pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
+        step: effectiveInput.step, runGrant: input.runGrant, agentGrant: agentSpec?.grant, hasWorkflowz: hasList(agentSpec?.workflowz, agentSpec?.workflows),
+        readOnlyRepair: repairLock, immutablePaths: input.immutablePaths, readOnlyAgents: roAgents, isolatedWorkspace,
+      });
+  const effectiveGrant = !isolatedWorkspace && effectiveInput.step.mode === "read"
+    ? intersectCapabilityGrants(baseGrant, { exec: "none", delegate: { maxDepth: 0 } }, roAgents) : baseGrant;
   const explicitExternalMutating = input.explicitExternalMutating ?? hasExplicitExternalMutatingGrant(input.step, input.runGrant, agentSpec?.grant);
   const flags = computeRuntimeFlags(input, agentSpec, effectiveGrant, repairLock);
   const agentGrants = flags.enableWorkflowz ? await collectDiscoveredAgentGrants(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
@@ -301,8 +307,8 @@ async function openAndRunAttempt(
     const customTools = [...(allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : []), ...(yieldTool ? [yieldTool] : [])];
     const inMem = createSharedChildSessionManager(input.pi, input.hostCtx, input.workDir, input.localArtifactsDir);
     const promptAgent = agentSpec
-      ? { ...agentSpec, systemPrompt: method.profile, output: effectiveOutputSchema, workflows: method.workflows }
-      : (method.workflows.length ? { name: "step", workflows: method.workflows } : null);
+      ? { ...agentSpec, systemPrompt: method.profile, output: effectiveOutputSchema, workflowz: method.workflowz, workflows: method.workflowz }
+      : (method.workflowz.length ? { name: "step", workflowz: method.workflowz, workflows: method.workflowz } : null);
     const stepPromptBlock = await buildStepSystemPrompt({ ...effectiveInput, grant: effectiveGrant }, promptAgent);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
@@ -362,13 +368,10 @@ async function openAndRunAttempt(
 const formatFallbackNote = (from: string, to: string): string => `所配模型 (${from}) 不可用，已自动回退当前会话模型 (${to})`;
 async function maybeFallbackInfraAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, customPrompt: string | undefined,
-  primaryId: string, host: { model: unknown; id: string; thinking?: string },
-  current: { res: ExecuteStepTurnResult; handle?: StepSessionHandle },
+  primaryId: string, host: { model: unknown; id: string; thinking?: string }, current: { res: ExecuteStepTurnResult; handle?: StepSessionHandle },
 ): Promise<{ res: ExecuteStepTurnResult; handle?: StepSessionHandle }> {
   const { res } = current;
-  if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error) || !host.model || !primaryId || !host.id || primaryId === host.id) {
-    return current;
-  }
+  if (res.outcome !== "error" || res.truncated || !isModelInfraError(res.error) || !host.model || !primaryId || !host.id || primaryId === host.id) return current;
   const safeToRetry = !res.hadExternalSideEffect || input.noContextFiles === true || input.step.mode !== "action" || isStepRetryable(input.step);
   markModelUnavailable(primaryId);
   if (!safeToRetry || input.signal?.aborted) return current;
@@ -389,9 +392,9 @@ export async function executeStepTurn(input: ExecuteStepTurnInput, slot?: StepSe
     if (res.outcome !== "done") await disposeSessionSlot(slot);
     return note && !res.modelFallbackNote ? { ...res, modelFallbackNote: note } : res;
   }
-  const agentSpec = input.reviewerSpec !== undefined ? input.reviewerSpec : await resolveNativeAgentSpec({
-    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent,
-  });
+  const agentSpec = input.reviewerSpec !== undefined
+    ? input.reviewerSpec
+    : await resolveNativeAgentSpec({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: input.step.agent });
   const agentName = input.step.agent?.trim();
   if (input.reviewerSpec === undefined && agentName && !agentSpec) {
     const missingApi = typeof input.pi?.pi?.discoverAgents !== "function" ? "（当前宿主未提供 discoverAgents 接口，拒绝静默回退为普通会话）" : "";

@@ -1,5 +1,6 @@
 import { inferStepModeFromGrant } from "./capability-grant.ts";
-import { assertAcyclicAndBounded, assertValidVerifyCommands, cleanStringList, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
+import { assertAcyclicAndBounded, assertValidVerifyCommands, extendDagSteps, findTerminalModeIds } from "./dag-graph.ts";
+import { cleanStringList } from "./paths.ts";
 import type { ActionRetry, ConflictSources, DeliveryPolicy, RigorMode, RunState, StepInput, StepState, TemplateName } from "./types.ts";
 const EXEC_MODES = new Set(["check", "action", "write"]);
 const WRITE_MODES = new Set(["write"]);
