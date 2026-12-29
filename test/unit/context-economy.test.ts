@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import {
   appendTailBlocksToMessages,
   extractControlPlaneSummary,
@@ -132,7 +133,8 @@ test("filterApprovalDiffPatch and dag_apply preview inline only protected/inputE
   expect(text).toContain("PROTECTED_MARKER");
   expect(text).not.toContain("ORDINARY_ONLY_MARKER");
   expect(text).toContain("_preview.diff");
-  const patchPath = path.join(cwd, ".omp-rails", "reports", scheduler.getRun()!.runId, "_preview.diff");
+  const run = scheduler.getRun()!;
+  const patchPath = resolveLocalUriPath(run.localArtifactsDir, `local://rails/${run.runId}/_preview.diff`)!;
   expect(existsSync(patchPath)).toBe(true);
   expect(readFileSync(patchPath, "utf8")).toContain("ORDINARY_ONLY_MARKER");
 });

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import { checkEvidence } from "../../src/core/deliverable.ts";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../../src/core/templates.ts";
 import {
@@ -258,10 +259,11 @@ describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check m
     expect(run.steps[0]!.status).toBe("passed");
     expect(run.steps[0]!.hadExternalSideEffect).toBeUndefined();
     expect(run.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
-    const receiptLog = readFileSync(run.steps[0]!.receiptPath!, "utf8");
-    expect(receiptLog).toContain("UNEXECUTED [bash] (c-hook)");
-    expect(receiptLog).toContain("UNEXECUTED [submit] (c-schema)");
-    expect(receiptLog).toContain("UNEXECUTED [submit] (c-synth)");
+    const receiptLog = readFileSync(resolveLocalUriPath(run.localArtifactsDir, run.steps[0]!.receiptPath!)!, "utf8");
+    const entries = receiptLog.split("\n").filter((l) => l.trim().startsWith("{")).map((l) => JSON.parse(l));
+    expect(entries.some((e) => e.phase === "unexecuted" && e.tool === "bash" && e.callId === "c-hook")).toBe(true);
+    expect(entries.some((e) => e.phase === "unexecuted" && e.tool === "submit" && e.callId === "c-schema")).toBe(true);
+    expect(entries.some((e) => e.phase === "unexecuted" && e.tool === "submit" && e.callId === "c-synth")).toBe(true);
   });
 
   test("Domain 1 negative: missing tool_execution_end (crash) and non-error end without tool_result remain fail-closed unknown", async () => {
@@ -637,8 +639,8 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       step: { goal: "Read-only SSH check without committing" },
       verifyRuns: [],
     });
-    expect(goal).toContain("FAIL if outputs contradict claims, omit required facts, or lack required evidence");
-    expect(goal).toContain("NEVER FAIL or list internal omp-rails/* snapshot commits under UNVERIFIED");
+    expect(goal).toContain("fail if outputs contradict claims, omit required facts, or lack required evidence");
+    expect(goal).toContain("NEVER fail or list internal omp-rails/* snapshot commits under `unverified`");
     expect(goal).toContain("falsify a degenerate implementation");
 
     const pb = buildPlaybookBlock("rails", null)!;
@@ -1645,7 +1647,10 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
                   setActiveToolsByName: async (next: string[]) => { activeScoped = next; },
                   prompt: async () => {},
                   dispose: async () => {},
-                  messages: [{ role: "assistant", content: [{ type: "text", text: "VERDICT: PASS\nClean." }] }],
+                  messages: [
+                    { role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Clean." } } },
+                    { role: "assistant", content: [{ type: "text", text: "Yielded." }] },
+                  ],
                 },
               };
             },

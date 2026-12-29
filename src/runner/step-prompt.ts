@@ -1,5 +1,5 @@
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
-import { extractMarkdownToc, formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
+import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliverable } from "../core/deliverable.ts";
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { readOptionalText } from "../core/paths.ts";
@@ -62,11 +62,13 @@ export interface ExternalSideEffectEvent {
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
   pi: any; hostCtx: any; settings: RailsSettings;
-  isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null; persist?: () => void;
+  isProjectTrusted: boolean; noContextFiles?: boolean; reviewerSpec?: DiscoveredAgentSpec | null;
+  outputSchema?: unknown; persist?: () => void;
 }
 export interface PlanContext {
   reportPaths?: readonly string[];
   changes?: readonly string[];
+  contractUri?: string; localArtifactsDir?: string;
   runGoal?: string; runContext?: string; userBrief?: string; userBriefPath?: string;
   runAcceptance?: readonly string[]; runVerify?: readonly string[];
 }
@@ -80,8 +82,12 @@ export interface StepTurnRequest extends PlanContext {
   onDirectUserSteer?: (text: string) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
 }
+export interface StructuredTurnOutput {
+  status: "valid" | "invalid"; data?: unknown; error?: string; hasYield: boolean;
+}
 export interface ExecuteStepTurnResult {
   outcome: "done" | "needs_decision" | "loop_stopped" | "aborted" | "error"; assistantText: string; truncated?: boolean;
+  structuredOutput?: StructuredTurnOutput;
   decision?: StepDecisionRequest; error?: string; readPaths?: string[]; hadExternalSideEffect?: boolean;
   modelFallbackNote?: string; usage: UsageSummary;
 }
@@ -98,7 +104,7 @@ const CHILD_CRITICAL_RE = /<critical>\n- Each response MUST advance the task;[\s
 const REVIEWER_HANDOFF = "# 2. Independent Verification\n"
   + "- Audit facts, numbers, citations, acceptance criteria, and diffs directly against workspace files; "
   + "run fast (<5s) non-mutating probes (`bash`/`eval`/`lsp`) only when static evidence leaves an edge case unproven.\n"
-  + "- Output strictly `VERDICT: PASS`, `VERDICT: REVISE`, or `VERDICT: FAIL`.";
+  + '- Submit your final structured verdict via the `yield` tool (`verdict`: `"pass"`, `"revise"`, or `"fail"`, `summary`, `findings`, and optional human-only `unverified`).';
 const CHILD_HANDOFF_BY_MODE: Record<StepMode, string> = {
   write: "# 2. Verify & Hand-off\n"
     + "- Work statically while edits are in flight; after your last edit, run the fastest targeted test/check covering changed behavior and named edge cases "
@@ -226,7 +232,7 @@ export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSp
   ];
   if (customBody) blocks.push(`<agent-profile name="${agentSpec!.name}">\n${customBody}\n</agent-profile>`);
   if (input.step.instructions) blocks.push(`<step-instructions>\n${input.step.instructions}\n</step-instructions>`);
-  if (agentSpec?.output !== undefined) blocks.push(`Return only JSON matching this OMP output schema (JTD or JSON Schema):\n${JSON.stringify(agentSpec.output)}`);
+  if (agentSpec?.output !== undefined) blocks.push(`Submit your structured result via the \`yield\` tool matching the configured output schema (incremental section yields or a complete yield payload):\n${JSON.stringify(agentSpec.output)}`);
   return blocks.join("\n\n");
 }
 function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boolean {
@@ -234,30 +240,28 @@ function hasRepeatedHistoryIssues(history?: readonly RepairRoundRecord[]): boole
   const latest = history.at(-1)!, prev = new Set(history.at(-2)!.issueKeys);
   return latest.issueKeys.some((key) => prev.has(key));
 }
-function formatReceiptPrompt(step: StepState, budget?: InlineBudgetTracker): string | null {
+function formatReceiptPrompt(step: StepState, budget?: InlineBudgetTracker, localRoot?: string): string | null {
   if (step.mode === "check") return null;
-  const inlineText = readOptionalText(step.receiptPath) ?? step.priorReceipt?.trim();
+  const inlineText = readOptionalText(step.receiptPath, localRoot) ?? step.priorReceipt?.trim();
   if (!inlineText && !step.receiptPath && !step.hadExternalSideEffect) return null;
   const baseHead = step.hadExternalSideEffect
     ? "Previous execution output / receipt (one-time external tools ALREADY happened; do NOT repeat external submissions, "
       + "sends, or creates — revise the report, verify read-only, or call need_decision):"
     : "Previous attempt output / receipt (avoid repeating already-completed external actions; revise or fill missing evidence based on this output):";
-  const head = step.receiptPath ? `${baseHead}\nCaptured receipt log (redacted; may be capped on disk): ${step.receiptPath}` : baseHead;
+  const head = step.receiptPath ? `${baseHead}\nCaptured receipt log (redacted; JSONL): ${step.receiptPath}` : baseHead;
   const offload = step.receiptPath
-    ? `Receipt log (${inlineText?.length ?? 0} chars) exceeds single-prompt inline budget; use \`read\` on ${step.receiptPath} to inspect complete entries.`
+    ? `Receipt log (${inlineText?.length ?? 0} chars) exceeds single-prompt inline budget; use \`read\` on ${step.receiptPath} (or \`?q=<jq>\`) to inspect complete entries.`
     : "(no text receipt captured before the earlier attempt ended)";
   return formatInlineOrOffloadBlock(head, inlineText, step.receiptPath, budget, offload);
 }
-function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker): string | null {
+function formatRepairDraftSection(step: StepState, budget?: InlineBudgetTracker, localRoot?: string): string | null {
   const draftPath = step.repair?.draftPath;
-  const draftText = readOptionalText(draftPath) ?? step.repair?.draft?.trim();
+  const draftText = readOptionalText(draftPath, localRoot) ?? step.repair?.draft?.trim();
   if (!draftText && !draftPath) return null;
   const head = "Previous draft (rejected — preserve all already-accurate sections intact and fix ONLY the rejected items "
     + "after re-verifying original sources; do NOT rewrite unrelated verified sections from scratch):";
-  const toc = step.repair?.draftToc?.length ? step.repair.draftToc : (draftText ? extractMarkdownToc(draftText, Infinity) : []);
-  const tocLine = toc.length ? `\nOutline (TOC): ${toc.join(" | ")}` : "";
   const offload = `Full previous draft (${draftText?.length ?? 0} chars) saved at ${draftPath} — exceeds single-prompt inline budget; `
-    + `use \`read\` across the Outline line ranges to inspect and preserve accurate sections.${tocLine}`;
+    + "use `read` with `:start-end` ranges to inspect and preserve accurate sections.";
   return formatInlineOrOffloadBlock(head, draftText, draftPath, budget, offload, true);
 }
 export function assignmentSections(
@@ -267,7 +271,8 @@ export function assignmentSections(
 ): string[] {
   const { step, runGoal, runContext, runAcceptance, runVerify } = input;
   const parts = [`Task goal:\n${step.goal}`];
-  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath, budget);
+  if (input.contractUri) parts.push(`Living task contract (read-only single source of truth): ${input.contractUri}`);
+  const brief = formatUserBriefSection(input.userBrief, input.userBriefPath, budget, input.localArtifactsDir);
   if (brief) parts.push(brief);
   if (input.reportPaths?.length) parts.push(`Cited reports (read-only evidence):\n${input.reportPaths.join("\n")}`);
   if (input.changes?.length) parts.push(`Recheck affected work against current inputs before relying on earlier evidence:\n- ${input.changes.join("\n- ")}`);
@@ -313,7 +318,7 @@ export function buildStepUserPrompt(
     parts.push(`Merge conflicts present — resolve conflict markers (and delete *.omp-conflict-theirs* / .omp-conflicts/* sidecars) in:\n- ${input.step.conflictFiles.join("\n- ")}`);
   }
   if (input.repairFeedback) {
-    const draftSection = formatRepairDraftSection(input.step, budget);
+    const draftSection = formatRepairDraftSection(input.step, budget, input.localArtifactsDir);
     if (draftSection) parts.push(draftSection);
     const negHistory = formatNegativeKnowledgeHistory(input.step.repair?.history);
     if (negHistory) parts.push(negHistory);
@@ -328,7 +333,7 @@ export function buildStepUserPrompt(
         + "verify local dependency source or official docs/known pitfalls (web_search) instead of guessing another workaround:";
     parts.push(`${header}\n${input.repairFeedback}`);
   }
-  const rec = formatReceiptPrompt(input.step, budget); if (rec) parts.push(rec);
+  const rec = formatReceiptPrompt(input.step, budget, input.localArtifactsDir); if (rec) parts.push(rec);
   return parts.join("\n\n");
 }
 const DELTA_LEAD = {

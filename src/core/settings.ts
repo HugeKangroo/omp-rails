@@ -299,18 +299,22 @@ export function modelIdentity(model: unknown): string {
   const provider = typeof m.provider === "string" ? m.provider.trim() : "";
   return provider ? `${provider}/${id}` : id;
 }
+const INFRA_HTTP_STATUSES = new Set([401, 402, 403, 408, 429, 500, 502, 503, 504, 529]);
+const INFRA_ERROR_CODE_RE = /^(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|ERR_NETWORK|RATE_LIMIT|INSUFFICIENT_QUOTA)$/i;
 const MODEL_INFRA_ERROR_RE = new RegExp([
-  "rate[_\\s-]limit|too many requests|overloaded_error|server_error|internal server error",
-  "service[_\\s-]unavailable|bad gateway|gateway timeout|temporarily unavailable",
-  "econnreset|econnrefused|etimedout|enotfound|ehostunreach|enetunreach",
-  "fetch failed|network error|socket hang up|connection reset|tls handshake",
-  "usage_limit_reached|usage limit has been reached|insufficient_quota|quota[_\\s-]exceeded",
-  "exceeded your current quota|billing_hard_limit|credit balance is too low|insufficient balance",
-  "authentication_error|invalid[_\\s-]api[_\\s-]key|api key not found|no api key",
-  "model_not_found|model not found|does not exist or you do not have access",
+  "rate[_\\s-]limit|overloaded|service[_\\s-]unavailable|bad gateway|gateway timeout",
+  "econnreset|econnrefused|etimedout|enotfound|ehostunreach|enetunreach|fetch failed|socket hang up",
+  "usage[_\\s-]limit|insufficient[_\\s-]quota|authentication_error|invalid[_\\s-]api[_\\s-]key|model_not_found",
   "\\b(?:http|status|code|error)\\s*[:=]?\\s*(?:401|402|403|408|429|500|502|503|504|529)\\b",
 ].join("|"), "i");
-export const isModelInfraError = (raw?: string): boolean => Boolean(raw && MODEL_INFRA_ERROR_RE.test(raw));
+export const isModelInfraError = (raw?: unknown): boolean => {
+  if (!raw) return false;
+  if (typeof raw === "string") return MODEL_INFRA_ERROR_RE.test(raw);
+  if (typeof raw !== "object") return false;
+  const r = raw as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
+  const s = typeof r.status === "number" ? r.status : r.statusCode;
+  return (typeof s === "number" && INFRA_HTTP_STATUSES.has(s)) || (typeof r.code === "string" && INFRA_ERROR_CODE_RE.test(r.code)) || (typeof r.message === "string" && MODEL_INFRA_ERROR_RE.test(r.message));
+};
 const MODEL_COOLDOWN_MS = 60_000;
 const unavailableModels = new Map<string, number>();
 export function resetModelAvailabilityCache(): void { unavailableModels.clear(); }

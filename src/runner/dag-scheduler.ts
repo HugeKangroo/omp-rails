@@ -93,7 +93,7 @@ export class DagScheduler {
       prior = this.run;
       const carrySource = this.poolHooks?.multiSlot ? (input.priorRuns?.at(-1) ?? prior) : prior;
       const created = store.createInitialRunState({
-        ...input, sessionId: this.sessionId, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd,
+        ...input, sessionId: this.sessionId, hostCtx: input.runtime.hostCtx, steps, repoRoot: probe.root, launchCwd: input.launchCwd ?? input.cwd,
         isGitRepo: probe.isGitRepo, scopeDir: probe.scopeRel, settings: input.runtime.settings, priorRun: carrySource,
       });
       Object.assign(created, initializeRunWorkspace(probe, created.runId, needsWorkspace, input.runtime.isProjectTrusted));
@@ -138,7 +138,7 @@ export class DagScheduler {
       throw new Error("等待期间计划状态已变更，无法应用该拍板。");
     }
     applyUserBrief(runRef, options?.humanPrompts);
-    const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry, options?.reconciliationDecision);
+    const outcome = store.applyStepDecisionAnswer(runRef, target, trimmed, options?.allowActionRetry, options?.reconciliationDecision, options?.decisionAction);
     if (outcome === "cancel_run") { this.persist(); return this.cancelRun(); }
     if (outcome === "cancelled") { await this.settleAfterStepCancel(runRef, [target]); return runRef; }
     this.persist();

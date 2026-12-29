@@ -36,11 +36,13 @@ const makeReviewPi = () => ({
     isReadOnlyAgent: () => true,
     createAgentSession: async () => ({
       session: {
-        messages: [{ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nOK." }],
+        messages: [{ role: "assistant", stopReason: "stop", content: "OK." }],
         getActiveToolNames: () => ["read"],
         getAllToolNames: () => ["read"],
         setActiveToolsByName: async () => undefined,
-        prompt: async () => undefined,
+        prompt: async function (this: any) {
+          this.messages.unshift({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "OK." } } });
+        },
         dispose: async () => undefined,
       },
     }),

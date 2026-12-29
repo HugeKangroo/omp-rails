@@ -3,6 +3,7 @@ import path from "node:path";
 import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, mergeStepArtifacts } from "../core/deliverable.ts";
 import { collectRunImmutableViolations } from "../core/doc-governance.ts";
+import { isLocalUri, resolveLocalUriPath } from "../core/paths.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
@@ -101,10 +102,13 @@ async function maybeReviewIntegratedCandidate(
   if (!shouldTriggerIntegratedReview(run, passedWrites, verifyDir, changedFiles, effectiveSettings, synthStep, options.isProjectTrusted)) return { ok: true };
   const workerOutput = passedWrites
     .filter((s) => s.summary?.trim())
-    .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}${s.reportToc?.length ? `\nOutline (TOC): ${s.reportToc.join(" | ")}` : ""}`).join("\n\n");
-  const offloaded = offloadMarkdownReport(run.cwd, run.runId, "_integrate", workerOutput);
+    .map((s) => `[${s.id}] ${s.title}:\n${s.summary!.trim()}`).join("\n\n");
+  const offloaded = offloadMarkdownReport(run, "_integrate", workerOutput);
   if (offloaded.offloadError) return { ok: false, reason: `集成复核完整报告落盘失败：${offloaded.offloadError}` };
-  const stagedVisual = passedWrites.flatMap((s) => (s.artifacts?.visual ?? []).filter((p) => path.isAbsolute(p) && existsSync(p)));
+  const stagedVisual = passedWrites.flatMap((s) => (s.artifacts?.visual ?? []).filter((p) => {
+    const abs = isLocalUri(p) ? resolveLocalUriPath(run.localArtifactsDir, p) : (path.isAbsolute(p) ? p : undefined);
+    return Boolean(abs && existsSync(abs));
+  }));
   const artifacts = mergeStepArtifacts(
     classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true),
     stagedVisual.length ? { visual: stagedVisual } : undefined,

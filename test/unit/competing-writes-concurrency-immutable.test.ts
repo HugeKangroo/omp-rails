@@ -284,7 +284,7 @@ describe("Competing parallel writes (deliveryPolicy='select'), maxConcurrency & 
       cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "write", immutablePaths: frozen,
     }).action).toBe("block");
     expect(evaluateToolPolicy({
-      actor: "worker", pi, ev: { toolName: "bash", input: { command: "echo fake > benchmarks/frozen.json" } },
+      actor: "worker", pi, ev: { toolName: "write", input: { path: "benchmarks/frozen.json", content: "fake" } },
       cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "write", immutablePaths: frozen,
     }).action).toBe("block");
     expect(evaluateToolPolicy({

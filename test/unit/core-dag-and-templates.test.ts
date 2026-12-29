@@ -11,7 +11,7 @@ import {
   isLinearPlan,
   projectRunStatus,
 } from "../../src/core/dag-graph.ts";
-import { classifyDeliverableArtifacts, extractMarkdownToc, formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
+import { classifyDeliverableArtifacts, formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
 import { expandTemplateSteps } from "../../src/core/templates.ts";
 import { buildStepUserPrompt } from "../../src/runner/step-prompt.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
@@ -189,26 +189,7 @@ describe("core/templates & dag-graph", () => {
     }])).toThrow(/max 20/);
   });
 
-  test("extracts deterministic Markdown TOC, classifies multimodal artifacts safely & supports domain-neutral swarm_explore branchMode", () => {
-    const md = [
-      "# Scene Overview",
-      "Intro paragraph.",
-      "````md",
-      "~~~",
-      "# Fake Fenced Heading",
-      "````",
-      "## C# Lighting Pass ##",
-      "Key light at 45 deg.",
-      "### Notes",
-      "Check skin tones.",
-    ].join("\n");
-    expect(extractMarkdownToc(md)).toEqual([
-      "L1-L6 # Scene Overview",
-      "L7-L8 ## C# Lighting Pass",
-      "L9-L10 ### Notes",
-    ]);
-    expect(extractMarkdownToc("plain text without headings")).toEqual([]);
-
+  test("classifies multimodal artifacts via binary NUL probe safely & supports domain-neutral swarm_explore branchMode", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-deliv-"));
     try {
       mkdirSync(path.join(dir, "renders"), { recursive: true });
@@ -217,14 +198,14 @@ describe("core/templates & dag-graph", () => {
       writeFileSync(path.join(dir, "renders", "shot.png"), "png");
       writeFileSync(path.join(dir, "renders", "Final Render 01.png"), "png2");
       writeFileSync(path.join(dir, "renders", "Bank Statement.pdf"), "pdf");
-      writeFileSync(path.join(dir, "assets", "hero.glb"), "glb");
-      writeFileSync(path.join(dir, "assets", "Prop.uasset"), "uasset");
-      writeFileSync(path.join(dir, "clips", "cut.avi"), "avi");
+      writeFileSync(path.join(dir, "assets", "hero.glb"), "glTF\0");
+      writeFileSync(path.join(dir, "assets", "Prop.uasset"), "\0uasset");
+      writeFileSync(path.join(dir, "clips", "cut.avi"), "RIFF\0AVI");
 
       const artifacts = classifyDeliverableArtifacts(
         dir,
         ["renders/shot.png", "renders/deleted.png", "../outside.png", "README.md"],
-        "Preview `renders/Final Render 01.png`, [Statement](renders/Bank%20Statement.pdf), mesh `assets/hero.glb`, asset assets/Prop.uasset, clip clips/cut.avi, missing `renders/ghost.png`, escape `../evil.png`.",
+        "Preview `renders/Final Render 01.png`, [Statement](renders/Bank%20Statement.pdf), mesh `assets/hero.glb`, asset `assets/Prop.uasset`, clip `clips/cut.avi`, missing `renders/ghost.png`, escape `../evil.png`.",
       );
       expect(artifacts).toEqual({
         visual: ["renders/Bank Statement.pdf", "renders/Final Render 01.png", "renders/shot.png"],
@@ -236,14 +217,13 @@ describe("core/templates & dag-graph", () => {
         id: "render",
         title: "Render Pass",
         summary: "Preview ready.",
-        reportPath: "/tmp/render.md",
-        reportToc: ["L1-L6 # Scene Overview"],
+        reportPath: "local://rails/r1/render.md",
         artifacts,
       });
-      expect(formatted).toContain("Full report: /tmp/render.md");
-      expect(formatted).toContain("Outline (TOC): L1-L6 # Scene Overview");
+      expect(formatted).toContain("Full report: local://rails/r1/render.md");
+      expect(formatted).toContain(":start-end");
       expect(formatted).toContain("Visual artifacts (inspect directly via `read`): renders/Bank Statement.pdf, renders/Final Render 01.png, renders/shot.png");
-      expect(formatted).toContain("3D/Media/Game binary artifacts: assets/Prop.uasset, assets/hero.glb, clips/cut.avi");
+      expect(formatted).toContain("Binary/media artifacts: assets/Prop.uasset, assets/hero.glb, clips/cut.avi");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

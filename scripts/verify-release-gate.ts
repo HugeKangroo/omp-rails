@@ -34,6 +34,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { auditProjectKnowledge } from "../src/core/knowledge-audit.ts";
+import { resolveLocalUriPath } from "../src/core/paths.ts";
 import type { StepState } from "../src/core/types.ts";
 import { checkViewer, clips, localViewer } from "./cut-marker-fixture.ts";
 
@@ -78,6 +79,15 @@ function sseToolCall(callId: string, name: string, args: Record<string, unknown>
     }, null) + chunk({}, "tool_calls") + "data: [DONE]\n\n",
     { headers: { "Content-Type": "text/event-stream" } },
   );
+}
+
+let yieldCallSeq = 0;
+function sseReviewYield(
+  verdict: "pass" | "revise" | "fail",
+  summary: string,
+  extra?: { findings?: Array<{ title: string; detail: string }>; unverified?: string[] },
+): Response {
+  return sseToolCall(`yield-ok-${++yieldCallSeq}`, "yield", { data: { verdict, summary, ...extra } });
 }
 
 function msgText(m: ChatMsg): string {
@@ -140,6 +150,9 @@ async function runOmpScenario(input: {
       const last = msgs.at(-1);
       if (last?.role === "user" && msgText(last).includes("17 times 23")) {
         return sseText("391");
+      }
+      if (last?.role === "tool" && String(last.tool_call_id ?? "").startsWith("yield-ok-")) {
+        return sseText("Done.");
       }
       reqTrace.push(`#${reqTrace.length + 1} sys=${sys.slice(0, 60).replace(/\n/g, " ")} | lastRole=${last?.role} | last=${msgText(last ?? {}).slice(0, 110).replace(/\n/g, " ")}`);
       return await input.onRequest(body);
@@ -454,7 +467,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           return sseToolCall("rev-probe-1", "bash", { command: "cat result.txt && printf scratch > .blind-probe.tmp" });
         }
         if (msgText(last).trim() === "ok") reviewProbeSawOk = true;
-        return sseText("VERDICT: PASS\nVerified result.txt and AGENTS.md cleanly.");
+        return sseReviewYield("pass", "Verified result.txt and AGENTS.md cleanly.");
       }
       if (isChildSession(msgs)) {
         if (msgs.map(msgText).join("\n").includes("Verbatim human user request") && msgs.map(msgText).join("\n").includes("帮我生成 result.txt")) {
@@ -667,7 +680,7 @@ async function checkDirtyGitDelivery() {
       const last = messages.at(-1);
       if (isBlindReviewSession(messages)) {
         reviews++;
-        return sseText("VERDICT: PASS\nThe change preserves the existing line.");
+        return sseReviewYield("pass", "The change preserves the existing line.");
       }
       if (isChildSession(messages)) {
         if (last?.role === "tool") return sseText("Updated shared.txt");
@@ -730,7 +743,7 @@ async function scenario3ParallelMerge(): Promise<void> {
       if (isBlindReviewSession(msgs)) {
         const prompt = msgs.map(msgText).join("\n");
         if (prompt.includes("branch_a.txt") && prompt.includes("branch_b.txt")) reviewedBothFiles = true;
-        return sseText("VERDICT: PASS\nBoth branch outputs match their target files.");
+        return sseReviewYield("pass", "Both branch outputs match their target files.");
       }
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Done branch edit.");
@@ -828,7 +841,7 @@ async function scenario4DynamicExtend(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
-      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nFollow-up matches the requested output.");
+      if (isBlindReviewSession(msgs)) return sseReviewYield("pass", "Follow-up matches the requested output.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Extended step finished.");
         if (msgText(msgs[0] ?? {}).includes("mode: check") || msgText(msgs[0] ?? {}).includes("mode: read")) return sseText("Found target file README.md.");
@@ -903,7 +916,7 @@ async function scenario5NeedDecisionAndResume(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
-      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nDraft and JSON configuration match the answer.");
+      if (isBlindReviewSession(msgs)) return sseReviewYield("pass", "Draft and JSON configuration match the answer.");
       if (isChildSession(msgs)) {
         const answered = msgs.some(m => msgText(m).includes(answer));
         if (last?.role === "tool") {
@@ -1007,7 +1020,7 @@ async function scenario6CustomAgentAndAudit(): Promise<void> {
         const hasBrief = prompt.includes("USD 31") && prompt.includes("禁止发送") && prompt.includes("方案 1") && !prompt.includes("体检项目知识库");
         if (isBlindReviewSession(msgs)) {
           reviewBrief = hasBrief;
-          return sseText("VERDICT: PASS\nChecked.");
+          return sseReviewYield("pass", "Checked.");
         }
         workerBrief = hasBrief;
         if (msgText(msgs[0] ?? {}).includes("CUSTOM_CHECKER_SENTINEL_V2")) sawCustomAgentProfile = true;
@@ -1115,8 +1128,8 @@ async function checkReviewPolicy(mode: "assist" | "strict_coordinator", rigor: "
     onRequest({ messages = [] }) {
       if (isBlindReviewSession(messages)) {
         reviews++;
-        if (reject) return sseText("VERDICT: FAIL\n- Required source not provided.");
-        return sseText("VERDICT: PASS\nVerified.");
+        if (reject) return sseReviewYield("fail", "Required source not provided.", { findings: [{ title: "Missing source", detail: "Required source not provided." }] });
+        return sseReviewYield("pass", "Verified.");
       }
       if (isChildSession(messages)) return sseText("Dates match the source.");
       const last = messages.at(-1);
@@ -1171,7 +1184,7 @@ async function scenario8StrictCoordinator(): Promise<void> {
       if (isBlindReviewSession(messages)) {
         assert.ok(messages.some(m => msgText(m).includes(approved)));
         checks++;
-        return sseText("结论：通过\n已对照材料。");
+        return sseReviewYield("pass", "已对照材料。");
       }
       if (isChildSession(messages)) return sseText(approved);
       if (isBgWakeup(last)) return sseText("主会话保留自己的简要答复");
@@ -1191,7 +1204,7 @@ async function scenario8StrictCoordinator(): Promise<void> {
     name: "s8-read-rejected", mode: "strict_coordinator", rigor: "balanced",
     onRequest({ messages = [] }) {
       const last = messages.at(-1);
-      if (isBlindReviewSession(messages)) return sseText("VERDICT: FAIL\n- 无法从原文复现结论");
+      if (isBlindReviewSession(messages)) return sseReviewYield("fail", "无法从原文复现结论", { findings: [{ title: "证据不足", detail: "无法从原文复现结论" }] });
       if (isChildSession(messages)) return sseText("尚无证据的回答");
       if (isBgWakeup(last)) return sseText("缺少原文依据，无法复现。");
       if (last?.role === "tool") return sseText("正在核查。");
@@ -1282,7 +1295,7 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
     onRequest(body) {
       const msgs = body.messages ?? [];
       const last = msgs.at(-1);
-      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nThe note contains the requested draft.");
+      if (isBlindReviewSession(msgs)) return sseReviewYield("pass", "The note contains the requested draft.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Wrote note.txt.");
         return sseToolCall("c-note", "write", { path: "note.txt", content: "draft\n" });
@@ -1362,14 +1375,14 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         if (allText.includes("zero-history independent reviewer")) {
           if (allText.includes("Edit non-git doc and binary")) {
             nonGitReview = allText.includes("notes.md") && allText.includes("data.bin");
-            return sseText("VERDICT: PASS\nNon-Git CoW deliverable verified cleanly.");
+            return sseReviewYield("pass", "Non-Git CoW deliverable verified cleanly.");
           }
-          if (allText.includes("Update PDF attachment")) return sseText("VERDICT: PASS\nAttachment bytes updated.");
+          if (allText.includes("Update PDF attachment")) return sseReviewYield("pass", "Attachment bytes updated.");
           if (allText.includes("Read-only non-git survey")) {
             const invRevTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
             for (const probe of ["bash", "eval"]) assert.ok(invRevTools.includes(probe), `investigate (check) blind review must expose ${probe}`);
             for (const mut of ["edit", "write"]) assert.ok(!invRevTools.includes(mut), `investigate (check) blind review must exclude ${mut}`);
-            return sseText("VERDICT: PASS\nNon-Git investigate (mode=check) survey verified cleanly.");
+            return sseReviewYield("pass", "Non-Git investigate (mode=check) survey verified cleanly.");
           }
           const actRevTools = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           for (const mut of ["bash", "eval", "edit", "write"]) assert.ok(!actRevTools.includes(mut), `action blind review must exclude ${mut}`);
@@ -1378,9 +1391,9 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
           if (actionReviewCount >= 2 && allText.includes("Captured external execution receipt") && allText.includes("EXT-42")) actionReviewSawReceipt = true;
           const deliverablePart = allText.split("Worker deliverable / report:")[1] ?? allText;
           if (deliverablePart.includes("中文地址")) {
-            return sseText("VERDICT: FAIL\n- Address must be English/Pinyin per acceptance.");
+            return sseReviewYield("fail", "Address must be English/Pinyin per acceptance.", { findings: [{ title: "Language mismatch", detail: "Address must be English/Pinyin per acceptance." }] });
           }
-          return sseText("VERDICT: PASS\nDeliverable matches English/Pinyin acceptance.\nUNVERIFIED:\n- Visual page layout requires human visual confirmation");
+          return sseReviewYield("pass", "Deliverable matches English/Pinyin acceptance.", { unverified: ["Visual page layout requires human visual confirmation"] });
         }
         if (allText.includes("Edit non-git doc and binary")) {
           if (last?.role === "tool") return sseText("Updated notes.md and data.bin inside isolated CoW workspace.");
@@ -1414,6 +1427,8 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
             "- District and Municipality: Pudong New Area, Shanghai Municipality, Postal Code 200120, People's Republic of China.",
             "- Submission Status: Draft saved cleanly on the remote portal without touching any local workspace files.",
             "- Remaining Scope: Subjective visual layout, button spacing, and print preview alignment still require human visual confirmation.",
+            "- Evidence Trail: Verified field mapping, transliteration table, postal format, and draft receipt EXT-42 against the verbatim submission brief and read-only session logs.",
+            "- Follow-up Check: Confirmed zero local file modifications occurred during the external draft update and no duplicate submission was attempted during report formatting repair.",
           ].join("\n"));
         }
         return sseText("Read-only non-Git survey complete.");
@@ -1540,14 +1555,22 @@ async function scenario9HeadlessAndNonGitFailClosed(): Promise<void> {
         `action step must persist UNVERIFIED items, got: ${JSON.stringify(finalActionState.steps?.[0]?.reviewResult)}`,
       );
       assert.ok(
-        typeof finalActionState.steps?.[0]?.reportPath === "string" && existsSync(finalActionState.steps[0].reportPath),
-        "long action deliverable must offload reportPath to disk",
+        typeof finalActionState.steps?.[0]?.reportPath === "string"
+          && finalActionState.steps[0].reportPath.startsWith("local://rails/")
+          && existsSync(resolveLocalUriPath(finalActionState.localArtifactsDir, finalActionState.steps[0].reportPath)!),
+        `long action deliverable must offload local://rails/ reportPath to disk, got: ${JSON.stringify(finalActionState.steps?.[0]?.reportPath)}`,
       );
       assert.ok(
-        Array.isArray(finalActionState.steps?.[0]?.reportToc)
-          && finalActionState.steps[0].reportToc.some((h: string) => h.includes("# Delivery Summary"))
-          && finalActionState.steps[0].reportToc.some((h: string) => h.includes("## Verified Fields")),
-        `long action deliverable must persist reportToc, got: ${JSON.stringify(finalActionState.steps?.[0]?.reportToc)}`,
+        typeof finalActionState.contractUri === "string"
+          && finalActionState.contractUri.startsWith("local://rails/")
+          && existsSync(resolveLocalUriPath(finalActionState.localArtifactsDir, finalActionState.contractUri)!),
+        `run must persist living local://rails/ contract.md, got: ${JSON.stringify(finalActionState.contractUri)}`,
+      );
+      assert.ok(
+        typeof finalActionState.steps?.[0]?.receiptPath === "string"
+          && finalActionState.steps[0].receiptPath.endsWith(".receipts.jsonl")
+          && existsSync(resolveLocalUriPath(finalActionState.localArtifactsDir, finalActionState.steps[0].receiptPath)!),
+        `action step must persist local://rails/ .receipts.jsonl, got: ${JSON.stringify(finalActionState.steps?.[0]?.receiptPath)}`,
       );
       assert.equal(actionInitialToolNames.includes("bash"), true, `action child must keep bash, got: ${actionInitialToolNames.join(",")}`);
       assert.equal(actionInitialToolNames.includes("eval"), true, `action child must keep eval/browser, got: ${actionInitialToolNames.join(",")}`);
@@ -1819,7 +1842,7 @@ async function scenario11AssistProtectedBoundary(): Promise<void> {
       const last = msgs.at(-1);
       const sys = msgText(msgs[0] ?? {});
       const toolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
-      if (isBlindReviewSession(msgs)) return sseText("VERDICT: PASS\nProtected AGENTS.md verified.");
+      if (isBlindReviewSession(msgs)) return sseReviewYield("pass", "Protected AGENTS.md verified.");
       if (isChildSession(msgs)) {
         if (last?.role === "tool") return sseText("Updated AGENTS.md in CoW workspace.");
         return sseToolCall("c-s11-ag", "write", { path: "AGENTS.md", content: "# Managed Rules\n" });
@@ -1989,8 +2012,9 @@ async function scenario12ParallelDecisions(partial = false): Promise<void> {
           reviewedBrief = hasBrief(prompt);
           return sseToolCall("review", "read", { path: "cuts.html" });
         }
-        return sseText(text.includes("marks.onchange") && text.includes(JSON.stringify(clips[1]))
-          ? "VERDICT: PASS\nLocal viewer and sample match." : "VERDICT: FAIL\nViewer or sample missing.");
+        return text.includes("marks.onchange") && text.includes(JSON.stringify(clips[1]))
+          ? sseReviewYield("pass", "Local viewer and sample match.")
+          : sseReviewYield("fail", "Viewer or sample missing.", { findings: [{ title: "Missing artifact", detail: "Viewer or sample missing." }] });
       }
       if (isChildSession(msgs)) {
         if (sys.includes('"分析"')) {
@@ -2172,7 +2196,9 @@ async function scenario13SpecialistSkill(): Promise<void> {
         reads.push(last.tool_call_id ?? "");
         if (review) {
           const valid = sample === JSON.stringify(clips[1]) && prompt.includes("cuts=[5,8]");
-          return sseText(valid ? "VERDICT: PASS\nFrame marks match." : "VERDICT: FAIL\nCheck the flash.");
+          return valid
+            ? sseReviewYield("pass", "Frame marks match.")
+            : sseReviewYield("fail", "Check the flash.", { findings: [{ title: "Frame mismatch", detail: "Check the flash." }] });
         }
         const frames = JSON.parse(sample) as number[];
         const threshold = Number(prompt.match(/Use delta > (\d+)/)?.[1]);
@@ -2257,7 +2283,9 @@ async function scenario14MethodReuse(): Promise<void> {
           const rows = [...msgText(last).matchAll(/((?:old|new)[A-Z]) (ERR|FAIL|OK)/g)];
           if (review) {
             const valid = rows.map(row => row[0]).join("\n") === log && prompt.includes(expected);
-            return sseText(valid ? "VERDICT: PASS" : "VERDICT: FAIL\nCheck the last event per job.");
+            return valid
+              ? sseReviewYield("pass", "PASS")
+              : sseReviewYield("fail", "Check the last event per job.", { findings: [{ title: "Retry bug", detail: "Check the last event per job." }] });
           }
           const failure = prompt.match(/Failure code = (\w+)\./)?.[1];
           const final = new Map(rows.map(row => [row[1], row[2]]));
@@ -2309,9 +2337,9 @@ async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
       if (isBlindReviewSession(msgs)) {
         if (all.includes("Verify deliverable locally")) {
           checkReviewSawDeterministicChecks = all.includes("executed deterministically by the harness on this exact snapshot");
-          return sseText("VERDICT: PASS\nIndependent check passed.");
+          return sseReviewYield("pass", "Independent check passed.");
         }
-        return sseText("VERDICT: PASS\nBuild passed.\nUNVERIFIED:\n- Needs independent local runtime check");
+        return sseReviewYield("pass", "Build passed.", { unverified: ["Needs independent local runtime check"] });
       }
       if (isChildSession(msgs)) {
         if (sys.includes("(mode: check)")) {
@@ -2392,9 +2420,10 @@ async function scenario15DomainsLifecycleAndCheckMode(): Promise<void> {
       assert.equal(run.status, "completed", `pre-execution block in action must roll back inFlight instead of waiting_decision, got ${run.status}`);
       assert.equal(run.steps[0]?.status, "passed");
       assert.equal(run.steps[0]?.externalOutcomeUnconfirmed, undefined);
-      const log = readFileSync(run.steps[0]!.receiptPath, "utf8");
-      assert.ok(log.includes("UNEXECUTED [bash] (act-blocked)"), `receipt log must record UNEXECUTED rollback, got:\n${log}`);
-      assert.ok(log.includes("OK [bash] (act-ok)"), `receipt log must record subsequent real call, got:\n${log}`);
+      const log = readFileSync(resolveLocalUriPath(run.localArtifactsDir, run.steps[0]!.receiptPath)!, "utf8");
+      const entries = log.split("\n").filter((l) => l.trim().startsWith("{")).map((l) => JSON.parse(l));
+      assert.ok(entries.some((e) => e.phase === "unexecuted" && e.tool === "bash" && e.callId === "act-blocked"), `receipt log must record unexecuted rollback, got:\n${log}`);
+      assert.ok(entries.some((e) => e.phase === "result" && e.tool === "bash" && e.callId === "act-ok" && e.ok === true), `receipt log must record subsequent real call, got:\n${log}`);
     },
   });
   console.log("  ✓ Scenario 15: real OMP pre-execution hook rollback, write eval isolation, and mode=check after upstream unverified");
@@ -2465,7 +2494,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
             return sseToolCall("s16-rev-inv", "bash", { command: "sh .venv/bin/metric_calc.sh data/sample_metrics.csv" });
           }
           if (msgText(last).trim() === "3") invReviewerProbedCsv = true;
-          return sseText("VERDICT: PASS\nVerified 3 records in bridged gitignored dataset via .venv script.");
+          return sseReviewYield("pass", "Verified 3 records in bridged gitignored dataset via .venv script.");
         }
         if (all.includes("Build metric_engine.sh")) {
           if (last?.role !== "tool") {
@@ -2473,32 +2502,32 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           }
           if (msgText(last).includes("DIV_ZERO")) {
             engineReviewerFalsifiedBug = true;
-            return sseText("VERDICT: FAIL\n- Empty input triggers DIV_ZERO; handle empty input cleanly with exit 0 and EMPTY_OK.");
+            return sseReviewYield("fail", "Empty input triggers DIV_ZERO; handle empty input cleanly with exit 0 and EMPTY_OK.", { findings: [{ title: "DIV_ZERO", detail: "Empty input triggers DIV_ZERO; handle empty input cleanly with exit 0 and EMPTY_OK." }] });
           }
-          return sseText("VERDICT: PASS\nEmpty input falsification probe passed cleanly.");
+          return sseReviewYield("pass", "Empty input falsification probe passed cleanly.");
         }
         if (all.includes("Generate metrics_summary.md")) {
-          return sseText("VERDICT: PASS\nSummary matches 3 services.");
+          return sseReviewYield("pass", "Summary matches 3 services.");
         }
         if (all.includes("Cross-check merged telemetry outputs")) {
-          return sseText("VERDICT: PASS\nIndependent check step verified.");
+          return sseReviewYield("pass", "Independent check step verified.");
         }
         if (all.includes("集成复核") || (all.includes("metric_engine.sh") && all.includes("metrics_summary.md"))) {
           integratedReviewRan = true;
-          return sseText("VERDICT: PASS\nIntegrated parallel deliverables verified.");
+          return sseReviewYield("pass", "Integrated parallel deliverables verified.");
         }
         if (all.includes("Update SPEC.md v2")) {
-          return sseText("VERDICT: PASS\nSPEC.md v2 matches empty-input rule.");
+          return sseReviewYield("pass", "SPEC.md v2 matches empty-input rule.");
         }
         if (all.includes("Update .omp/plugin-overrides.json")) {
-          return sseText("VERDICT: PASS\nOverrides config JSON verified.");
+          return sseReviewYield("pass", "Overrides config JSON verified.");
         }
         if (all.includes("Retryable status ping")) {
           return all.includes("STATUS_PING_OK")
-            ? sseText("VERDICT: PASS\nPing receipt STATUS_PING_OK verified.")
-            : sseText("VERDICT: FAIL\n- Receipt shows transient_502 without STATUS_PING_OK; retry the status ping.");
+            ? sseReviewYield("pass", "Ping receipt STATUS_PING_OK verified.")
+            : sseReviewYield("fail", "Receipt shows transient_502 without STATUS_PING_OK; retry the status ping.", { findings: [{ title: "transient_502", detail: "Receipt shows transient_502 without STATUS_PING_OK; retry the status ping." }] });
         }
-        return sseText("VERDICT: PASS\nAction deliverable verified.");
+        return sseReviewYield("pass", "Action deliverable verified.");
       }
 
       if (isChildSession(msgs)) {

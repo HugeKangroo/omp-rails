@@ -78,7 +78,8 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
               prompt: async (promptText: string) => {
                 if (isReview) {
                   seenReviewBriefs.push(promptText);
-                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nVerified updated constraint." }], usage });
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Verified updated constraint." } } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Yielded." }], usage });
                   return;
                 }
                 startedWorker.resolve();
@@ -312,7 +313,9 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
           const isReview = String(opts.agentId).includes("-review");
           return {
             session: {
-              messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: isReview ? "VERDICT: PASS\nAll good." : "done" }], usage }],
+              messages: isReview
+                ? [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "All good." } } }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Yielded." }], usage }]
+                : [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "done" }], usage }],
               getActiveToolNames: () => ["read", "edit"],
               setActiveToolsByName: async () => undefined,
               subscribe: () => () => undefined,
@@ -415,7 +418,8 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
                 if (isReview) {
                   seenReviewBriefs.push(promptText);
                   emit({ type: "message_end", message: { role: "user", content: [{ type: "text", text: "accidental reviewer user msg" }] } });
-                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nChecked direct steer." }], usage });
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Checked direct steer." } } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Yielded." }], usage });
                   return;
                 }
                 workerPromptText = promptText;

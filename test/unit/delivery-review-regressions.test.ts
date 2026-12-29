@@ -9,7 +9,8 @@ import { expandTemplateSteps } from "../../src/core/templates.ts";
 import railsExtension from "../../src/entry.ts";
 import { buildPlaybookBlock } from "../../src/host/playbook.ts";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
-import { buildBlindReviewGoal, parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
+import { assembleBlindReviewVerdict, buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler, runStateFilePath } from "../../src/runner/dag-scheduler.ts";
 import { collectRunUnverifiedNotes, formatDeliveryReport } from "../../src/runner/run-store.ts";
 import { buildStepUserPrompt } from "../../src/runner/step-prompt.ts";
@@ -210,7 +211,7 @@ describe("F6-F11 delivery & review regressions", () => {
                   usage,
                 };
               }
-              return { outcome: "done" as const, assistantText: `Price agreed.\n${"detail ".repeat(110)}`, usage };
+              return { outcome: "done" as const, assistantText: `Price agreed.\n${"detail ".repeat(200)}`, usage };
             }
             const file = step.id === "A" ? "en.txt" : "cn.txt";
             writeFileSync(path.join(workDir, file), "USD 29\n");
@@ -227,8 +228,8 @@ describe("F6-F11 delivery & review regressions", () => {
             const conflict = prompt.includes("USD 31") && prompt.includes("USD 29");
             return {
               result: conflict
-                ? parseBlindReviewVerdict("VERDICT: FAIL\n- Price mismatch: human chose USD 31 but files wrote USD 29")
-                : parseBlindReviewVerdict("VERDICT: PASS\nLooks ok"),
+                ? assembleBlindReviewVerdict({ verdict: "fail", summary: "Price mismatch: human chose USD 31 but files wrote USD 29" })!
+                : assembleBlindReviewVerdict({ verdict: "pass", summary: "Looks ok" })!,
               usage,
             };
           },
@@ -296,7 +297,7 @@ describe("F6-F11 delivery & review regressions", () => {
             writeFileSync(path.join(workDir, `${step.id}.txt`), "31\n");
             return { outcome: "done", assistantText: `updated ${step.id}`, usage };
           },
-          reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: PASS\nAll match."), usage }),
+          reviewStep: async () => ({ result: assembleBlindReviewVerdict({ verdict: "pass", summary: "All match." })!, usage }),
         },
       });
       await s.waitForIdle();
@@ -530,7 +531,7 @@ describe("F6-F11 delivery & review regressions", () => {
       step: { goal: "Check action", mode: "action", receiptPath: "/tmp/r.receipt.log", priorReceipt: "[bash] ok" },
       verifyRuns: [],
     });
-    expect(reviewPrompt).toContain("Receipt log (may be truncated): /tmp/r.receipt.log");
+    expect(reviewPrompt).toContain("Receipt log (JSONL): /tmp/r.receipt.log");
     expect(reviewPrompt).not.toContain("Full receipt log:");
   });
 
@@ -568,7 +569,7 @@ describe("F6-F11 delivery & review regressions", () => {
         reviewStep: async (req: any) => {
           const prompt = buildBlindReviewGoal({ ...req, verifyRuns: req.step.verifyRuns ?? [] });
           if (req.step.id === "_integrate") seenIntegratedReviewPrompt = prompt;
-          return { result: parseBlindReviewVerdict("VERDICT: PASS\nMatches verbatim brief and receipt."), usage };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Matches verbatim brief and receipt." })!, usage };
         },
       };
       s.startRun({
@@ -588,13 +589,13 @@ describe("F6-F11 delivery & review regressions", () => {
       expect(run.userBrief).toBe("把中英文两份报价的含税单价改成 USD 31，先别对外发送");
       expect(run.userBriefPath).toBeUndefined();
       expect(capturedProbeReceiptPath).toBeTruthy();
-      expect(existsSync(capturedProbeReceiptPath)).toBe(true);
+      expect(existsSync(resolveLocalUriPath(run.localArtifactsDir, capturedProbeReceiptPath)!)).toBe(true);
       expect(seenWorkerPrompts.probe).toContain("Verbatim human user request");
       expect(seenWorkerPrompts.probe).toContain("含税单价改成 USD 31，先别对外发送");
       expect(seenWorkerPrompts.cn).toContain("含税单价改成 USD 31，先别对外发送");
-      expect(seenWorkerPrompts.cn).toContain(`Raw tool receipt log: ${capturedProbeReceiptPath}`);
+      expect(seenWorkerPrompts.cn).toContain(`Raw tool receipts: ${capturedProbeReceiptPath}`);
       expect(seenIntegratedReviewPrompt).toContain("含税单价改成 USD 31，先别对外发送");
-      expect(seenIntegratedReviewPrompt).toContain(`Raw tool receipt log: ${capturedProbeReceiptPath}`);
+      expect(seenIntegratedReviewPrompt).toContain(`Raw tool receipts: ${capturedProbeReceiptPath}`);
       expect(formatDeliveryReport(run)).toContain(`回执日志：${capturedProbeReceiptPath}`);
 
       // 2. Multi-hop ancestor with receiptPath is NEVER pruned even across >4 plain intermediate steps:
@@ -625,7 +626,7 @@ describe("F6-F11 delivery & review regressions", () => {
         settings: { ...DEFAULT_SETTINGS, rigor: "fast" as const },
         executeTurn: async (inp: any) => {
           if (inp.step.id === "ext") seenExtendedPrompt = buildStepUserPrompt(inp);
-          return { outcome: "done" as const, assistantText: "report ".repeat(150), usage };
+          return { outcome: "done" as const, assistantText: "report ".repeat(200), usage };
         },
       };
       sLong.startRun({
@@ -638,10 +639,10 @@ describe("F6-F11 delivery & review regressions", () => {
       await sLong.waitForIdle();
       const afterInit = sLong.getRun()!;
       expect(afterInit.userBriefPath).toBeTruthy();
-      expect(existsSync(afterInit.userBriefPath!)).toBe(true);
+      expect(existsSync(resolveLocalUriPath(afterInit.localArtifactsDir, afterInit.userBriefPath!)!)).toBe(true);
       expect(afterInit.userBriefPath).not.toBe(afterInit.steps[0]!.reportPath);
-      expect(readFileSync(afterInit.steps[0]!.reportPath!, "utf8")).toContain("report report");
-      expect(readFileSync(afterInit.userBriefPath!, "utf8")).toBe(longPrompt.trim());
+      expect(readFileSync(resolveLocalUriPath(afterInit.localArtifactsDir, afterInit.steps[0]!.reportPath!)!, "utf8")).toContain("report report");
+      expect(readFileSync(resolveLocalUriPath(afterInit.localArtifactsDir, afterInit.userBriefPath!)!, "utf8")).toBe(longPrompt.trim());
 
       sLong.extendRun(
         [{ id: "ext", title: "Ext", goal: "Apply follow-up", mode: "read", dependsOn: ["user-brief"], review: false }],
@@ -653,8 +654,8 @@ describe("F6-F11 delivery & review regressions", () => {
       const afterExt = sLong.getRun()!;
       expect(afterExt.userBrief).toContain("HEAD_SPEC_001");
       expect(afterExt.userBrief).toContain("TAIL_CORRECTION_USD32");
-      expect(readFileSync(afterExt.userBriefPath!, "utf8")).toContain("MID_MARKER_999");
-      expect(readFileSync(afterExt.userBriefPath!, "utf8")).toContain("TAIL_CORRECTION_USD32");
+      expect(readFileSync(resolveLocalUriPath(afterExt.localArtifactsDir, afterExt.userBriefPath!)!, "utf8")).toContain("MID_MARKER_999");
+      expect(readFileSync(resolveLocalUriPath(afterExt.localArtifactsDir, afterExt.userBriefPath!)!, "utf8")).toContain("TAIL_CORRECTION_USD32");
       expect(seenExtendedPrompt).toContain("HEAD_SPEC_001");
       expect(seenExtendedPrompt).toContain("TAIL_CORRECTION_USD32");
       expect(seenExtendedPrompt).toContain(afterExt.userBriefPath!);
@@ -704,11 +705,12 @@ describe("F6-F11 delivery & review regressions", () => {
   });
 });
 
-test("review protocol accepts exact localized fields and rejects conflicting or qualified decisions", () => {
-  const result = parseBlindReviewVerdict("**结论：通过**\n测试与材料一致\n未核验项：\n- 视觉细节");
-  expect(result).toEqual({passed: true, verdict:"VERDICT: PASS", issues:[], unverified:["视觉细节"]});
-  expect(parseBlindReviewVerdict("判定：通过\n已核对两章").passed).toBeTrue();
-  for (const verdict of ["判定：通过，但有误", "判定：失败\nVERDICT: PASS", "结论：通过，但仍有错误", "结论：未通过", "通过", "结论：通过\nVERDICT: FAIL", "VERDICT: PASS\n评审结论：不通过"]) {
-    expect(parseBlindReviewVerdict(verdict).passed).toBeFalse();
+test("review protocol accepts structured pass/revise/fail verdicts and rejects malformed payloads", () => {
+  const result = assembleBlindReviewVerdict({ verdict: "pass", summary: "测试与材料一致", unverified: ["视觉细节"] });
+  expect(result).toEqual({ passed: true, verdict: "测试与材料一致", issues: [], unverified: ["视觉细节"] });
+  expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "已核对两章" })!.passed).toBeTrue();
+  for (const bad of [{ verdict: "pass_with_errors", summary: "x" }, { verdict: "unknown", summary: "x" }, "通过", { verdict: "fail", summary: "未通过" }]) {
+    const res = assembleBlindReviewVerdict(bad);
+    expect(res === null || res.passed === false).toBeTrue();
   }
 });

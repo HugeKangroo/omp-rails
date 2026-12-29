@@ -11,6 +11,7 @@ interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: bo
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
 const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
   { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true },
+  { rel: ".omp/flows", isDir: true }, { rel: ".omp/workflows", isDir: true },
   { rel: ".omp/model-instructions", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
   { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
   { rel: "docs/SPEC.md", isDir: false }, { rel: "docs/spec", isDir: true }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
@@ -46,32 +47,31 @@ export function isHardApprovalGovernancePath(relPath: string): boolean {
 }
 export function isGovernanceSensitivePath(relPath: string): boolean {
   const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents)(?:\/|$)/.test(norm));
+  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflows)(?:\/|$)/.test(norm));
 }
-const RULE_DOC_ALIAS_RE = /(?:项目|开发|协作|仓库|AI|Agent)\s*(?:规范|规则|准则|指南|指令)/i;
-const SPEC_DOC_ALIAS_RE = /(?:需求|产品|功能|技术|系统)\s*(?:真源|规格|规范|文档|说明)|规格(?:说明书|文档)/;
-function mentionsPlannedRuleOrSpec(text: string, normPath: string, allowNaturalAlias = false): boolean {
+function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   if (!text) return false;
   if (isInstructionBasename(normPath)) {
     const isClaude = path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md";
-    const hasClaude = /\bclaude\.md\b/i.test(text), hasAgents = /\bagents\.md\b/i.test(text);
-    if (isClaude ? hasClaude : hasAgents) return true;
-    return allowNaturalAlias && !(isClaude ? hasAgents : hasClaude) && RULE_DOC_ALIAS_RE.test(text);
+    return isClaude ? /\bclaude\.md\b/i.test(text) : /\bagents\.md\b/i.test(text);
   }
   if (!isSpecDocPath(normPath)) return false;
-  if (/(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text) || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text)) return true;
-  return allowNaturalAlias && SPEC_DOC_ALIAS_RE.test(text);
+  return /(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text)
+    || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text);
 }
 export function collectAutoApplyApprovalHolds(input: {
   cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean;
-  governance?: GovernanceHighlight; planTexts?: readonly string[]; writeStepTexts?: readonly string[]; rules?: readonly DocSyncRule[] | null;
+  governance?: GovernanceHighlight; planTexts?: readonly string[]; writeStepTexts?: readonly string[];
+  authorizedProtectedPaths?: readonly string[]; rules?: readonly DocSyncRule[] | null;
 }): string[] {
   const gov = input.governance ?? inspectChangedGovernance(input);
   const holds = new Set<string>([...(gov.sensitiveLinks ?? []), ...(gov.hardApprovalFiles ?? [])]);
+  const authGlobs = normalizeImmutablePatterns(input.configCwd ?? input.cwd, input.authorizedProtectedPaths);
   for (const file of gov.sensitiveFiles) {
     if (holds.has(file) || !isRuleOrSpecDocPath(file)) continue;
-    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file, true));
-    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file, true));
+    if (authGlobs.length && matchesGlobList(file, authGlobs)) continue;
+    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
+    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
     if (!(inRun && inStep)) holds.add(file);
   }
   return [...holds].sort();

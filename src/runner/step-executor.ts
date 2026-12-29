@@ -1,7 +1,7 @@
 import path from "node:path";
-import { classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
+import { buildYieldCustomTool, classifyTurnOutcome, prepareMethod } from "./agent-method.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
-import { resolveSafeTargetRealpath } from "../core/paths.ts";
+import { isLocalUri, resolveSafeTargetRealpath, stripUriSelectors } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
 import {
   addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity,
@@ -110,6 +110,7 @@ export async function applyChildToolScope(
     else throw new Error(`专员 "${agentSpec!.name}" 声明的工具 [${declaredRaw.join(", ")}] 在当前 ${mode} 模式下均不可用，已拒绝静默回退开放其他工具。`);
   }
   if (allowDecision && allMounted.has("need_decision") && !scoped.includes("need_decision")) scoped.push("need_decision");
+  if (allMounted.has("yield") && !scoped.includes("yield")) scoped.push("yield");
   await childSession.setActiveToolsByName(scoped);
   if (requiredTools?.length) {
     const active = new Set(enabledTools());
@@ -144,12 +145,14 @@ function buildChildModeGuardExtension(
       if (!isUnexecutedToolResult(details) && ev?.isError !== true && rawName.toLowerCase() === "read" && !ev?.input?.rev) {
         const body = extractContentText(ev.content);
         const rawPath = typeof ev?.input?.path === "string" ? ev.input.path : (typeof ev?.input?.file_path === "string" ? ev.input.file_path : "");
-        if (!/\b\d+ln elided\b|lines truncated to \d+ chars/i.test(body) && rawPath.trim() && !/^[a-z][a-z\d+.-]*:\/\//i.test(rawPath.trim())) {
-          const abs = path.resolve(workDir, rawPath.trim()), safe = resolveSafeTargetRealpath(workDir, abs);
-          if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
-          const reportSafe = safe.escapesWorkspace && repoRoot ? resolveSafeTargetRealpath(repoRoot, abs) : safe;
-          if (!reportSafe.escapesWorkspace && reportSafe.relPath.startsWith(".omp-rails/reports/")) {
-            onReadPath(abs); onReadPath(reportSafe.resolvedPath);
+        if (!/\b\d+ln elided\b|lines truncated to \d+ chars/i.test(body) && rawPath.trim()) {
+          const trimmed = rawPath.trim();
+          if (isLocalUri(trimmed)) {
+            onReadPath(stripUriSelectors(trimmed));
+            if (typeof details?.resolvedPath === "string") onReadPath(details.resolvedPath);
+          } else if (!/^[a-z][a-z\d+.-]*:\/\//i.test(trimmed)) {
+            const abs = path.resolve(workDir, trimmed), safe = resolveSafeTargetRealpath(workDir, abs);
+            if (!safe.escapesWorkspace && safe.relPath) onReadPath(safe.relPath);
           }
         }
       }
@@ -187,10 +190,26 @@ function subscribeChildSession(
     }
   });
 }
+function createSharedChildSessionManager(pi: any, hostCtx: any, workDir: string, localArtifactsDir?: string) {
+  const inMem = pi?.pi?.SessionManager?.inMemory?.(workDir);
+  if (!inMem || typeof inMem.adoptArtifactManager !== "function") return inMem;
+  const sm = hostCtx?.sessionManager, parentAm = sm?.getArtifactManager?.();
+  if (localArtifactsDir && path.basename(localArtifactsDir) === "local") {
+    inMem.adoptArtifactManager({ dir: localArtifactsDir, sessionDir: path.dirname(localArtifactsDir) });
+  } else if (localArtifactsDir && (!parentAm || parentAm.dir !== localArtifactsDir)) {
+    inMem.adoptArtifactManager({ dir: localArtifactsDir, sessionDir: null });
+    inMem.getSessionId = () => path.basename(localArtifactsDir);
+  } else if (parentAm) {
+    inMem.adoptArtifactManager(parentAm);
+    if (!sm?.getArtifactsDir?.()) { const sid = sm?.getSessionId?.(); if (sid) inMem.getSessionId = () => sid; }
+  }
+  return inMem;
+}
 async function openAndRunAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined, customPrompt?: string,
 ): Promise<{ res: ExecuteStepTurnResult; handle?: StepSessionHandle }> {
   let decision: StepDecisionRequest | undefined, childSession: any = null, disposed = false, turnCount = 0;
+  let effectiveOutputSchema: unknown, yieldTool: ReturnType<typeof buildYieldCustomTool> = null;
   const readPaths = new Set<string>(), { effectiveInput, repairLock, scopeMode } = resolveRepairLock(input);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "check";
   const enableWorkflowz = input.isProjectTrusted && input.noContextFiles !== true && scopeMode !== "read" && !repairLock;
@@ -201,7 +220,6 @@ async function openAndRunAttempt(
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
   const allowDecision = input.noContextFiles !== true;
   const identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
-  const customTools = allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : [];
   if (allowDecision) {
     registerActiveChildScope(identity.agentId, { stepMode: input.step.mode, workDir: input.workDir, immutablePaths: input.immutablePaths, readOnlyRepair: repairLock, readOnlyAgents: roAgents });
   }
@@ -220,10 +238,15 @@ async function openAndRunAttempt(
     const all = Array.isArray(childSession?.messages) ? childSession.messages : [];
     return classifyTurnOutcome(sliceFrom > 0 && all.length > sliceFrom ? all.slice(sliceFrom) : all, {
       decision, externalAborted, thrownErr, readPaths: [...readPaths], hadExternalSideEffect: tracker.hadExternalSideEffect(),
+      pi: input.pi, outputSchema: effectiveOutputSchema,
     });
   };
   try {
-    const inMem = input.pi?.pi?.SessionManager?.inMemory?.(input.workDir), method = prepareMethod(input, agentSpec);
+    const method = prepareMethod(input, agentSpec);
+    effectiveOutputSchema = input.outputSchema ?? method.output;
+    yieldTool = buildYieldCustomTool(input.pi, effectiveOutputSchema);
+    const customTools = [...(allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : []), ...(yieldTool ? [yieldTool] : [])];
+    const inMem = createSharedChildSessionManager(input.pi, input.hostCtx, input.workDir, input.localArtifactsDir);
     const stepPromptBlock = await buildStepSystemPrompt(effectiveInput, agentSpec && { ...agentSpec, systemPrompt: method.profile, output: method.output });
     const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
@@ -264,6 +287,7 @@ async function openAndRunAttempt(
         });
       }
       try {
+        yieldTool?.resetTurnState();
         hooks.onActivity?.(`${input.step.title}: 运行中`);
         await childSession.prompt(promptText);
         await settleChildSession(childSession, hooks.signal, () => Boolean(decision));

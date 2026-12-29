@@ -39,8 +39,16 @@ function fixture(...replies: string[]) {
           expect(opts.triggerTurn).toBe(false);
           calls.push(msg.content);
         },
-        prompt: (text: string) => { calls.push(text); },
-        messages: [{ role: "assistant", content: replies.shift() ?? "VERDICT: PASS" }],
+        prompt: function (this: any, text: string) {
+          calls.push(text);
+          const reply = this.messages[0]?.content;
+          if (options.noContextFiles === true) {
+            this.messages.unshift({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: typeof reply === "string" ? reply : "PASS" } } });
+          } else if (reply && typeof reply === "string" && reply.startsWith("{")) {
+            try { this.messages.unshift({ role: "toolResult", toolName: "yield", details: { status: "success", data: JSON.parse(reply) } }); } catch {}
+          }
+        },
+        messages: [{ role: "assistant", content: replies.shift() ?? "Done." }],
       };
       sessions.push({ options, calls, session });
       return { session };
@@ -123,10 +131,11 @@ test("OMP validates the specialist schema on retry and only the corrected JSON r
     agent.structured = true;
     agent.output = schema;
     const checked: unknown[] = [];
-    pi.pi.finalizeSubprocessOutput = ({ rawOutput, outputSchema, outputSchemaMode }: any) => {
-      const { data } = JSON.parse(rawOutput);
+    pi.pi.finalizeSubprocessOutput = ({ rawOutput, yieldItems, outputSchema, outputSchemaMode }: any) => {
+      const data = yieldItems?.at(-1)?.data ?? JSON.parse(rawOutput);
+      if (typeof data?.verdict === "string") return { structuredOutput: { status: "valid", data } };
       checked.push({ data, outputSchema, outputSchemaMode });
-      return data.frameCount === undefined ? { exitCode: 1 } : { structuredOutput: { status: "valid", data: { frameCount: data.frameCount, data: data.data } } };
+      return data?.frameCount === undefined ? { exitCode: 1 } : { structuredOutput: { status: "valid", data: { frameCount: data.frameCount, data: data.data } } };
     };
     const scheduler = new DagScheduler();
     scheduler.startRun({
@@ -142,7 +151,7 @@ test("OMP validates the specialist schema on retry and only the corrected JSON r
     const [first, repair, reviewer, downstream] = f.sessions;
     for (const attempt of [first, repair]) expect(attempt.options.systemPrompt("")).toContain(JSON.stringify(schema));
     expect(repair.calls.at(-1)).toContain(JSON.stringify(invalid));
-    expect(repair.calls.at(-1)).toContain("JSON");
+    expect(repair.calls.at(-1)).toContain("yield");
     for (const receiver of [reviewer, downstream]) {
       expect(receiver.calls.at(-1)).toContain(JSON.stringify(valid));
       expect(receiver.calls.at(-1)).not.toContain(JSON.stringify(invalid));

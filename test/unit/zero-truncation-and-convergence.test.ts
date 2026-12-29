@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import {
   extractSemanticSummarySection,
   resolveInlineCharBudget,
@@ -110,7 +111,7 @@ test("dynamic model context window budget delivers lossless inline content or pu
   expect(tightPrompt).not.toContain("REPORT_HEAD");
   expect(tightPrompt).not.toContain("REPORT_TAIL");
   expect(tightPrompt).toContain(reportPath);
-  expect(tightPrompt).toContain("Outline (TOC): L1-");
+  expect(tightPrompt).toContain(":start-end");
   expect(tightPrompt).not.toContain("DIFF_HEAD");
   expect(tightPrompt).toContain(diffPath);
   expect(tightPrompt).not.toContain("RECEIPT_HEAD");
@@ -172,7 +173,7 @@ test("read repair passes the 100% lossless full previous draft, survives cold pa
   const paused = loadActiveRun(dir)!;
   expect(paused.status).toBe("paused");
   expect(paused.steps[0]!.repair?.draftPath).toBeTruthy();
-  expect(existsSync(paused.steps[0]!.repair!.draftPath!)).toBe(true);
+  expect(existsSync(resolveLocalUriPath(paused.localArtifactsDir, paused.steps[0]!.repair!.draftPath!)!)).toBe(true);
 
   const s2 = new DagScheduler();
   s2.hydrate(dir);
@@ -187,7 +188,7 @@ test("read repair passes the 100% lossless full previous draft, survives cold pa
   expect(seenPrompts[1]).toContain("DRAFT_TAIL_SENTINEL");
   expect(seenPrompts[1]).toContain("do NOT rewrite unrelated verified sections from scratch");
   expect(draftPathDuringRepair).toBeTruthy();
-  expect(existsSync(draftPathDuringRepair)).toBe(false);
+  expect(existsSync(resolveLocalUriPath(finalRun.localArtifactsDir, draftPathDuringRepair)!)).toBe(false);
   expect(seenPrompts[2]).not.toContain("line 42 needs fix");
 });
 
@@ -230,7 +231,7 @@ for (const driver of ["git", "cow"] as const) {
     expect(reviewedDiffPatch.length).toBeGreaterThan(16_000);
     expect(reviewedDiffPatch).toContain("PROTECTED_AFTER_12KB_SENTINEL");
     expect(reviewedDiffPath).toBeTruthy();
-    expect(existsSync(reviewedDiffPath)).toBe(true);
+    expect(existsSync(resolveLocalUriPath(scheduler.getRun()!.localArtifactsDir, reviewedDiffPath)!)).toBe(true);
 
     const applyTool = buildDagApplyTool({
       getScheduler: () => scheduler,
@@ -243,7 +244,8 @@ for (const driver of ["git", "cow"] as const) {
     const previewText = previewRes.content[0]!.text;
     expect(previewText).toContain("PROTECTED_AFTER_12KB_SENTINEL");
     expect(previewText).not.toContain("ORDINARY_ROW_0001");
-    const patchPath = path.join(dir, ".omp-rails", "reports", scheduler.getRun()!.runId, "_preview.diff");
+    const run = scheduler.getRun()!;
+    const patchPath = resolveLocalUriPath(run.localArtifactsDir, `local://rails/${run.runId}/_preview.diff`)!;
     const fullDiskPatch = readFileSync(patchPath, "utf8");
     expect(fullDiskPatch).toContain("ORDINARY_ROW_0419");
     expect(fullDiskPatch).toContain("PROTECTED_AFTER_12KB_SENTINEL");

@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
@@ -12,9 +14,36 @@ export const normalizeSessionId = (sessionId?: string): string | undefined => {
 export const normalizeRelPath = (value: string): string => value.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
 export const cleanDiskRelPath = (raw: string): string =>
   process.platform === "win32" ? normalizeRelPath(raw) : raw.replace(/^\.\//, "").replace(/\/+/g, "/");
-export function readOptionalText(filePath?: string): string | undefined {
-  if (!filePath || !existsSync(filePath)) return undefined;
-  try { return readFileSync(filePath, "utf8").trim() || undefined; } catch { return undefined; }
+export const LOCAL_URI_PREFIX = "local://";
+export const isLocalUri = (raw?: string): boolean => typeof raw === "string" && raw.startsWith(LOCAL_URI_PREFIX);
+export const stripUriSelectors = (raw: string): string =>
+  raw.trim().replace(/\?.*$/, "").replace(/:(?:\d+(?:-\d+)?|raw)$/i, "");
+export const toLocalRailUri = (runId: string, rel: string): string =>
+  `${LOCAL_URI_PREFIX}rails/${runId}/${normalizeRelPath(rel).replace(/^\/+/, "")}`;
+export function resolveHostLocalRoot(hostCtx?: any, cwd?: string, sessionId?: string): string {
+  const sm = hostCtx?.sessionManager;
+  try {
+    const artDir = sm?.getArtifactsDir?.(), amDir = sm?.getArtifactManager?.()?.dir;
+    if (typeof artDir === "string" && artDir.trim()) return path.join(artDir, "local");
+    if (typeof amDir === "string" && amDir.trim()) return amDir;
+  } catch (err) { void err; }
+  const cwdHash = createHash("sha1").update(path.resolve(cwd ?? process.cwd())).digest("hex").slice(0, 10);
+  return path.join(tmpdir(), "omp-rails-local", `${cwdHash}-${normalizeSessionId(sessionId) ?? "default"}`, "local");
+}
+export function resolveLocalUriPath(localRoot: string | undefined, uriOrPath?: string): string | undefined {
+  if (!uriOrPath) return undefined;
+  const clean = stripUriSelectors(uriOrPath);
+  if (!isLocalUri(clean)) return clean;
+  if (!localRoot) return undefined;
+  const rel = normalizeRelPath(clean.slice(LOCAL_URI_PREFIX.length)).replace(/^\/+/, "");
+  if (!rel || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel) || rel.includes("\0")) return undefined;
+  const abs = path.resolve(localRoot, rel), root = path.resolve(localRoot);
+  return abs === root || abs.startsWith(root + path.sep) ? abs : undefined;
+}
+export function readOptionalText(filePath?: string, localRoot?: string): string | undefined {
+  const resolved = resolveLocalUriPath(localRoot, filePath);
+  if (!resolved || !existsSync(resolved)) return undefined;
+  try { return readFileSync(resolved, "utf8").trim() || undefined; } catch { return undefined; }
 }
 export function readSortedDirEntries(dir: string): Dirent[] {
   try { return readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name)); }

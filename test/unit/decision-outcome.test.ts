@@ -220,12 +220,13 @@ test("ordinary decisions accept compound answers ending with a question while pu
   const ordinary = buildDagSteps([{ id: "d", title: "d", goal: "g", mode: "read" }])[0]!;
   ordinary.decision = { question: "选哪个方案？", options: ["方案 1", "方案 2"], askedAt: Date.now() };
   expect(interpretDecision(ordinary, "选方案 2，顺便把单测也补上行吗？")?.action).toBe("accept");
-  expect(interpretDecision(ordinary, "用第二个，另外需要改文档吗？")?.action).toBe("accept");
+  expect(interpretDecision(ordinary, "用第二个，另外需要改文档吗？")).toBeUndefined();
   expect(interpretDecision(ordinary, "请问，这个方案会影响性能吗？")).toBeUndefined();
   expect(interpretDecision(ordinary, "先等等，第一段读到了吗？")).toBeUndefined();
   const held = buildDagSteps([{ id: "a", title: "a", goal: "g", mode: "action", retryable: false }])[0]!;
   held.decision = { kind: "unconfirmed_action", question: "请核实", options: ["已人工核实完成", "保持暂停"], askedAt: Date.now() };
   expect(interpretDecision(held, "已人工核实完成，顺便问下能重试吗？")).toBeUndefined();
+  expect(interpretDecision(ordinary, "用第二个，另外需要改文档吗？", false, undefined, "accept")?.action).toBe("accept");
 });
 
 test("single-model infra errors delegate retries to OMP native AgentSession.retry and pause cleanly without duplicate plugin retries", async () => {
@@ -364,7 +365,7 @@ test("2-way Git text merge conflict auto-repairs via integrate-fix-1 with single
       } else {
         writeFileSync(join(workDir, "shared.txt"), `${step.id}\n`);
       }
-      return { outcome: "done", assistantText: `## Summary\n${step.id} done\n` + "detail ".repeat(120), usage };
+      return { outcome: "done", assistantText: `## Summary\n${step.id} done\n` + "detail ".repeat(200), usage };
     },
     reviewStep: async (req) => {
       reviewed.push(req.step.id);

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { DagScheduler, loadActiveRun, type SchedulerRuntime } from "../../src/runner/dag-scheduler.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
@@ -29,33 +30,37 @@ async function produce() {
   await scheduler.waitForIdle();
   const run = loadActiveRun(cwd)!;
   expect(run.status).toBe("completed");
-  return { run, source: run.steps[0]!.reportPath!, other: run.steps[1]!.reportPath! };
+  const source = run.steps[0]!.reportPath!;
+  const other = run.steps[1]!.reportPath!;
+  const absSource = resolveLocalUriPath(run.localArtifactsDir, source)!;
+  expect(source.startsWith("local://rails/")).toBe(true);
+  expect(existsSync(join(cwd, ".omp-rails", "reports"))).toBe(false);
+  return { run, source, absSource, other };
 }
 
 test("recent completed reports stay readable across follow-up runs without inheriting prior userBrief or autoApplySession", async () => {
-  const { source } = await produce();
-  const citation = relative(cwd, source);
+  const { source, absSource } = await produce();
   const review = new DagScheduler();
   let observed = "", prompt = "";
   review.startRun({
-    cwd, goal: "Check", steps: [{ ...read, goal: `Compare against \`${citation}\`` }],
+    cwd, goal: "Check", steps: [{ ...read, goal: `Compare against \`${source}\`` }],
     runtime: { ...runtime, async executeTurn(turn) {
       prompt = buildStepUserPrompt(turn);
-      observed = readFileSync(source, "utf8");
+      observed = readFileSync(absSource, "utf8");
       return done("Compared");
     } },
   });
   await review.waitForIdle();
   expect(observed).toBe(report);
-  expect(prompt).toContain(citation);
+  expect(prompt).toContain(source);
   expect(prompt).not.toContain("private brief");
   expect(review.getRun()?.autoApplySession).toBeUndefined();
   expect(review.getRun()?.status).toBe("completed");
 });
 
 test("edited or missing cited report paths never crash follow-up startRun", async () => {
-  const { source } = await produce();
-  rmSync(source);
+  const { source, absSource } = await produce();
+  rmSync(absSource);
   const next = new DagScheduler();
   expect(() => next.startRun({ cwd, goal: "Check", context: source, steps: [read], runtime })).not.toThrow();
   await next.waitForIdle();
@@ -80,15 +85,16 @@ test("cancelled run reports are cleaned up immediately while unrelated workspace
   });
   await scheduler.cancelRun();
   gate.resolve();
-  const cancelledId = scheduler.getRun()!.runId;
+  const cancelledRun = scheduler.getRun()!;
+  const cancelledAbsDir = resolveLocalUriPath(cancelledRun.localArtifactsDir, `local://rails/${cancelledRun.runId}`)!;
   scheduler.startRun({ cwd, goal: "Fresh run", steps: [read], runtime });
   await scheduler.waitForIdle();
-  expect(existsSync(join(cwd, ".omp-rails", "reports", cancelledId))).toBe(false);
+  expect(existsSync(cancelledAbsDir)).toBe(false);
   expect(readFileSync(unrelated, "utf8")).toBe(report);
 });
 
 test("oldest completed report directories are pruned once retention cap is exceeded", async () => {
-  const { source } = await produce();
+  const { absSource } = await produce();
   await new Promise((r) => setTimeout(r, 15));
   for (let i = 0; i < 6; i++) {
     const s = new DagScheduler();
@@ -102,20 +108,20 @@ test("oldest completed report directories are pruned once retention cap is excee
   const latest = new DagScheduler();
   latest.startRun({ cwd, goal: "Trigger prune", steps: [read], runtime });
   await latest.waitForIdle();
-  expect(existsSync(dirname(source))).toBe(false);
+  expect(existsSync(dirname(absSource))).toBe(false);
 });
 
 for (const mode of ["read", "write"] as const) {
   test(`a scoped ${mode} and its reviewer can open a retained report from the prompt`, async () => {
-    const { source } = await produce();
+    const { source, absSource } = await produce();
     mkdirSync(join(cwd, "src"));
     const scheduler = new DagScheduler();
     const observed: string[] = [];
     function inspect(prompt: string) {
-      if (prompt.includes(relative(cwd, source))) observed.push(readFileSync(source, "utf8"));
+      if (prompt.includes(source)) observed.push(readFileSync(absSource, "utf8"));
     }
     scheduler.startRun({
-      cwd, scopeDir: "src", goal: "Check " + relative(cwd, source), steps: [{ ...read, mode, review: true }],
+      cwd, scopeDir: "src", goal: "Check " + source, steps: [{ ...read, mode, review: true }],
       runtime: {
         ...runtime,
         async executeTurn(turn) {
@@ -126,7 +132,7 @@ for (const mode of ["read", "write"] as const) {
         },
         async reviewStep(req) {
           inspect(buildBlindReviewGoal({ ...req, verifyRuns: [] }));
-          return { result: { passed: true, verdict: "VERDICT: PASS", issues: [] }, usage: done("").usage };
+          return { result: { passed: true, verdict: "PASS", issues: [] }, usage: done("").usage };
         },
       },
     });

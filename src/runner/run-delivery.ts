@@ -255,10 +255,11 @@ function finalizeApply(
 function collectRunApprovalHolds(
   run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight,
 ): string[] {
-  const brief = (run.userBrief ?? readOptionalText(run.userBriefPath) ?? "").trim();
+  const brief = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
   return collectAutoApplyApprovalHolds({
     cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot: candidateDir,
     changedFiles, isProjectTrusted, governance, planTexts: brief ? [brief] : [],
+    authorizedProtectedPaths: run.authorizedProtectedPaths,
     writeStepTexts: passedWriteSteps(run).map((s) => [s.title, s.goal, s.instructions, ...(s.acceptance ?? [])].filter(Boolean).join("\n")),
   });
 }

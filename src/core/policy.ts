@@ -8,6 +8,7 @@ import { HARNESS_TOOL_SET, isGuidedMode, type RailsMode, type RunState, type Ste
 const HARNESS_BASH_CMD_RE = /^\s*(?:dag_run|dag_control|dag_apply|project_audit)(?:$|[\s|])/;
 const URI_SCHEME_RE = /^[a-z][a-z\d+.-]*:\/\//i;
 const SAFE_WORKER_AGENT_URI_RE = /^agent:\/\/(?!all(?:$|\/|\?)|peers(?:$|\/|\?))\S+$/i;
+const SAFE_WORKER_LOCAL_FLOW_URI_RE = /^local:\/\/(?!rails(?:\/|$|\?))\S+$/i;
 const PROC_KILL_URI_RE = /proc:\/\/[^\s"'`]+\/kill\b/i;
 const GIT_CMD_PREFIX = "(?:^|[;&|\\n]\\s*)(?:(?:[A-Za-z_]\\w*=\\S*\\s+)*)?git(?:\\s+(?:-[Cc]\\s+\\S+|--(?:git-dir|work-tree)(?:=|\\s+)\\S+|-\\S+))*\\s+";
 const PURE_LOCAL_GIT_SEG_RE = /^(?:(?:[A-Za-z_]\w*=\S*\s+)*)?git(?:\s+(?:-[Cc]\s+\S+|--(?:git-dir|work-tree)(?:=|\s+)\S+|-\S+))*\s+[a-z][a-z0-9-]*(?:$|\s)/;
@@ -66,14 +67,8 @@ const strictBlock = (name: string): PolicyDecision =>
   block("L1", `本次 ${name} 已拦截，未执行。严格总控模式下主会话只允许读取和调度。核查请用 read、grep 等原生只读工具，写入或外部操作交由 dag_run 执行。`);
 export function isHarnessToolCall(toolName: string, ev: any): boolean {
   if (toolName !== "bash") return HARNESS_TOOL_SET.has(toolName);
-  const raw: string = typeof ev?.input?.command === "string" ? ev.input.command.trim() : "";
-  if (!raw) return false;
-  const lines = raw.split(/\r?\n/);
-  const m = lines.length >= 2 ? /^(.*?)<<-?\s*(?:'([A-Za-z_]\w*)'|"([A-Za-z_]\w*)")\s*$/.exec(lines[0]!) : null;
-  const end = m ? lines.findIndex((l, i) => i > 0 && l.trim() === (m[2] ?? m[3])) : -1;
-  const header = m && end > 0 && lines.slice(end + 1).every((l) => !l.trim()) ? m[1]!.trim() : (lines.length === 1 ? raw : "");
-  const clean = header.replace(/\s+2>(?:&1|\/dev\/null)\b/g, "");
-  return Boolean(clean && HARNESS_BASH_CMD_RE.test(clean) && !/[;&<>`$]|\|\|/.test(clean));
+  const head = String(ev?.input?.command ?? "").trim().split(/\r?\n/)[0]?.replace(/\s+2>(?:&1|\/dev\/null)\b/g, "") ?? "";
+  return Boolean(head && HARNESS_BASH_CMD_RE.test(head) && !/[;&<>`$]|\|\|/.test(head));
 }
 export function isGitStageOrCommitCommand(command: unknown): boolean {
   return typeof command === "string" && GIT_STAGE_OR_COMMIT_RE.test(command);
@@ -181,12 +176,8 @@ function checkInternalIsolationAccess(pi: any, ev: any, runs: readonly RunState[
   if (NON_FS_TOOLS.has(low)) return null;
   const raw = serializeToolPathFields(pi, name, low, ev?.input);
   if (!raw) return null;
-  if (INTERNAL_RUN_STATE_RE.test(raw)) {
-    return block("L3", "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。");
-  }
-  if (!isHostReadOnlyTool(pi, name) && PROC_KILL_URI_RE.test(raw)) {
-    return block("L3", "本次操作已拦截，未执行。禁止通过 proc://.../kill 直接强杀后台任务；如需中止请调用 dag_control(action=\"cancel\")。");
-  }
+  if (INTERNAL_RUN_STATE_RE.test(raw)) return block("L3", "本次操作已拦截，未执行。禁止主会话直接读取或改写插件内部运行状态文件（.omp-rails/runs）；查看状态请用 dag_control。");
+  if (!isHostReadOnlyTool(pi, name) && PROC_KILL_URI_RE.test(raw)) return block("L3", "本次操作已拦截，未执行。禁止通过 proc://.../kill 直接强杀后台任务；如需中止请调用 dag_control(action=\"cancel\")。");
   if (name && isHostReadOnlyTool(pi, name)) return null;
   const roots = guarded.flatMap((run) => [run.candidateWorktree, run.workspaceCacheDir, ...run.steps.map((s) => s.worktreePath)])
     .filter((d): d is string => typeof d === "string" && Boolean(d.trim())).map((d) => d.trim());
@@ -227,6 +218,19 @@ function checkWorkerImmutablePaths(rawPaths: readonly string[], cwd: string, pat
   if (!hits.length) return null;
   return block("L2", `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`);
 }
+function checkWorkerLocalWriteTargets(targets: readonly string[], input: PolicyEvalInput): PolicyDecision | null {
+  if (targets.some((file) => /^local:\/\/rails(?:\/|$|\?)/i.test(file))) {
+    return block("L2", "local://rails/ 仅调度器可写（存放只读活契约与客观工具回执），共享草稿请写入 local://flow/。");
+  }
+  if (targets.some((file) => URI_SCHEME_RE.test(file) && !SAFE_WORKER_AGENT_URI_RE.test(file) && !SAFE_WORKER_LOCAL_FLOW_URI_RE.test(file))) {
+    return block("L2", "隔离步骤写工具仅允许修改当前副本内相对路径文件或 local://flow/ 交接空间，禁止写入 ssh://、proc:// 等外部或宿主 URI。");
+  }
+  const fsTargets = targets.filter((file) => !URI_SCHEME_RE.test(file));
+  if (fsTargets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
+    return block("L2", "请使用当前副本内的文件路径，交付由主会话处理。");
+  }
+  return checkWorkerImmutablePaths(fsTargets, input.cwd, input.immutablePaths);
+}
 function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName);
   if (isHarnessToolCall(rawName, input.ev)) return block("L2", "后台步骤不可递归调用 dag_* 或 project_audit 调度工具。");
@@ -236,24 +240,14 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
     if ((stepMode === "write" || stepMode === "check") && LIVE_GIT_PUSH_RE.test(input.ev.input.command)) {
       return block("L2", `当前步骤为 mode="${stepMode}"，已阻止在隔离副本内执行 git push；远端推送须由主会话确认或显式使用 mode="action"。`);
     }
-    const imm = checkWorkerImmutablePaths(extractBashProtectedTargets(input.ev.input.command), input.cwd, input.immutablePaths);
-    if (imm) return imm;
   }
   if (stepMode === "read" || cls === "control" || cls === "read_only") return ALLOW;
   if (cls === "local_file_mutate") {
     if (stepMode === "action" || stepMode === "check") {
       return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），已阻止 ${rawName}；如需改本地文件请改用 mode="write"。`);
     }
-    const targets = extractDirectWritePaths(input.ev);
-    if (targets.some((file) => URI_SCHEME_RE.test(file) && !SAFE_WORKER_AGENT_URI_RE.test(file))) {
-      return block("L2", "隔离步骤写工具仅允许修改当前副本内相对路径文件，禁止写入 ssh://、proc://、local:// 等外部或宿主 URI。");
-    }
-    const fsTargets = targets.filter((file) => !URI_SCHEME_RE.test(file));
-    if (fsTargets.some((file) => resolveSafeTargetRealpath(input.cwd, file).escapesWorkspace)) {
-      return block("L2", "请使用当前副本内的文件路径，交付由主会话处理。");
-    }
-    const imm = checkWorkerImmutablePaths(fsTargets, input.cwd, input.immutablePaths);
-    if (imm) return imm;
+    const targetBlock = checkWorkerLocalWriteTargets(extractDirectWritePaths(input.ev), input);
+    if (targetBlock) return targetBlock;
   } else if (stepMode === "check" && cls === "external") {
     return block("L1", `当前步骤为 mode="check"（仅限本地隔离验证），已阻止外部工具 ${rawName}；如需访问外部系统请改用 mode="action"。`);
   }
@@ -328,35 +322,15 @@ function scoutDelegatedBlock(label: string, external = false): PolicyDecision {
 function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: string): PolicyDecision | null {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return null;
   if (low === "read" && isRemoteHttpRead(input.ev)) return scoutDelegatedBlock("read 远程网页/PDF", true);
-  const dirRead = low === "read" && isDirectoryRead(input.ev, input.cwd);
-  if (!SCOUT_DELEGATED_SEARCH_TOOLS.has(low) && !dirRead) return null;
-  return scoutDelegatedBlock(dirRead ? "read 目录列举" : name, low === "web_search");
+  const isDir = low === "read" && isDirectoryRead(input.ev, input.cwd);
+  return !SCOUT_DELEGATED_SEARCH_TOOLS.has(low) && !isDir ? null : scoutDelegatedBlock(isDir ? "read 目录列举" : name, low === "web_search");
 }
 function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
-  if (low === "wait") {
-    return block("L1", "本次 wait 已拦截，未执行。主会话采用事件驱动调度，派发只读 scout 或 dag_run 后直接简报并结束本轮即可，结果完成后会自动唤醒。");
-  }
-  return block(
-    "L1",
-    `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行。`,
-  );
+  return low === "wait"
+    ? block("L1", "本次 wait 已拦截，未执行。主会话采用事件驱动调度，派发只读 scout 或 dag_run 后直接简报并结束本轮即可，结果完成后会自动唤醒。")
+    : block("L1", `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行。`);
 }
-export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
-  if (input.actor === "worker") return evaluateWorkerToolPolicy(input);
-  if (input.mode === "off") return ALLOW;
-  const name = String(input.ev?.toolName ?? "");
-  if (!name) return ALLOW;
-  const low = name.toLowerCase();
-  const harnessCall = isHarnessToolCall(name, input.ev);
-  if (input.actor === "main" && !harnessCall) {
-    const iso = checkInternalIsolationAccess(input.pi, input.ev, resolvePolicyRuns(input));
-    if (iso) return iso;
-  }
-  if (harnessCall && !(input.actor === "main" && low === "bash" && isGuidedMode(input.mode) && !input.directActive)) {
-    return input.actor === "recursive"
-      ? block("L2", "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并向主会话汇报。")
-      : ALLOW;
-  }
+function evaluateCoordinatorToolPolicy(input: PolicyEvalInput, name: string, low: string): PolicyDecision {
   if (low === "bash") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);
   if (low === "task") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("task") : evaluateMainTaskPolicy(input);
   if (!isHostReadOnlyTool(input.pi, name)) {
@@ -366,6 +340,22 @@ export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const searchGate = checkScoutDelegatedSearch(input, name, low);
   if (searchGate) return searchGate;
   if (input.actor === "recursive" || isMainVisibleTool(input.pi, name, input.mode)) return ALLOW;
-  if (input.mode === "strict_coordinator") return strictBlock(name);
-  return input.directActive ? ALLOW : hiddenMainToolBlock(name, low);
+  return input.mode === "strict_coordinator" ? strictBlock(name) : (input.directActive ? ALLOW : hiddenMainToolBlock(name, low));
+}
+export function evaluateToolPolicy(input: PolicyEvalInput): PolicyDecision {
+  if (input.actor === "worker") return evaluateWorkerToolPolicy(input);
+  if (input.mode === "off") return ALLOW;
+  const name = String(input.ev?.toolName ?? "");
+  if (!name) return ALLOW;
+  const low = name.toLowerCase(), harnessCall = isHarnessToolCall(name, input.ev);
+  if (input.actor === "main" && !harnessCall) {
+    const iso = checkInternalIsolationAccess(input.pi, input.ev, resolvePolicyRuns(input));
+    if (iso) return iso;
+  }
+  if (harnessCall && !(input.actor === "main" && low === "bash" && isGuidedMode(input.mode) && !input.directActive)) {
+    return input.actor === "recursive"
+      ? block("L2", "子代理不可调用 dag_* 或 project_audit 调度工具，请直接完成本子任务并向主会话汇报。")
+      : ALLOW;
+  }
+  return evaluateCoordinatorToolPolicy(input, name, low);
 }

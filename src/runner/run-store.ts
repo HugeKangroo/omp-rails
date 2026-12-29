@@ -1,8 +1,8 @@
 import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
-import { interpretDecision, type ReconciliationDecision } from "../core/decisions.ts";
+import { interpretDecision, type ExplicitDecisionAction, type ReconciliationDecision } from "../core/decisions.ts";
 import { blockingReceipt, externalIssue, externalWarning, releasedByReceipt, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
-import { applyUserBrief, cleanupReports } from "./reports.ts";
+import { applyUserBrief, cleanupReports, syncRunContract } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
@@ -17,13 +17,14 @@ import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandid
 export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
   humanPrompts?: readonly string[]; reconciliationDecision?: ReconciliationDecision;
+  decisionAction?: ExplicitDecisionAction;
   expectedRunId?: string; expectedRevision?: number; expectedQuestionKey?: string; allowActionRetry?: boolean;
 }
 export interface StartRunInputBase {
   cwd: string; launchCwd?: string; scopeDir?: string; goal: string; context?: string;
   acceptance?: readonly string[]; verify?: readonly string[]; template?: TemplateName; humanPrompts?: readonly string[];
   applyMode?: ApplyMode; autoApplySession?: string; deliveryPolicy?: DeliveryPolicy; maxConcurrency?: number;
-  immutablePaths?: readonly string[]; steps: StepInput[];
+  immutablePaths?: readonly string[]; authorizedProtectedPaths?: readonly string[]; steps: StepInput[];
 }
 export function hasUnfinishedWork(run: RunState): boolean {
   if (run.deliveryPolicy !== "select") return run.steps.some(isUnfinishedStep);
@@ -94,7 +95,7 @@ export function normalizeHydratedRun(loaded: RunState): RunState {
   return loaded;
 }
 export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "steps"> & {
-  runId?: string; sessionId?: string; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
+  runId?: string; sessionId?: string; hostCtx?: any; repoRoot: string; launchCwd: string; isGitRepo: boolean; baseCommit?: string;
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string;
   steps: StepState[]; settings: RailsSettings; priorRun?: RunState | null;
 }): RunState {
@@ -111,13 +112,14 @@ export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "s
     ...(params.deliveryPolicy ? { deliveryPolicy: params.deliveryPolicy } : {}),
     ...(params.maxConcurrency ? { maxConcurrency: params.maxConcurrency } : {}),
     ...(params.immutablePaths?.length ? { immutablePaths: [...params.immutablePaths] } : {}),
+    ...(params.authorizedProtectedPaths?.length ? { authorizedProtectedPaths: [...params.authorizedProtectedPaths] } : {}),
     isGitRepo: params.isGitRepo, gitBaseline: params.gitBaseline, baseCommit: params.baseCommit, scopeDir: params.scopeDir,
     workspaceDriver: params.workspaceDriver, workspaceCacheDir: params.workspaceCacheDir,
     status: "running", steps: params.steps, spentUsd: 0,
     rigor: params.settings.rigor, createdAt: now, updatedAt: now,
     ...(recentDeliveries.length ? { recentDeliveries } : {}),
   };
-  applyUserBrief(run, params.humanPrompts);
+  applyUserBrief(run, params.humanPrompts, params.hostCtx);
   return run;
 }
 export function checkUnattendedFailedResume(run: RunState | null | undefined, stepId?: string): "allow" | "exhausted" | "deny" {
@@ -214,8 +216,9 @@ export function resolveWaitingDecisionStep(run: RunState, stepId: string): StepS
 }
 export function applyStepDecisionAnswer(
   run: RunState, target: StepState, answer: string, allowActionRetry?: boolean, verified?: ReconciliationDecision,
+  decisionAction?: ExplicitDecisionAction,
 ): "resumed" | "cancelled" | "cancel_run" | "still_waiting" {
-  const reply = interpretDecision(target, answer, allowActionRetry, verified);
+  const reply = interpretDecision(target, answer, allowActionRetry, verified, decisionAction);
   if (!reply) {
     target.decision!.askedAt = Math.max(Date.now(), target.decision!.askedAt + 1);
     return "still_waiting";
@@ -223,6 +226,7 @@ export function applyStepDecisionAnswer(
   const record = { ...target.decision!, answer: reply.text, answeredAt: Date.now() };
   target.decisionHistory = [...(target.decisionHistory ?? []), record];
   target.decision = undefined;
+  syncRunContract(run);
   if (reply.action === "cancel_run") return "cancel_run";
   if (reply.action === "cancel_step") {
     target.status = "cancelled"; target.finishedAt = Date.now();
@@ -369,10 +373,9 @@ function formatStepReportLines(run: RunState, s: StepState): string[] {
   const clean = s.summary?.trim() ?? "";
   const semantic = clean ? extractSemanticSummarySection(clean) : { text: "", fromHeading: false, complete: true };
   const excerpt = semantic.text
-    ? (s.reportPath ? `${semantic.text}（仅缺细节时按目录行号 read ${s.reportPath}）` : semantic.text)
-    : (s.reportPath ? `完整报告已无损落盘（按目录行号 read ${s.reportPath}）` : "");
+    ? (s.reportPath ? `${semantic.text}（仅缺细节时按需 read ${s.reportPath}）` : semantic.text)
+    : (s.reportPath ? `完整报告已无损落盘（按需 read ${s.reportPath}）` : "");
   if (excerpt) out.push(`  结论摘要：${excerpt}`);
-  if (s.reportToc?.length) out.push(`  报告目录：${s.reportToc.slice(0, 12).join(" | ")}`);
   if (s.artifacts?.visual?.length) out.push(`  视觉/预览产物：${resolveDisplayArtifactPaths(run, s, s.artifacts.visual).join(", ")}`);
   if (s.artifacts?.media3d?.length) out.push(`  3D/音视频/游戏资产：${resolveDisplayArtifactPaths(run, s, s.artifacts.media3d).join(", ")}`);
   return out;

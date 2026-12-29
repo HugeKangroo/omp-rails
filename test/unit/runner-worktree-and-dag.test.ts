@@ -5,9 +5,10 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { formatUpstreamDeliverable } from "../../src/core/deliverable.ts";
+import { resolveHostLocalRoot, resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS, isHostReadOnlyTool } from "../../src/core/settings.ts";
 import { registerHarnessTools } from "../../src/host/tools.ts";
-import { buildBlindReviewGoal, parseBlindReviewVerdict, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
+import { assembleBlindReviewVerdict, buildBlindReviewGoal, runBlindReview, selectBlindReviewModelSpec, shouldTriggerBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler, loadActiveRun, runStateFilePath, type ApprovedApplyTarget } from "../../src/runner/dag-scheduler.ts";
 import { StaleRunStateError, withRunLock } from "../../src/runner/run-lock.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
@@ -369,7 +370,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
         reviewStep: async () => {
           reviewCalls += 1;
-          return { result: parseBlindReviewVerdict("VERDICT: PASS\nLooks solid."), usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.005 } };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Looks solid." })!, usage: { inputTokens: 5, outputTokens: 5, costUsd: 0.005 } };
         },
       };
 
@@ -772,7 +773,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
                     });
                     return;
                   }
-                  const text = opts.noContextFiles ? "VERDICT: PASS\nFallback review verified." : "Step output OK";
+                  if (opts.noContextFiles) messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Fallback review verified." } } });
+                  const text = opts.noContextFiles ? "Yielded." : "Step output OK";
                   messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], usage: { inputTokens: 20, outputTokens: 10, costUsd: 0.02 } });
                 },
                 dispose: async () => undefined,
@@ -828,9 +830,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sZero.getRun()!.steps[0]!.verifyRuns.length).toBeGreaterThan(0);
       await sZero.cancelRun();
 
-      // Blind review verdict hardening:
-      expect(parseBlindReviewVerdict("Pass 1 found a bug in auth.ts").passed).toBe(false);
-      expect(parseBlindReviewVerdict("**VERDICT: PASS**\nClean diff.").passed).toBe(true);
+      // Blind review structured verdict hardening:
+      expect(assembleBlindReviewVerdict("Pass 1 found a bug in auth.ts")).toBeNull();
+      expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "Clean diff." })!.passed).toBe(true);
 
       // Native child settings isolation via createSubagentSettings / overlay:
       let capturedOverrides: Record<string, unknown> | undefined;
@@ -943,9 +945,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       s.startRun({ cwd: dir, goal: "Long read", steps: [{ id: "inv", title: "Inv", goal: "Read", mode: "read" }], runtime: rt });
       await s.waitForIdle();
       const r1 = s.getRun()!;
-      const absReport = path.join(dir, ".omp-rails", "reports", r1.runId, "inv.md");
-      expect(r1.steps[0]!.reportPath).toBe(absReport);
-      expect(r1.steps[0]!.summary).toContain(`[完整报告: ${absReport}]`);
+      expect(r1.steps[0]!.reportPath).toBe(`local://rails/${r1.runId}/inv.md`);
+      const absReport = resolveLocalUriPath(r1.localArtifactsDir, r1.steps[0]!.reportPath!)!;
+      expect(r1.steps[0]!.summary).toContain(`[完整报告: ${r1.steps[0]!.reportPath}]`);
       expect(readFileSync(absReport, "utf8")).toContain("TAIL_SENTINEL");
 
       // Recent completed run reports remain available across immediate follow-up runs (pruned by retention cap), while cancelled runs delete immediately:
@@ -1258,10 +1260,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       writeFileSync(runStateFilePath(repo), JSON.stringify({ runId: "run-1234", cwd: "/tmp/other-dir", steps: [] }));
       expect(loadActiveRun(repo)).toBeNull();
 
-      // P1-8: parseBlindReviewVerdict rejects quoted PASS followed by FAIL & accepts bold PASS:
-      expect(parseBlindReviewVerdict("Format: VERDICT: PASS\nActual:\nVERDICT: FAIL\n- Missing null check").passed).toBe(false);
-      expect(parseBlindReviewVerdict("**VERDICT**: PASS (no bug found)").passed).toBe(true);
-      expect(parseBlindReviewVerdict("VERDICT: PASS — clean diff").passed).toBe(true);
+      // P1-8: assembleBlindReviewVerdict rejects prose/malformed payloads and preserves structured verdicts:
+      expect(assembleBlindReviewVerdict("Format: VERDICT: PASS\nActual:\nVERDICT: FAIL\n- Missing null check")).toBeNull();
+      expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "clean diff" })!.passed).toBe(true);
 
       // P1-10d: pickModelSpec normalizes "inherit" so workerModel / brainModel still applies:
       const wStep: any = { id: "w", title: "W", goal: "G", mode: "write", model: "inherit", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
@@ -1486,7 +1487,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
           reviewStep: async ({ step }) => ({
-            result: parseBlindReviewVerdict(step.changedFiles.length ? "VERDICT: FAIL\n- bad change" : "VERDICT: PASS"),
+            result: step.changedFiles.length
+              ? assembleBlindReviewVerdict({ verdict: "fail", summary: "bad change", findings: [{ title: "diff", detail: "bad change" }] })!
+              : assembleBlindReviewVerdict({ verdict: "pass", summary: "PASS" })!,
             usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
           }),
         },
@@ -1513,7 +1516,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
         reviewStep: async () => {
           v10Reviewed = true;
-          return { result: parseBlindReviewVerdict("VERDICT: PASS\nVerified."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Verified." })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       });
       sV10.startRun({
@@ -1738,7 +1741,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
         reviewStep: async ({ step }: any) => {
           reviewStepSnap = step;
-          return { result: parseBlindReviewVerdict("VERDICT: PASS\nMatches CSV + header."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Matches CSV + header." })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
       sV09.startRun({ cwd: repo, goal: "Export data", steps: [{ id: "exp", title: "Export", goal: "Export", mode: "write", review: true }], runtime: v09Runtime });
@@ -2189,7 +2192,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           executeTurn: async () => ({ outcome: "done", assistantText: "all set", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
           reviewStep: async () => {
             emptyReviewed = true;
-            return { result: parseBlindReviewVerdict("VERDICT: FAIL\n- output.csv is missing"), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            return { result: assembleBlindReviewVerdict({ verdict: "fail", summary: "output.csv is missing", findings: [{ title: "missing", detail: "output.csv is missing" }] })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
       });
@@ -2218,8 +2221,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN11Zero.getRun()!.status).toBe("completed");
       expect(sN11Zero.getRun()!.candidateCommit).toBeUndefined();
 
-      // N12: Empty read-only fails, contradictory PASS/FAIL fails, and 650-char report offloads with reportPath (no silent truncation gap):
-      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL\n- missing file").passed).toBe(false);
+      // N12: Empty read-only fails, malformed prose verdict is rejected, and long report offloads with reportPath:
+      expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL\n- missing file")).toBeNull();
       const sN12Empty = new DagScheduler();
       sN12Empty.startRun({
         cwd: repo, goal: "Empty read",
@@ -2233,7 +2236,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(sN12Empty.getRun()!.status).toBe("failed");
       await sN12Empty.cancelRun();
 
-      const midReport = `${"x".repeat(630)} END_SENTINEL_650`;
+      const midReport = `${"x".repeat(1230)} END_SENTINEL_650`;
       const sN12Mid = new DagScheduler();
       sN12Mid.startRun({
         cwd: repo, goal: "Mid-length report",
@@ -2244,9 +2247,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
       });
       await sN12Mid.waitForIdle();
-      expect(sN12Mid.getRun()!.steps[0]!.reportPath).toBeTruthy();
-      expect(sN12Mid.getRun()!.summary).toContain(sN12Mid.getRun()!.steps[0]!.reportPath!);
-      expect(readFileSync(sN12Mid.getRun()!.steps[0]!.reportPath!, "utf8")).toContain("END_SENTINEL_650");
+      const midRun = sN12Mid.getRun()!;
+      expect(midRun.steps[0]!.reportPath).toBeTruthy();
+      expect(midRun.summary).toContain(midRun.steps[0]!.reportPath!);
+      expect(readFileSync(resolveLocalUriPath(midRun.localArtifactsDir, midRun.steps[0]!.reportPath!)!, "utf8")).toContain("END_SENTINEL_650");
 
       // P2-2: Guardrailed home-dir write block in strict_coordinator does NOT suggest editing directly in read-only main session:
       const { homedir } = await import("node:os");
@@ -2298,7 +2302,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             symlinkSync(path.join(outsideDir, "secret.txt"), path.join(workDir, "ext_link"));
             return { outcome: "done", assistantText: "ok", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
-          reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: PASS\nVerified swap & symlink."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+          reviewStep: async () => ({ result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Verified swap & symlink." })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
         },
       });
       await sF1.waitForIdle();
@@ -2488,7 +2492,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
           reviewStep: async ({ step }) => {
             reviewedIds.push(step.id);
-            return { result: parseBlindReviewVerdict("VERDICT: PASS\nAll 4 files look good."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "All 4 files look good." })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
       });
@@ -2545,7 +2549,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           if (step.id === "_integrate" && g01AutoReviews === 3) {
             return { infraError: true, result: { passed: false, verdict: "独立复核未完成", issues: ["HTTP 503"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
           }
-          return { result: parseBlindReviewVerdict(`VERDICT: PASS\n${step.id} ok.`), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: `${step.id} ok.` })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.012 } };
         },
       };
       sG01Auto.startRun({
@@ -2579,7 +2583,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         },
         reviewStep: async ({ step }: any) => {
           if (step.id === "_integrate") capturedIntegrateStep = step;
-          return { result: parseBlindReviewVerdict("VERDICT: PASS\nok."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "ok." })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
       sG08c.startRun({
@@ -2812,10 +2816,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       rmSync(path.join(repo, ".omp", "plugin-overrides.json"), { force: true });
       await sG09b.discardRun();
 
-      // G10b: Blind review verdict catches FAIL: / - FAIL — contradictions without false-positiving FAIL-safe:
-      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL: missing file").passed).toBe(false);
-      expect(parseBlindReviewVerdict("VERDICT: PASS\n- FAIL — missing check").passed).toBe(false);
-      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe behavior preserved.").passed).toBe(true);
+      // G10b: Blind review verdict rejects invalid strings and keeps valid structured verdicts:
+      expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL: missing file")).toBeNull();
+      expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "FAIL-safe behavior preserved." })!.passed).toBe(true);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
@@ -2873,7 +2876,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             capturedOutputs.push(workerOutput ?? "");
             const hasChinese = /[\u4e00-\u9fff]/.test(workerOutput ?? "");
             return {
-              result: parseBlindReviewVerdict(hasChinese ? "VERDICT: FAIL\n- Address contains Chinese; acceptance requires English/Pinyin." : "VERDICT: PASS\nAddress matches English/Pinyin acceptance."),
+              result: hasChinese
+                ? assembleBlindReviewVerdict({ verdict: "fail", summary: "Address contains Chinese; acceptance requires English/Pinyin." })!
+                : assembleBlindReviewVerdict({ verdict: "pass", summary: "Address matches English/Pinyin acceptance." })!,
               usage: { inputTokens: 1, outputTokens: 1, costUsd: 0.01 },
             };
           },
@@ -2899,7 +2904,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             return { outcome: "done", assistantText: `Extracted ID: ${id}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
           reviewStep: async ({ workerOutput }) => ({
-            result: parseBlindReviewVerdict((workerOutput ?? "").includes("EM8249536") ? "VERDICT: PASS\nMatches source.txt." : "VERDICT: FAIL\n- Misread digit: expected EM8249536."),
+            result: (workerOutput ?? "").includes("EM8249536")
+              ? assembleBlindReviewVerdict({ verdict: "pass", summary: "Matches source.txt." })!
+              : assembleBlindReviewVerdict({ verdict: "fail", summary: "Misread digit: expected EM8249536." })!,
             usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
           }),
         },
@@ -2915,10 +2922,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("enforces progressive L1/L2 deliverable handoff, read need_decision, @vision routing & three-state blind review", async () => {
-    // 1. Three-state verdict parsing (PASS/FAIL + optional UNVERIFIED):
-    const passWithUnv = parseBlindReviewVerdict(
-      "VERDICT: PASS\nObjective checks pass.\nUNVERIFIED:\n- Lighting mood requires human visual sign-off\n- Color grading subjective",
-    );
+    // 1. Three-state verdict assembly (pass/fail + optional unverified):
+    const passWithUnv = assembleBlindReviewVerdict({
+      verdict: "pass",
+      summary: "Objective checks pass.",
+      unverified: ["Lighting mood requires human visual sign-off", "Color grading subjective"],
+    })!;
     expect(passWithUnv.passed).toBe(true);
     expect(passWithUnv.issues).toEqual([]);
     expect(passWithUnv.unverified).toEqual([
@@ -2926,11 +2935,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       "Color grading subjective",
     ]);
 
-    const failWithInlineUnv = parseBlindReviewVerdict(
-      "VERDICT: FAIL\n- Missing citation\nUNVERIFIED: Camera framing needs human check",
-    );
+    const failWithInlineUnv = assembleBlindReviewVerdict({
+      verdict: "fail",
+      summary: "Missing citation",
+      findings: [{ title: "citation", detail: "Missing citation" }],
+      unverified: ["Camera framing needs human check"],
+    })!;
     expect(failWithInlineUnv.passed).toBe(false);
-    expect(failWithInlineUnv.issues).toEqual(["Missing citation"]);
+    expect(failWithInlineUnv.issues).toEqual(["citation: Missing citation"]);
     expect(failWithInlineUnv.unverified).toEqual(["Camera framing needs human check"]);
 
     // 2. Multimodal @vision auto-routing using OMP model.input schema:
@@ -2970,33 +2982,31 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     });
     expect(alreadyMultimodal).toEqual({ visionCapable: true });
 
-    // 3. Blind review prompt: autonomous rubric derivation, dynamic inline vs TOC pointer & visual capability branch:
+    // 3. Blind review prompt: autonomous rubric derivation, dynamic inline vs range pointer & visual capability branch:
     const inlineGoal = buildBlindReviewGoal({
       step: { goal: "Render hero preview", mode: "write" },
       workerOutput: "X".repeat(8_200),
-      reportPath: "/tmp/hero.md",
-      reportToc: ["L1-L20 # Overview", "L21-L50 ## Lighting"],
+      reportPath: "local://rails/r1/hero.md",
       artifacts: { visual: ["renders/preview.png"], media3d: ["assets/hero.glb"] },
       verifyRuns: [],
       visionCapable: false,
     });
     expect(inlineGoal).toContain("X".repeat(8_200));
-    expect(inlineGoal).toContain("Saved verbatim at /tmp/hero.md.");
+    expect(inlineGoal).toContain("Saved verbatim at local://rails/r1/hero.md.");
     expect(inlineGoal).not.toContain("…(truncated)");
 
     const noVisionGoal = buildBlindReviewGoal({
       step: { goal: "Render hero preview", mode: "write" },
       workerOutput: "X".repeat(8_200),
-      reportPath: "/tmp/hero.md",
-      reportToc: ["L1-L20 # Overview", "L21-L50 ## Lighting"],
+      reportPath: "local://rails/r1/hero.md",
       artifacts: { visual: ["renders/preview.png"], media3d: ["assets/hero.glb"] },
       verifyRuns: [],
       visionCapable: false,
       inlineBudget: 4_000,
     });
     expect(noVisionGoal).toContain("Autonomous rubric derivation");
-    expect(noVisionGoal).toContain("Outline (TOC): L1-L20 # Overview");
     expect(noVisionGoal).toContain("exceeds single-prompt inline budget");
+    expect(noVisionGoal).toContain(":start-end");
     expect(noVisionGoal).not.toContain("XXXX");
     expect(noVisionGoal).toContain("lacks image input capability");
     expect(noVisionGoal).toContain("assets/hero.glb");
@@ -3031,11 +3041,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       mkdirSync(path.join(dir, "renders"), { recursive: true });
       mkdirSync(path.join(dir, "assets"), { recursive: true });
       writeFileSync(path.join(dir, "renders", "preview.png"), "png-bytes");
-      writeFileSync(path.join(dir, "assets", "chair.glb"), "glb-bytes");
+      writeFileSync(path.join(dir, "assets", "chair.glb"), "glTF\0");
 
       let capturedUpstreamPrompt = "";
       let capturedReviewArtifacts: any;
-      let capturedReviewToc: string[] | undefined;
       const scheduler = new DagScheduler();
       const runtime = {
         isProjectTrusted: true,
@@ -3052,7 +3061,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             }
             const longReport = [
               "# Scene Summary",
-              `Applied ${step.answer} lighting palette across all foreground props. ${"Details ".repeat(65)}`,
+              `Applied ${step.answer} lighting palette across all foreground props. ${"Details ".repeat(110)}`,
               "## Visual Preview",
               `Preview image at \`renders/preview.png\` and source mesh \`assets/chair.glb\`. ${"More notes ".repeat(45)}`,
             ].join("\n");
@@ -3061,11 +3070,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           capturedUpstreamPrompt = buildStepUserPrompt({ step, upstreamSummaries });
           return { outcome: "done" as const, assistantText: "Synthesized preview report.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
-        reviewStep: async ({ reportToc, artifacts }: any) => {
-          capturedReviewToc = reportToc;
+        reviewStep: async ({ artifacts }: any) => {
           capturedReviewArtifacts = artifacts;
           return {
-            result: parseBlindReviewVerdict("VERDICT: PASS\nObjective checks pass.\nUNVERIFIED:\n- Aesthetic warmth requires human visual check"),
+            result: assembleBlindReviewVerdict({
+              verdict: "pass",
+              summary: "Objective checks pass.",
+              unverified: ["Aesthetic warmth requires human visual check"],
+            })!,
             usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
           };
         },
@@ -3088,20 +3100,18 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await scheduler.waitForIdle();
       const finished = scheduler.getRun()!;
       expect(finished.status).toBe("completed");
-      expect(finished.steps[0]!.reportPath).toBeTruthy();
-      expect(finished.steps[0]!.reportToc).toEqual(["L1-L2 # Scene Summary", "L3-L4 ## Visual Preview"]);
+      expect(finished.steps[0]!.reportPath?.startsWith("local://rails/")).toBe(true);
       expect(finished.steps[0]!.artifacts).toEqual({ visual: ["renders/preview.png"], media3d: ["assets/chair.glb"] });
       expect(capturedUpstreamPrompt).toContain("progressively `read` cited full reports/sections or visual artifacts");
-      expect(capturedUpstreamPrompt).toContain("L1-L2 # Scene Summary");
+      expect(capturedUpstreamPrompt).toContain(":start-end");
       expect(capturedUpstreamPrompt).toContain("renders/preview.png");
       expect(capturedUpstreamPrompt).toContain("assets/chair.glb");
       expect(finished.steps[1]!.reviewResult?.passed).toBe(true);
       expect(finished.steps[1]!.reviewResult?.unverified).toEqual(["Aesthetic warmth requires human visual check"]);
-      expect(capturedReviewToc).toBeUndefined();
       expect(capturedReviewArtifacts).toBeUndefined();
 
       const reloaded = loadActiveRun(dir)!;
-      expect(reloaded.steps[0]!.reportToc).toEqual(["L1-L2 # Scene Summary", "L3-L4 ## Visual Preview"]);
+      expect(reloaded.steps[0]!.reportPath?.startsWith("local://rails/")).toBe(true);
       expect(reloaded.steps[0]!.artifacts?.visual).toEqual(["renders/preview.png"]);
       expect(reloaded.steps[1]!.reviewResult?.unverified).toEqual(["Aesthetic warmth requires human visual check"]);
     } finally {
@@ -3110,18 +3120,20 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   });
 
   test("enforces 3597ee3 audit fixes: P0-3 deterministic vision UNVERIFIED & integrated unverified, P1-1..P1-10 & P2-1/P2-4/P2-5", async () => {
-    // P1-9: parseBlindReviewVerdict handles full-width VERDICT：PASS, UNVERIFIED: None/无, plain prose, and section resets:
-    expect(parseBlindReviewVerdict("VERDICT：PASS\n一切正常。\nUNVERIFIED：无").passed).toBe(true);
-    expect(parseBlindReviewVerdict("VERDICT：PASS\n一切正常。\nUNVERIFIED：无").unverified).toBeUndefined();
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nOK.\nUNVERIFIED: None").unverified).toBeUndefined();
-    const proseUnv = parseBlindReviewVerdict("VERDICT: PASS\nOK.\nUNVERIFIED:\nVisual lighting needs human check");
+    // P1-9: assembleBlindReviewVerdict trims unverified items and separates findings:
+    expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "一切正常。" })!.passed).toBe(true);
+    expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "一切正常。", unverified: ["  ", ""] })!.unverified).toBeUndefined();
+    const proseUnv = assembleBlindReviewVerdict({ verdict: "pass", summary: "OK.", unverified: ["Visual lighting needs human check"] })!;
     expect(proseUnv.unverified).toEqual(["Visual lighting needs human check"]);
-    const resetAfterUnv = parseBlindReviewVerdict(
-      "VERDICT: FAIL\nUNVERIFIED:\n- Aesthetic look\nIssues:\n- Broken link in README.md",
-    );
+    const resetAfterUnv = assembleBlindReviewVerdict({
+      verdict: "fail",
+      summary: "Broken link",
+      unverified: ["Aesthetic look"],
+      findings: [{ title: "README.md", detail: "Broken link in README.md" }],
+    })!;
     expect(resetAfterUnv.passed).toBe(false);
     expect(resetAfterUnv.unverified).toEqual(["Aesthetic look"]);
-    expect(resetAfterUnv.issues).toEqual(["Broken link in README.md"]);
+    expect(resetAfterUnv.issues).toEqual(["README.md: Broken link in README.md"]);
 
     // P1-6: action mode strips & blocks ast_edit:
     let actionTools: string[] = [];
@@ -3153,7 +3165,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             capturedReviewModel = opts.model;
             return {
               session: {
-                messages: [{ role: "assistant", content: "VERDICT: PASS\nText checks passed." }],
+                messages: [
+                  { role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Text checks passed." } } },
+                  { role: "assistant", content: "Yielded." },
+                ],
                 subscribe: () => () => undefined,
                 prompt: async () => undefined,
                 abort: async () => undefined,
@@ -3247,7 +3262,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           reviewStep: async ({ reportPath, artifacts }) => {
             seenReviewMeta.push({ reportPath, artifacts });
             return {
-              result: parseBlindReviewVerdict(attemptN === 1 ? "VERDICT: FAIL\n- Too noisy" : "VERDICT: PASS\nClean."),
+              result: attemptN === 1
+                ? assembleBlindReviewVerdict({ verdict: "fail", summary: "Too noisy" })!
+                : assembleBlindReviewVerdict({ verdict: "pass", summary: "Clean." })!,
               usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
             };
           },
@@ -3297,11 +3314,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             return { outcome: "done", assistantText: "Preview inspected.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
           reviewStep: async ({ step }) => ({
-            result: parseBlindReviewVerdict(
-              step.id === "_integrate"
-                ? "VERDICT: PASS\nIntegrated ok.\nUNVERIFIED:\n- Visual framing of renders/shot.png needs human check"
-                : "VERDICT: PASS\nStep ok.",
-            ),
+            result: step.id === "_integrate"
+              ? assembleBlindReviewVerdict({ verdict: "pass", summary: "Integrated ok.", unverified: ["Visual framing of renders/shot.png needs human check"] })!
+              : assembleBlindReviewVerdict({ verdict: "pass", summary: "Step ok." })!,
             usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
           }),
         },
@@ -3314,7 +3329,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const delivery = formatDeliveryReport(ready);
       expect(delivery).toContain("集成复核待人工目检/未核验项：Visual framing of renders/shot.png needs human check");
       const disp = resolveDisplayArtifactPaths(ready, ready.steps[1]!, ["renders/shot.png"]);
-      expect(disp[0]).toContain(path.join(".omp-rails", "reports", ready.runId, `preview-${ready.candidateCommit!.slice(0, 12)}`, "renders", "shot.png"));
+      expect(disp[0]).toContain(path.join(ready.localArtifactsDir!, "rails", ready.runId, `preview-${ready.candidateCommit!.slice(0, 12)}`, "renders", "shot.png"));
       await sGit.discardRun();
 
       // R1: Unrelated extendRun on a failed run MUST NOT erase the required failed step into ready_to_apply:
@@ -3330,7 +3345,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           if (step.id === "qa") return { outcome: "done" as const, assistantText: "Bad draft.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           return { outcome: "done" as const, assistantText: "Listed dir.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
-        reviewStep: async () => ({ result: parseBlindReviewVerdict("VERDICT: FAIL\n- Missing evidence"), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+        reviewStep: async () => ({ result: assembleBlindReviewVerdict({ verdict: "fail", summary: "Missing evidence" })!, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
       };
       sExtFail.startRun({
         cwd: repo, goal: "Draft with required QA",
@@ -3358,10 +3373,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         { role: "assistant", stopReason: "stop", content: [] },
       ], { externalAborted: false });
       expect(staleRes.assistantText).toBe("");
-      expect(parseBlindReviewVerdict(staleRes.assistantText).passed).toBe(false);
+      expect(assembleBlindReviewVerdict(staleRes.assistantText)).toBeNull();
 
-      expect(parseBlindReviewVerdict("VERDICT：PASS\nFAIL：缺少报价").passed).toBe(false);
-      expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe ok.").passed).toBe(true);
+      expect(assembleBlindReviewVerdict("VERDICT：PASS\nFAIL：缺少报价")).toBeNull();
+      expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "FAIL-safe ok." })!.passed).toBe(true);
 
       // R11: Missing discoverAgents with explicit step.agent errors cleanly; zero-matching agentSpec.tools throws instead of widening:
       const noDiscRes = await executeStepTurn({
@@ -3382,7 +3397,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         pi: {
           pi: {
             createAgentSession: async () => ({
-              session: { messages: [{ role: "assistant", content: "VERDICT: PASS\nLooks good." }], subscribe: () => () => undefined, prompt: async () => undefined, abort: async () => undefined, dispose: async () => undefined },
+              session: { messages: [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Looks good." } } }, { role: "assistant", content: "Yielded." }], subscribe: () => () => undefined, prompt: async () => undefined, abort: async () => undefined, dispose: async () => undefined },
             }),
           },
         },
@@ -3395,23 +3410,25 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(unreadRev.result.passed).toBe(true);
       expect(unreadRev.result.unverified?.some((u) => u.includes("plot.svg") && u.includes("未实际 read"))).toBe(true);
 
-      // R10: Long report offload failure (.omp-rails/reports blocked by regular file) fails step cleanly instead of silent truncation:
+      // R10: Long report offload failure (localRoot/rails blocked by regular file) fails step cleanly instead of silent truncation:
       const blockDir = mkdtempSync(path.join(tmpdir(), "rails-v2-r10-"));
+      const blockLocalRoot = resolveHostLocalRoot(undefined, blockDir);
       try {
-        mkdirSync(path.join(blockDir, ".omp-rails"), { recursive: true });
-        writeFileSync(path.join(blockDir, ".omp-rails", "reports"), "file-blocking-dir");
+        mkdirSync(blockLocalRoot, { recursive: true });
+        writeFileSync(path.join(blockLocalRoot, "rails"), "file-blocking-dir");
         const sR10 = new DagScheduler();
         sR10.startRun({
           cwd: blockDir, goal: "Long report", steps: [{ id: "long", title: "Long", goal: "Write long", mode: "read" }],
           runtime: {
             isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
-            executeTurn: async () => ({ outcome: "done", assistantText: `# Start\n${"Paragraph content line. ".repeat(40)}\nFINAL_TAIL_MARKER`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
+            executeTurn: async () => ({ outcome: "done", assistantText: `# Start\n${"Paragraph content line. ".repeat(60)}\nFINAL_TAIL_MARKER`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }),
           },
         });
         await sR10.waitForIdle();
         expect(sR10.getRun()!.status).toBe("failed");
         expect(sR10.getRun()!.steps[0]!.error).toContain("完整报告持久化失败");
       } finally {
+        rmSync(blockLocalRoot, { recursive: true, force: true });
         rmSync(blockDir, { recursive: true, force: true });
       }
 
@@ -3437,7 +3454,9 @@ describe("runner/dag-scheduler & real git worktrees", () => {
               });
             }
             return {
-              result: parseBlindReviewVerdict(inp.step.id === "a" ? "VERDICT: PASS\nOK\nUNVERIFIED:\n- PENDING_X" : "VERDICT: PASS\nOK"),
+              result: inp.step.id === "a"
+                ? assembleBlindReviewVerdict({ verdict: "pass", summary: "OK", unverified: ["PENDING_X"] })!
+                : assembleBlindReviewVerdict({ verdict: "pass", summary: "OK" })!,
               usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
             };
           },
@@ -3468,7 +3487,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
           reviewStep: async () => {
             r2Reviews += 1;
-            return { result: parseBlindReviewVerdict(r2Reviews === 1 ? "VERDICT: FAIL\n- Add explanation without re-fetching" : "VERDICT: PASS\nOK."), usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            return {
+              result: r2Reviews === 1
+                ? assembleBlindReviewVerdict({ verdict: "fail", summary: "Add explanation without re-fetching" })!
+                : assembleBlindReviewVerdict({ verdict: "pass", summary: "OK." })!,
+              usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+            };
           },
         },
       });
@@ -3913,12 +3937,12 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const { findUnresolvedConflictFiles } = await import("../../src/runner/worktree.ts");
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
-    // N8a: Em-dash contradiction FAIL— is rejected while FAIL-safe stays allowed:
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL— 缺少报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL– 缺少报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL — 缺少报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL：缺少报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe defaults kept").passed).toBe(true);
+    // N8a: Malformed prose verdict strings are rejected while valid structured pass passes:
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL— 缺少报价")).toBeNull();
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL– 缺少报价")).toBeNull();
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL — 缺少报价")).toBeNull();
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL：缺少报价")).toBeNull();
+    expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "FAIL-safe defaults kept" })!.passed).toBe(true);
 
     // N9: buildStepSystemPrompt reflects READ-ONLY repair mode when readOnlyRepair=true:
     const roSys = await buildStepSystemPrompt({
@@ -3988,7 +4012,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
                 if (mode === "elided") {
                   handlers.tool_result?.({ toolName: "read", input: { path: "chart.svg" }, content: "line1\n1201ln elided\n</svg>", isError: false });
                   handlers.tool_result?.({ toolName: "read", input: { path: "chart.svg", rev: "HEAD~1" }, content: "<svg/>", isError: false });
-                  session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nLooks ok." });
+                  session.messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Looks ok." } } });
+                  session.messages.push({ role: "assistant", stopReason: "stop", content: "Yielded." });
                 } else {
                   session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nFAIL— contradiction" });
                 }
@@ -4074,10 +4099,10 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     expect(redacted).not.toContain("SYNTH_FLAT");
     expect(redacted).not.toContain("SYNTH_JSON");
     expect(redacted).not.toContain("K123");
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL- 缺报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\n1. FAIL: 缺报价").passed).toBe(false);
-    expect(parseBlindReviewVerdict("VERDICT: PASS\nFAIL-safe enabled").passed).toBe(true);
-    expect(parseBlindReviewVerdict("VERDICT: UNKNOWN").verdict).toBe("盲审未输出明确结论");
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\nFAIL- 缺报价")).toBeNull();
+    expect(assembleBlindReviewVerdict("VERDICT: PASS\n1. FAIL: 缺报价")).toBeNull();
+    expect(assembleBlindReviewVerdict({ verdict: "pass", summary: "FAIL-safe enabled" })!.passed).toBe(true);
+    expect(assembleBlindReviewVerdict("VERDICT: UNKNOWN")).toBeNull();
 
     // D4 budget guard stops review retry before exceeding maxCostUsd & D7 exact path dedup (a-b.svg vs b.svg) + single-line char truncation:
     const d4Dir = mkdtempSync(path.join(tmpdir(), "rails-v2-d4d7-"));
@@ -4124,7 +4149,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
               setActiveToolsByName: async () => undefined,
               prompt: async () => {
                 handlers.tool_result?.({ toolName: "read", input: { path: "b.svg" }, content: "Some lines truncated to 768 chars\n<svg/>", isError: false });
-                session.messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nOK." });
+                session.messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "OK." } } });
+                session.messages.push({ role: "assistant", stopReason: "stop", content: "Yielded." });
               },
               dispose: async () => undefined,
             };
@@ -4839,13 +4865,17 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         pi: {
           createAgentSession: async () => ({
             session: {
-              messages: [{
-                role: "assistant",
-                content: [{ type: "text", text: (++t15Reviews <= 2) ? "VERDICT: PASS\nFAIL: bad" : "VERDICT: PASS\nOK" }],
-                usage: { input: 1, output: 1, cost: { total: 0.03 } },
-              }],
+              messages: [] as any[],
               setActiveToolsByName: async () => undefined,
-              prompt: async () => undefined,
+              prompt: async function (this: any) {
+                t15Reviews += 1;
+                if (t15Reviews > 2) this.messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "OK" } } });
+                this.messages.push({
+                  role: "assistant",
+                  content: [{ type: "text", text: t15Reviews <= 2 ? "VERDICT: PASS\nFAIL: bad" : "Yielded." }],
+                  usage: { input: 1, output: 1, cost: { total: 0.03 } },
+                });
+              },
               dispose: async () => undefined,
             },
           }),
@@ -5072,7 +5102,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(diagStep.externalOutcomeUnconfirmed).toBe(true);
       expect(diagStep.actionLedger?.inFlight).toEqual(["id:bash:stuck-1"]);
       expect(diagStep.receiptPath).toBeTruthy();
-      const fullLog = readFileSync(diagStep.receiptPath!, "utf8");
+      const fullLog = readFileSync(resolveLocalUriPath(sN04.getRun()!.localArtifactsDir, diagStep.receiptPath!)!, "utf8");
       expect(fullLog).toContain("FULL_EVIDENCE_0");
       expect(fullLog).toContain("FULL_EVIDENCE_9");
       const revGoal = buildBlindReviewGoal({ step: diagStep, verifyRuns: [] });
@@ -5848,15 +5878,16 @@ if (mode === "crash") {
       expect(seenUserPrompts[1]).not.toContain("Full receipt log:");
       expect(seenSysPrompts[1] + "\n" + seenUserPrompts[1]).toMatch(/already happened|ALREADY happened|已发生/);
       expect(receiptPath).toBeTruthy();
-      const logText = readFileSync(receiptPath, "utf8");
-      expect(logText).toContain("START [mcp_crm_register]");
+      const logText = readFileSync(resolveLocalUriPath(sWrite.getRun()!.localArtifactsDir, receiptPath)!, "utf8");
+      const entries = logText.split("\n").filter((l) => l.trim().startsWith("{")).map((l) => JSON.parse(l));
+      expect(entries.some((e) => e.phase === "start" && e.tool === "mcp_crm_register")).toBe(true);
       expect(logText).toContain("START_RECEIPT_001");
       expect(logText).toContain("END_RECEIPT_111");
       expect(logText).not.toContain("HEAD_SECRET_777");
       expect(logText).not.toContain("TAIL_SECRET_888");
       expect(logText).not.toContain("[已截断");
-      expect(logText).not.toContain("START [write]");
-      expect(logText).not.toContain("START [bash]");
+      expect(entries.some((e) => e.phase === "start" && e.tool === "write")).toBe(false);
+      expect(entries.some((e) => e.phase === "start" && e.tool === "bash")).toBe(false);
       expect(sWrite.previewApply(true).preview?.diffPatch).toContain("attempt-2 END_RECEIPT_111");
       await sWrite.discardRun();
 
@@ -5929,8 +5960,8 @@ if (mode === "crash") {
       });
       await sCap.waitForIdle();
       expect(capReceiptPath).toBeTruthy();
-      const capLog = readFileSync(capReceiptPath, "utf8");
-      expect(capLog).toContain("[已截断：回执日志达到");
+      const capLog = readFileSync(resolveLocalUriPath(sCap.getRun()!.localArtifactsDir, capReceiptPath)!, "utf8");
+      expect(capLog).toContain('"phase":"truncated"');
       expect(capLog).not.toContain("ITEM_19");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
@@ -6092,13 +6123,13 @@ describe("Staged UI/visual verification previews", () => {
             writeFileSync(path.join(workDir, ".cache", "ui-verify", "empty-state.png"), "PNG-EMPTY");
             return { outcome: "done", assistantText: "Built ViewB; captured `.cache/ui-verify/empty-state.png`.", usage };
           },
-          async reviewStep({ step, artifacts, workDir }) {
+          async reviewStep({ step, artifacts, workDir, localArtifactsDir }) {
             if (step.id === "_integrate") {
               reviewDir = workDir;
               integratedArtifacts = [...(artifacts?.visual ?? [])];
-              integratedExist = integratedArtifacts.map((p) => existsSync(p));
+              integratedExist = integratedArtifacts.map((p) => existsSync(resolveLocalUriPath(localArtifactsDir, p)!));
             }
-            return { result: parseBlindReviewVerdict("VERDICT: PASS\nVisual previews audited."), usage };
+            return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Visual previews audited." })!, usage };
           },
         },
       });
@@ -6108,21 +6139,20 @@ describe("Staged UI/visual verification previews", () => {
       expect(reviewDir).not.toBe(repo);
       expect(integratedArtifacts.length).toBe(3);
       expect(integratedExist).toEqual([true, true, true]);
-      const stagePrefix = path.join(realpathSync(repo), ".omp-rails", "reports", run.runId, "ui-verify");
+      const stagePrefix = `local://rails/${run.runId}/ui-verify/`;
       for (const p of integratedArtifacts) {
-        expect(path.isAbsolute(p)).toBe(true);
-        expect(p.startsWith(stagePrefix + path.sep)).toBe(true);
+        expect(p.startsWith(stagePrefix)).toBe(true);
         expect(p).not.toContain("logo.svg");
       }
-      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "desktop.png")))).toBe(true);
-      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-a", "mobile.png")))).toBe(true);
-      expect(integratedArtifacts.some((p) => p.endsWith(path.join("view-b", "cited", ".cache", "ui-verify", "empty-state.png")))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith("view-a/desktop.png"))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith("view-a/mobile.png"))).toBe(true);
+      expect(integratedArtifacts.some((p) => p.endsWith("view-b/cited/.cache/ui-verify/empty-state.png"))).toBe(true);
       expect(run.appliedFiles?.sort()).toEqual(["src/ViewA.tsx", "src/ViewB.tsx"]);
       expect(existsSync(path.join(repo, ".cache", "ui-verify"))).toBe(false);
       expect(existsSync(path.join(repo, ".omp-rails", "ui-verify"))).toBe(false);
       const statusLines = git("status", "--porcelain", "-uall").trim().split("\n").filter(Boolean).sort();
       expect(statusLines).toEqual(["?? src/ViewA.tsx", "?? src/ViewB.tsx"]);
-      for (const p of integratedArtifacts) expect(existsSync(p)).toBe(true);
+      for (const p of integratedArtifacts) expect(existsSync(resolveLocalUriPath(run.localArtifactsDir, p)!)).toBe(true);
     } finally {
       const cache = scheduler.getRun()?.workspaceCacheDir;
       if (cache) rmSync(cache, { recursive: true, force: true });
@@ -6155,9 +6185,9 @@ describe("Staged UI/visual verification previews", () => {
           async reviewStep({ artifacts }) {
             if (attempt === 1) {
               expect(artifacts?.visual?.some((p) => p.endsWith("stale.png"))).toBe(true);
-              return { result: parseBlindReviewVerdict("VERDICT: REVISE\n- Fix layout clipping"), usage };
+              return { result: assembleBlindReviewVerdict({ verdict: "revise", summary: "Fix layout clipping" })!, usage };
             }
-            return { result: parseBlindReviewVerdict("VERDICT: PASS\nFixed."), usage };
+            return { result: assembleBlindReviewVerdict({ verdict: "pass", summary: "Fixed." })!, usage };
           },
         },
       });
@@ -6165,11 +6195,12 @@ describe("Staged UI/visual verification previews", () => {
       const run = scheduler.getRun()!;
       const stepVisuals = run.steps[0]!.artifacts?.visual ?? [];
       expect(stepVisuals.length).toBe(1);
-      expect(stepVisuals[0]!.endsWith(path.join("ui", "fixed.png"))).toBe(true);
+      expect(stepVisuals[0]!.endsWith("ui/fixed.png")).toBe(true);
       const stagedPath = stepVisuals[0]!;
-      const stepStageDir = path.join(repo, ".omp-rails", "reports", run.runId, "ui-verify", "ui");
+      const absStagedPath = resolveLocalUriPath(run.localArtifactsDir, stagedPath)!;
+      const stepStageDir = path.dirname(absStagedPath);
       expect(existsSync(path.join(stepStageDir, "stale.png"))).toBe(false);
-      expect(existsSync(stagedPath)).toBe(true);
+      expect(existsSync(absStagedPath)).toBe(true);
 
       const mockReviewPi = (doRead: boolean) => ({
         pi: {
@@ -6194,7 +6225,8 @@ describe("Staged UI/visual verification previews", () => {
                       content: [{ type: "text", text: "image loaded" }],
                     });
                   }
-                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "VERDICT: PASS\nChecked." }], usage: { input: 1, output: 1 } });
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Checked." } } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Yielded." }], usage: { input: 1, output: 1 } });
                 },
                 waitForIdle: async () => undefined,
                 dispose: async () => undefined,
@@ -6281,11 +6313,11 @@ describe("Staged UI/visual verification previews", () => {
       expect(allPaths.length).toBe(4);
       expect(new Set(allPaths).size).toBe(4);
       for (const p of allPaths) {
-        expect(path.isAbsolute(p)).toBe(true);
-        expect(existsSync(p)).toBe(true);
+        expect(path.isAbsolute(p) || p.startsWith(`local://rails/${run.runId}/ui-verify/`)).toBe(true);
+        expect(existsSync(resolveLocalUriPath(run.localArtifactsDir, p)!)).toBe(true);
       }
-      expect(allPaths.some((p) => p.endsWith(path.join("explore-1", "proto.png")))).toBe(true);
-      expect(allPaths.some((p) => p.endsWith(path.join("explore-2", "proto.png")))).toBe(true);
+      expect(allPaths.some((p) => p.endsWith("explore-1/proto.png"))).toBe(true);
+      expect(allPaths.some((p) => p.endsWith("explore-2/proto.png"))).toBe(true);
       expect(allPaths.filter((p) => p.endsWith(path.join("renders", "card.png"))).length).toBe(2);
     } finally {
       const cache = scheduler.getRun()?.workspaceCacheDir;

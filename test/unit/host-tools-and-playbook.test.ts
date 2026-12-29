@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
 import type { RunState } from "../../src/core/types.ts";
@@ -890,7 +891,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         steps: [{
           id: "render", title: "Render Shot", goal: "Render", mode: "action", dependsOn: [], join: "all", status: "passed",
           attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
-          reportPath: path.join(nonGit, "r.md"), reportToc: ["L1-L10 # Overview"],
+          reportPath: "local://rails/r-unv/render.md",
           artifacts: { visual: ["renders/shot.png"] },
           reviewResult: { passed: true, verdict: "Objective ok", issues: [], unverified: ["Color mood needs human check"] },
         }],
@@ -903,7 +904,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(previewRes.content[0].text).toContain("visual=[renders/shot.png]");
       const detailRes = await tools.get("dag_control")!.execute("c-det", { action: "status", stepId: "render" }, undefined, undefined, ctx);
       expect(detailRes.content[0].text).toContain("reviewUnverified: Color mood needs human check");
-      expect(detailRes.content[0].text).toContain("L1-L10 # Overview");
+      expect(detailRes.content[0].text).toContain("local://rails/r-unv/render.md");
 
       // P0-1: Custom multi-step DAG propagates top-level acceptance ONLY to terminal steps:
       await tools.get("dag_run")!.execute("d-custom", {
@@ -1005,7 +1006,10 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             session: {
               getActiveToolNames: () => ["read", "mcp_price"],
               setActiveToolsByName: (next: string[]) => scopes.push(next),
-              messages: [{ role: "assistant", content: scopes.length ? "VERDICT: PASS\nPrice verified." : "USD 99" }], prompt: async () => undefined,
+              messages: scopes.length
+                ? [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Price verified." } } }, { role: "assistant", content: "Yielded." }]
+                : [{ role: "assistant", content: "USD 99" }],
+              prompt: async () => undefined,
             },
           }) },
         },
@@ -1495,7 +1499,8 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           const ctx = { cwd: dir, hasUI: true, ui: { confirm: async () => { confirms += 1; return true; }, setStatus: () => undefined } };
 
           const prevA = await tool.execute("pA", { action: "preview" }, undefined, undefined, ctx);
-          const patchFile = path.join(dir, ".omp-rails", "reports", s.getRun()!.runId, "_preview.diff");
+          const runA = s.getRun()!;
+          const patchFile = resolveLocalUriPath(runA.localArtifactsDir, `local://rails/${runA.runId}/_preview.diff`)!;
           expect(prevA.content[0]!.text).toContain("_preview.diff");
           expect(readFileSync(patchFile, "utf8")).toContain("+A");
 

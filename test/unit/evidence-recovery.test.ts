@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS as settings } from "../../src/core/settings.ts";
 import type { StepInput } from "../../src/core/types.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
@@ -210,7 +211,7 @@ for (const toolName of ["bash", "mcp_query"]) {
     expect(attempts).toBe(1);
     expect(result.status).toBe("completed");
     expect(state.priorReceipt).toBeUndefined();
-    const log = readFileSync(state.receiptPath!, "utf8");
+    const log = readFileSync(resolveLocalUriPath(result.localArtifactsDir, state.receiptPath!)!, "utf8");
     expect(log).not.toContain("private");
     expect(log).not.toContain("secret");
     expect(log).toMatch(/target=.*A/);
@@ -239,16 +240,18 @@ for (const toolName of ["bash", "mcp_query"]) {
     });
     expect(r.status).toBe("completed");
     expect(calls).toHaveLength(3);
-    const log = readFileSync(r.steps[0]!.receiptPath!, "utf8");
+    const log = readFileSync(resolveLocalUriPath(r.localArtifactsDir, r.steps[0]!.receiptPath!)!, "utf8");
     for (const evidence of [reviewPrompt, log]) {
       expect(evidence).not.toMatch(/privateFirst|privateLast|privateApiKey|secretPwd|privateAuth|privateCookie|privateClient/);
-      const rows = evidence.split("\n")
-        .filter(line => line.includes(`[${toolName}] `) && line.endsWith("ok"))
-        .map(line => line.split(`[${toolName}] `)[1]?.replace(/^\(\d+\): /, ""));
-      expect(rows).toHaveLength(3);
-      expect(rows[1]).toBe(rows[0]);
-      expect(rows[2]).not.toBe(rows[0]);
     }
+    const rows = log.split("\n")
+      .filter((l) => l.trim().startsWith("{"))
+      .map((l) => JSON.parse(l))
+      .filter((e) => e.phase === "result" && e.tool === toolName && e.ok)
+      .map((e) => e.output);
+    expect(rows).toHaveLength(3);
+    expect(rows[1]).toBe(rows[0]);
+    expect(rows[2]).not.toBe(rows[0]);
   });
 }
 
@@ -297,8 +300,12 @@ test("changing only credentials preserves target identity while typed identifier
     for (const account of ["A", "B"]) call("mcp_query", { query: "status", account });
   });
   const r = await run([step("check", "action")], { pi, hostCtx: {} });
-  const log = readFileSync(r.steps[0]!.receiptPath!, "utf8");
-  const targets = log.split("\n").filter(line => line.includes(" OK ")).map(line => line.split("target=")[1]);
+  const log = readFileSync(resolveLocalUriPath(r.localArtifactsDir, r.steps[0]!.receiptPath!)!, "utf8");
+  const targets = log.split("\n")
+    .filter((l) => l.trim().startsWith("{"))
+    .map((l) => JSON.parse(l))
+    .filter((e) => e.phase === "result" && e.ok)
+    .map((e) => String(e.output).split("target=")[1]);
   expect(log).not.toContain("private");
   expect(targets).toHaveLength(6);
   expect(targets[0]).toBe(targets[1]);

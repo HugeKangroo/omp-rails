@@ -3,7 +3,7 @@ import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import { isGuidedMode, type RailsMode, type RailsSettings, type RunState } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
-import { offloadPreviewPatch } from "../runner/reports.ts";
+import { offloadDiffPatch } from "../runner/reports.ts";
 import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
 import { collectRunUnverifiedNotes, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
@@ -107,12 +107,13 @@ function formatPreviewDiffLines(
   run: RunState,
   preview: NonNullable<ReturnType<DagScheduler["previewApply"]>["preview"]>,
   governance: ReturnType<DagScheduler["previewApply"]>["governance"],
+  hostCtx?: any,
 ): string[] {
   const out = [`改动文件 (${preview.changedFiles.length}): ${formatFileList(preview.changedFiles, 15)}`];
   if (preview.diffStat) out.push(`变更统计:\n${preview.diffStat}`);
   if (!preview.diffPatch) return out;
   const mustReview = [...governance.sensitiveFiles, ...(governance.sensitiveLinks ?? []), ...(preview.inputEdits ?? [])];
-  const patchPath = offloadPreviewPatch(run.cwd, run.runId, preview.diffPatch);
+  const patchPath = offloadDiffPatch(run, "_preview", preview.diffPatch, hostCtx).diffPath;
   const focusedPatch = filterApprovalDiffPatch(preview.diffPatch, mustReview, run.scopeDir);
   if (focusedPatch) out.push(`需重点核对的改动详情:\n${focusedPatch}`);
   if (patchPath) out.push(`完整差异文件（普通文件已通过独立复核，直接将此路径提供给用户按需查阅，主会话无需通读全文）：${patchPath}`);
@@ -120,7 +121,7 @@ function formatPreviewDiffLines(
 }
 function handleApplyPreview(
   deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean,
-  previewTurns: Map<string, SensitivePreviewRecord>,
+  previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any,
 ) {
   const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
   const runPreviewKey = `${previewKey}::${run.runId}`;
@@ -146,7 +147,7 @@ function handleApplyPreview(
   if (visualPreviews.length > 0) lines.push(`视觉预览路径（写回前可直接 read 查看）：${formatFileList(visualPreviews, 10)}`);
   if (governance.docDriftSummary) lines.push(`可选后续 · 文档同步（若向用户提供是否顺便补改的选择，请单独成节并用原生 ask 点选）：${governance.docDriftSummary}`);
   if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
-  if (preview) lines.push(...formatPreviewDiffLines(run, preview, governance));
+  if (preview) lines.push(...formatPreviewDiffLines(run, preview, governance, hostCtx));
   else if (run.status === "apply_failed") lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
   else if (run.undone) lines.push("本次改动已撤回。");
   else lines.push(run.status === "completed" ? "当前计划为只读或零文件改动任务，无需写回工作区。" : "当前计划无待应用的候选改动。");
@@ -241,7 +242,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
         if (action === "preview" || action === "apply" || action === "discard") {
           const s = resolveHostTarget(deps, cwd, ctx, action, runId);
           if (!s) return textResult(`当前项目没有可${action === "preview" ? "预览" : action === "apply" ? "应用" : "放弃"}的任务计划。`, action === "apply" ? { blocked: true } : undefined);
-          if (action === "preview") return handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns);
+          if (action === "preview") return handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns, ctx);
           if (action === "apply") {
             const summary = typeof params?.summary === "string" ? params.summary : undefined;
             return await handleApplyCommit(deps, ctx, repoKey, previewKey, s, isTrusted, previewTurns, makeFinish(s.getRun()?.runId), summary);

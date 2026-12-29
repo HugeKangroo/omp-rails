@@ -1,6 +1,6 @@
 import { runProgress } from "../core/deliverable.ts";
 import {
-  cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ReconciliationDecision,
+  cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ExplicitDecisionAction, type ReconciliationDecision,
 } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { buildDagSteps, cleanStringList, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
@@ -95,6 +95,7 @@ function parseDagRunOptions(params: Record<string, unknown>, cwd: string) {
     deliveryPolicy: parseEnumParam(params.deliveryPolicy, ["merge", "select"], " deliveryPolicy"),
     maxConcurrency: parseMaxConcurrency(params.maxConcurrency),
     immutablePaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.immutablePaths)),
+    authorizedProtectedPaths: normalizeImmutablePatterns(cwd, cleanStringList(params?.authorizedProtectedPaths)),
     acceptance: cleanStringList(params?.acceptance), verify: cleanStringList(params?.verify), branches: cleanStringList(params?.branches),
     context: typeof params?.context === "string" ? params.context : undefined, retryable: typeof params?.retryable === "boolean" ? params.retryable : undefined,
   };
@@ -159,6 +160,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
       maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}, default from parallelism resource pool; set 1 or 2 for memory/GPU-heavy builds).`),
       immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
+      authorizedProtectedPaths: kit.arr(kit.str(), "Optional explicit repo-relative protected rule/spec paths (e.g. 'AGENTS.md', 'SPEC.md', 'docs/spec/auth.md') authorized by the user for auto-apply after blind review."),
       retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
       scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),
       briefTurns: kit.num(BRIEF_TURNS),
@@ -226,28 +228,32 @@ async function answerWaitingStep(
   const priorKey = questionKey(waitTarget), priorOpts = waitTarget.decision?.options;
   const isUnconfirmed = requiresExternalConfirmation(waitTarget);
   const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
+  const decisionAction = parseEnumParam(params.decisionAction, ["accept", "cancel_step", "cancel_run"] as const, " decisionAction") as ExplicitDecisionAction | undefined;
   let verified: ReconciliationDecision | undefined, allowActionRetry = wantRetry;
   if (isUnconfirmed) {
-    const resolved = resolveOptionIndex(ans, priorOpts), meaning = resolved?.meaning ?? ans;
-    if (resolved?.outOfRange || isPauseOrQuestion(ans) || isPauseOrQuestion(meaning)) {
-      return blocked("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。");
-    }
-    if (cancelsRun(ans) || cancelsRun(meaning)) verified = "cancel_run";
+    if (decisionAction === "cancel_run") verified = "cancel_run";
     else {
-      const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
-      if (hostRes.decision === "keep_paused") return blocked(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。");
-      verified = hostRes.decision;
-      allowActionRetry = verified === "retry";
+      const resolved = resolveOptionIndex(ans, priorOpts), meaning = resolved?.meaning ?? ans;
+      if (resolved?.outOfRange || isPauseOrQuestion(ans) || isPauseOrQuestion(meaning)) {
+        return blocked("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。");
+      }
+      if (cancelsRun(ans) || cancelsRun(meaning)) verified = "cancel_run";
+      else {
+        const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
+        if (hostRes.decision === "keep_paused") return blocked(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。");
+        verified = hostRes.decision;
+        allowActionRetry = verified === "retry";
+      }
     }
   } else {
-    if (!interpretDecision(waitTarget, ans, allowActionRetry)) return blocked("拍板回复已拦截：请核对本题选项编号与用户答复。");
+    if (!interpretDecision(waitTarget, ans, allowActionRetry, undefined, decisionAction)) return blocked("拍板回复已拦截：请核对本题选项编号与用户答复。");
     if (allowActionRetry) {
       const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
       if (!approval.approved) return blocked(approval.reason ?? "重新开放外部操作已取消。");
     }
   }
   const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, {
-    expectedRunId: curRun.runId, expectedQuestionKey: priorKey, allowActionRetry, reconciliationDecision: verified, humanPrompts,
+    expectedRunId: curRun.runId, expectedQuestionKey: priorKey, allowActionRetry, reconciliationDecision: verified, decisionAction, humanPrompts,
   });
   const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
   if (!waiting && scope) scopeQuestions(scope, curRun.runId)?.delete(priorKey);
@@ -374,6 +380,7 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       message: kit.str("Mid-run guidance/correction for action='steer' (delivered live to the active worker session or queued before pass, and synced into blind review criteria)."),
       deliverAs: kit.en(["steer", "followUp"], "For action='steer': 'steer' (default, interrupt at next turn boundary) or 'followUp' (queue after current completion)."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
+      decisionAction: kit.en(["accept", "cancel_step", "cancel_run"], "For action='answer': optional explicit control action so prose guessing is unnecessary."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),

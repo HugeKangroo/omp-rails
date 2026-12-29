@@ -327,9 +327,10 @@ describe("Route A unified policy engine (L0-L3), Prompt Cache split, and auto-GC
         expect(harnessHint.reason).toContain("project_audit");
       }
 
-      for (const badUri of ["ssh://prod/etc/conf", "proc://12/kill", "local://out.md", "agent://all", "agent://peers"]) {
+      for (const badUri of ["ssh://prod/etc/conf", "proc://12/kill", "local://rails/out.md", "agent://all", "agent://peers"]) {
         expect(evalWorker("write", { path: badUri, content: "x" }, "write").action).toBe("block");
       }
+      expect(evalWorker("write", { path: "local://flow/out.md", content: "x" }, "write").action).toBe("allow");
       expect(evalWorker("write", { path: "agent://rails-v2-w1.0", content: "hi" }, "write").action).toBe("allow");
       expect(evalWorker("write", { path: "src/ok.ts", content: "x" }, "write").action).toBe("allow");
 

@@ -129,7 +129,7 @@ function formatCompactStep(s: StepState, diagnostic: boolean): string {
   }
   if (s.conflictFiles?.length) bits.push(`conflicts=[${s.conflictFiles.join(", ")}]`);
   if (s.error) bits.push(`error="${s.error.slice(0, 240)}"`);
-  if (s.reportPath) bits.push(`report="${s.reportPath}"${s.reportToc?.length ? ` toc=${s.reportToc.length}` : ""}`);
+  if (s.reportPath) bits.push(`report="${s.reportPath}"`);
   if (s.summary && !s.decision && !s.error) bits.push(`summary="${extractControlPlaneSummary(s.summary, 320)}"`);
   return `- ${bits.join(" | ")}`;
 }
@@ -170,7 +170,6 @@ export function formatStepDetail(run: RunState, step: StepState): string {
   if (step.conflictFiles?.length) lines.push(`conflicts: ${step.conflictFiles.join(", ")}`);
   if (step.reportPath) lines.push(`reportPath: ${step.reportPath}`);
   if (step.receiptPath) lines.push(`receiptPath: ${step.receiptPath}`);
-  if (step.reportToc?.length) lines.push(`reportToc:\n- ${step.reportToc.join("\n- ")}`);
   if (step.error) lines.push(`error: ${step.error}`);
   if (step.summary) lines.push(`summary:\n${step.summary}`);
   return lines.join("\n");

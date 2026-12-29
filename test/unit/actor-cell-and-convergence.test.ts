@@ -8,7 +8,8 @@ import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { normalizeCustomPlanSteps } from "../../src/core/templates.ts";
 import { isToolAllowedInMode, shouldObserveToolSideEffect } from "../../src/core/tool-observation.ts";
 import railsExtension from "../../src/entry.ts";
-import { parseBlindReviewVerdict } from "../../src/runner/blind-review.ts";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
+import { assembleBlindReviewVerdict } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
 import { collectDescendantAgentEntries, disposeSessionSlot, isRunHoldingJob, reapChildExecutionTree, settleChildSession, type StepSessionSlot } from "../../src/runner/child-scope.ts";
 import { runFastVerifyChecks } from "../../src/runner/fast-verify.ts";
@@ -41,20 +42,25 @@ afterEach(() => {
 });
 
 describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check contracts", () => {
-  test("parseBlindReviewVerdict recognizes English and Chinese REVISE verdicts and rejects PASS/REVISE contradictions", () => {
-    const en = parseBlindReviewVerdict("VERDICT: REVISE\n- Scope claim says full repo instead of sparse checkout (README.md:12)");
+  test("assembleBlindReviewVerdict recognizes pass, revise, and fail payloads and rejects invalid verdicts", () => {
+    const en = assembleBlindReviewVerdict({
+      verdict: "revise",
+      summary: "Scope wording too broad",
+      findings: [{ title: "README.md:12", detail: "Scope claim says full repo instead of sparse checkout" }],
+    })!;
     expect(en.passed).toBe(false);
     expect(en.revise).toBe(true);
-    expect(en.issues).toEqual(["Scope claim says full repo instead of sparse checkout (README.md:12)"]);
+    expect(en.issues).toEqual(["README.md:12: Scope claim says full repo instead of sparse checkout"]);
 
-    const zh = parseBlindReviewVerdict("评审结论：需修订\n- 第 3 节行号应为 app.ts:1");
-    expect(zh.passed).toBe(false);
-    expect(zh.revise).toBe(true);
+    const fail = assembleBlindReviewVerdict({
+      verdict: "fail",
+      summary: "Contradiction",
+      findings: [{ title: "app.ts:1", detail: "Wrong value" }],
+    })!;
+    expect(fail.passed).toBe(false);
+    expect(fail.revise).toBeUndefined();
 
-    const conflict = parseBlindReviewVerdict("VERDICT: PASS\nVERDICT: REVISE\n- Contradiction");
-    expect(conflict.passed).toBe(false);
-    expect(conflict.revise).toBeUndefined();
-    expect(conflict.verdict).toContain("矛盾");
+    expect(assembleBlindReviewVerdict({ verdict: "pass_and_revise", summary: "bad" })).toBeNull();
   });
 
   test("VERDICT: REVISE keeps Worker and Reviewer sessions warm across delta revision without double-billing usage", async () => {
@@ -80,16 +86,17 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
               prompt: async (promptText: string) => {
                 if (isReview) {
                   reviewerPrompts.push(promptText);
-                  const text = reviewerPrompts.length === 1
-                    ? "VERDICT: REVISE\n- Qualify scope to app.ts:1 instead of claiming whole OS."
-                    : "VERDICT: PASS\nScope qualification verified.";
-                  messages.push({ role: "assistant", stopReason: "stop", content: text, usage: turnUsage });
+                  const data = reviewerPrompts.length === 1
+                    ? { verdict: "revise", summary: "Scope wording too broad", findings: [{ title: "app.ts:1", detail: "Qualify scope to app.ts:1 instead of claiming whole OS." }] }
+                    : { verdict: "pass", summary: "Scope qualification verified." };
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: "Yielded.", usage: turnUsage });
                   return;
                 }
                 workerPrompts.push(promptText);
                 const text = workerPrompts.length === 1
-                  ? `## Summary\nInitial finding (${"detail ".repeat(120)}).`
-                  : `## Summary\nScoped finding for app.ts:1 (${"detail ".repeat(120)}).`;
+                  ? `## Summary\nInitial finding (${"detail ".repeat(200)}).`
+                  : `## Summary\nScoped finding for app.ts:1 (${"detail ".repeat(200)}).`;
                 messages.push({ role: "assistant", stopReason: "stop", content: text, usage: turnUsage });
               },
               dispose: async () => { if (isReview) reviewerDisposes += 1; else workerDisposes += 1; },
@@ -113,13 +120,15 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(workerPrompts).toHaveLength(2);
     expect(reviewerPrompts).toHaveLength(2);
     expect(workerPrompts[1]).toContain("Independent review confirmed your core work holds");
-    expect(reviewerPrompts[1]).toContain("The worker applied targeted revisions to address your previous VERDICT: REVISE findings");
+    expect(reviewerPrompts[1]).toContain("address your previous `revise` findings");
     expect(workerDisposes).toBe(1);
     expect(reviewerDisposes).toBe(1);
     expect(run.steps[0]!.spentUsd).toBeCloseTo(0.04, 6);
 
-    const reportDir = path.join(cwd, ".omp-rails", "reports", run.runId);
-    const reportFiles = readdirSync(reportDir).filter((f) => f.startsWith("audit"));
+    const reportPath = resolveLocalUriPath(run.localArtifactsDir, run.steps[0]!.reportPath!)!;
+    expect(existsSync(reportPath)).toBe(true);
+    const reportDir = path.dirname(reportPath);
+    const reportFiles = readdirSync(reportDir).filter((f) => f.startsWith("audit") && !f.endsWith(".receipts.jsonl"));
     expect(reportFiles).toEqual(["audit.md"]);
   });
 
@@ -140,10 +149,13 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
               getAllToolNames: () => ["read"],
               setActiveToolsByName: async () => undefined,
               prompt: async () => {
-                const text = isReview
-                  ? (idx === 1 ? "VERDICT: FAIL\n- Core conclusion contradicts app.ts:1" : "VERDICT: PASS\nFixed.")
-                  : `## Summary\nWorker session ${idx}`;
-                messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+                if (isReview) {
+                  const data = idx === 1
+                    ? { verdict: "fail", summary: "Contradicts source", findings: [{ title: "app.ts:1", detail: "Core conclusion contradicts app.ts:1" }] }
+                    : { verdict: "pass", summary: "Fixed." };
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data } });
+                }
+                messages.push({ role: "assistant", stopReason: "stop", content: isReview ? "Yielded." : `## Summary\nWorker session ${idx}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
               },
               dispose: async () => undefined,
             },
@@ -179,10 +191,11 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
               prompt: async () => {
                 if (isReview) {
                   reviewCount += 1;
-                  const text = reviewCount <= 2
-                    ? "VERDICT: REVISE\n- Missing exact citation for app.ts:1"
-                    : "VERDICT: PASS\nResolved after cold restart.";
-                  messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+                  const data = reviewCount <= 2
+                    ? { verdict: "revise", summary: "Missing citation", findings: [{ title: "app.ts:1", detail: "Missing exact citation for app.ts:1" }] }
+                    : { verdict: "pass", summary: "Resolved after cold restart." };
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: "Yielded.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
                   return;
                 }
                 messages.push({ role: "assistant", stopReason: "stop", content: `## Summary\nAttempt ${reviewCount + 1}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
@@ -220,10 +233,13 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
               getAllToolNames: () => ["read"],
               setActiveToolsByName: async () => undefined,
               prompt: async () => {
-                const text = isReview
-                  ? (escWorkerSessions === 1 ? "VERDICT: REVISE\n- Add edge probe" : "VERDICT: PASS\nOK.")
-                  : `## Summary\nCheck session ${escWorkerSessions}`;
-                messages.push({ role: "assistant", stopReason: "stop", content: text, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+                if (isReview) {
+                  const data = escWorkerSessions === 1
+                    ? { verdict: "revise", summary: "Add edge probe", findings: [{ title: "probe", detail: "Add edge probe" }] }
+                    : { verdict: "pass", summary: "OK." };
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data } });
+                }
+                messages.push({ role: "assistant", stopReason: "stop", content: isReview ? "Yielded." : `## Summary\nCheck session ${escWorkerSessions}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
               },
               dispose: async () => undefined,
             },
@@ -276,7 +292,8 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
                 }
                 if (isReview) {
                   expect(promptText).toContain("include macOS caffeinate check");
-                  messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nUpdated requirement checked." });
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Updated requirement checked." } } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: "Yielded." });
                   return;
                 }
                 messages.push({ role: "assistant", stopReason: "stop", content: `## Summary\nReply (${promptText.slice(0, 40)})` });
@@ -326,7 +343,8 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
                   followReviewStarted.resolve();
                   await releaseFollowReview.promise;
                 }
-                messages.push({ role: "assistant", stopReason: "stop", content: isReview ? "VERDICT: PASS\nOK." : "## Summary\nDone." });
+                if (isReview) messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "OK." } } });
+                messages.push({ role: "assistant", stopReason: "stop", content: isReview ? "Yielded." : "## Summary\nDone." });
               },
               dispose: async () => undefined,
             },
@@ -372,7 +390,8 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
               prompt: async (promptText: string) => {
                 if (isReview) {
                   reviewPrompt = promptText;
-                  messages.push({ role: "assistant", stopReason: "stop", content: "VERDICT: PASS\nVerified via deterministic receipt." });
+                  messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Verified via deterministic receipt." } } });
+                  messages.push({ role: "assistant", stopReason: "stop", content: "Yielded." });
                   return;
                 }
                 workerTurn += 1;
@@ -411,7 +430,7 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(step.hadExternalSideEffect).toBeUndefined();
     expect(step.actionLedger).toBeUndefined();
     expect(step.receiptPath).toBeTruthy();
-    expect(existsSync(step.receiptPath!)).toBe(true);
+    expect(existsSync(resolveLocalUriPath(run.localArtifactsDir, step.receiptPath!)!)).toBe(true);
     expect(reviewPrompt).toContain("Captured deterministic command execution receipts");
     expect(reviewPrompt).toContain("grep -n keepAwake app.ts");
   });
@@ -596,7 +615,7 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
 
     const reviewOut = reconcileChildSystemPrompt(sampleBase, "rails", "check", "STEP_BLOCK", true) as string[];
     expect(reviewOut[0]).toContain("# 2. Independent Verification");
-    expect(reviewOut[0]).toContain("VERDICT: REVISE");
+    expect(reviewOut[0]).toContain("`yield`");
 
     const pi = {
       getAllTools: () => [

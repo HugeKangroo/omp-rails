@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
@@ -46,7 +47,7 @@ test("resuming or extending with new user input preserves prior brief and flags 
   await next.waitForIdle();
   expect(next.getRun()?.status).toBe("completed");
   expect(next.getRun()?.userBriefPath).not.toBe(oldPath);
-  expect(readFileSync(oldPath, "utf8")).toBe(original.trim());
+  expect(readFileSync(resolveLocalUriPath(run.localArtifactsDir, oldPath)!, "utf8")).toBe(original.trim());
   for (const prompts of [workers, reviews]) {
     const prompt = prompts.get("compare")!;
     expect(prompt).toContain("New user input");

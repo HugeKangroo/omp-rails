@@ -741,14 +741,34 @@ describe("core/settings, governance & knowledge-audit", () => {
         planTexts: ["Implement feature per SPEC.md"], writeStepTexts: ["Create src/feature.ts"],
       })).toEqual(["SPEC.md"]);
 
-      // Natural Chinese aliases work for planned updates while keeping cross-file guards intact:
+      // Natural Chinese prose alone without explicit filename or authorizedProtectedPaths holds for approval:
       expect(collectAutoApplyApprovalHolds({
         cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md"],
         planTexts: ["请把这条写进开发规范"], writeStepTexts: ["Update AGENTS.md"],
-      })).toEqual([]);
+      })).toEqual(["AGENTS.md"]);
       expect(collectAutoApplyApprovalHolds({
         cwd: dir, isProjectTrusted: true, changedFiles: ["docs/spec/auth.md"],
         planTexts: ["同步更新需求文档"], writeStepTexts: ["Update docs/spec/auth.md"],
+      })).toEqual(["docs/spec/auth.md"]);
+      // Explicit structured authorizedProtectedPaths authorizes matching rule/spec docs, never hard-approval files:
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md"],
+        authorizedProtectedPaths: ["AGENTS.md"],
+      })).toEqual([]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["docs/spec/auth.md"],
+        authorizedProtectedPaths: ["docs/spec/**"],
+      })).toEqual([]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/plugin-overrides.json"],
+        authorizedProtectedPaths: [".omp/plugin-overrides.json"],
+      })).toEqual([".omp/plugin-overrides.json"]);
+      expect(inspectChangedGovernance({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/flows/release.md", ".omp/workflows/check.py"],
+      }).sensitiveFiles).toEqual([".omp/flows/release.md", ".omp/workflows/check.py"]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/flows/release.md", ".omp/workflows/check.py"],
+        planTexts: ["Add flow"], writeStepTexts: ["Add flow"],
       })).toEqual([]);
       expect(collectAutoApplyApprovalHolds({
         cwd: dir, isProjectTrusted: true, changedFiles: ["CLAUDE.md"],

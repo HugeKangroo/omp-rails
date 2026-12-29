@@ -3,7 +3,7 @@ import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { resolveCommonWriteAncestor } from "../core/dag-graph.ts";
-import { hasSymlinkAncestor, isProtectedRepoRelPath, normalizeRelPath, resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath } from "../core/paths.ts";
+import { hasSymlinkAncestor, isLocalUri, isProtectedRepoRelPath, normalizeRelPath, resolveHostLocalRoot, resolveSafeScopeDir, SAFE_RUN_ID_RE, safeLstat, safeRealpath } from "../core/paths.ts";
 import type { ConflictSources, RunState, StepState, WorkspaceDriverKind } from "../core/types.ts";
 import * as gitIso from "./git-iso.ts";
 import { isCacheBaseWritable, resolveCowProjectCacheBase, resolveWorkspaceTargetRoot } from "./iso-clone.ts";
@@ -247,7 +247,8 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
   const ref = run.candidateCommit ?? step.commitSha;
   if (!ref) return null;
-  const out = path.join(run.cwd, ".omp-rails", "reports", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
+  const localRoot = (run.localArtifactsDir ??= resolveHostLocalRoot(undefined, run.cwd, run.sessionId));
+  const out = path.join(localRoot, "rails", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
   if (isOvnfsRun(run)) {
     if (!ovnfsIso.ovnfsSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
     const copy = createInternalWorkspace(run, "clean", ref, "artifact");
@@ -256,11 +257,11 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
       const abs = path.join(copy.worktreePath, rel), st = safeLstat(abs);
       if (!st || !st.isFile()) return null;
       if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
-      return exportPreviewFile(run.cwd, out, abs);
+      return exportPreviewFile(localRoot, out, abs);
     } finally { removeWorkspaceHandle(run, copy.stageRoot ?? copy.worktreePath, copy.branchName); }
   }
   const blob = run.isGitRepo && worktrees.readGitBlobAtCommit(gitStoreOf(run), ref, rel);
-  return blob ? exportPreviewFile(run.cwd, out, blob) : null;
+  return blob ? exportPreviewFile(localRoot, out, blob) : null;
 }
 function resolveArtifactEntries(run: RunState, step: StepState, paths: readonly string[], mode: "display" | "readable"): string[] {
   const display = toProjectRelPaths(run, paths);
@@ -269,7 +270,7 @@ function resolveArtifactEntries(run: RunState, step: StepState, paths: readonly 
   const candWt = run.candidateWorktree && existsSync(run.candidateWorktree) ? run.candidateWorktree : "";
   const fallbackBase = hasSealedRef ? "" : (candWt || (step.worktreePath && existsSync(step.worktreePath) ? step.worktreePath : ""));
   return paths.map((p, i) => {
-    if (path.isAbsolute(p)) return p;
+    if (isLocalUri(p) || path.isAbsolute(p)) return p;
     if (!canInspect) return display[i]!;
     const detail = hasSealedRef
       ? resolveSealedArtifactDetail(run, step, p)

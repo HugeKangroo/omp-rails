@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveLocalUriPath } from "../../src/core/paths.ts";
 import railsExtension from "../../src/entry.ts";
 import { syncHostStatusUi } from "../../src/host/status-ui.ts";
 import { runStateFilePath } from "../../src/runner/dag-scheduler.ts";
@@ -114,8 +115,8 @@ test("same-turn retries keep only the selected originals and rebuild long briefs
   const retry = state();
   expect(retry.runId).not.toBe(original.runId);
   expect(retry.userBriefPath).toContain(retry.runId);
-  expect(existsSync(original.userBriefPath)).toBeFalse();
-  expect(readFileSync(retry.userBriefPath, "utf8")).toBe(`[1] ${request}\n\n[2] ${restriction}`);
+  expect(existsSync(resolveLocalUriPath(original.localArtifactsDir, original.userBriefPath)!)).toBeFalse();
+  expect(readFileSync(resolveLocalUriPath(retry.localArtifactsDir, retry.userBriefPath)!, "utf8")).toBe(`[1] ${request}\n\n[2] ${restriction}`);
   await control("cancel");
   await call("dag_run", { ...plan, briefTurns: 1 });
   expect(state().userBrief).toBe(restriction);

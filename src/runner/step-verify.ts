@@ -1,5 +1,4 @@
 import path from "node:path";
-import { outputMismatch } from "./agent-method.ts";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { collectRunImmutableViolations } from "../core/doc-governance.ts";
 import { safeLstat } from "../core/paths.ts";
@@ -9,7 +8,7 @@ import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, St
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { changesSince, collectAndStageStepArtifacts, offloadStepSummary } from "./reports.ts";
+import { changesSince, collectAndStageStepArtifacts, offloadStepSummary, syncRunContract } from "./reports.ts";
 import type { StepSessionSlot } from "./child-scope.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -37,6 +36,7 @@ export function recordStepSteerBrief(
   const who = options?.operator ? "用户" : (options?.from?.trim() || "主会话");
   const note = `[运行中纠偏 · ${who} → ${stepIds.join(", ")}] ${text}`;
   for (const s of run.steps) if (stepIds.includes(s.id)) s.steerNotes = [...(s.steerNotes ?? []), note];
+  syncRunContract(run);
   persist();
   return text;
 }
@@ -143,14 +143,14 @@ function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string
 }
 interface VerifyAttempt {
   run: RunState; runtime: SchedulerRuntime; effectiveSettings: RailsSettings; step: StepState; workDir: string;
-  workerOutput: string; signal: AbortSignal; outerSignal?: AbortSignal; lane?: AgentLaneCallbacks; pending?: PendingReviewState;
+  workerOutput: string; structuredError?: string; signal: AbortSignal; outerSignal?: AbortSignal; lane?: AgentLaneCallbacks; pending?: PendingReviewState;
   reviewerSlot?: StepSessionSlot; deltaRevision?: boolean;
 }
 async function runStepBlindReviewGate(input: VerifyAttempt & {
   diffStat: string; diffPatch: string; truncated?: boolean; verifiedConfigHash?: string;
 }): Promise<StepGateOutcome> {
   const { run, runtime, effectiveSettings, step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, lane } = input;
-  if (workerOutput.trim().length > 600) {
+  if (workerOutput.trim().length > 1_200) {
     const off = offloadStepSummary(run, step, workerOutput);
     if (off.offloadError) return { passed: false, feedback: `完整报告落盘失败，盲审无法核对内容：${off.offloadError}`, fatal: true };
   }
@@ -158,7 +158,7 @@ async function runStepBlindReviewGate(input: VerifyAttempt & {
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const rev = await invokeBlindReviewWithBilling(run, runtime, effectiveSettings, remainingReviewAttempts(input.pending?.retriesUsed ?? 0), {
     step, workDir, diffStat, diffPatch, truncated, workerOutput, signal, changes: changesSince(run, step),
-    ...(parentAgentId ? { parentAgentId } : {}), reportPath: step.reportPath, reportToc: step.reportToc, artifacts: step.artifacts,
+    ...(parentAgentId ? { parentAgentId } : {}), reportPath: step.reportPath, artifacts: step.artifacts,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, sessionSlot: input.reviewerSlot, deltaRevision: input.deltaRevision,
   });
   if (rev.offloadError) return { passed: false, feedback: `完整差异落盘失败，盲审无法核对变更：${rev.offloadError}`, fatal: true };
@@ -238,14 +238,16 @@ function describeExternalHold(step: StepState, base: string): string {
   if (step.receiptPath) parts.push(`完整回执日志：${step.receiptPath}`);
   return parts.join("");
 }
-function checkWorkerOutcome({ step, runtime, workerOutput }: VerifyAttempt): StepGateOutcome | null {
+function checkWorkerOutcome({ step, structuredError }: VerifyAttempt): StepGateOutcome | null {
   const issue = externalIssue(step);
   if (!issue) {
     if (step.mode === "action" && step.lastExternalFailed) {
       return { passed: false, feedback: "上一次外部工具调用返回错误，请根据回执调整参数或改用备用方式重试。" };
     }
-    const feedback = outputMismatch(runtime.pi, step.method?.output, workerOutput);
-    return feedback ? { passed: false, feedback } : null;
+    if (step.method?.output !== undefined && step.structuredOutput === undefined) {
+      return { passed: false, feedback: `请调用 yield 工具按专员 output schema 提交有效的结构化结果。${structuredError ? `\n${structuredError}` : ""}` };
+    }
+    return null;
   }
   const msg = issue === "unknown"
     ? "上一次一次性外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。"
@@ -297,7 +299,7 @@ export async function verifyAndReviewDeliverableStep(input: VerifyAttempt, readO
     if (issue) return issue;
     const verifyDir = cleanWt?.worktreePath ?? workDir;
     step.artifacts = collectAndStageStepArtifacts({
-      repoCwd: run.cwd, runId: run.runId, stepId: step.id, workDir, verifyDir, reportText: workerOutput,
+      run, stepId: step.id, workDir, verifyDir, reportText: workerOutput,
     });
     return needReview ? runStepBlindReviewGate({ ...target, diffStat: "", diffPatch: "", verifiedConfigHash: verifySnap?.hash }) : { passed: true, feedback: "" };
   });
@@ -317,7 +319,7 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
     if (failed) return failed;
     if (!pending) {
       step.artifacts = collectAndStageStepArtifacts({
-        repoCwd: run.cwd, runId: run.runId, stepId: step.id, workDir, verifyDir,
+        run, stepId: step.id, workDir, verifyDir,
         changedFiles: step.changedFiles, reportText: workerOutput, changedOnly: true,
       });
     }

@@ -52,16 +52,17 @@ export interface RecentDeliveryAnchor {
 export interface RepairRoundRecord { issueCount: number; issueKeys: string[]; tried?: string; zeroChange?: boolean; }
 export type RepairFailureKind = "verify" | "review" | "other";
 interface StepRepairState {
-  feedback: string; round: number; draft?: string; draftPath?: string; draftToc?: string[];
+  feedback: string; round: number; draft?: string; draftPath?: string;
   history?: RepairRoundRecord[]; lastFailureKind?: RepairFailureKind; lastOutputHash?: string;
 }
 export interface StepState extends StepInput {
   dependsOn: string[]; join: JoinPolicy; status: StepStatus; attempt: number; basisBrief?: string;
   method?: { source?: string; output?: unknown; skills: Array<{ name: string; path: string }> };
+  structuredOutput?: unknown;
   repair?: StepRepairState; worktreePath?: string; branchName?: string; baseCommit?: string; commitSha?: string;
   verifiedCommitSha?: string; verifiedConfigHash?: string; changedFiles: string[];
   baselineIgnoredFiles?: string[]; omittedFiles?: string[];
-  summary?: string; reportPath?: string; reportToc?: string[]; artifacts?: StepArtifacts;
+  summary?: string; reportPath?: string; artifacts?: StepArtifacts;
   conflictSources?: ConflictSources; originalDependsOn?: string[]; error?: string; conflictFiles?: string[];
   decision?: StepDecisionRequest; answer?: string; decisionHistory?: StepDecisionRecord[]; steerNotes?: string[];
   agentHubId?: string; verifyRuns: StepVerifyEntry[]; reviewResult?: StepReviewResult; allowConflictWorktree?: boolean;
@@ -73,6 +74,7 @@ export interface StepState extends StepInput {
 export interface RunState {
   schemaVersion?: number; revision?: number; ownerPid?: number; sessionId?: string;
   runId: string; cwd: string; launchCwd?: string; goal: string; context?: string; userBrief?: string; userBriefPath?: string;
+  contractUri?: string; localArtifactsDir?: string; authorizedProtectedPaths?: string[];
   acceptance?: string[]; verify?: string[]; template?: TemplateName; isGitRepo: boolean;
   gitBaseline?: string; workspaceDriver?: WorkspaceDriverKind; workspaceCacheDir?: string; scopeDir?: string;
   baseCommit?: string; candidateCommit?: string; verifiedCandidateCommit?: string; verifiedConfigHash?: string;
