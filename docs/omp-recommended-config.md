@@ -6,7 +6,7 @@
 > **给协助安装 / 迁移的 Agent**：当用户请你安装 `omp-rails` 或迁移到新设备时，在完成插件挂载与 `omp plugin doctor` 后，请只读检查：① 本机是否已安装 `ovnfs`（`which ovnfs` 或 `~/.local/bin/ovnfs`，缺失时说明毫秒级全目录隔离收益并**征求用户确认后再代为执行安装**）；② 用户现有的 `~/.omp/agent/config.yml`，对照本文第 1 节列出关键差异项与收益，**主动提醒并征求用户确认是否按推荐配置修改**；未经用户同意不得静默下载二进制或覆盖全局配置。
 
 > [!NOTE]
-> `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（3 项插件意图设置 + OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor`、`todo.reminders`、`launch.persist` 与 `launch.ownerNotifications`，保持主会话为唯一沉淀出口且不遗留全局常驻进程。
+> `omp-rails` 是交互式 OMP 的衍生与加强：只管理隔离交付、校验、独立盲审、受保护文件与写前备份撤回（4 项插件意图设置：`mode` / `rigor` / `actionRetry` / `parallelism`，外加 OMP 原生 `/model` 中的 `Rails Brain` / `Rails Worker` 角色），**不重造宿主记忆、压缩、模型路由或通用工具权限引擎**（详见 [OMP 宿主能力边界](omp-host-contract.md)）。后台子步骤自动继承你的 OMP 原生权限规则，同时关闭 `memory`、`autolearn`、`advisor`、`todo.reminders`、`launch.persist` 与 `launch.ownerNotifications`，保持主会话为唯一沉淀出口且不遗留全局常驻进程。
 
 ---
 
@@ -110,8 +110,8 @@ isolation:
 
 如果你同时开通了**不同模型家族的强模型**，推荐直接打开 OMP 原生 **`/model`** 选择器（终端与 Tern 图形端均可直接点选，支持全局或单项目作用域）做清晰分工：
 - **`default`**：主力强推理模型（主会话对齐、规划拆解与协调）；
-- **`Rails Brain`（`rails-brain`）**：另一家族的高精度推理模型 —— 如希望盲审与执行消除同源盲区（异家族盲审），直接在 `/model` 中为 `Rails Brain` 指派强推理模型（**切勿把盲审设为 `smol`/`tiny` 等弱模型**）；
-- **`Rails Worker`（`rails-worker`）**：后台写代码、跑校验与外部操作模型（可留空继承主会话，或单独绑定高性价比强编码模型）；
+- **`Rails Brain`（`rails-brain`）**：另一家族的高精度推理模型 —— 用于只读分析、复杂任务规划、独立盲审证伪与升级破局；如希望盲审与执行消除同源盲区（异家族盲审），直接在 `/model` 中为 `Rails Brain` 指派强推理模型（**切勿把盲审设为 `smol`/`tiny` 等弱模型**）；
+- **`Rails Worker`（`rails-worker`）**：默认后台执行算力底座（文件修改、本地核验与外部操作模型；定制 `.omp/agents/*.md` 专员未单独指定模型时复用该底座，可留空继承主会话，或单独绑定高性价比强编码模型）；
 - **`vision`**：具备原生图像输入能力的模型（有图片/PDF/截图待审时，`omp-rails` 在主模型无视觉能力时会自动尝试 `@vision`）。
 
 ---
@@ -144,4 +144,4 @@ sharpshooter:
    omp plugin link /path/to/omp-rails
    omp plugin doctor   # 确认 0 errors
    ```
-4. 确认 `/settings → Plugins → omp-rails` 保持默认意图配置（`mode: assist`、`rigor: balanced`、`actionRetry: auto`），按需在 `/model` 中为 `Rails Brain` / `Rails Worker` 绑定模型（留空即继承当前主会话模型）。
+4. 确认 `/settings → Plugins → omp-rails` 保持默认意图配置（`mode: rails`、`rigor: balanced`、`actionRetry: auto`、`parallelism: auto`），按需在 `/model` 中为 `Rails Brain` / `Rails Worker` 绑定模型（留空即继承当前主会话模型）。

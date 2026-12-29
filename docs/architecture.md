@@ -2,7 +2,7 @@
 
 本文说明 `omp-rails` v2（Thin Code-Driven Harness）的模块职责、执行流、复用边界与已知限制。旧版 v1（Form B 4.1 万行重状态机）完整封存于 Git tag `archive/v1-form-b`。
 
-- [OMP 宿主边界](omp-host-contract.md) · [使用说明](../README.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [开发规范](../AGENTS.md)
+- [OMP 宿主边界](omp-host-contract.md) · [使用说明](../README.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [开发规范](../AGENTS.md) · [架构演进规划](plan-agent-flow-workflowz-2026-12-29.md)
 
 ---
 
@@ -81,7 +81,7 @@ flowchart TB
 
 ## 3. 源码分层与静态边界（3 层单向，零循环）
 
-全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（第二阶段 `src/` 达到 10,100 行时提示复审新增价值、净增量和已删重复项，上限 `<= 10,400`、单文件上限 `<= 420`、`>= 380` 行预警、微文件 `< 40` 行 `<= 3`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 100`、高分支函数 `<= 3`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
+全仓由仓库门禁脚本 `scripts/check-loc.ts` 与 `scripts/check-quality.ts` 强制守护（第二阶段 `src/` 达到 10,500 行复审预警，上限 `<= 11,300`、单文件上限 `<= 420`、`>= 380` 行预警、微文件 `< 40` 行 `<= 3`、超长行 `<= 40`、0 高压文件 `>= 420`、0 巨型函数 `> 100`、高分支函数 `<= 3`、0 空 `catch {}`、0 `src/` 注释、AST Tarjan SCC 0 运行时循环依赖、零外部 npm 运行时依赖，以及内置 Skill 总数 `<= 8` / 自动触发 `<= 4` / 单文件 `<= 80` 行 / 自动描述 `<= 220` 字符）：
 
 | 层级 | 允许导入 | 模块与职责 |
 | --- | --- | --- |
@@ -122,3 +122,15 @@ flowchart TB
 3. **验证范围**。单测覆盖本地状态、文件与调度逻辑。`check:e2e` 的 16 个场景用真实 OMP RPC 和本地模拟模型检查宿主集成。云端模型的需求理解、补证质量、完成率与成本需要单独实测。
 4. **外部操作边界**。回执仅保留有限长度的脱敏摘要和日志。服务端已受理时工具仍可能报错，明确返回超时错误也可能触发重试。写文件步骤中的 Bash 命令可能访问外部系统，调度器无法可靠识别这类提交。一次性操作须拆为独立的 `action` 并设 `retryable: false`。`hold` 和 `retryable: false` 限制调度器重试，无法阻止执行者在同一轮内重复调用。需要防重复提交时，应结合服务端幂等键或查询实际结果。
 5. **主会话的可见内容**。OMP 19.6.1 本地实验中，修改最终消息可更正存档和下一轮历史，早先的流式文字已经显示。当前无法保证首次显示前审核。若要保证这一点，宿主需在普通对话和后台唤醒两条路径上都能暂存待发内容，核准后再统一显示、存档和加入历史。代价是首字等待更长。当前的答复检查也不能证明用户看过每道题，或确认模型把不同分句交给了正确的问题。可信项目中第三方扩展可能提供独立界面。
+
+---
+
+## 5. 下一代架构演进方向（规划基线，详见专项规划）
+
+> `[规划待实现 — 当前运行代码仍以上文 v0.16.3 基线为准]` 完整模块增删改方案与防退化核对清单见 [plan-agent-flow-workflowz-2026-12-29.md](plan-agent-flow-workflowz-2026-12-29.md)：
+
+1. **主会话总秘书 + `Brain`/`Worker` 算力分层**：`rails-brain` 承担复杂任务规划/重规划（与主会话同模型时零额外调用坍缩）及零历史证伪裁决；`rails-worker` 作为默认执行算力底座，定制 `.omp/agents/*.md` 在其上声明专属行为与输出契约。
+2. **外层受控动态 Flow Graph（演进 DAG）+ 内层复用 OMP 原生 `Workflowz`**：外层保留并升级现有持久化图调度底座（借鉴 `when` 条件边、`replan` 探测后动态子图展开、声明式 `.omp/flows/*.md` 模板，守住断点续跑、`ovnfs` 合并与硬权限门禁）；内层节点 100% 直接复用 OMP 原生 `eval` `workflowz` 与 `.omp/workflows/*.js|py`（`%load`）。
+3. **自顶向下单调正交权限委托**：以 5 维 `CapabilityGrant` 经 `intersectCapabilityGrants` 强制维持 `ConfigCeiling ⊇ FlowGrant ⊇ AgentGrant ⊇ SubagentGrant`（旧 `read/check/action/write` 作预设映射），`Reviewer` 天然 `fs: "read"` 并开放只读本地探针与远端/视觉只读观测。
+4. **100% 复用 OMP 原生 Handoff**：删除自造报告落盘/600 字硬切割/TOC 提取/正则裁决，统一走共享 `local://`（`adoptArtifactManager`）、增量 `YieldTool`、`agent://<id>` + `output()` 与 `history://` 回溯；插件仅薄补 `contract.md` 活契约与 `.receipts.jsonl` 客观工具回执底账。
+5. **防偏移硬门禁**：演进各阶段必须逐项核对 [规划文档第 8 节](plan-agent-flow-workflowz-2026-12-29.md) 的 `P-01..P-16` 提示词契约表与 `F-01..F-20` 功能护栏表，先补齐回归测试再删旧实现。
