@@ -28,9 +28,7 @@ export async function resolveNativeAgentSpec(
     const target = input.agentName.trim().toLowerCase(), match = list.find((a) => a?.name?.toLowerCase() === target);
     if (!match) return null;
     if (input.projectOnly) return match.source === "project" && input.isProjectTrusted ? enrichAgentFrontmatter(match, input.cwd, true) : null;
-    if (input.customOnly) {
-      return match.source !== "bundled" && (match.source !== "project" || input.isProjectTrusted) ? enrichAgentFrontmatter(match, input.cwd, input.isProjectTrusted) : null;
-    }
+    if (input.customOnly) return match.source !== "bundled" && (match.source !== "project" || input.isProjectTrusted) ? enrichAgentFrontmatter(match, input.cwd, input.isProjectTrusted) : null;
     if (!input.isProjectTrusted && match.source === "project") {
       return (readBundledAgents(input.pi) as DiscoveredAgentSpec[]).find((a) => a?.name?.toLowerCase() === target) ?? null;
     }
@@ -38,7 +36,9 @@ export async function resolveNativeAgentSpec(
   } catch { return null; }
 }
 const FALLBACK_MEMORY_OFF: Record<string, unknown> = { "memory.backend": "off", "autolearn.enabled": false };
-export function buildIsolatedChildSettings(pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false, innerMaxConcurrency?: number): unknown {
+export function buildIsolatedChildSettings(
+  pi: any, servers?: string[], readSummarize?: boolean, isolatedWorkspace = false, enableWorkflowz = false, innerMaxConcurrency?: number, enableEval = enableWorkflowz,
+): unknown {
   const base = getOmpSettings(pi);
   if (!base) return undefined;
   const memOff = pi?.pi?.MEMORY_OFF_SETTINGS && typeof pi.pi.MEMORY_OFF_SETTINGS === "object"
@@ -53,7 +53,7 @@ export function buildIsolatedChildSettings(pi: any, servers?: string[], readSumm
     ...(servers?.length ? { "mcp.allowedServers": servers } : {}),
     ...(readSummarize === false ? { "read.summarize.enabled": false } : {}),
     ...(enableWorkflowz ? {
-      "task.maxRecursionDepth": 2, "eval.tools.enabled": true, "task.isolation.enabled": false,
+      "task.maxRecursionDepth": 2, ...(enableEval ? { "eval.tools.enabled": true } : {}), "task.isolation.enabled": false,
       ...(innerMaxConcurrency && innerMaxConcurrency >= 1 ? { "task.maxConcurrency": Math.floor(innerMaxConcurrency) } : {}),
     } : {}),
   };
@@ -69,7 +69,9 @@ function resolveScopedSpawns(agent: DiscoveredAgentSpec | null, scopeMode: StepM
   if (!enableWorkflowz || !restrictRo) return agent ? (declared?.join(",") ?? "") : (enableWorkflowz ? undefined : "");
   const ro = [...(readOnlyAgents ?? [])];
   if (!agent) return ro.join(",");
-  return declared ? (declared.includes("*") ? ro : declared.filter((n) => ro.includes(n.toLowerCase()))).join(",") : "";
+  if (!declared) return "";
+  if (declared.includes("*")) return ro.join(",");
+  return (readOnlyAgents ? declared.filter((n) => ro.includes(n.toLowerCase())) : declared).join(",");
 }
 function childCapabilities(
   pi: any, isTrusted: boolean, fullOmp: boolean, agent: DiscoveredAgentSpec | null, scopeMode: StepMode,
@@ -90,7 +92,7 @@ function childCapabilities(
   const cappedConc = grant?.delegate?.maxConcurrency && innerMaxConcurrency
     ? Math.min(grant.delegate.maxConcurrency, innerMaxConcurrency)
     : (grant?.delegate?.maxConcurrency ?? innerMaxConcurrency);
-  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize, isolatedWorkspace, enableWorkflowz, cappedConc);
+  const settings = buildIsolatedChildSettings(pi, servers, agent?.readSummarize, isolatedWorkspace, enableWorkflowz, cappedConc, !grant || grant.exec !== "none");
   const enableMCP = Boolean(allowMcp) && (servers === undefined || (servers.length > 0 && Boolean(settings)));
   return { settings, enableMCP, spawns: resolveScopedSpawns(agent, scopeMode, enableWorkflowz, readOnlyAgents, grant) };
 }
@@ -250,7 +252,8 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
   const isolatedWorkspace = input.noContextFiles === true || path.resolve(input.workDir) !== path.resolve(input.repoRoot);
   const allowReviewDelegate = Boolean(agentSpec?.grant?.delegate?.maxDepth);
   const needRo = input.isProjectTrusted && (input.noContextFiles !== true || allowReviewDelegate);
-  const roAgents = needRo ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
+  const roAgents = needRo && typeof input.pi?.pi?.isReadOnlyAgent === "function"
+    ? await resolveReadOnlyAgentNames(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
   const baseGrant = input.grant
     ? (agentSpec?.grant ? intersectCapabilityGrants(input.grant, agentSpec.grant, roAgents) : input.grant)
     : resolveEffectiveStepGrant({
@@ -259,7 +262,7 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
         readOnlyRepair: repairLock, immutablePaths: input.immutablePaths, readOnlyAgents: roAgents, isolatedWorkspace,
       });
   const effectiveGrant = !isolatedWorkspace && effectiveInput.step.mode === "read"
-    ? intersectCapabilityGrants(baseGrant, { exec: "none", delegate: { maxDepth: 0 } }, roAgents) : baseGrant;
+    ? intersectCapabilityGrants(baseGrant, { exec: "none" }, roAgents) : baseGrant;
   const explicitExternalMutating = input.explicitExternalMutating ?? hasExplicitExternalMutatingGrant(input.step, input.runGrant, agentSpec?.grant);
   const flags = computeRuntimeFlags(input, agentSpec, effectiveGrant, repairLock);
   const agentGrants = flags.enableWorkflowz ? await collectDiscoveredAgentGrants(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;

@@ -191,7 +191,7 @@ test("checkpoint pause reuses already-verified pendingReview checks without re-e
   await next.resumeRun(runtime);
   await next.waitForIdle();
   expect(results).toEqual([0]);
-  expect(calls).toEqual(["baseline", "review-baseline", "review-baseline", "tune", "review-tune"]);
+  expect(calls).toEqual(["baseline", "review-baseline", "review-baseline", "tune"]);
   expect(next.getRun()?.status).toBe("completed");
 });
 

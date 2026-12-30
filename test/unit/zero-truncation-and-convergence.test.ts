@@ -182,7 +182,7 @@ test("read repair passes the 100% lossless full previous draft, survives cold pa
 
   const finalRun = loadActiveRun(dir)!;
   expect(finalRun.status).toBe("completed");
-  expect(reviewCalls).toBe(3);
+  expect(reviewCalls).toBe(2);
   expect(seenPrompts[1]).toContain("DRAFT_HEAD");
   expect(seenPrompts[1]).toContain("DRAFT_MID_SENTINEL");
   expect(seenPrompts[1]).toContain("DRAFT_TAIL_SENTINEL");

@@ -499,9 +499,9 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(wrtOpts.settings["eval.tools.enabled"]).toBe(true);
     expect(wrtOpts.spawns).toBeUndefined();
 
-    expect(rdOpts.settings["task.maxRecursionDepth"]).toBeUndefined();
+    expect(rdOpts.settings["task.maxRecursionDepth"]).toBe(2);
     expect(rdOpts.settings["eval.tools.enabled"]).toBeUndefined();
-    expect(rdOpts.spawns).toBe("");
+    expect(rdOpts.spawns).toBe("scout");
 
     expect(untrustedOpts.settings["task.maxRecursionDepth"]).toBeUndefined();
     expect(untrustedOpts.spawns).toBe("");
@@ -636,7 +636,9 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(isToolAllowedInMode(pi, "check", "wait", false, true)).toBe(true);
     expect(isToolAllowedInMode(pi, "action", "task", false, true)).toBe(true);
     expect(isToolAllowedInMode(pi, "write", "task", false, true)).toBe(true);
-    expect(isToolAllowedInMode(pi, "read", "task", false, true)).toBe(false);
+    expect(isToolAllowedInMode(pi, "read", "task", false, true)).toBe(true);
+    expect(isToolAllowedInMode(pi, "read", "task", false, false)).toBe(false);
+    expect(isToolAllowedInMode(pi, "read", "eval", false, true)).toBe(false);
     expect(isToolAllowedInMode(pi, "write", "task", true, true)).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "action", "task")).toBe(false);
     expect(shouldObserveToolSideEffect(pi, "write", "task")).toBe(false);
@@ -938,5 +940,53 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(settled.steps[0]!.status).toBe("passed");
     expect(settled.steps[1]!.status).toBe("cancelled");
     expect(settled.status).toBe("cancelled");
+  });
+
+  test("Option A balanced review scope, reviewer thinking cap, and 1-step maxConcurrency=1 unlock work end-to-end", async () => {
+    const cwd = makeGitOrDirProject();
+    const { shouldTriggerBlindReview } = await import("../../src/runner/blind-review.ts");
+    const { resolveChildModelAndThinking } = await import("../../src/runner/step-prompt.ts");
+    const { parseDagRunOptions, resolveDagLaunchPlan } = await import("../../src/host/tool-apply.ts");
+
+    const [rStep, cStep, aRetry, aOneShot, wStep] = buildDagSteps([
+      { id: "r", title: "R", goal: "R", mode: "read" },
+      { id: "c", title: "C", goal: "C", mode: "check" },
+      { id: "ar", title: "AR", goal: "AR", mode: "action", retryable: true },
+      { id: "ao", title: "AO", goal: "AO", mode: "action", retryable: false },
+      { id: "w", title: "W", goal: "W", mode: "write" },
+    ]);
+    const bal = { ...DEFAULT_SETTINGS, rigor: "balanced" as const };
+    expect(shouldTriggerBlindReview({ settings: bal, step: rStep!, changedFiles: [], isTerminalStep: true })).toBe(false);
+    expect(shouldTriggerBlindReview({ settings: bal, step: cStep!, changedFiles: [], isTerminalStep: true })).toBe(false);
+    expect(shouldTriggerBlindReview({ settings: bal, step: aRetry!, changedFiles: [], isTerminalStep: true })).toBe(false);
+    expect(shouldTriggerBlindReview({ settings: bal, step: aOneShot!, changedFiles: [], isTerminalStep: true })).toBe(true);
+    expect(shouldTriggerBlindReview({ settings: bal, step: { ...wStep!, review: false }, changedFiles: ["a.ts"], isTerminalStep: false })).toBe(true);
+
+    const norm = buildDagSteps(normalizeCustomPlanSteps([
+      { id: "p1", title: "P1", goal: "Write a", mode: "write" },
+      { id: "p2", title: "P2", goal: "Write b", mode: "write" },
+      { id: "sum", title: "Sum", goal: "Summarize", mode: "read", dependsOn: ["p1", "p2"] },
+    ]));
+    expect(shouldTriggerBlindReview({ settings: bal, step: norm[2]!, changedFiles: [], isTerminalStep: true })).toBe(false);
+
+    const baseInput: any = {
+      pi: { getThinkingLevel: () => "xhigh", pi: { settings: {} } },
+      hostCtx: { model: { provider: "openrouter", id: "minimax/minimax-m4" } },
+      settings: DEFAULT_SETTINGS, step: rStep!, workDir: cwd, repoRoot: cwd, isProjectTrusted: true, upstreamSummaries: [],
+    };
+    expect(resolveChildModelAndThinking(baseInput, null).thinkingLevel).toBe("xhigh");
+    expect(resolveChildModelAndThinking({ ...baseInput, noContextFiles: true }, null).thinkingLevel).toBe("medium");
+
+    const deps: any = {
+      pi: { pi: { settings: {} } }, getScheduler: () => new DagScheduler(),
+      resolveRepoRoot: () => cwd, resolveTrust: () => true, loadSettings: () => DEFAULT_SETTINGS,
+    };
+    const singlePlan = resolveDagLaunchPlan(deps, parseDagRunOptions({ goal: "Single probe", maxConcurrency: 1 }, cwd), cwd, DEFAULT_SETTINGS, { cwd });
+    expect(singlePlan.opt.maxConcurrency).toBeUndefined();
+    const multiPlan = resolveDagLaunchPlan(deps, parseDagRunOptions({
+      goal: "Heavy build", maxConcurrency: 1,
+      steps: [{ id: "a", title: "A", goal: "A", mode: "read" }, { id: "b", title: "B", goal: "B", mode: "read" }],
+    }, cwd), cwd, DEFAULT_SETTINGS, { cwd });
+    expect(multiPlan.opt.maxConcurrency).toBe(1);
   });
 });

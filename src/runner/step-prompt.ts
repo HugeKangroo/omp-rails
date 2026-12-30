@@ -102,9 +102,8 @@ const CHILD_HANDOFF_RE = /^# 2\. Hand-off\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |�
 const CHILD_NO_GIT_VALIDATE_RE = /^- NEVER re-audit applied edits or run git to validate them\.$/m;
 const CHILD_CRITICAL_RE = /<critical>\n- Each response MUST advance the task;[\s\S]*?Changes complete → yield; verification is main agent's job\.[\s\S]*?<\/critical>/;
 const REVIEWER_HANDOFF = "# 2. Independent Verification\n"
-  + "- Audit facts, numbers, citations, acceptance criteria, and diffs directly against workspace files; "
-  + "run fast (<5s) non-mutating probes (`bash`/`eval`/`lsp`) only when static evidence leaves an edge case unproven.\n"
-  + '- Submit your final structured verdict via the `yield` tool (`verdict`: `"pass"`, `"revise"`, or `"fail"`, `summary`, `findings`, and optional human-only `unverified`).';
+  + "- Trust inline report/diff/checks/receipts directly; batch any needed `read`/`grep` source checks in 1 parallel turn (run 1 fast <5s non-mutating probe ONLY when an edge case lacks static/receipt proof).\n"
+  + '- Call `yield` ONCE with `{ data: { verdict: "pass" | "revise" | "fail", summary, findings?, unverified? } }` (prefer `"revise"` over `"fail"` for localized fixes).';
 const CHILD_HANDOFF_BY_MODE: Record<StepMode, string> = {
   write: "# 2. Verify & Hand-off\n"
     + "- Work statically while edits are in flight; after your last edit, run the fastest targeted test/check covering changed behavior and named edge cases "
@@ -158,7 +157,8 @@ export function resolveChildModelAndThinking(input: ExecuteStepTurnInput, agentS
     const raw = input.pi?.getThinkingLevel?.();
     if (typeof raw === "string" && raw.trim()) hostThinking = raw.trim();
   } catch (err) { void err; }
-  return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? hostThinking, hostThinking };
+  const capped = input.noContextFiles && hostThinking && /^(?:high|xhigh|max)$/i.test(hostThinking) ? "medium" : hostThinking;
+  return { model, thinkingLevel: thinking ?? (usedAgentModel ? agentSpec?.thinkingLevel : undefined) ?? capped, hostThinking: capped };
 }
 export function buildPromptForModel(input: ExecuteStepTurnInput, model: unknown, customPrompt?: string): string {
   if (customPrompt !== undefined) return customPrompt;
@@ -193,13 +193,16 @@ function buildWorkflowzPromptBlock(input: ExecuteStepTurnInput, agentSpec: Disco
     : "";
   if (!enableWorkflowz) return workflowNote;
   return "# Intra-Step Parallelism & Workflowz\n"
-    + `- ${quotaLine}For low-complexity lookups, causal chains, or coupled/shared-file edits, batch direct tools here without subagent overhead.\n`
     + (canDelegate
-      ? `- For 2+ independent directories, audit angles, or disjoint leaf slices: inline shared contracts in \`context\` and fan out ONE \`task\` batch (${spawnScope}), then finish local work or \`wait\`.\n`
-      : "")
-    + "- For programmatic phases, waves, or bulk rubric scoring via `eval` "
-    + "(`phase`, `agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
-    + "`read` `help://eval/agents` or `help://eval/judge` before first use." + (workflowNote ? `\n- ${workflowNote}` : "");
+      ? `- ${quotaLine}For 3+ independent files, directories, targets, or audit angles: inline shared contracts in \`context\` `
+        + `and fan out ONE \`task\` batch on turn 1 (${spawnScope}), then finish local work or \`wait\` `
+        + "(use direct tools without subagents only for 1–2 file lookups or tightly coupled edits).\n"
+      : `- ${quotaLine}Batch independent direct tool calls in parallel per turn.\n`)
+    + (canExec
+      ? "- For programmatic phases, waves, or bulk rubric scoring via `eval` "
+        + "(`phase`, `agent`/`workpool`, `judge_batch` in Py or `judgeBatch` in JS, `completion`): "
+        + "`read` `help://eval/agents` or `help://eval/judge` before first use." + (workflowNote ? `\n- ${workflowNote}` : "")
+      : "");
 }
 export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {
   const orient = await buildProjectOrientation(input.workDir);

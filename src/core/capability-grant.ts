@@ -70,7 +70,10 @@ export function matchesDeniedPath(rawTarget: string, resolvedAbs: string, cwd: s
 }
 export function modeToCapabilityGrant(mode: StepMode, opts?: { readOnlyRepair?: boolean; oneShotIrreversible?: boolean }): CapabilityGrant {
   const oneShot = opts?.oneShotIrreversible ? { oneShotIrreversible: true } : {};
-  if (mode === "read") return { fs: "read", uris: { local: "read_shared" }, exec: "none", external: "none", delegate: { maxDepth: 0 } };
+  if (mode === "read") {
+    const delegate = opts?.readOnlyRepair ? { maxDepth: 0 as const } : { maxDepth: 1 as const, allowedAgents: "read_only" as const };
+    return { fs: "read", uris: { local: "read_shared" }, exec: "none", external: "none", delegate };
+  }
   if (mode === "check") return { fs: "read", uris: { local: "read_shared" }, exec: "probe_or_verify", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } };
   if (mode === "action") {
     return opts?.readOnlyRepair

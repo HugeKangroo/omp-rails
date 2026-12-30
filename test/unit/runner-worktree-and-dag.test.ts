@@ -5283,12 +5283,17 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      for (const mode of ["read", "action", "write"] as const) {
+      for (const [mode, retryable, expectReviewed] of [
+        ["read", undefined, false],
+        ["action", true, false],
+        ["action", false, true],
+        ["write", undefined, true],
+      ] as const) {
         const reviewed: string[] = [];
         const s = new DagScheduler();
         s.startRun({
           cwd: dir, goal: `Single ${mode} deliverable`,
-          steps: [{ id: "only", title: "Only", goal: "Deliver", mode }],
+          steps: [{ id: "only", title: "Only", goal: "Deliver", mode, ...(retryable !== undefined ? { retryable } : {}) }],
           runtime: {
             isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
             executeTurn: async ({ workDir }: any) => {
@@ -5302,7 +5307,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           },
         });
         await s.waitForIdle();
-        expect(reviewed).toEqual(["only"]);
+        expect(reviewed).toEqual(expectReviewed ? ["only"] : []);
         if (s.getRun()!.status === "ready_to_apply") await s.discardRun();
       }
 

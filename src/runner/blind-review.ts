@@ -40,19 +40,20 @@ export function shouldTriggerBlindReview(input: {
   settings: RailsSettings; step: StepState; changedFiles: readonly string[]; workDir?: string; repoRoot?: string;
   scopeDir?: string; configCwd?: string; isProjectTrusted?: boolean; isTerminalStep?: boolean; deferToIntegratedReview?: boolean;
 }): boolean {
-  const { settings, step, changedFiles, workDir, scopeDir } = input, balancedDelivery = settings.rigor === "balanced" && input.isTerminalStep;
-  if (step.review === true || getRigorPolicy(settings.rigor).blindReviewMode === "always") return true;
-  if (balancedDelivery && !input.deferToIntegratedReview) return true;
+  const { settings, step, changedFiles, workDir, scopeDir } = input;
+  const mandatoryBalanced = settings.rigor === "balanced" && !input.deferToIntegratedReview
+    && (step.mode === "write" || (Boolean(input.isTerminalStep) && isOneShotIrreversible(step)));
+  if (step.review === true || getRigorPolicy(settings.rigor).blindReviewMode === "always" || mandatoryBalanced) return true;
   if (step.mode === "write" && changedFiles.length > 0) {
     if (workDir) {
       const root = input.repoRoot ?? workDir, rules = loadProjectDocSyncRules(input.configCwd ?? root, input.isProjectTrusted === true);
       if (collectSensitiveGovernance(workDir, root, changedFiles, scopeDir, rules).sensitive.size) return true;
     } else if (changedFiles.some(isGovernanceSensitivePath)) return true;
   }
-  if (step.review === false && !balancedDelivery) return false;
+  if (step.review === false) return false;
   if (step.handoff?.acceptance?.length) return true;
   if (input.deferToIntegratedReview && settings.rigor === "balanced") return false;
-  return Boolean(step.acceptance?.length) || (settings.rigor === "balanced" && step.mode === "write" && changedFiles.length >= 3);
+  return Boolean(step.acceptance?.length);
 }
 export function selectBlindReviewModelSpec(input: {
   hasVisualArtifacts: boolean; settings: RailsSettings; hostCtx: any;
@@ -184,19 +185,14 @@ function appendReceiptReviewSection(
 }
 function touchesRuleOrSpecDoc(step: { changedFiles?: readonly string[] }, diffPatch?: string): boolean {
   if (step.changedFiles?.some(isRuleOrSpecDocPath)) return true;
-  if (!diffPatch) return false;
-  for (const m of diffPatch.matchAll(/^diff --(?:git|cow) a\/(\S+)/gm)) {
-    if (m[1] && isRuleOrSpecDocPath(m[1])) return true;
-  }
+  for (const m of (diffPatch ?? "").matchAll(/^diff --(?:git|cow) a\/(\S+)/gm)) if (m[1] && isRuleOrSpecDocPath(m[1])) return true;
   return false;
 }
 const YIELD_VERDICT_GUIDE =
-  'Submit your final audit decision by calling the `yield` tool '
-  + '(you may submit `findings` incrementally via `yield({ type: ["findings"], data: { title, detail } })` as you audit, '
-  + 'then finalize `verdict` and `summary`, or submit a single `yield({ data: { verdict, summary, findings, unverified } })`):\n'
-  + '- `verdict: "pass"` when all required criteria and factual checks hold (include `unverified` ONLY for genuine human-only visual/subjective/external sign-off items; omit `unverified` when none).\n'
-  + '- `verdict: "revise"` with bounded `findings` (expected vs observed, exact file:line) when the core approach/conclusion is sound and only localized fixes are needed.\n'
-  + '- `verdict: "fail"` with blocking `findings` (expected vs observed, exact evidence or file:line, reproducible check) when core behavior/claims are wrong, fabricated, or miss required acceptance.';
+  "Call the `yield` tool ONCE with `{ data: { verdict, summary, findings, unverified } }` once your audit finishes (do NOT drip-feed incremental section yields):\n"
+  + '- `verdict: "pass"` when required criteria and factual checks hold (`unverified` ONLY for genuine human-only visual/subjective/external sign-off; omit when none).\n'
+  + '- `verdict: "revise"` with bounded `findings` (expected vs observed, exact file:line) whenever the core approach holds and missing acceptance items, citation/number fixes, or localized defects can be repaired in place (prefer `"revise"` over `"fail"` for bounded fixes).\n'
+  + '- `verdict: "fail"` with blocking `findings` ONLY when the core approach/claims are fundamentally wrong, fabricated, or target the wrong scope.';
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
     & Partial<Pick<StepState, "mode" | "retryable" | "grant" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
@@ -205,8 +201,13 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
   const canProbe = canBlindReviewProbe({ mode: input.step.mode ?? "read", retryable: input.step.retryable, grant: input.step.grant }), budget = createInlineBudget(input.inlineBudget);
   const sections = [
-    "Independently audit the deliverable below against the original goal and workspace source material. You have NO prior worker conversation.",
-    "Check all applicable dimensions: (1) factual & numerical accuracy (cross-check numbers, dates, amounts, IDs, citations against workspace files via `read`), (2) claims, reasoning & internal consistency (flag unsupported leaps, speculation stated as fact, or self-contradictions), (3) full coverage of acceptance criteria, shared constraints & confirmed human decisions (including format/language/scope rules), and (4) file diff, structural, or visual/media artifact quality.",
+    "Independently audit the deliverable below against the original goal and workspace source material (zero worker history). "
+      + "Fast turn budget: trust inline `Worker deliverable / report`, `Diff patch`, `Automated checks`, and harness `Receipt log` outputs/exit codes directly — "
+      + "NEVER re-read `.omp-rails` copies of already-inlined text, inspect `.omp-rails/*` internal state, or re-run commands already recorded exit 0. "
+      + "Batch all needed `read`/`grep` source checks in 1 parallel turn (<=2 tool turns total) before calling `yield` once.",
+    "Check: (1) factual & numerical accuracy (cross-check key numbers, dates, IDs, citations against workspace files via `read`), "
+      + "(2) reasoning & internal consistency (flag unsupported leaps or contradictions), "
+      + "(3) full coverage of acceptance criteria, constraints & confirmed human decisions, and (4) file diff, structural, or visual/media quality.",
     ...assignmentSections(input, input.upstreamDeliverables, budget),
   ];
   if (input.step.instructions) {
@@ -214,18 +215,16 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   }
   if (input.specPath) {
     const extra = input.localSpecPath ? ` (local scope spec also present: ${input.localSpecPath} — \`read\` both)` : "";
-    sections.push(`Project intent spec: ${input.specPath}${extra} — if this deliverable affects project goals or user-visible behavior, \`read\` it (if indexed, only global invariants + relevant docs/spec/*.md) and verify alignment.`);
+    sections.push(`Project intent spec: ${input.specPath}${extra} — if this deliverable affects project goals or user-visible behavior, \`read\` relevant sections and verify alignment.`);
   }
   if (touchesRuleOrSpecDoc(input.step, input.diffPatch)) {
     sections.push(
-      "Governance & spec integrity: this diff modifies AGENTS.md, CLAUDE.md, or SPEC docs. Cross-check every added or changed rule, "
-        + "constraint, and default against the verbatim User request and Confirmed human decisions — revise or fail if it silently bakes "
-        + "unconfirmed open design forks into binding hard rules instead of marking them [待确认] / open questions "
-        + "(factual status updates of verified repo work are allowed).",
+      "Governance & spec integrity: this diff modifies AGENTS.md, CLAUDE.md, or SPEC docs. Cross-check added/changed rules and defaults against the verbatim User request "
+        + "and Confirmed human decisions — revise if it silently bakes unconfirmed open design forks into binding hard rules instead of marking them [待确认].",
     );
   }
   if (input.step.acceptance?.length) {
-    sections.push(`Acceptance criteria (verify every item against the deliverable and workspace files; fail if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`);
+    sections.push(`Acceptance criteria (verify every item against the deliverable and workspace files; reject via revise — or fail if fundamentally wrong — if any required item is unmet):\n- ${input.step.acceptance.join("\n- ")}`);
   } else if (!input.step.handoff?.acceptance?.length) {
     sections.push('Autonomous rubric derivation (with Pre-Mortem lens): This step has no local checklist. Derive 3–5 concrete criteria from its goal and modality. Ask "what hidden flaw could cause a serious mistake for the user?" and audit every criterion against primary evidence.');
   }
@@ -234,19 +233,17 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
   const oneShotSucceeded = input.step.mode === "action" && input.step.retryable === false
     && (input.step.actionLedger?.succeededCalls ?? 0) > 0 && !input.step.actionLedger?.failedCalls.length && !input.step.externalOutcomeUnconfirmed;
   sections.push(
-    "When checking claims against external execution receipts, verify the original target, timeframe, and figures from actual tool outputs (fail if outputs contradict claims, omit required facts, or lack required evidence).",
-    "Use `unverified` ONLY for things a human can actually verify and the machine cannot (visual/media/layout quality, subjective taste, real-world external UI/account outcomes, or hard tool-access limits). NEVER dump internal code/source-audit gaps or runnable script checks onto humans under `unverified` (verify them yourself or fail/revise if required; omit minor non-blocking trivia).",
+    "When checking claims against external execution receipts, verify target, timeframe, and figures from actual tool outputs (revise or fail if outputs contradict claims, omit required facts, or lack required evidence).",
+    "Use `unverified` ONLY for things a human can actually verify and the machine cannot (visual/media/layout quality, subjective taste, real-world external UI/account outcomes, or hard tool-access limits). NEVER dump internal code/source-audit gaps or runnable script checks onto humans under `unverified` (verify them yourself or revise/fail if required; omit minor non-blocking trivia).",
     ...(oneShotSucceeded ? [
-      "This step is a non-retryable one-time external action that already succeeded per the receipt above; do NOT fail or revise for minor prose tweaks or optional extra checks that would force re-running an irreversible external action (fail only if the actual external result violates the goal or lacks required factual proof).",
+      "This step is a non-retryable one-time external action that already succeeded per the receipt above; do NOT fail or revise for minor prose tweaks or optional extra checks that would force re-running an irreversible external action.",
     ] : []),
-    "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. "
-      + "For no-commit requests, check only actual user-branch or worker-created commits — NEVER fail or list internal omp-rails/* snapshot commits under `unverified`.",
-    "Simulate proposed procedures step by step. Check that each instruction can achieve its stated outcome. Use English verdict fields.",
+    "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. NEVER fail or list internal omp-rails/* snapshot commits under `unverified`.",
+    "Simulate proposed procedures step by step. Use English verdict fields. Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style trivia.",
     canProbe
-      ? 'When code, scripts, calculations, or tests are added or changed, check whether existing tests truly falsify a degenerate implementation; if an edge case, boundary input, or numerical claim remains unproven by the listed checks, run 1–2 fast (<5s) non-mutating local probes via bash/eval/lsp ("reasoning a case through is not running it").'
-      : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint (avoid coincidental inputs where broken logic still passes).",
+      ? "When code, scripts, calculations, or tests are added or changed, check whether tests truly falsify a degenerate implementation; run 1 fast (<5s) non-mutating local probe via bash/eval/lsp ONLY when an edge case or numerical claim lacks static/receipt proof."
+      : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint.",
     YIELD_VERDICT_GUIDE,
-    "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing, formatting, or style trivia that cannot mislead the user.",
   );
   return sections.join("\n\n");
 }
@@ -274,47 +271,27 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
   const sameSpec = Boolean(localSpec && rootSpecAbs && safeRealpath(path.join(workDir, localSpec)) === safeRealpath(rootSpecAbs));
   return { specPath: rootSpecAbs ?? localSpec, localSpecPath: rootSpecAbs && localSpec && !sameSpec ? localSpec : null };
 }
-function resolveReviewerRouting(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
-  const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? resolveRailsRoleModelSpec(input.pi?.pi?.settings, RAILS_BRAIN_ROLE, input.settings.brainModel);
-  const routing = selectBlindReviewModelSpec({
-    hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings,
-    hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec,
-  });
-  const model = resolveModelSpec(routing.modelSpec ?? primaryModelSpec, input.hostCtx, input.pi?.pi?.settings).model;
-  return { routing, inlineBudget: input.inlineBudget ?? resolveInlineCharBudget(model, input.hostCtx) };
-}
 function buildDeltaReviewPrompt(input: RunBlindReviewInput, inlineBudget: number, visionCapable?: boolean): string {
-  const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
-  const canProbe = canBlindReviewProbe(input.step), budget = createInlineBudget(inlineBudget);
-  const sections = [
-    "The worker applied targeted revisions to address your previous `revise` findings. Re-audit the updated deliverable/diff below: verify every cited item is resolved and check for any new regressions.",
-  ];
+  const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim()), budget = createInlineBudget(inlineBudget);
+  const sections = ["The worker applied targeted revisions to address your previous `revise` findings. Re-audit the updated deliverable/diff below and check for regressions."];
   if (input.changes?.length) sections.push(`Updated user input since last check:\n- ${input.changes.join("\n- ")}`);
-  appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe, visionCapable, budget });
-  sections.push(YIELD_VERDICT_GUIDE);
-  return sections.join("\n\n");
+  appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe: canBlindReviewProbe(input.step), visionCapable, budget });
+  return [...sections, YIELD_VERDICT_GUIDE].join("\n\n");
 }
 const YIELD_REMINDER = 'IMPORTANT: You exited without calling the `yield` tool with a valid structured review object. Call `yield({ data: { verdict: "pass" | "revise" | "fail", summary: "...", findings?: [...], unverified?: [...] } })`.';
 function createReviewerStep(step: StepState, canProbe: boolean, goal: string, modelSpec?: string): StepState {
-  const probeHint = canProbe
-    ? " You may run fast, strictly non-mutating local falsification probes (bash/eval/lsp) or read-only MCP/remote checks "
-      + "when available inside this disposable snapshot; never modify workspace files or external state."
-    : "";
+  const probe = canProbe ? " Run fast (<5s) non-mutating probes (bash/eval/lsp) or read-only MCP checks only when needed; never mutate workspace or external state." : "";
   return {
-    id: `${step.id}-review`, title: `${step.title} 独立复核`, goal,
-    mode: canProbe ? "check" : "read", dependsOn: [], join: "all", agent: "reviewer",
-    ...(modelSpec ? { model: modelSpec } : {}),
-    instructions: "You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance criteria, visual artifacts, and file diffs directly against the deliverable and workspace files."
-      + probeHint + " Never fake-PASS uninspected visual/media qualities; list them under `unverified`.",
-    status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+    id: `${step.id}-review`, title: `${step.title} 独立复核`, goal, mode: canProbe ? "check" : "read", dependsOn: [], join: "all", agent: "reviewer",
+    ...(modelSpec ? { model: modelSpec } : {}), status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+    instructions: `You are a zero-history independent reviewer. Verify facts, numbers, reasoning, acceptance, visuals, and diffs.${probe} List uninspected media under \`unverified\`.`,
   };
 }
 function resolveBlindReviewContext(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
-  const { routing, inlineBudget } = resolveReviewerRouting(input, reviewerSpec);
-  const stepGrant = resolveEffectiveStepGrant({
-    pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
-    step: input.step, runGrant: input.runGrant, isolatedWorkspace: true,
-  });
+  const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? resolveRailsRoleModelSpec(input.pi?.pi?.settings, RAILS_BRAIN_ROLE, input.settings.brainModel);
+  const routing = selectBlindReviewModelSpec({ hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings, hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec });
+  const inlineBudget = input.inlineBudget ?? resolveInlineCharBudget(resolveModelSpec(routing.modelSpec ?? primaryModelSpec, input.hostCtx, input.pi?.pi?.settings).model, input.hostCtx);
+  const stepGrant = resolveEffectiveStepGrant({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, step: input.step, runGrant: input.runGrant, isolatedWorkspace: true });
   const reviewerGrant = resolveReviewerGrant(stepGrant, isOneShotIrreversible(input.step), undefined, Boolean(reviewerSpec?.grant?.delegate?.maxDepth));
   return { routing, inlineBudget, reviewerGrant, canProbe: reviewerGrant.exec !== "none" };
 }

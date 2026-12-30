@@ -216,7 +216,7 @@ interface CapabilityGrant {
 ### 4.2 旧 4 模式平滑兼容与 `Reviewer` 只读全观测
 
 1. **旧 4 模式平滑映射（零破坏兼容）**：
-   - `read` → `{ fs: "read", exec: "none", external: "none", delegate: { maxDepth: 0 } }`
+   - `read` → `{ fs: "read", exec: "none", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } }`（只读补证返修时 `maxDepth: 0`）
    - `check` → `{ fs: "read", exec: "probe_or_verify", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } }`
    - `action` → `{ fs: "read", exec: "full", external: "mutating", delegate: { maxDepth: 1, allowedAgents: "read_only" } }`
    - `write` → `{ fs: "write", exec: "full", external: "mutating", delegate: { maxDepth: 1, allowedAgents: "*" } }`

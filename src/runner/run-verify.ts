@@ -112,7 +112,7 @@ async function maybeReviewIntegratedCandidate(
     classifyDeliverableArtifacts(verifyDir, changedFiles, workerOutput, true),
     stagedVisual.length ? { visual: stagedVisual } : undefined,
   );
-  const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!) : EMPTY_REVIEW_DIFF;
+  const diff = changedFiles.length > 0 ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { candidateDir: verifyDir }) : EMPTY_REVIEW_DIFF;
   const hubIds = [...new Set(passedWrites.map((s) => s.agentHubId).filter((id): id is string => Boolean(id)))];
   const reportPaths = passedWrites.map((s) => s.reportPath).filter((p): p is string => Boolean(p));
   const rev = await invokeBlindReviewWithBilling(run, options, effectiveSettings, maxReviewAttempts, {

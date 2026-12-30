@@ -80,7 +80,7 @@ export function isToolAllowedByGrant(
   return isExternalToolAllowedByGrant(pi, grant, rawName, low);
 }
 export function isToolAllowedInMode(pi: any, mode: StepMode, rawName: string, readOnlyRepair = false, enableWorkflowz = false): boolean {
-  return isToolAllowedByGrant(pi, modeToCapabilityGrant(mode, { readOnlyRepair }), rawName, enableWorkflowz && mode !== "read" && !readOnlyRepair);
+  return isToolAllowedByGrant(pi, modeToCapabilityGrant(mode, { readOnlyRepair }), rawName, enableWorkflowz && !readOnlyRepair);
 }
 export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: string, grant?: CapabilityGrant): boolean {
   if (mode === "read" || mode === "check") return false;

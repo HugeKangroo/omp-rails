@@ -369,7 +369,9 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
 
       const bareRead = resolveEffectiveStepGrant({ cwd: dir, isProjectTrusted: true, step: { mode: "read" } });
       expect(bareRead.exec).toBe("none");
-      expect(bareRead.delegate?.maxDepth).toBe(0);
+      expect(bareRead.delegate).toEqual({ maxDepth: 1, allowedAgents: "read_only" });
+      const untrustedRead = resolveEffectiveStepGrant({ cwd: dir, isProjectTrusted: false, step: { mode: "read" } });
+      expect(untrustedRead.delegate?.maxDepth).toBe(0);
 
       const roWf = resolveEffectiveStepGrant({
         cwd: dir, isProjectTrusted: true,

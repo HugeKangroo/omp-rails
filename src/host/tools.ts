@@ -96,7 +96,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     formatApprovalDetails: formatRunApprovalDetails,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Overall objective. Bare goal (omitting steps) is ONLY for 1 file/module; for 2+ independent output files or subsystems, you MUST pass parallel steps[]."),
+      goal: kit.str("Overall objective. Omit steps ONLY for 1 deliverable or with replan=true/template/flow; for 2+ known independent deliverables or modules, pass parallel steps[]."),
       steps: kit.arr(stepSchema, "Required for 2+ independent tracks/output files/subsystems (1 step per independent deliverable — NEVER pack 2+ distinct output files or subsystems into 1 step; omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[]). "
         + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read',dependsOn:['part-a','part-b']}]."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
@@ -111,7 +111,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
       branchMode: option(["read", "check", "action", "write"], "swarm_explore only: branch mode — read (default), check, action, or write (competing hypotheses, auto-enables deliveryPolicy='select')."),
       deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
-      maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}, default from parallelism resource pool; set 1 or 2 for memory/GPU-heavy builds).`),
+      maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}); omit normally (auto-managed by pool), set 1–2 ONLY for multi-step OOM/GPU-heavy builds.`),
       immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
       authorizedProtectedPaths: kit.arr(kit.str(), "Optional explicit repo-relative protected rule/spec paths (e.g. 'AGENTS.md', 'SPEC.md', 'docs/spec/auth.md') authorized by the user for auto-apply after blind review."),
       grant: buildGrantSchema(kit),

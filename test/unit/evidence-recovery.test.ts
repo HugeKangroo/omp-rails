@@ -64,7 +64,7 @@ for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "cl
       expect(reviews).toBe(0);
       expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
     }
-    if (scenario === "repair") expect(reviews).toBe(3);
+    if (scenario === "repair") expect(reviews).toBe(2);
     if (scenario === "wrong-id") {
       expect(r.steps[0]!.priorReceipt).not.toContain("response");
       expect(r.steps[0]!.actionLedger?.succeededCalls).toBe(0);

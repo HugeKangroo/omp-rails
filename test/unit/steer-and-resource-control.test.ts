@@ -104,7 +104,7 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
 
     scheduler.startRun({
       cwd, goal: "Inspect code",
-      steps: [{ id: "s1", title: "Inspect", goal: "inspect", mode: "read" }],
+      steps: [{ id: "s1", title: "Inspect", goal: "inspect", mode: "read", review: true }],
       runtime: { pi: fakePi, hostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" }, launcher: createSubagentBridge(hostCtx) },
     });
     await startedWorker.promise;
@@ -453,7 +453,7 @@ describe("live steer/followUp, parallel memory controls & balanced multi-write r
     const hostCtx = { cwd, hasUI: true };
     scheduler.startRun({
       cwd, goal: "Direct Agent Hub steer",
-      steps: [{ id: "s1", title: "Inspect", goal: "inspect module", mode: "read" }],
+      steps: [{ id: "s1", title: "Inspect", goal: "inspect module", mode: "read", review: true }],
       runtime: { pi: fakePi, hostCtx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" } },
     });
 

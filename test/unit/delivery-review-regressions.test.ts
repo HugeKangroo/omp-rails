@@ -89,7 +89,7 @@ describe("F6-F11 delivery & review regressions", () => {
       await sOvnfs.waitForIdle();
       expect(sOvnfs.getRun()!.workspaceDriver).toBe("ovnfs");
       expect(ovnfsWorkerSaw).toContainEqual(["r", true]);
-      expect(ovnfsReviewSaw).toEqual([["r", true], ["_integrate", true]]);
+      expect(ovnfsReviewSaw).toEqual([["w", true]]);
       expect(sOvnfs.getRun()!.status).toBe("ready_to_apply");
       expect(sOvnfs.applyChanges(true, approveCurrent(sOvnfs)).ok).toBe(true);
       expect(hasSales31(ignoredOvnfsRepo)).toBe(true);
@@ -132,7 +132,7 @@ describe("F6-F11 delivery & review regressions", () => {
       await sIgnored.waitForIdle();
       const ignoredRun = sIgnored.getRun()!;
       expect(ignoredRun.workspaceDriver).toBe("git");
-      expect(workerSawSales).toContainEqual(["r", false]);
+      expect(ignoredRun.steps[1]!.status).toBe("skipped");
       expect(reviewSawSales.length).toBeGreaterThan(0);
       expect(reviewSawSales.every(([, ok]) => ok === false)).toBe(true);
       expect(ignoredRun.status).toBe("failed");
@@ -172,7 +172,7 @@ describe("F6-F11 delivery & review regressions", () => {
       });
       await sClean.waitForIdle();
       expect(cleanWorkerSaw).toContainEqual(["r", true]);
-      expect(cleanReviewSaw).toEqual([["r", true], ["_integrate", true]]);
+      expect(cleanReviewSaw).toEqual([["w", true]]);
       expect(sClean.getRun()!.status).toBe("ready_to_apply");
       const applied = sClean.applyChanges(true, approveCurrent(sClean));
       expect(applied.ok).toBe(true);

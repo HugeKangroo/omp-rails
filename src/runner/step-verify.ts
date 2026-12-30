@@ -323,7 +323,7 @@ async function runSealedWriteVerifyAndReview(input: VerifyAttempt, cleanRef?: st
       repoRoot: run.cwd, scopeDir: run.scopeDir, configCwd: run.launchCwd, isProjectTrusted: runtime.isProjectTrusted, ...getStepReviewTopology(run, step),
     })));
     if (needReview) {
-      const reviewDiff = step.baseCommit && step.commitSha ? workspace.buildWorkspacePreview(run, step.baseCommit, step.commitSha) : EMPTY_REVIEW_DIFF;
+      const reviewDiff = step.baseCommit && step.commitSha ? workspace.buildWorkspacePreview(run, step.baseCommit, step.commitSha, { candidateDir: verifyDir }) : EMPTY_REVIEW_DIFF;
       const revGate = await runStepBlindReviewGate({ ...sealed, ...reviewDiff, verifiedConfigHash: verifySnap.hash });
       if (!revGate.passed) return revGate;
     }

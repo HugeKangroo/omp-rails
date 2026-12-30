@@ -104,7 +104,7 @@ test("a new scheduler resumes the specialist method after the main session answe
       return created;
     };
     const first = new DagScheduler();
-    first.startRun({ cwd, goal: sketch.goal, steps: [{ ...sketch, agent: "cutter", review: false }], runtime });
+    first.startRun({ cwd, goal: sketch.goal, steps: [{ ...sketch, agent: "cutter", review: true }], runtime });
     await first.waitForIdle();
     expect(first.getRun()?.status).toBe("waiting_decision");
     f.upgrade();

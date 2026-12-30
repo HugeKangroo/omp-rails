@@ -188,7 +188,7 @@ export function buildStaticPlaybookBlock(
     ? `\n项目声明式流程（dag_run 传 flow="<name>" 复用）：${extra.flows.map((f) => `${f.name}（${f.description.slice(0, 60)}）`).join("；")}。`
     : "";
   const brainLine = extra?.distinctBrain
-    ? "\n已绑定独立规划模型：复杂多模块或需先探测再定拓扑的任务，调 dag_run 时传 replan=true 交由后台规划脑探测并动态展开并行步骤。"
+    ? "\n已绑定独立规划模型：模块边界已知时直接传并行 steps[]；仅边界未知、需先进仓深探再定拆法时省略 steps 传 replan=true。"
     : "";
   const head = `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}`;
   return `${head}${specLine}${capLine}${flowLine}${brainLine}\n${PLAYBOOK_CLOSE_TAG}`;

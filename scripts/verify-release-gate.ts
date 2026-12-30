@@ -1121,7 +1121,7 @@ async function checkReviewPolicy(mode: "assist" | "strict_coordinator", rigor: "
     { id: "dates", title: "Dates", goal, mode: "read", dependsOn: ["facts"], acceptance: ["Dates match"] },
     { id: "final", title: "Report", goal, mode: "read", dependsOn: ["dates"], review: false },
   ];
-  const expected = [rigor === "strict", true, true, rigor !== "fast"];
+  const expected = [rigor === "strict", true, true, rigor === "strict"];
   let reviews = 0;
   await runOmpScenario({
     name: `s8-${mode}-${rigor}${reject ? "-reject" : ""}`, mode, rigor,
@@ -1208,7 +1208,7 @@ async function scenario8StrictCoordinator(): Promise<void> {
       if (isChildSession(messages)) return sseText("尚无证据的回答");
       if (isBgWakeup(last)) return sseText("缺少原文依据，无法复现。");
       if (last?.role === "tool") return sseText("正在核查。");
-      return sseToolCall("check-source", "dag_run", { goal: "核对文案", template: ' "Investigate" ', applyMode: ' "CONFIRM" ' });
+      return sseToolCall("check-source", "dag_run", { goal: "核对文案", acceptance: ["附原文依据"], template: ' "Investigate" ', applyMode: ' "CONFIRM" ' });
     },
     async drive({ send, waitFor, events, cwd }) {
       await send({ type: "prompt", id: "bad-draft", message: "核对文案" });

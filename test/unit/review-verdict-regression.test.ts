@@ -179,6 +179,7 @@ for (const integrated of [false, true]) {
         cwd, goal: "Assess result", applyMode: "auto",
         steps: (integrated ? ["first", "second"] : ["only"]).map(id => ({
           id, title: id, goal: id, mode: integrated ? "write" as const : "read" as const,
+          ...(integrated ? {} : { review: true }),
         })),
         runtime,
       });

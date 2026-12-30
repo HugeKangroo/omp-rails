@@ -100,7 +100,8 @@ function loadCustomFlowPlan(deps: HostBindings & { pi: any }, opt: ReturnType<ty
     flowGrant = opt.grant ? intersectCapabilityGrants(bound, opt.grant) : bound;
   }
   const steps = normalizeCustomPlanSteps(loaded.nodes, acceptance, verify, deliveryPolicy);
-  return { opt: { ...opt, context, acceptance, verify, grant: flowGrant, flowName: loaded.name, deliveryPolicy }, template: opt.template ?? "implement", steps };
+  const maxConcurrency = steps.length <= 1 && opt.maxConcurrency === 1 ? undefined : opt.maxConcurrency;
+  return { opt: { ...opt, context, acceptance, verify, grant: flowGrant, flowName: loaded.name, deliveryPolicy, maxConcurrency }, template: opt.template ?? "implement", steps };
 }
 export function resolveDagLaunchPlan(deps: HostBindings & { pi: any }, opt: ReturnType<typeof parseDagRunOptions>, cwd: string, settings: RailsSettings, ctx: any) {
   const cleanFlow = opt.flow?.replace(/\.md$/i, "");
@@ -116,7 +117,8 @@ export function resolveDagLaunchPlan(deps: HostBindings & { pi: any }, opt: Retu
     assertValidVerifyCommands(opt.verify, "Top-level plan");
     steps = [{ id: "brain-plan", title: "Brain 动态探测与拆解", kind: "replan", mode: "read", goal: `围绕目标核查关键代码/文档约束并通过 yield 输出最小并行执行子图 steps[]。\n\n目标：${opt.goal}` }];
   } else steps = expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
-  return { opt: { ...opt, deliveryPolicy }, template, steps };
+  const maxConcurrency = steps.length <= 1 && opt.maxConcurrency === 1 ? undefined : opt.maxConcurrency;
+  return { opt: { ...opt, deliveryPolicy, maxConcurrency }, template, steps };
 }
 export function buildGrantSchema(kit: ReturnType<typeof makeSchemaKit>) {
   return kit.obj({

@@ -46,7 +46,7 @@ for (const rigor of ["fast", "balanced", "strict"] as const) {
       },
     });
     await scheduler.waitForIdle();
-    const expected = { fast: [], balanced: ["action", "read", "write"], strict: ["action", "read", "source", "write"] };
+    const expected = { fast: [], balanced: ["write"], strict: ["action", "read", "source", "write"] };
     expect(reviewed.sort()).toEqual(expected[rigor]);
     if (rigor === "fast") {
       expect(scheduler.getRun()?.status).toBe("ready_to_apply");
@@ -78,7 +78,7 @@ for (const rigor of ["fast", "balanced", "strict"] as const) {
       },
     });
     await scheduler.waitForIdle();
-    expect(reviewed).toEqual(rigor === "fast" ? [] : ["query"]);
+    expect(reviewed).toEqual(rigor === "strict" ? ["query"] : []);
     expect(scheduler.getRun()?.status).toBe("completed");
   });
 }
