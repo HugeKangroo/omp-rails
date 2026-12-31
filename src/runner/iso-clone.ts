@@ -4,9 +4,8 @@ import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync,
 import { homedir } from "node:os";
 import path from "node:path";
 import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents, readOptionalText,
-  readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, shortHash } from "../core/paths.ts";
+  readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, shortHash, TOOLCHAIN_CACHE_DIRS } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
-import { TOOLCHAIN_CACHE_DIRS } from "./worktree.ts";
 const SKIP_BRIDGE_NAMES = new Set([".git", ".omp-rails", ".omp-enhance", ...TOOLCHAIN_CACHE_DIRS]);
 const SMALL_BRIDGE_FILE_BYTES = 16 * 1024 * 1024, MAX_BRIDGE_ENTRIES = 4_096, MAX_BRIDGE_DIR_CHILDREN = 2_048;
 export const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;

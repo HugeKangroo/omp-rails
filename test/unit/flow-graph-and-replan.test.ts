@@ -645,4 +645,77 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test("replan preserves top-level verify onto check expansion, rejects empty steps with pending verify, and blocks non-isolated bare Brain launch", async () => {
+    const repo = makeGitRepo();
+    const nonGit = makeTempDir("omp-rails-non-git-replan-");
+    const prevOvnfs = process.env.OMP_RAILS_DISABLE_OVNFS;
+    const prevFallback = process.env.OMP_RAILS_FALLBACK_LOG_PATH;
+    process.env.OMP_RAILS_DISABLE_OVNFS = "1";
+    process.env.OMP_RAILS_FALLBACK_LOG_PATH = path.join(nonGit, "fallback.jsonl");
+    try {
+      const emptyRun: RunState = {
+        runId: "r-empty", cwd: repo, goal: "g", verify: ["test -f src/index.ts"], isGitRepo: true, status: "running",
+        steps: buildDagSteps([{ id: "plan", title: "Plan", goal: "Plan", kind: "replan", mode: "read" }]),
+        spentUsd: 0, rigor: "fast", createdAt: 1, updatedAt: 1,
+      };
+      emptyRun.steps[0]!.structuredOutput = { summary: "nothing to do", steps: [] };
+      const emptyOut = applyReplanExpansionIfNeeded(emptyRun, { settings: DEFAULT_SETTINGS, isProjectTrusted: true }, emptyRun.steps[0]!, { passed: true, feedback: "" });
+      expect(emptyOut.gate.passed).toBe(false);
+      expect(emptyOut.gate.feedback).toContain("verify");
+
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Check index exists via replan",
+        verify: ["test -f src/index.ts"],
+        steps: [{ id: "plan", title: "Plan", goal: "Plan check", kind: "replan", mode: "read" }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          isProjectTrusted: true,
+          executeTurn: async ({ step }) => step.id === "plan"
+            ? {
+                outcome: "done", assistantText: "planned", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 },
+                structuredOutput: { status: "valid", hasYield: true, data: { summary: "run check", steps: [{ id: "chk", title: "Check", goal: "Verify file", mode: "check" }] } },
+              }
+            : { outcome: "done", assistantText: "checked", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } },
+        },
+      });
+      await scheduler.waitForIdle();
+      const chk = scheduler.getRun()!.steps.find((s) => s.id === "chk");
+      expect(chk?.status).toBe("passed");
+      expect(chk?.verify).toEqual(["test -f src/index.ts"]);
+      expect(chk?.verifyRuns?.[0]?.exitCode).toBe(0);
+
+      const tools = new Map<string, any>();
+      let fallbackTriggered = false;
+      const brainModel = { provider: "p", id: "brain" };
+      const mainModel = { provider: "p", id: "main" };
+      registerHarnessTools({
+        pi: {
+          registerTool: (t: any) => tools.set(t.name, t),
+          pi: { settings: { getModelRole: (r: string) => (r === "rails-brain" ? "p/brain" : undefined) } },
+        },
+        getScheduler: () => new DagScheduler(),
+        resolveRepoRoot: (c) => c,
+        resolveTrust: () => true,
+        loadSettings: () => DEFAULT_SETTINGS,
+        directMode: {
+          state: () => ({ active: fallbackTriggered }), isActive: () => fallbackTriggered, reset: () => { fallbackTriggered = false; },
+          triggerAutoFallback: async () => { fallbackTriggered = true; return { unlocked: true }; },
+        },
+      });
+      const res = await tools.get("dag_run")!.execute("ng1", { goal: "implement feature" }, undefined, undefined, {
+        cwd: nonGit, isProjectTrusted: true, hasUI: true, model: mainModel,
+        models: { list: () => [mainModel, brainModel], resolve: (id: string) => (id === "@rails-brain" || id === "p/brain" ? brainModel : mainModel) },
+      });
+      expect(res.content[0].text).toContain("启动失败");
+      expect(fallbackTriggered).toBe(true);
+    } finally {
+      if (prevOvnfs === undefined) delete process.env.OMP_RAILS_DISABLE_OVNFS; else process.env.OMP_RAILS_DISABLE_OVNFS = prevOvnfs;
+      if (prevFallback === undefined) delete process.env.OMP_RAILS_FALLBACK_LOG_PATH; else process.env.OMP_RAILS_FALLBACK_LOG_PATH = prevFallback;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(nonGit, { recursive: true, force: true });
+    }
+  });
 });

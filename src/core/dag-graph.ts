@@ -78,7 +78,7 @@ function toInitialStepState(input: StepInput, retry: ActionRetry = "auto"): Step
 }
 export const stepNeedsIsolation = (s: Pick<StepState, "mode" | "grant" | "workflowz" | "workflows">): boolean =>
   s.mode !== "read" || Boolean(s.workflowz?.length || s.workflows?.length)
-  || Boolean(s.grant?.exec && s.grant.exec !== "none") || Boolean((s.grant?.delegate?.maxDepth ?? 0) >= 1) || s.grant?.fs === "write";
+  || Boolean(s.grant?.exec && s.grant.exec !== "none") || s.grant?.fs === "write";
 function validateStepFields(step: StepState, steps: readonly StepState[]): void {
   if (!STEP_ID_RE.test(step.id)) throw new Error(`Invalid step id "${step.id}": use 1-48 alphanumeric, "-" or "_" characters.`);
   if (!step.goal) throw new Error(`Step "${step.id}" must provide a non-empty goal.`);

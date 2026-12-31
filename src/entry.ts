@@ -14,7 +14,7 @@ import { extractAskHumanAnswers, extractContentText } from "./core/tool-observat
 import { HARNESS_TOOL_NAMES, HARNESS_TOOL_SET, isGuidedMode, usesRailsPrompt, type RailsSettings, type RunState } from "./core/types.ts";
 import { createDirectModeController } from "./host/approval.ts";
 import { buildDynamicRunStateBlock, buildStaticPlaybookBlock, DELIVERY_ONLY_TOOL_NAMES,
-  detectHostPromptAnchorDrift, isWakeupTailMessage, reconcileHostSystemPrompt } from "./host/playbook.ts";
+  detectHostPromptAnchorDrift, isWakeupPromptText, isWakeupTailMessage, reconcileHostSystemPrompt } from "./host/playbook.ts";
 import { bindInterruptedRetryKey, questionKey, registerDiagnosticCommands, syncHostPoolStatusUi } from "./host/status-ui.ts";
 import { shouldPlanWithDistinctBrain } from "./host/tool-apply.ts";
 import { buildRuntime, registerHarnessTools, type ReplyScope, type ToolBindingDeps } from "./host/tools.ts";
@@ -113,17 +113,19 @@ function createTurnTracker(pi: any) {
   };
   pi.on("input", (ev: any, ctx: any) => {
     sawInput = true; reply = undefined;
-    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else { wakeupTurn = true; lastPromptAt = 0; }
+    if (ev?.source !== "extension" && !isWakeupPromptText(ev?.text)) markHumanTurn(ev?.text, ctx?.cwd); else { wakeupTurn = true; lastPromptAt = 0; }
   });
   const endAgent = () => { reply = undefined; sawInput = false; wakeupTurn = false; lastPromptAt = 0; };
   pi.on("agent_end", endAgent);
   return {
     reset() { epoch++; endAgent(); prompt = undefined; handoffs.clear(); },
+    syncContextWakeup(isTailWakeup: boolean) { if (isTailWakeup && !lastPromptAt) wakeupTurn = true; },
     beforeAgentStart(ev: any, ctx: any, runs: readonly RunState[]) {
       for (const k of [...handoffs.keys()]) if (!k.startsWith(`${ctx?.cwd}::`)) handoffs.delete(k);
       for (const r of runs) if (r.status === "completed" || r.status === "applied") handoffs.delete(`${ctx?.cwd}::${r.runId}`);
-      if (ev?.reason !== "prompt") { wakeupTurn = true; sawInput = false; lastPromptAt = 0; prompt = undefined; }
-      else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
+      if (ev?.reason !== "prompt" || ev?.source === "extension" || (!sawInput && isWakeupPromptText(ev?.prompt))) {
+        wakeupTurn = true; sawInput = false; lastPromptAt = 0; prompt = undefined;
+      } else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
       reply = buildReplyScope(runs, Boolean(lastPromptAt));
     },
@@ -363,7 +365,9 @@ export default function railsExtension(pi: any): void {
     if (settings.mode === "off") return undefined;
     const pool = getPlanPool(cwd, ctx), runs = pool.listRuns().length ? pool.listRuns() : pool.hydrate(cwd), direct = directMode.state();
     const poolBudget = runs.length ? resolveHostPoolBudget(pi, settings.parallelism, ctx?.model) : undefined;
-    const state = buildDynamicRunStateBlock(settings.mode, runs, null, direct.active ? (direct.reason ?? "已临时直通") : null, isWakeupTailMessage(ev?.messages), poolBudget);
+    const tailWakeup = isWakeupTailMessage(ev?.messages);
+    turns.syncContextWakeup(tailWakeup);
+    const state = buildDynamicRunStateBlock(settings.mode, runs, null, direct.active ? (direct.reason ?? "已临时直通") : null, tailWakeup, poolBudget);
     return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
   pi.on("before_agent_start", async (ev: any, ctx: any) => {

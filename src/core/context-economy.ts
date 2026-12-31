@@ -22,18 +22,12 @@ function appendTextToMessage(msg: any, line: string): any {
   return msg;
 }
 export function appendTailBlocksToMessages(messages: unknown, additions: readonly string[]): { messages: unknown[] } | undefined {
-  if (!Array.isArray(messages) || messages.length === 0 || additions.length === 0) return undefined;
-  const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
+  if (!Array.isArray(messages) || !messages.length || !additions.length) return undefined;
+  const last = messages.at(-1) as { role?: unknown; content?: unknown } | undefined;
   if (!last || typeof last.role !== "string" || !TAIL_ELIGIBLE_ROLES.has(last.role)) return undefined;
   const existing = extractContentText(last.content);
-  const filtered: string[] = [];
-  for (const raw of additions) {
-    const trimmed = raw.trim();
-    const marker = trimmed.match(/^<[^>]+>/)?.[0] ?? trimmed;
-    if (trimmed && !existing.includes(marker)) filtered.push(trimmed);
-  }
-  if (filtered.length === 0) return undefined;
-  return { messages: [...messages.slice(0, -1), appendTextToMessage(last, filtered.join("\n\n"))] };
+  const filtered = additions.map((r) => r.trim()).filter((t) => t && !existing.includes(t.match(/^<[^>]+>/)?.[0] ?? t));
+  return filtered.length ? { messages: [...messages.slice(0, -1), appendTextToMessage(last, filtered.join("\n\n"))] } : undefined;
 }
 function trimCleanly(text: string, maxChars: number): string {
   const flat = text.replace(/\r/g, "").trim();
@@ -162,14 +156,7 @@ function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null 
   };
 }
 export function collectRecentDeliveryAnchors(prior: RunState | null, excludeRunId?: string): RecentDeliveryAnchor[] {
-  const merged: RecentDeliveryAnchor[] = [];
   const seen = new Set<string>(excludeRunId ? [excludeRunId] : []);
-  const push = (item: RecentDeliveryAnchor | null | undefined) => {
-    if (!item || seen.has(item.runId)) return;
-    seen.add(item.runId);
-    merged.push(item);
-  };
-  push(buildDeliveryAnchor(prior));
-  for (const old of prior?.recentDeliveries ?? []) push(old);
-  return merged.slice(0, 2);
+  const items = [buildDeliveryAnchor(prior), ...(prior?.recentDeliveries ?? [])];
+  return items.filter((item): item is RecentDeliveryAnchor => Boolean(item && !seen.has(item.runId) && seen.add(item.runId))).slice(0, 2);
 }

@@ -742,7 +742,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   test("verifies role model quota failover + cooldown, verdict + child settings isolation & explicit step.verify on zero diff", async () => {
     const repo = initTempGitRepo("rails-v2-failover-");
     try {
-      const { resetModelAvailabilityCache } = await import("../../src/runner/step-executor.ts");
+      const { resetModelAvailabilityCache } = await import("../../src/core/settings.ts");
       resetModelAvailabilityCache();
       const createdModels: string[] = [];
       const failoverPi = {
@@ -4088,7 +4088,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
   test("enforces final sealing invariants: D1 indirect first_pass & extend acceptance, D2 clean single-step eol/.cache, D3 unconfirmed/JSON redaction, D4 review retry budget, D5 scoped cleanup, D6 effective ancestors & D7 exact dedup/parsing", async () => {
     const { mkdirSync } = await import("node:fs");
     const { runBlindReview } = await import("../../src/runner/blind-review.ts");
-    const { sanitizeReceiptText } = await import("../../src/runner/step-executor.ts");
+    const { sanitizeReceiptText } = await import("../../src/core/tool-observation.ts");
     const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
 
     // D3 JSON secret redaction + D7 verdict edge cases:
@@ -5772,7 +5772,7 @@ if (mode === "crash") {
   });
 
   test("F5 (E05): write step records non-bash external tool side effects, blocks replay on repair while allowing local edits/bash, and preserves receipt tail with honest wording", async () => {
-    const { sanitizeReceiptText } = await import("../../src/runner/step-executor.ts");
+    const { sanitizeReceiptText } = await import("../../src/core/tool-observation.ts");
     const dir = mkdtempSync(path.join(tmpdir(), "rails-v2-f5-e05-"));
     const cacheRoot = mkdtempSync(path.join(tmpdir(), "rails-v2-f5-e05-cache-"));
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;

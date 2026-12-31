@@ -4,13 +4,13 @@ import { collectUpstreamWriteSteps, stepNeedsIsolation } from "../core/dag-graph
 import { agentRequestsIsolation } from "../core/flow-loader.ts";
 import { collectUpstreamDeliverables } from "../core/deliverable.ts";
 import { resolveEffectiveImmutablePaths } from "../core/doc-governance.ts";
-import { SAFE_RUN_ID_RE, safeLstat, toLocalRailUri } from "../core/paths.ts";
+import { SAFE_RUN_ID_RE, safeLstat, shortHash, toLocalRailUri } from "../core/paths.ts";
 import { blockingReceipt, isOneShotIrreversible, requiresReconciliation } from "../core/receipts.ts";
 import { CONVERGENCE_GRACE_ROUNDS, describeRepairStopReason, evaluateRepairProgress,
   extractFeedbackIssues, recordRepairRound, type RepairProgressDecision } from "../core/repair-policy.ts";
 import { computeInnerSubagentQuota, resolveHostPoolBudget } from "../core/resource-pool.ts";
 import { getRigorPolicy, isModelInfraError } from "../core/settings.ts";
-import { redactReceiptText, sanitizeReceiptText, shortHash } from "../core/tool-observation.ts";
+import { redactReceiptText, sanitizeReceiptText } from "../core/tool-observation.ts";
 import type { RailsSettings, RigorPolicy, RunState, StepState } from "../core/types.ts";
 import { applyReplanExpansionIfNeeded, commitReplanAdditions } from "./agent-method.ts";
 import { captureWorkspaceFingerprint, type FileFingerprint } from "./fs-diff.ts";

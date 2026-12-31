@@ -94,30 +94,26 @@ export function extractReferencedReportPaths(reportText: string): string[] {
   }
   return [...candidates];
 }
+const packArtifacts = (visual: ReadonlySet<string>, media3d: ReadonlySet<string>): StepArtifacts | undefined =>
+  visual.size || media3d.size ? { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) } : undefined;
 export function mergeStepArtifacts(...items: Array<StepArtifacts | undefined>): StepArtifacts | undefined {
   const visual = new Set<string>(), media3d = new Set<string>();
-  for (const item of items) {
-    for (const p of item?.visual ?? []) visual.add(p);
-    for (const p of item?.media3d ?? []) media3d.add(p);
-  }
-  if (!visual.size && !media3d.size) return;
-  return { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) };
+  for (const item of items) { for (const p of item?.visual ?? []) visual.add(p); for (const p of item?.media3d ?? []) media3d.add(p); }
+  return packArtifacts(visual, media3d);
 }
 export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly string[], reportText = "", changedOnly = false): StepArtifacts | undefined {
   const candidates = new Set(changedFiles);
   if (!changedOnly) for (const ref of extractReferencedReportPaths(reportText)) candidates.add(ref);
   const visual = new Set<string>(), media3d = new Set<string>();
   for (const raw of candidates) {
-    const file = cleanCandidatePath(raw);
-    if (!file) continue;
-    const abs = path.resolve(cwd, file);
-    const safe = resolveSafeTargetRealpath(cwd, abs);
-    if (safe.escapesWorkspace || !safe.relPath || !existsSync(abs) || !safeLstat(abs, true)?.isFile()) continue;
-    if (isVisualArtifactExt(file)) visual.add(safe.relPath);
-    else if (isBinaryFile(abs)) media3d.add(safe.relPath);
+    const file = cleanCandidatePath(raw), abs = file ? path.resolve(cwd, file) : "";
+    if (!file || resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || !existsSync(abs) || !safeLstat(abs, true)?.isFile()) continue;
+    const rel = resolveSafeTargetRealpath(cwd, abs).relPath;
+    if (!rel) continue;
+    if (isVisualArtifactExt(file)) visual.add(rel);
+    else if (isBinaryFile(abs)) media3d.add(rel);
   }
-  if (!visual.size && !media3d.size) return;
-  return { ...(visual.size && { visual: [...visual].sort() }), ...(media3d.size && { media3d: [...media3d].sort() }) };
+  return packArtifacts(visual, media3d);
 }
 export function checkEvidence(v: StepVerifyEntry): string {
   const output = v.outputTail && sanitizeReceiptText(v.outputTail, 800);

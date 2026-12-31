@@ -18,7 +18,7 @@ export type ExternalCapability = "none" | "read_only" | "mutating";
 export type LocalUriAccess = "none" | "read_shared" | "write_flow";
 export type AllowedAgentsSpec = string[] | "read_only" | "*";
 export interface CapabilityGrant {
-  fs: FsCapability; writablePaths?: string[]; immutablePaths?: string[]; deniedPaths?: string[];
+  fs: FsCapability; writablePaths?: string[]; writablePathLayers?: string[][]; immutablePaths?: string[]; deniedPaths?: string[];
   externalPaths?: { read?: string[]; write?: string[] };
   uris?: { local?: LocalUriAccess; ssh?: { read?: string[]; write?: string[] } };
   exec: ExecCapability; external: ExternalCapability; oneShotIrreversible?: boolean;

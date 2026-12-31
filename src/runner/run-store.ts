@@ -6,11 +6,12 @@ import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports, syncRunContract } from "./reports.ts";
 import { randomUUID } from "node:crypto";
 import { isRuleOrSpecDocPath } from "../core/doc-governance.ts";
+import { normalizeSessionId, SAFE_RUN_ID_RE } from "../core/paths.ts";
 import { deliveryGaps, formatDecision, runProgress, stepReviewStatus } from "../core/deliverable.ts";
 import { collectTerminalWriteSteps, collectUpstreamWriteSteps, isAwaitingWinnerSelect, isConditionallySkipped, resolveDeliverableWriteSteps, stepCommands,
   winnerLineageIds, isStepActive, isStepUnsatisfiable, isUnfinishedStep, projectRunStatus, skippedStepOutcome } from "../core/dag-graph.ts";
 import type { ActionRetry, ApplyMode, CapabilityGrantOverride, DeliveryPolicy, RailsSettings, RunState, RunStatus, StepInput, StepState, TemplateName, WorkspaceDriverKind } from "../core/types.ts";
-import { isRunActive, isRunOwnerAlive, normalizeSessionId, pruneStaleSessionRuns, RUN_SCHEMA_VERSION, SAFE_RUN_ID_RE } from "./run-lock.ts";
+import { isRunActive, isRunOwnerAlive, pruneStaleSessionRuns, RUN_SCHEMA_VERSION } from "./run-lock.ts";
 import { cleanupRunWorkspaces, ensureRunWorkspaceBaseline, releaseInternalCandidateWorkspace, resolveDisplayArtifactPaths } from "./workspace-driver.ts";
 export { loadActiveRun, pruneStaleSessionRuns, runStateFilePath, saveActiveRun } from "./run-lock.ts";
 export interface DecisionAnswerOptions {
@@ -240,10 +241,12 @@ export function applyStepDecisionAnswer(
   run.ownerPid = process.pid; run.status = "running";
   return "resumed";
 }
+const selectableWinnerSteps = (run: RunState): StepState[] =>
+  collectTerminalWriteSteps(run.steps).filter((s) => !run.baseCommit || Boolean(s.worktreePath));
 export function resolveSelectableWinner(run: RunState, stepId: string): StepState {
   if (run.deliveryPolicy !== "select") throw new Error('当前计划未启用竞优模式（deliveryPolicy="select"），无需选定胜出分支。');
   if (run.steps.some(isStepActive)) throw new Error("竞优分支尚未全部结束，请等待各路完成后再选定胜出分支。");
-  const candidates = collectTerminalWriteSteps(run.steps);
+  const candidates = selectableWinnerSteps(run);
   if (!candidates.length) throw new Error("当前没有可供晋升的已通过写分支。");
   const direct = candidates.find(s => s.id === stepId);
   if (direct) return direct;
@@ -322,7 +325,7 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
   if (run.status === "paused") {
     if (isAwaitingWinnerSelect(run)) {
-      const candidates = collectTerminalWriteSteps(run.steps);
+      const candidates = selectableWinnerSteps(run);
       return `并行竞优分支已全部收口，尚未合并或写回工作区（可选胜出分支：${candidates.map(c => c.id).join(", ")}）。`
         + '请对比各路实测结果后调用 dag_control(action="select", stepId="<胜出步骤id>") 晋升唯一冠军（其余自动丢弃），若都不达标请调用 dag_apply(action="discard") 全部放弃。';
     }

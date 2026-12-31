@@ -9,7 +9,7 @@ import { loadProjectFlowTemplate } from "../core/flow-loader.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import { modelIdentity, RAILS_BRAIN_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { expandTemplateSteps, normalizeCustomPlanSteps } from "../core/templates.ts";
-import { isGuidedMode, TEMPLATE_NAMES, type RailsMode, type RailsSettings, type RunState, type StepInput } from "../core/types.ts";
+import { errText, isGuidedMode, TEMPLATE_NAMES, type RailsMode, type RailsSettings, type RunState, type StepInput } from "../core/types.ts";
 import type { DagScheduler } from "../runner/dag-scheduler.ts";
 import type { PoolTargetKind, SessionPlanPool } from "../runner/plan-pool.ts";
 import { offloadDiffPatch } from "../runner/reports.ts";
@@ -110,10 +110,10 @@ export function resolveDagLaunchPlan(deps: HostBindings & { pi: any }, opt: Retu
   if (isCustomFlow) return loadCustomFlowPlan(deps, opt, flowBaseDir, cleanFlow!, ctx);
   const template = (opt.template ?? (!opt.customSteps && cleanFlow ? cleanFlow : "implement")) as NonNullable<typeof opt.template>;
   const deliveryPolicy = opt.deliveryPolicy ?? (!opt.customSteps && template === "swarm_explore" && opt.branchMode === "write" ? "select" : undefined);
-  const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
+  const canWrite = opt.customSteps ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
   let steps: StepInput[];
   if (opt.customSteps) steps = normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy);
-  else if (!cleanFlow && (opt.replan ?? !opt.template) && shouldPlanWithDistinctBrain(deps.pi, settings, ctx)) {
+  else if (!cleanFlow && (opt.replan ?? (!opt.template && canWrite)) && shouldPlanWithDistinctBrain(deps.pi, settings, ctx)) {
     assertValidVerifyCommands(opt.verify, "Top-level plan");
     steps = [{ id: "brain-plan", title: "Brain 动态探测与拆解", kind: "replan", mode: "read", goal: `结合当前并发资源池按最短关键路径输出并行执行子图 steps[]。\n\n目标：${opt.goal}` }];
   } else steps = expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
@@ -191,14 +191,8 @@ export function syncDepsStatusUi(deps: HostBindings, ctx: any, cwd: string, mode
   if (pool) syncHostPoolStatusUi(ctx, mode, pool.listRuns(), opts, changed);
   else syncHostStatusUi(ctx, mode, changed ?? null, opts);
 }
-function collectPreviewVisualPaths(run: RunState): string[] {
-  const out = new Set<string>();
-  for (const s of run.steps) {
-    if (s.status !== "passed" || !s.artifacts?.visual?.length) continue;
-    for (const p of resolveDisplayArtifactPaths(run, s, s.artifacts.visual)) out.add(p);
-  }
-  return [...out];
-}
+const collectPreviewVisualPaths = (run: RunState): string[] =>
+  [...new Set(run.steps.flatMap((s) => s.status === "passed" && s.artifacts?.visual?.length ? resolveDisplayArtifactPaths(run, s, s.artifacts.visual) : []))];
 function formatPreviewDiffLines(
   run: RunState, preview: NonNullable<ReturnType<DagScheduler["previewApply"]>["preview"]>,
   governance: ReturnType<DagScheduler["previewApply"]>["governance"], hostCtx?: any,
@@ -340,7 +334,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
           return await handleApplyDiscard(s, makeFinish(s.getRun()?.runId));
         }
         return textResult(`未知 action "${action}"。`);
-      } catch (err) { return textResult(`操作失败：${err instanceof Error ? err.message : String(err)}`); }
+      } catch (err) { return textResult(`操作失败：${errText(err)}`); }
     },
   };
 }

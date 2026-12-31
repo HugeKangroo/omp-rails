@@ -1,11 +1,12 @@
 import { isAwaitingWinnerSelect, MAX_CONCURRENT_LANES, MAX_CONCURRENT_PLANS } from "../core/dag-graph.ts";
 import { isPlanSlotOccupied, runProgress, summarizeRunWriteScope } from "../core/deliverable.ts";
+import { normalizeSessionId } from "../core/paths.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import type { RunState } from "../core/types.ts";
 import { DagScheduler, type SchedulerPoolHooks, type SchedulerRuntime, type StartRunInput } from "./dag-scheduler.ts";
 import { restoreLastApplyUndo, type RestoreUndoResult } from "./fs-diff.ts";
 import { markRunUndone } from "./run-delivery.ts";
-import { loadSessionRuns, normalizeSessionId, saveSessionRun, withRunLock } from "./run-lock.ts";
+import { loadSessionRuns, saveSessionRun, withRunLock } from "./run-lock.ts";
 import { normalizeHydratedRun, RunLaunchConflictError } from "./run-store.ts";
 import { inspectGitRepo } from "./worktree.ts";
 export type PoolTargetKind = "answer" | "select" | "resume" | "apply" | "preview" | "mutate" | "discard" | "status";

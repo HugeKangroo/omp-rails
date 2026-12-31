@@ -2,7 +2,6 @@ import { modeToCapabilityGrant } from "./capability-grant.ts";
 import { asRecord, shortHash } from "./paths.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { HARNESS_TOOL_SET, type CapabilityGrant, type StepMode } from "./types.ts";
-export { shortHash };
 interface ToolResultObservationInput { toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean; }
 type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
@@ -28,10 +27,10 @@ export function resolveMcpServerName(pi: any, rawName: string): string | undefin
 }
 const approvalTier = (desc?: HostToolDescriptor): string | undefined =>
   typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
+const isMcpTool = (desc: HostToolDescriptor | undefined, low: string): boolean => Boolean(desc?.mcpServerName || low.startsWith("mcp_"));
 export function isReadOnlyMcpTool(pi: any, rawName: string): boolean {
-  const low = rawName.trim().toLowerCase(), desc = findHostToolDescriptor(pi, rawName);
-  if (!desc?.mcpServerName && !low.startsWith("mcp_")) return false;
-  return desc?.annotations?.destructiveHint !== true && (approvalTier(desc) === "read" || desc?.annotations?.readOnlyHint === true);
+  const desc = findHostToolDescriptor(pi, rawName);
+  return isMcpTool(desc, rawName.trim().toLowerCase()) && desc?.annotations?.destructiveHint !== true && (approvalTier(desc) === "read" || desc?.annotations?.readOnlyHint === true);
 }
 const actionInList = (rawList: unknown, fallback: ReadonlySet<string>, action: unknown): boolean => {
   if (typeof action !== "string" || !action.trim()) return true;
@@ -46,7 +45,7 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (!low) return "external";
   if (low === "need_decision") return "control";
   const desc = findHostToolDescriptor(pi, rawName);
-  if (desc?.mcpServerName || low.startsWith("mcp_")) return "external";
+  if (isMcpTool(desc, low)) return "external";
   if (approvalTier(desc) === "read" || isHostReadOnlyTool(pi, rawName)) return "read_only";
   if (LOCAL_FILE_MUTATE_TOOLS.has(low)) return "local_file_mutate";
   const source = desc?.sourceInfo?.source;
@@ -55,7 +54,7 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
 }
 function isExternalToolAllowedByGrant(pi: any, grant: CapabilityGrant, rawName: string, low: string): boolean {
   if (grant.external === "none") return false;
-  const desc = findHostToolDescriptor(pi, rawName), isMcp = Boolean(desc?.mcpServerName || low.startsWith("mcp_"));
+  const isMcp = isMcpTool(findHostToolDescriptor(pi, rawName), low);
   if (isMcp && grant.tools?.mcpServers !== undefined) {
     const srv = resolveMcpServerName(pi, rawName);
     if (!srv || !grant.tools.mcpServers.some((s) => s.toLowerCase() === srv)) return false;
@@ -190,12 +189,7 @@ export function createToolLifecycleTracker(
   };
   const emitUnexecuted = (toolName: string, callId?: string) => {
     const tracked = take(toolName, callId);
-    if (tracked) {
-      emit?.({
-        toolName: tracked.toolName, phase: "unexecuted",
-        ...(tracked.callId ? { callId: tracked.callId } : {}), sideEffect: tracked.sideEffect,
-      });
-    }
+    if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}), sideEffect: tracked.sideEffect });
   };
   return {
     onStart(toolName, callId) {
@@ -236,8 +230,6 @@ export function extractAskHumanAnswers(ev: any): string[] {
       pushClean(rec.customInput);
     }
   }
-  if (Array.isArray(details.notes)) {
-    for (const note of details.notes) if (note && typeof note === "object") pushClean((note as Record<string, unknown>).text);
-  }
+  if (Array.isArray(details.notes)) for (const note of details.notes) if (note && typeof note === "object") pushClean((note as Record<string, unknown>).text);
   return out;
 }

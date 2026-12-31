@@ -2,11 +2,11 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, shortHash, writeFileAtomic } from "../core/paths.ts";
+import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, shortHash, TOOLCHAIN_CACHE_DIRS, writeFileAtomic } from "../core/paths.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
 import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
 import { commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, runGitBuffer,
-  sealDirtyBaseCommit, TOOLCHAIN_CACHE_DIRS, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
+  sealDirtyBaseCommit, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
 export { inspectOvnfsReadiness, resolveOvnfsCommand, type OvnfsReadiness } from "./iso-clone.ts";
 export const OVNFS_SNAP_PREFIX = "ovnfs-";
 const VALID_OVNFS_SNAP_RE = /^ovnfs-s\d+$/;

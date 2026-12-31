@@ -12,7 +12,6 @@ import { inspectGitRepo } from "./worktree.ts";
 const RUN_FILE_REL = ".omp-rails/active-run.json", LOCK_FILE_REL = ".omp-rails/active-run.lock", RUNS_DIR_REL = ".omp-rails/runs";
 const LOCK_WAIT_MS = 1_500, STALE_MALFORMED_LOCK_MS = 2_000;
 const MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
-export { normalizeSessionId, SAFE_RUN_ID_RE };
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
 const HELD_LOCKS = new Set<string>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));

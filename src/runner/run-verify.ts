@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { formatGrantPathViolation, resolveEffectiveRunGrant } from "../core/capability-grant.ts";
 import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, mergeStepArtifacts } from "../core/deliverable.ts";
-import { collectRunImmutableViolations, findWritablePathViolations } from "../core/doc-governance.ts";
 import { isLocalUri, resolveLocalUriPath } from "../core/paths.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
@@ -153,10 +153,9 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
   const projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
   const configCwd = run.launchCwd ?? run.cwd;
-  const violated = collectRunImmutableViolations(configCwd, options.isProjectTrusted, run.immutablePaths, projectChangedFiles, run.scopeDir);
-  if (violated.length > 0) return { ok: false, reason: `候选改动触及冻结只读路径（${violated.join(", ")}），已阻止校验与写回。` };
-  const outOfScope = findWritablePathViolations(projectChangedFiles, run.grant?.writablePaths, run.scopeDir);
-  if (outOfScope.length > 0) return { ok: false, reason: `候选改动超出授权可写范围（${outOfScope.join(", ")}），已阻止校验与写回。` };
+  const runGrant = resolveEffectiveRunGrant({ pi: options.pi, cwd: configCwd, isProjectTrusted: options.isProjectTrusted, runGrant: run.grant, immutablePaths: run.immutablePaths });
+  const grantErr = formatGrantPathViolation(runGrant, projectChangedFiles, run.scopeDir);
+  if (grantErr) return { ok: false, reason: `候选改动${grantErr}，已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
   const cached = resolveReusableIntegratedVerify(run, run.candidateCommit, verifySnap.hash);
@@ -187,12 +186,13 @@ export function trySpawnIntegratedAutoRepair(
   run: RunState, input: { reason: string; dependsOn: readonly string[]; isProjectTrusted: boolean; ompSettings?: any;
   reviewResult?: StepReviewResult; verifyRuns?: FastVerifyOutcome["ran"]; },
 ): boolean {
-  if (run.rigor === "fast" || run.deliveryPolicy === "select" || (run.integratedRepairRounds ?? 0) >= 1 || !input.dependsOn.length) {
+  if (run.rigor === "fast" || (run.deliveryPolicy === "select" && !run.selectedWinnerStepId) || (run.integratedRepairRounds ?? 0) >= 1 || !input.dependsOn.length) {
     return false;
   }
   const round = (run.integratedRepairRounds ?? 0) + 1, baseId = `integrate-fix-${round}`;
   const fixId = run.steps.some((s) => s.id === baseId) ? `${baseId}-${Date.now().toString(36)}` : baseId;
   const stepVerify = integratedVerifyPlan(run, passedWriteSteps(run)).extraCommands.slice(0, 20);
+  const prevWinner = run.deliveryPolicy === "select" ? run.selectedWinnerStepId : undefined;
   workspace.releaseInternalCandidateWorkspace(run);
   try {
     appendExtendedSteps(run, [{
@@ -200,6 +200,7 @@ export function trySpawnIntegratedAutoRepair(
       ...(stepVerify.length ? { verify: stepVerify } : {}),
       goal: `修复合并候选后的整单问题，保持前置步骤已完成的业务改动不退化：\n${input.reason}`,
     }], undefined, undefined, input.isProjectTrusted, input.ompSettings);
+    if (prevWinner) run.selectedWinnerStepId = fixId;
     run.integratedRepairRounds = round; run.integratedReview = input.reviewResult;
     run.integratedVerifyRuns = input.verifyRuns; run.summary = formatDeliveryReport(run);
     return true;

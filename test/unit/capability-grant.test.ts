@@ -7,8 +7,9 @@ import {
   deriveSubagentGrant, intersectCapabilityGrants, modeToCapabilityGrant,
   parseCapabilityGrantOverride, resolveEffectiveStepGrant, resolveHostConfigCeiling, resolveReviewerGrant,
 } from "../../src/core/capability-grant.ts";
-import { buildDagSteps } from "../../src/core/dag-graph.ts";
+import { buildDagSteps, stepNeedsIsolation } from "../../src/core/dag-graph.ts";
 import { findWritablePathViolations } from "../../src/core/doc-governance.ts";
+import { auditProjectKnowledge } from "../../src/core/knowledge-audit.ts";
 import { evaluateToolPolicy } from "../../src/core/policy.ts";
 import { externalIssue, isOneShotIrreversible, requiresReconciliation } from "../../src/core/receipts.ts";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
@@ -665,6 +666,162 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
       } finally {
         clearActiveChildScope("rails-v2-w");
       }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("monotonic writablePaths glob intersection prevents escalation and enforces conjunctive layers", () => {
+    const base = modeToCapabilityGrant("write");
+    const docsMd = { ...base, writablePaths: ["docs/*.md"] };
+    expect(intersectCapabilityGrants(docsMd, { writablePaths: ["docs/secret.json"] }).writablePaths).toEqual([]);
+    expect(intersectCapabilityGrants(docsMd, { writablePaths: ["docs/sub/**"] }).writablePaths).toEqual([]);
+
+    const allTs = { ...base, writablePaths: ["**/*.ts"] };
+    expect(intersectCapabilityGrants(allTs, { writablePaths: ["src/**/*.ts"] }).writablePaths).toEqual(["src/**/*.ts"]);
+
+    const layered = intersectCapabilityGrants(allTs, { writablePaths: ["src/**"] });
+    expect(layered.writablePathLayers).toEqual([["**/*.ts"], ["src/**"]]);
+    expect(
+      findWritablePathViolations(
+        ["src/auth/login.ts", "src/README.md", "docs/x.ts"],
+        layered.writablePaths, undefined, layered.writablePathLayers,
+      ),
+    ).toEqual(["docs/x.ts", "src/README.md"]);
+  });
+
+  test("physical diff check enforces plugin-overrides ceiling and agent frontmatter writablePaths", async () => {
+    const repo = makeGitRepo("omp-rails-fullchain-wp-");
+    const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+    process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = path.join(repo, ".test-cache");
+    try {
+      mkdirSync(path.join(repo, ".omp", "agents"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: { "omp-rails": { ceiling: { writablePaths: ["src/**"] } } },
+      }));
+      writeFileSync(path.join(repo, ".omp", "agents", "scoped-writer.md"), [
+        "---", "name: scoped-writer", "description: Narrow writer",
+        "grant:", "  fs: write", "  writablePaths:", "    - src/auth/**", "---", "Edit auth only.",
+      ].join("\n"));
+      execFileSync("git", ["add", "-A"], { cwd: repo, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" } });
+      execFileSync("git", ["commit", "-m", "add overrides"], { cwd: repo, env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" } });
+
+      let attempt = 0;
+      const seenFeedback: string[] = [];
+      const scheduler = new DagScheduler();
+      scheduler.startRun({
+        cwd: repo,
+        goal: "Update auth login",
+        steps: [{ id: "w", title: "Scoped write", goal: "Edit login.ts", mode: "write", agent: "scoped-writer", review: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+          isProjectTrusted: true,
+          executeTurn: async ({ workDir, repairFeedback }) => {
+            attempt += 1;
+            if (repairFeedback) seenFeedback.push(repairFeedback);
+            if (attempt === 1) {
+              writeFileSync(path.join(workDir, "docs", "note.md"), "escaped ceiling\n");
+            } else if (attempt === 2) {
+              writeFileSync(path.join(workDir, "docs", "note.md"), "v1\n");
+              writeFileSync(path.join(workDir, "src", "other.ts"), "escaped agent\n");
+            } else {
+              rmSync(path.join(workDir, "src", "other.ts"), { force: true });
+              writeFileSync(path.join(workDir, "src", "auth", "login.ts"), "export const ok = 2;\n");
+            }
+            return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await scheduler.waitForIdle();
+      expect(attempt).toBe(3);
+      expect(seenFeedback[0]).toContain("超出授权可写范围");
+      expect(seenFeedback[0]).toContain("docs/note.md");
+      expect(seenFeedback[1]).toContain("超出授权可写范围");
+      expect(seenFeedback[1]).toContain("src/other.ts");
+      expect(scheduler.getRun()!.status).toBe("ready_to_apply");
+      expect(scheduler.previewApply(true).preview?.changedFiles).toEqual(["src/auth/login.ts"]);
+      await scheduler.discardRun();
+    } finally {
+      if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
+      else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test("audit flags flow node with mode write exceeding read-only flow grant ceiling", () => {
+    const dir = makeTempDir("omp-rails-flow-audit-");
+    try {
+      mkdirSync(path.join(dir, ".omp", "flows"), { recursive: true });
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\n");
+      writeFileSync(path.join(dir, ".omp", "flows", "bad.md"), [
+        "---", "name: bad", "description: Read ceiling with write node",
+        "grant:", "  fs: read", "nodes:",
+        "  - id: w", "    title: W", "    goal: W", "    mode: write", "---", "Body.",
+      ].join("\n"));
+      const report = auditProjectKnowledge(dir);
+      expect(report.findings.some((f) => f.code === "flow_grant_exceeds_ceiling")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("stepNeedsIsolation ignores delegate-only read nodes and runBlindReview threads workflowz agent canProbe", async () => {
+    expect(stepNeedsIsolation({ mode: "read", grant: { delegate: { maxDepth: 1 } } } as any)).toBe(false);
+    expect(stepNeedsIsolation({ mode: "read", workflowz: [".omp/workflowz/x.js"] } as any)).toBe(true);
+
+    const repo = makeGitRepo("omp-rails-rev-probe-");
+    try {
+      mkdirSync(path.join(repo, ".omp", "agents"), { recursive: true });
+      mkdirSync(path.join(repo, ".omp", "workflowz"), { recursive: true });
+      writeFileSync(path.join(repo, ".omp", "workflowz", "x.js"), "export default 1;\n");
+      writeFileSync(path.join(repo, ".omp", "agents", "wf-analyst.md"), [
+        "---", "name: wf-analyst", "description: Workflowz analyst",
+        "workflowz:", "  - .omp/workflowz/x.js", "---", "Analyze.",
+      ].join("\n"));
+
+      const capturedPrompts: string[] = [];
+      const capturedActiveTools: string[][] = [];
+      const makeMockPi = () => ({
+        getAllTools: () => [{ name: "read", approval: "read" }, { name: "bash", approval: "exec" }, { name: "yield", approval: "read" }],
+        pi: {
+          isReadOnlyAgent: ({ tools }: { tools: string[] }) => tools.every((t) => t === "read"),
+          discoverAgents: async () => ({ agents: [] }),
+          createAgentSession: async (opts: any) => {
+            const sys = typeof opts.systemPrompt === "function" ? opts.systemPrompt("") : String(opts.systemPrompt ?? "");
+            capturedPrompts.push(sys);
+            const active: string[] = [];
+            return {
+              session: {
+                messages: [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "ok" } } }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }],
+                getActiveToolNames: () => ["read", "bash", "yield"],
+                getAllToolNames: () => ["read", "bash", "yield"],
+                setActiveToolsByName: async (names: string[]) => { active.push(...names); capturedActiveTools.push(names); },
+                prompt: async () => undefined,
+                waitForIdle: async () => undefined,
+                dispose: async () => undefined,
+              },
+            };
+          },
+        },
+      });
+
+      const baseReq = {
+        hostCtx: { model: { provider: "p", id: "m" }, skills: [] }, settings: DEFAULT_SETTINGS,
+        workDir: repo, repoRoot: repo, isProjectTrusted: true, diffStat: "", diffPatch: "", verifyRuns: [],
+      };
+      await runBlindReview({
+        ...baseReq, pi: makeMockPi(),
+        step: { id: "wf", title: "WF", goal: "g", mode: "read", agent: "wf-analyst", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+      });
+      await runBlindReview({
+        ...baseReq, pi: makeMockPi(),
+        step: { id: "plain", title: "Plain", goal: "g", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+      });
+
+      expect(capturedActiveTools[0]).toContain("bash");
+      expect(capturedPrompts[0]).toContain("local probes");
+      expect(capturedActiveTools[1]).not.toContain("bash");
+      expect(capturedPrompts[1]).not.toContain("local probes");
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

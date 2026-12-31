@@ -2,7 +2,7 @@ import path from "node:path";
 import { checkWorkerApprovalTier, checkWorkerTargetPaths, normalizeRepoTargets } from "./capability-grant.ts";
 import { findHarnessToolInVerifyCommand } from "./dag-graph.ts";
 import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
-import { asRecord, safeLstat, safeRealpath } from "./paths.ts";
+import { asRecord, safeLstat, safeRealpath, stripUriSelectors } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths, isDebugReadOnlyAction, isLspReadOnlyAction, isReadOnlyMcpTool } from "./tool-observation.ts";
 import { HARNESS_TOOL_SET, isGuidedMode, type CapabilityGrant, type RailsMode, type RunState, type StepMode } from "./types.ts";
@@ -288,16 +288,11 @@ function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
 }
 function extractReadTarget(ev: any): string {
   const inp = asRecord(ev?.input);
-  const raw = typeof inp?.path === "string"
-    ? inp.path
-    : (typeof inp?.file_path === "string" ? inp.file_path : (typeof inp?.url === "string" ? inp.url : ""));
-  return raw.trim();
+  return [inp?.path, inp?.file_path, inp?.url].find((v): v is string => typeof v === "string")?.trim() ?? "";
 }
-function isRemoteHttpRead(ev: any): boolean {
-  return /^https?:\/\//i.test(extractReadTarget(ev));
-}
+const isRemoteHttpRead = (ev: any): boolean => /^https?:\/\//i.test(extractReadTarget(ev));
 function isDirectoryRead(ev: any, cwd: string): boolean {
-  const clean = extractReadTarget(ev).replace(/:\d+(?:-\d+)?(?:\?.*)?$/, "").replace(/\?.*$/, "");
+  const clean = stripUriSelectors(extractReadTarget(ev));
   if (!clean || /^[a-z][a-z\d+.-]*:\/\//i.test(clean)) return false;
   return Boolean(safeLstat(path.resolve(cwd, clean), true)?.isDirectory());
 }
@@ -305,10 +300,7 @@ function scoutDelegatedBlock(label: string, external = false): PolicyDecision {
   const route = external
     ? '联网检索与远程网页/PDF 读取请交由只读 task（tasks 每项显式指定 agent: "scout"）轻量核实，或交由 dag_run(template="investigate"|"swarm_explore") 做多源深度调研并带回精炼结论'
     : '目录探索与全仓搜索请交由只读 task（tasks 每项须显式指定 agent: "scout"）并发执行并带回文件清单与摘要';
-  return block(
-    "L1",
-    `本次 ${label} 已拦截，未执行。伴随模式下${route}（已知本地文件路径、图片、报告或 skill:// 可直接用 read）。`,
-  );
+  return block("L1", `本次 ${label} 已拦截，未执行。伴随模式下${route}（已知本地文件路径、图片、报告或 skill:// 可直接用 read）。`);
 }
 function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: string): PolicyDecision | null {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return null;

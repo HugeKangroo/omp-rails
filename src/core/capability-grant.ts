@@ -12,27 +12,26 @@ const SENSITIVE_HOME_DIRS = [".omp", ".ssh", ".gnupg", ".aws"];
 const minBy = <T extends string>(a: T, b: T, rank: Record<T, number>): T => (rank[a] <= rank[b] ? a : b);
 const uniqStrings = (items: readonly string[]): string[] => [...new Set(items.filter(Boolean))];
 const expandHome = (raw: string): string => raw === "~" ? homedir() : (raw.startsWith("~/") ? path.join(homedir(), raw.slice(2)) : raw);
-const globBase = (pattern: string): string => staticPrefixOfGlob(pattern) || ".";
 export function isSensitiveExternalPath(absPath: string): boolean {
   const norm = safeRealpath(absPath);
-  return SENSITIVE_HOME_DIRS.some((d) => {
-    const blocked = safeRealpath(path.join(homedir(), d));
-    return norm === blocked || norm.startsWith(blocked + path.sep);
-  });
+  return SENSITIVE_HOME_DIRS.some((d) => isPathUnderPrefix(norm, safeRealpath(path.join(homedir(), d))));
 }
+const cleanNonNullPath = (raw: unknown): string | null => {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return s && !s.includes("\0") ? s : null;
+};
+const compactStrings = (raw: unknown[], norm: (x: unknown) => string | null): string[] =>
+  uniqStrings(raw.map(norm).filter((x): x is string => x !== null));
 export function normalizeExternalPathPrefix(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const expanded = expandHome(raw.trim());
-  if (!expanded || !path.isAbsolute(expanded) || expanded.includes("\0")) return null;
+  const s = cleanNonNullPath(raw), expanded = s ? expandHome(s) : "";
+  if (!expanded || !path.isAbsolute(expanded)) return null;
   const norm = safeRealpath(expanded);
   return isSensitiveExternalPath(norm) ? null : norm;
 }
 export function normalizeDeniedPathEntry(raw: unknown, cwd: string): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes("\0")) return null;
-  if (trimmed === "~" || trimmed.startsWith("~/") || path.isAbsolute(trimmed)) return safeRealpath(expandHome(trimmed));
-  return normalizeImmutablePatterns(cwd, [trimmed])[0] ?? null;
+  const s = cleanNonNullPath(raw);
+  if (!s) return null;
+  return s === "~" || s.startsWith("~/") || path.isAbsolute(s) ? safeRealpath(expandHome(s)) : (normalizeImmutablePatterns(cwd, [s])[0] ?? null);
 }
 export function normalizeSshUriPrefix(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
@@ -62,20 +61,16 @@ export function matchesDeniedPath(rawTarget: string, resolvedAbs: string, cwd: s
   return false;
 }
 export function modeToCapabilityGrant(mode: StepMode, opts?: { readOnlyRepair?: boolean; oneShotIrreversible?: boolean }): CapabilityGrant {
-  const oneShot = opts?.oneShotIrreversible ? { oneShotIrreversible: true } : {};
-  if (mode === "read") {
-    const delegate = opts?.readOnlyRepair ? { maxDepth: 0 as const } : { maxDepth: 1 as const, allowedAgents: "read_only" as const };
-    return { fs: "read", uris: { local: "read_shared" }, exec: "none", external: "none", delegate };
-  }
-  if (mode === "check") return { fs: "read", uris: { local: "read_shared" }, exec: "probe_or_verify", external: "none", delegate: { maxDepth: 1, allowedAgents: "read_only" } };
-  if (mode === "action") {
-    return opts?.readOnlyRepair
-      ? { fs: "read", uris: { local: "read_shared" }, exec: "none", external: "read_only", ...oneShot, tools: { allowMutatingMcp: false }, delegate: { maxDepth: 0 } }
-      : { fs: "read", uris: { local: "write_flow" }, exec: "full", external: "mutating", ...oneShot, tools: { allowMutatingMcp: true }, delegate: { maxDepth: 1, allowedAgents: "read_only" } };
-  }
-  return opts?.readOnlyRepair
-    ? { fs: "write", uris: { local: "write_flow" }, exec: "full", external: "read_only", tools: { allowMutatingMcp: false }, delegate: { maxDepth: 0 } }
-    : { fs: "write", uris: { local: "write_flow" }, exec: "full", external: "mutating", tools: { allowMutatingMcp: true }, delegate: { maxDepth: 1, allowedAgents: "*" } };
+  const ro = Boolean(opts?.readOnlyRepair) && mode !== "check", isMut = mode === "action" || mode === "write";
+  const delegate = ro ? { maxDepth: 0 as const } : { maxDepth: 1 as const, allowedAgents: (mode === "write" ? "*" : "read_only") as AllowedAgentsSpec };
+  const oneShot = mode === "action" && opts?.oneShotIrreversible ? { oneShotIrreversible: true } : {};
+  return {
+    fs: mode === "write" ? "write" : "read",
+    uris: { local: mode === "write" || (mode === "action" && !ro) ? "write_flow" : "read_shared" },
+    exec: mode === "check" ? "probe_or_verify" : (mode === "write" || (mode === "action" && !ro) ? "full" : "none"),
+    external: !isMut ? "none" : (ro ? "read_only" : "mutating"),
+    ...oneShot, ...(isMut ? { tools: { allowMutatingMcp: !ro } } : {}), delegate,
+  };
 }
 export function inferStepModeFromGrant(grant?: CapabilityGrantOverride): StepMode | undefined {
   if (!grant) return undefined;
@@ -84,14 +79,13 @@ export function inferStepModeFromGrant(grant?: CapabilityGrantOverride): StepMod
   if (grant.exec === "probe_or_verify" || grant.exec === "full") return grant.external === "read_only" ? "action" : "check";
   return "read";
 }
+const rwPair = (read?: string[], write?: string[]) =>
+  read !== undefined || write !== undefined ? { ...(read !== undefined ? { read } : {}), ...(write !== undefined ? { write } : {}) } : undefined;
 function parseReadWriteList(raw: unknown, norm: (v: unknown) => string | null): { read?: string[]; write?: string[] } | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
-  const read = Array.isArray(rec.read) ? uniqStrings(rec.read.map(norm).filter((x): x is string => x !== null)) : undefined;
-  const write = Array.isArray(rec.write) ? uniqStrings(rec.write.map(norm).filter((x): x is string => x !== null)) : undefined;
-  return read !== undefined || write !== undefined ? { ...(read !== undefined ? { read } : {}), ...(write !== undefined ? { write } : {}) } : undefined;
+  return rwPair(Array.isArray(rec.read) ? compactStrings(rec.read, norm) : undefined, Array.isArray(rec.write) ? compactStrings(rec.write, norm) : undefined);
 }
-const parseExternalPaths = (raw: unknown) => parseReadWriteList(raw, normalizeExternalPathPrefix);
 function parseUris(raw: unknown): CapabilityGrant["uris"] | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
@@ -129,24 +123,56 @@ export function parseCapabilityGrantOverride(raw: unknown, cwd: string): Capabil
   if (typeof rec.oneShotIrreversible === "boolean") out.oneShotIrreversible = rec.oneShotIrreversible;
   if (Array.isArray(rec.writablePaths)) out.writablePaths = rec.writablePaths.length === 0 ? [] : normalizeImmutablePatterns(cwd, rec.writablePaths);
   if (Array.isArray(rec.immutablePaths)) out.immutablePaths = normalizeImmutablePatterns(cwd, rec.immutablePaths);
-  if (Array.isArray(rec.deniedPaths)) out.deniedPaths = uniqStrings(rec.deniedPaths.map((x) => normalizeDeniedPathEntry(x, cwd)).filter((x): x is string => x !== null));
-  const extPaths = parseExternalPaths(rec.externalPaths), uris = parseUris(rec.uris);
+  if (Array.isArray(rec.deniedPaths)) out.deniedPaths = compactStrings(rec.deniedPaths, (x) => normalizeDeniedPathEntry(x, cwd));
+  const extPaths = parseReadWriteList(rec.externalPaths, normalizeExternalPathPrefix), uris = parseUris(rec.uris);
   const tools = parseToolsOverride(rec.tools), delegate = parseDelegate(rec.delegate);
-  if (extPaths) out.externalPaths = extPaths;
-  if (uris) out.uris = uris;
-  if (tools) out.tools = tools;
-  if (delegate) out.delegate = delegate;
+  Object.assign(out, extPaths && { externalPaths: extPaths }, uris && { uris }, tools && { tools }, delegate && { delegate });
   return Object.keys(out).length ? out : undefined;
 }
 const intersectOpt = (parent: readonly string[] | undefined, child: readonly string[] | undefined, fn: (a: readonly string[], b: readonly string[]) => string[]): string[] | undefined =>
   parent === undefined && child === undefined ? undefined : (parent === undefined ? [...child!] : (child === undefined ? [...parent] : fn(parent, child)));
 const intersectPrefixLists = (parent?: readonly string[], child?: readonly string[]) =>
   intersectOpt(parent, child, (a, b) => [...new Set([...b.filter((c) => a.some((p) => isPathUnderPrefix(c, p))), ...a.filter((p) => b.some((c) => isPathUnderPrefix(p, c)))])]);
-const intersectGlobLists = (parent?: readonly string[], child?: readonly string[]) =>
-  intersectOpt(parent, child, (a, b) => {
-    const cov = (cand: string, g: readonly string[]) => { const base = globBase(cand); return g.some((x) => x === cand || matchesGlobList(base, [x]) || base.startsWith(`${globBase(x)}/`)); };
-    return uniqStrings([...b.filter((c) => cov(c, a)), ...a.filter((p) => cov(p, b))]);
-  });
+const hasWildcard = (p: string): boolean => /[*?[\]{}!]/.test(p);
+const isSubDir = (sub: string, root: string): boolean => sub === root || sub.startsWith(`${root}/`);
+function isSubGlob(cand: string, parent: string): boolean {
+  if (cand === parent || parent === "**") return true;
+  if (!hasWildcard(cand)) return matchesGlobList(cand, [parent]);
+  if (parent.endsWith("/**") && !hasWildcard(parent.slice(0, -3))) return isSubDir(staticPrefixOfGlob(cand), parent.slice(0, -3));
+  return parent.startsWith("**/") && !parent.slice(3).includes("/") && (cand === parent.slice(3) || cand.endsWith(`/${parent.slice(3)}`));
+}
+function areGlobsDisjoint(a: string, b: string): boolean {
+  if (!hasWildcard(a)) return !matchesGlobList(a, [b]);
+  if (!hasWildcard(b)) return !matchesGlobList(b, [a]);
+  const da = staticPrefixOfGlob(a), db = staticPrefixOfGlob(b);
+  if (da && db && !isSubDir(da, db) && !isSubDir(db, da)) return true;
+  return (!a.includes("**") && Boolean(da) && db.startsWith(`${da}/`) && a.split("/").length < b.split("/").length)
+    || (!b.includes("**") && Boolean(db) && da.startsWith(`${db}/`) && b.split("/").length < a.split("/").length);
+}
+function intersectWritableScopes(parent: CapabilityGrant, child: CapabilityGrantOverride): { writablePaths?: string[]; writablePathLayers?: string[][] } {
+  const pList = parent.writablePathLayers ?? (parent.writablePaths !== undefined ? [parent.writablePaths] : []);
+  const cList = child.writablePathLayers ?? (child.writablePaths !== undefined ? [child.writablePaths] : []);
+  const all = [...pList, ...cList];
+  if (!all.length) return {};
+  if (all.some((l) => l.length === 0)) return { writablePaths: [] };
+  const layers: string[][] = [uniqStrings(all[0]!)];
+  for (const rawNext of all.slice(1)) {
+    const prev = layers.at(-1)!, next = uniqStrings(rawNext), exact: string[] = [];
+    let irreducible = false;
+    for (const p of prev) {
+      for (const c of next) {
+        if (areGlobsDisjoint(p, c)) continue;
+        if (isSubGlob(c, p)) exact.push(c);
+        else if (isSubGlob(p, c)) exact.push(p);
+        else irreducible = true;
+      }
+    }
+    if (!irreducible && !exact.length) return { writablePaths: [] };
+    if (!irreducible) layers[layers.length - 1] = uniqStrings(exact);
+    else layers.push(next);
+  }
+  return layers.length === 1 ? { writablePaths: layers[0]! } : { writablePaths: layers.at(-1)!, writablePathLayers: layers };
+}
 const intersectLowerStrings = (parent?: readonly string[], child?: readonly string[]) =>
   intersectOpt(parent, child, (a, b) => { const pSet = new Set(a.map((s) => s.toLowerCase())); return uniqStrings(b.filter((s) => pSet.has(s.toLowerCase()))); });
 function intersectAllowedAgents(parent?: AllowedAgentsSpec, child?: AllowedAgentsSpec, readOnlyAgents?: ReadonlySet<string>): AllowedAgentsSpec | undefined {
@@ -155,7 +181,6 @@ function intersectAllowedAgents(parent?: AllowedAgentsSpec, child?: AllowedAgent
   if (child === undefined || child === "*") return parent;
   if (parent === "*") return child;
   const ro = readOnlyAgents ?? new Set(["scout"]);
-  if (parent === "read_only" && child === "read_only") return "read_only";
   if (parent === "read_only") return Array.isArray(child) ? child.filter((n) => ro.has(n.toLowerCase())) : "read_only";
   if (child === "read_only") return Array.isArray(parent) ? parent.filter((n) => ro.has(n.toLowerCase())) : "read_only";
   return intersectLowerStrings(parent, child) ?? [];
@@ -180,27 +205,23 @@ function intersectGrantUris(parent: CapabilityGrant, child: CapabilityGrantOverr
   const local = minBy(pLocal, child.uris?.local ?? pLocal, LOCAL_URI_RANK);
   const sshRead = external === "none" ? [] : intersectPrefixLists(parent.uris?.ssh?.read, child.uris?.ssh?.read);
   const sshWrite = external !== "mutating" ? [] : intersectPrefixLists(parent.uris?.ssh?.write, child.uris?.ssh?.write);
-  return {
-    local,
-    ...(sshRead !== undefined || sshWrite !== undefined ? { ssh: { ...(sshRead !== undefined ? { read: sshRead } : {}), ...(sshWrite !== undefined ? { write: sshWrite } : {}) } } : {}),
-  };
+  const ssh = rwPair(sshRead, sshWrite);
+  return { local, ...(ssh ? { ssh } : {}) };
 }
 export function intersectCapabilityGrants(parent: CapabilityGrant, child?: CapabilityGrantOverride, readOnlyAgents?: ReadonlySet<string>): CapabilityGrant {
   if (!child) return structuredClone(parent);
   const fs = minBy(parent.fs, child.fs ?? parent.fs, FS_RANK);
   const exec = minBy(parent.exec, child.exec ?? parent.exec, EXEC_RANK);
   const external = minBy(parent.external, child.external ?? parent.external, EXT_RANK);
-  const writablePaths = fs !== "write" ? [] : intersectGlobLists(parent.writablePaths, child.writablePaths);
+  const writableScope = fs !== "write" ? { writablePaths: [] as string[] } : intersectWritableScopes(parent, child);
   const immutablePaths = uniqStrings([...(parent.immutablePaths ?? []), ...(child.immutablePaths ?? [])]);
   const deniedPaths = uniqStrings([...(parent.deniedPaths ?? []), ...(child.deniedPaths ?? [])]);
   const extRead = intersectPrefixLists(parent.externalPaths?.read, child.externalPaths?.read);
   const extWrite = fs !== "write" && external !== "mutating" ? [] : intersectPrefixLists(parent.externalPaths?.write, child.externalPaths?.write);
-  const externalPaths = extRead !== undefined || extWrite !== undefined
-    ? { ...(extRead !== undefined ? { read: extRead } : {}), ...(extWrite !== undefined ? { write: extWrite } : {}) }
-    : undefined;
+  const externalPaths = rwPair(extRead, extWrite);
   return {
     fs, exec, external, ...(parent.oneShotIrreversible || child.oneShotIrreversible ? { oneShotIrreversible: true } : {}),
-    ...(writablePaths !== undefined ? { writablePaths } : {}), ...(immutablePaths.length ? { immutablePaths } : {}),
+    ...writableScope, ...(immutablePaths.length ? { immutablePaths } : {}),
     ...(deniedPaths.length ? { deniedPaths } : {}), ...(externalPaths ? { externalPaths } : {}),
     uris: intersectGrantUris(parent, child, external), tools: intersectGrantTools(parent, child, external),
     delegate: intersectGrantDelegate(parent, child, readOnlyAgents),
@@ -214,7 +235,7 @@ export function deriveSubagentGrant(parent: CapabilityGrant, subOverride?: Capab
 export function resolveHostConfigCeiling(pi: any, cwd: string, isProjectTrusted: boolean, isolatedWrite = false): CapabilityGrant {
   const global = asRecord(getOmpSettings(pi)?.getGlobalSettings?.());
   const toolsCfg = asRecord(global?.tools), approvalMap = asRecord(toolsCfg?.approval);
-  const deniedPaths = uniqStrings((cleanStringList(toolsCfg?.restrictedFolders) ?? []).map((x) => normalizeDeniedPathEntry(x, cwd)).filter((x): x is string => x !== null));
+  const deniedPaths = compactStrings(cleanStringList(toolsCfg?.restrictedFolders) ?? [], (x) => normalizeDeniedPathEntry(x, cwd));
   const deniedTools = approvalMap ? Object.entries(approvalMap).filter(([, v]) => v === "deny").map(([k]) => k) : [];
   if (!isProjectTrusted) {
     return {
@@ -236,8 +257,8 @@ export function resolveHostConfigCeiling(pi: any, cwd: string, isProjectTrusted:
   forEachProjectOverride(cwd, true, "ceiling", undefined, (file, root) => {
     const sec = readPluginOverrideSettings(file).section;
     if (!sec) return;
-    const ext = parseExternalPaths(sec.externalPaths);
-    const denied = Array.isArray(sec.deniedPaths) ? sec.deniedPaths.map((x) => normalizeDeniedPathEntry(x, root)).filter((x): x is string => x !== null) : [];
+    const ext = parseReadWriteList(sec.externalPaths, normalizeExternalPathPrefix);
+    const denied = Array.isArray(sec.deniedPaths) ? compactStrings(sec.deniedPaths, (x) => normalizeDeniedPathEntry(x, root)) : [];
     const custom = parseCapabilityGrantOverride(sec.ceiling, root);
     if (ext || denied.length) ceiling = { ...ceiling, ...(ext ? { externalPaths: ext } : {}), ...(denied.length ? { deniedPaths: uniqStrings([...(ceiling.deniedPaths ?? []), ...denied]) } : {}) };
     if (custom) ceiling = intersectCapabilityGrants(ceiling, custom);
@@ -261,6 +282,25 @@ function widenPresetForOverrides(base: CapabilityGrant, hasWf: boolean, ...overr
     delegate: { ...base.delegate, maxDepth: maxDepth as 0 | 1 | 2, allowedAgents },
   };
 }
+export function resolveEffectiveRunGrant(input: {
+  pi?: any; cwd: string; isProjectTrusted: boolean; runGrant?: CapabilityGrantOverride;
+  immutablePaths?: readonly string[]; isolatedWrite?: boolean; readOnlyAgents?: ReadonlySet<string>;
+}): CapabilityGrant {
+  const ceiling = resolveHostConfigCeiling(input.pi, input.cwd, input.isProjectTrusted, input.isolatedWrite ?? true);
+  const extraImm = normalizeImmutablePatterns(input.cwd, input.immutablePaths);
+  const ov = extraImm.length
+    ? { ...input.runGrant, immutablePaths: uniqStrings([...(input.runGrant?.immutablePaths ?? []), ...extraImm]) }
+    : input.runGrant;
+  return intersectCapabilityGrants(ceiling, ov, input.readOnlyAgents);
+}
+export function formatGrantPathViolation(
+  grant: { immutablePaths?: readonly string[]; writablePaths?: readonly string[]; writablePathLayers?: readonly (readonly string[])[] }, relFiles: readonly string[], scopeDir?: string,
+): string | null {
+  const imm = grant.immutablePaths?.length ? findImmutableViolations(relFiles, grant.immutablePaths, scopeDir) : [];
+  if (imm.length) return `冻结只读路径（${imm.join(", ")}）`;
+  const out = findWritablePathViolations(relFiles, grant.writablePaths, scopeDir, grant.writablePathLayers);
+  return out.length ? `超出授权可写范围（writablePaths：${out.join(", ")}）` : null;
+}
 export function resolveEffectiveStepGrant(input: {
   pi?: any; cwd: string; isProjectTrusted: boolean; step: Pick<StepInput, "mode" | "retryable" | "grant" | "workflowz" | "workflows">;
   runGrant?: CapabilityGrantOverride; agentGrant?: CapabilityGrantOverride; hasWorkflowz?: boolean;
@@ -268,16 +308,15 @@ export function resolveEffectiveStepGrant(input: {
 }): CapabilityGrant {
   const mode = input.step.mode ?? inferStepModeFromGrant(input.step.grant) ?? "write";
   const oneShot = input.step.grant?.oneShotIrreversible === true || (mode === "action" && input.step.retryable === false);
-  const ceiling = resolveHostConfigCeiling(input.pi, input.cwd, input.isProjectTrusted, Boolean(input.isolatedWorkspace && mode === "write"));
-  const flowBound = intersectCapabilityGrants(ceiling, input.runGrant, input.readOnlyAgents);
+  const flowBound = resolveEffectiveRunGrant({
+    ...input, immutablePaths: input.readOnlyRepair ? undefined : input.immutablePaths,
+    isolatedWrite: Boolean(input.isolatedWorkspace && mode === "write"),
+  });
   const rawBase = modeToCapabilityGrant(mode, { readOnlyRepair: input.readOnlyRepair, oneShotIrreversible: oneShot });
   const hasWf = Boolean(input.hasWorkflowz || input.step.workflowz?.length || input.step.workflows?.length);
   const base = input.readOnlyRepair ? rawBase : widenPresetForOverrides(rawBase, hasWf, input.agentGrant, input.step.grant);
   const withAgent = !input.readOnlyRepair && input.agentGrant ? intersectCapabilityGrants(base, input.agentGrant, input.readOnlyAgents) : base;
-  const stepOverride = !input.readOnlyRepair && input.immutablePaths?.length
-    ? { ...input.step.grant, immutablePaths: uniqStrings([...(input.step.grant?.immutablePaths ?? []), ...input.immutablePaths]) }
-    : input.step.grant;
-  const final = intersectCapabilityGrants(flowBound, intersectCapabilityGrants(withAgent, stepOverride, input.readOnlyAgents), input.readOnlyAgents);
+  const final = intersectCapabilityGrants(flowBound, intersectCapabilityGrants(withAgent, input.step.grant, input.readOnlyAgents), input.readOnlyAgents);
   return {
     ...final, externalPaths: final.externalPaths ?? { read: [], write: [] },
     uris: { local: final.uris?.local ?? "read_shared", ssh: final.uris?.ssh ?? { read: [], write: [] } },
@@ -367,8 +406,6 @@ export function checkWorkerTargetPaths(
   for (const file of targets) { const hit = checkSingleWorkerTarget(file, cwd, isWrite, grant, allowedReadRoots); if (hit) return hit; }
   if (!isWrite) return null;
   const rels = normalizeRepoTargets(targets.filter((f) => !URI_SCHEME_RE.test(f) && !resolveSafeTargetRealpath(cwd, f).escapesWorkspace), cwd);
-  const imm = grant?.immutablePaths ?? fallbackImmutable, hits = imm?.length ? findImmutableViolations(rels, imm) : [];
-  if (hits.length) return `本次修改已拦截，未执行。文件（${hits.join(", ")}）属于冻结只读路径，禁止在执行期间修改；请只修改允许改动的实现代码。`;
-  const out = grant?.writablePaths !== undefined ? findWritablePathViolations(rels, grant.writablePaths) : [];
-  return out.length ? `本次修改已拦截，未执行。文件（${out.join(", ")}）超出当前授权可写范围（writablePaths）。` : null;
+  const hit = formatGrantPathViolation({ ...grant, immutablePaths: grant?.immutablePaths ?? fallbackImmutable }, rels);
+  return hit ? `本次修改已拦截，未执行。文件${hit}，请只修改允许改动的实现代码。` : null;
 }

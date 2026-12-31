@@ -1,9 +1,10 @@
 import path from "node:path";
-import { resolveEffectiveStepGrant, resolveReviewerGrant } from "../core/capability-grant.ts";
+import { resolveReviewerGrant } from "../core/capability-grant.ts";
 import { createInlineBudget, formatInlineOrOffloadBlock, resolveInlineCharBudget, tryConsumeInlineBudget, type InlineBudgetTracker } from "../core/context-economy.ts";
 import { stepNeedsIsolation } from "../core/dag-graph.ts";
 import { checkEvidence, type UpstreamDeliverable } from "../core/deliverable.ts";
-import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isRuleOrSpecDocPath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
+import { collectSensitiveGovernance, findProjectSpecPath, isGovernanceSensitivePath, isOmpManagedAssetPath, isRuleOrSpecDocPath, loadProjectDocSyncRules } from "../core/doc-governance.ts";
+import { resolveStepGrantWithProjectAgent } from "../core/flow-loader.ts";
 import { readOptionalText, safeRealpath } from "../core/paths.ts";
 import { isOneShotIrreversible } from "../core/receipts.ts";
 import { addUsage, getRigorPolicy, modelSupportsImage, normalizeCustomAgentModel, RAILS_BRAIN_ROLE,
@@ -100,7 +101,7 @@ export async function invokeBlindReviewWithBilling(
   const parentAgentId = input.parentAgentId ?? step.agentHubId, rootSessionId = input.rootSessionId ?? run.sessionId;
   const request = {
     ...planContext(run, step), localArtifactsDir, ...input, ...(diffPath ? { diffPath } : {}), repoRoot: run.cwd, step: { ...step, repair: undefined, method: undefined },
-    ...(parentAgentId ? { parentAgentId } : {}), ...(rootSessionId ? { rootSessionId } : {}), upstreamDeliverables: upstreamEvidence(run, step),
+    parentAgentId, rootSessionId, upstreamDeliverables: upstreamEvidence(run, step),
   };
   const onUsage = (usage: UsageSummary) => { run.spentUsd += usage.costUsd; step.spentUsd += usage.costUsd; };
   const review = host.reviewStep
@@ -183,9 +184,9 @@ function appendReceiptReviewSection(
   }
   sections.push(lines.join("\n"));
 }
-function touchesRuleOrSpecDoc(step: { changedFiles?: readonly string[] }, diffPatch?: string): boolean {
-  if (step.changedFiles?.some(isRuleOrSpecDocPath)) return true;
-  for (const m of (diffPatch ?? "").matchAll(/^diff --(?:git|cow) a\/(\S+)/gm)) if (m[1] && isRuleOrSpecDocPath(m[1])) return true;
+function diffMatchesPath(step: { changedFiles?: readonly string[] }, diffPatch: string | undefined, pred: (p: string) => boolean): boolean {
+  if (step.changedFiles?.some(pred)) return true;
+  for (const m of (diffPatch ?? "").matchAll(/^diff --(?:git|cow) a\/(\S+)/gm)) if (m[1] && pred(m[1])) return true;
   return false;
 }
 const YIELD_VERDICT_GUIDE =
@@ -196,10 +197,11 @@ const YIELD_VERDICT_GUIDE =
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
     & Partial<Pick<StepState, "mode" | "retryable" | "grant" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
-  visionCapable?: boolean; specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
+  visionCapable?: boolean; canProbe?: boolean; specPath?: string | null; localSpecPath?: string | null; verifyRuns: readonly StepVerifyEntry[];
 }): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim());
-  const canProbe = canBlindReviewProbe({ mode: input.step.mode ?? "read", retryable: input.step.retryable, grant: input.step.grant }), budget = createInlineBudget(input.inlineBudget);
+  const canProbe = input.canProbe ?? canBlindReviewProbe({ mode: input.step.mode ?? "read", retryable: input.step.retryable, grant: input.step.grant });
+  const budget = createInlineBudget(input.inlineBudget);
   const sections = [
     "Independently audit the deliverable below against the original goal and workspace source material (zero worker history). "
       + "Fast turn budget: trust inline `Worker deliverable / report`, `Diff patch`, `Automated checks`, and harness `Receipt log` outputs/exit codes directly — "
@@ -217,10 +219,16 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
     const extra = input.localSpecPath ? ` (local scope spec also present: ${input.localSpecPath} — \`read\` both)` : "";
     sections.push(`Project intent spec: ${input.specPath}${extra} — if this deliverable affects project goals or user-visible behavior, \`read\` relevant sections and verify alignment.`);
   }
-  if (touchesRuleOrSpecDoc(input.step, input.diffPatch)) {
+  if (diffMatchesPath(input.step, input.diffPatch, isRuleOrSpecDocPath)) {
     sections.push(
       "Governance & spec integrity: this diff modifies AGENTS.md, CLAUDE.md, or SPEC docs. Cross-check added/changed rules and defaults against the verbatim User request "
         + "and Confirmed human decisions — revise if it silently bakes unconfirmed open design forks into binding hard rules instead of marking them [待确认].",
+    );
+  }
+  if (diffMatchesPath(input.step, input.diffPatch, isOmpManagedAssetPath)) {
+    sections.push(
+      "Managed .omp asset integrity: this diff modifies .omp/skills, .omp/agents, .omp/flows, or .omp/workflowz. Verify the change matches the user's request "
+        + "and revise/fail any unrequested persistent skill, agent, flow, or workflow script piggybacked onto unrelated work.",
     );
   }
   if (input.step.acceptance?.length) {
@@ -273,11 +281,11 @@ function resolveReviewSpecPaths(workDir: string, repoRoot: string): { specPath: 
   const sameSpec = Boolean(localSpec && rootSpecAbs && safeRealpath(path.join(workDir, localSpec)) === safeRealpath(rootSpecAbs));
   return { specPath: rootSpecAbs ?? localSpec, localSpecPath: rootSpecAbs && localSpec && !sameSpec ? localSpec : null };
 }
-function buildDeltaReviewPrompt(input: RunBlindReviewInput, inlineBudget: number, visionCapable?: boolean): string {
+function buildDeltaReviewPrompt(input: RunBlindReviewInput, inlineBudget: number, visionCapable?: boolean, canProbe?: boolean): string {
   const hasDiff = input.step.mode === "write" || Boolean(input.diffPatch?.trim()), budget = createInlineBudget(inlineBudget);
   const sections = ["The worker applied targeted revisions to address your previous `revise` findings. Re-audit the updated deliverable/diff below and check for regressions."];
   if (input.changes?.length) sections.push(`Updated user input since last check:\n- ${input.changes.join("\n- ")}`);
-  appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe: canBlindReviewProbe(input.step), visionCapable, budget });
+  appendDeliverableReviewSections(sections, { ...input, hasDiff, canProbe: canProbe ?? canBlindReviewProbe(input.step), visionCapable, budget });
   return [...sections, YIELD_VERDICT_GUIDE].join("\n\n");
 }
 const YIELD_REMINDER = 'IMPORTANT: You exited without calling the `yield` tool with a valid structured review object. Call `yield({ data: { verdict: "pass" | "revise" | "fail", summary: "...", findings?: [...], unverified?: [...] } })`.';
@@ -293,7 +301,7 @@ function resolveBlindReviewContext(input: RunBlindReviewInput, reviewerSpec: Awa
   const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? resolveRailsRoleModelSpec(input.pi?.pi?.settings, RAILS_BRAIN_ROLE, input.settings.brainModel);
   const routing = selectBlindReviewModelSpec({ hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings, hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec });
   const inlineBudget = input.inlineBudget ?? resolveInlineCharBudget(resolveModelSpec(routing.modelSpec ?? primaryModelSpec, input.hostCtx, input.pi?.pi?.settings).model, input.hostCtx);
-  const stepGrant = resolveEffectiveStepGrant({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, step: input.step, runGrant: input.runGrant, isolatedWorkspace: true });
+  const stepGrant = resolveStepGrantWithProjectAgent({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, step: input.step, runGrant: input.runGrant });
   const reviewerGrant = resolveReviewerGrant(stepGrant, isOneShotIrreversible(input.step), undefined, Boolean(reviewerSpec?.grant?.delegate?.maxDepth));
   return { routing, inlineBudget, reviewerGrant, canProbe: reviewerGrant.exec !== "none" };
 }
@@ -305,19 +313,18 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
   const { routing, inlineBudget, reviewerGrant, canProbe } = resolveBlindReviewContext(input, reviewerSpec);
   const localSlot: StepSessionSlot = input.sessionSlot ?? {};
   const warmDelta = Boolean(input.deltaRevision && localSlot.handle);
-  const fullGoal = () => buildBlindReviewGoal({ ...input, inlineBudget, specPath, localSpecPath, visionCapable: routing.visionCapable });
+  const fullGoal = () => buildBlindReviewGoal({ ...input, inlineBudget, specPath, localSpecPath, visionCapable: routing.visionCapable, canProbe });
   const reviewStep = createReviewerStep(input.step, canProbe, warmDelta ? "" : fullGoal(), routing.modelSpec);
   let usage = ZERO_USAGE, modelFallbackNote: string | undefined;
   const maxAttempts = (input.maxReviewAttempts ?? 2) > 1 ? 2 : 1;
   try {
     for (let attemptsUsed = 1; ; attemptsUsed++) {
       reviewStep.attempt = attemptsUsed;
-      const deltaPrompt = warmDelta && attemptsUsed === 1 ? buildDeltaReviewPrompt(input, inlineBudget, routing.visionCapable) : undefined;
+      const deltaPrompt = warmDelta && attemptsUsed === 1 ? buildDeltaReviewPrompt(input, inlineBudget, routing.visionCapable, canProbe) : undefined;
       const turn = await executeStepTurn({
         pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
         repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
-        ...(input.parentAgentId ? { parentAgentId: input.parentAgentId } : {}),
-        ...(input.rootSessionId ? { rootSessionId: input.rootSessionId } : {}),
+        parentAgentId: input.parentAgentId, rootSessionId: input.rootSessionId,
         localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri, grant: reviewerGrant,
         noContextFiles: true, reviewerSpec, outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA, upstreamSummaries: [],
         signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,

@@ -1,9 +1,10 @@
 import path from "node:path";
+import { formatGrantPathViolation } from "../core/capability-grant.ts";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
-import { collectStepPathViolations, collectUnauthorizedGovernanceEdits } from "../core/doc-governance.ts";
-import { safeLstat } from "../core/paths.ts";
+import { collectUnauthorizedGovernanceEdits } from "../core/doc-governance.ts";
+import { resolveStepGrantWithProjectAgent } from "../core/flow-loader.ts";
+import { safeLstat, shortHash } from "../core/paths.ts";
 import { externalIssue } from "../core/receipts.ts";
-import { shortHash } from "../core/tool-observation.ts";
 import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
@@ -14,8 +15,8 @@ import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliv
 import * as workspace from "./workspace-driver.ts";
 export function getStepReviewTopology(run: RunState, step: StepState): { isTerminalStep: boolean; deferToIntegratedReview: boolean } {
   return {
-    isTerminalStep: !run.steps.some(other => other.dependsOn.includes(step.id)),
-    deferToIntegratedReview: step.mode === "write" && run.steps.filter(s => s.mode === "write").length >= 2,
+    isTerminalStep: !run.steps.some((other) => !endedWithoutPassing(other) && other.dependsOn.includes(step.id)),
+    deferToIntegratedReview: step.mode === "write" && run.steps.filter((s) => s.mode === "write" && !endedWithoutPassing(s)).length >= 2,
   };
 }
 export interface LaneIncomingMessage { from: string; text: string; operator?: boolean; broadcast?: boolean; }
@@ -355,15 +356,13 @@ function checkWritePathBoundary(
   run: RunState, runtime: SchedulerRuntime, step: StepState, workDir: string, changedFiles: readonly string[], zeroChange: boolean,
 ): StepGateOutcome | null {
   const projectRelFiles = workspace.toProjectRelPaths(run, changedFiles);
-  const { immutable, outOfWritable } = collectStepPathViolations({
-    configCwd: run.launchCwd ?? run.cwd, isProjectTrusted: runtime.isProjectTrusted,
-    runImmutablePaths: run.immutablePaths, stepGrant: step.grant, runGrant: run.grant, projectRelFiles, scopeDir: run.scopeDir,
+  const grant = resolveStepGrantWithProjectAgent({
+    pi: runtime.pi, cwd: run.launchCwd ?? run.cwd, isProjectTrusted: runtime.isProjectTrusted, step, runGrant: run.grant, immutablePaths: run.immutablePaths,
   });
-  const unauth = immutable.length || outOfWritable.length ? [] : findUnauthorizedGov(run, runtime.isProjectTrusted, [step], projectRelFiles, workDir);
-  if (!immutable.length && !outOfWritable.length && !unauth.length) return null;
-  const why = immutable.length ? `冻结只读路径（${immutable.join(", ")}）`
-    : outOfWritable.length ? `超出授权可写范围（${outOfWritable.join(", ")}）`
-    : `本轮未要求修改的受保护治理/配置路径（${unauth.join(", ")}）`;
+  const grantErr = formatGrantPathViolation(grant, projectRelFiles, run.scopeDir);
+  const unauth = grantErr ? [] : findUnauthorizedGov(run, runtime.isProjectTrusted, [step], projectRelFiles, workDir);
+  if (!grantErr && !unauth.length) return null;
+  const why = grantErr ?? `本轮未要求修改的受保护治理/配置路径（${unauth.join(", ")}）`;
   return {
     passed: false, failureKind: "verify", ...(zeroChange ? { zeroChange: true } : {}),
     feedback: `步骤修改了${why}，已拒绝在越界状态下执行校验；请还原这些未授权修改并仅改本轮明确要求的范围。`,

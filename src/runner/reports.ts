@@ -5,9 +5,8 @@ import { collectAncestorDistances } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, collectUpstreamDeliverables, extractReferencedReportPaths, isVisualArtifactExt, mergeStepArtifacts } from "../core/deliverable.ts";
 import type { GovernanceHighlight } from "../core/doc-governance.ts";
 import { hasSymlinkAncestor, normalizeRelPath, readOptionalText, readSortedDirEntries, resolveHostLocalRoot, resolveLocalUriPath, resolveSafeTargetRealpath,
-  SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, toLocalRailUri, writeFileAtomic } from "../core/paths.ts";
-import { shortHash } from "../core/tool-observation.ts";
-import type { RunState, StepArtifacts, StepState } from "../core/types.ts";
+  SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, shortHash, toLocalRailUri, writeFileAtomic } from "../core/paths.ts";
+import { errText, type RunState, type StepArtifacts, type StepState } from "../core/types.ts";
 import { resolveReadableArtifactPaths } from "./workspace-driver.ts";
 export const STEP_UI_VERIFY_REL = ".omp-rails/ui-verify";
 const MAX_STAGED_PREVIEWS = 16, MAX_STAGED_PREVIEW_BYTES = 32 * 1024 * 1024;
@@ -32,7 +31,7 @@ export function writeLocalRailFile(
     writeFileAtomic(abs, content);
     return { uri: toLocalRailUri(run.runId, actualRel) };
   } catch (err) {
-    return { offloadError: `无法${action} (${abs}): ${err instanceof Error ? err.message : String(err)}` };
+    return { offloadError: `无法${action} (${abs}): ${errText(err)}` };
   }
 }
 export const readRunUserBrief = (run: Pick<RunState, "userBrief" | "userBriefPath" | "localArtifactsDir">): string =>

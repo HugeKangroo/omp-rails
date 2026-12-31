@@ -2,7 +2,6 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { asRecord, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat, TOOLCHAIN_CACHE_DIRS } from "./paths.ts";
 import { forEachProjectOverride, readPluginOverrideSettings } from "./settings.ts";
-import type { CapabilityGrantOverride } from "./types.ts";
 interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 export interface GovernanceHighlight {
   sensitiveFiles: string[]; sensitiveLinks?: string[]; hardApprovalFiles?: string[];
@@ -36,20 +35,18 @@ export const isRuleOrSpecDocPath = (relPath: string): boolean =>
   isInstructionBasename(normGovPath(relPath)) || isSpecDocPath(relPath);
 export const isHardApprovalGovernancePath = (relPath: string): boolean =>
   /(?:^|\/)\.omp\/(?:model-instructions(?:\/|$)|plugin-overrides\.json$)/.test(normGovPath(relPath));
+export const isOmpManagedAssetPath = (relPath: string): boolean =>
+  /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(normGovPath(relPath));
 export const isGovernanceSensitivePath = (relPath: string): boolean => {
   const n = normGovPath(relPath);
-  return isRuleOrSpecDocPath(n) || isHardApprovalGovernancePath(n)
-    || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(n);
+  return isRuleOrSpecDocPath(n) || isHardApprovalGovernancePath(n) || isOmpManagedAssetPath(n);
 };
 function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   if (!text) return false;
   if (isInstructionBasename(normPath)) {
-    const isClaude = path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md";
-    return isClaude ? /\bclaude\.md\b/i.test(text) : /\bagents\.md\b/i.test(text);
+    return path.posix.basename(normalizeRelPath(normPath)).toLowerCase() === "claude.md" ? /\bclaude\.md\b/i.test(text) : /\bagents\.md\b/i.test(text);
   }
-  if (!isSpecDocPath(normPath)) return false;
-  return /(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text)
-    || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text);
+  return isSpecDocPath(normPath) && (/(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text) || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text));
 }
 interface GovernanceAuthInput {
   cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean;
@@ -68,20 +65,22 @@ export function collectUnauthorizedGovernanceEdits(input: GovernanceAuthInput): 
   const authGlobs = normalizeImmutablePatterns(input.configCwd ?? input.cwd, input.authorizedProtectedPaths);
   const planTexts = input.planTexts ?? [], stepTexts = input.writeStepTexts ?? [], all = [...planTexts, ...stepTexts];
   const unauthorized = new Set<string>();
+  const hasHardMention = (p: string) => {
+    const kw = p.toLowerCase().includes("plugin-overrides.json") ? "plugin-overrides.json" : "model-instructions";
+    return all.some((t) => t.toLowerCase().includes(kw));
+  };
   for (const file of gov.sensitiveFiles) {
     if (authGlobs.length && matchesGlobList(file, authGlobs)) continue;
-    if (isHardApprovalGovernancePath(file)) {
-      const kw = file.toLowerCase().includes("plugin-overrides.json") ? "plugin-overrides.json" : "model-instructions";
-      if (!all.some((t) => t.toLowerCase().includes(kw))) unauthorized.add(file);
-    } else if (isRuleOrSpecDocPath(file)) {
-      if (!isAuthorizedRuleOrSpec(file, planTexts, stepTexts)) unauthorized.add(file);
-    } else if (gov.hardApprovalFiles?.includes(file)) {
+    if (isHardApprovalGovernancePath(file)) { if (!hasHardMention(file)) unauthorized.add(file); }
+    else if (isRuleOrSpecDocPath(file)) { if (!isAuthorizedRuleOrSpec(file, planTexts, stepTexts)) unauthorized.add(file); }
+    else if (gov.hardApprovalFiles?.includes(file)) {
       const hit = (gov.sensitiveLinks ?? []).find((m) => m.includes(file));
-      const src = hit ? hit.replace(/（候选）$/, "").split(" -> ")[0] || file : file;
-      const planned = (authGlobs.length && matchesGlobList(src, authGlobs))
-        || (planTexts.some((t) => mentionsPlannedRuleOrSpec(t, src))
-          && stepTexts.some((t) => mentionsPlannedRuleOrSpec(t, src) || t.toLowerCase().includes(file.toLowerCase())));
-      if (hit && isHardOrRuleLinkMapping(hit, () => false) && !planned) unauthorized.add(file);
+      if (!hit) { if (!all.some((t) => t.toLowerCase().includes(path.posix.basename(file).toLowerCase()))) unauthorized.add(file); continue; }
+      const src = hit.replace(/（候选）$/, "").split(" -> ")[0] || file;
+      const planned = (authGlobs.length && matchesGlobList(src, authGlobs)) || (isHardApprovalGovernancePath(src)
+        ? hasHardMention(src)
+        : (planTexts.some((t) => mentionsPlannedRuleOrSpec(t, src)) && stepTexts.some((t) => mentionsPlannedRuleOrSpec(t, src) || t.toLowerCase().includes(file.toLowerCase()))));
+      if (isHardOrRuleLinkMapping(hit) && !planned) unauthorized.add(file);
     }
   }
   return [...unauthorized].sort();
@@ -165,26 +164,12 @@ function filterScopedGlobMatches(changedFiles: readonly string[], patterns: read
 }
 export const findImmutableViolations = (changedFiles: readonly string[], patterns: readonly string[], scopeDir?: string): string[] =>
   patterns.length ? filterScopedGlobMatches(changedFiles, patterns, scopeDir, true) : [];
-export const collectRunImmutableViolations = (
-  configCwd: string, isProjectTrusted: boolean, runPatterns: readonly string[] | undefined, projectRelFiles: readonly string[], scopeDir?: string,
-): string[] => findImmutableViolations(projectRelFiles, resolveEffectiveImmutablePaths(configCwd, isProjectTrusted, runPatterns), scopeDir);
-export const findWritablePathViolations = (changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string): string[] =>
-  writablePatterns === undefined ? [] : filterScopedGlobMatches(changedFiles, writablePatterns, scopeDir, false);
-export function collectStepPathViolations(input: {
-  configCwd: string; isProjectTrusted: boolean; runImmutablePaths?: readonly string[];
-  stepGrant?: CapabilityGrantOverride; runGrant?: CapabilityGrantOverride;
-  projectRelFiles: readonly string[]; scopeDir?: string;
-}): { immutable: string[]; outOfWritable: string[] } {
-  const immPatterns = [...new Set([
-    ...resolveEffectiveImmutablePaths(input.configCwd, input.isProjectTrusted, input.runImmutablePaths),
-    ...normalizeImmutablePatterns(input.configCwd, input.runGrant?.immutablePaths),
-    ...normalizeImmutablePatterns(input.configCwd, input.stepGrant?.immutablePaths),
-  ])];
-  const immutable = findImmutableViolations(input.projectRelFiles, immPatterns, input.scopeDir);
-  const wp = input.stepGrant?.writablePaths ?? input.runGrant?.writablePaths;
-  const outOfWritable = wp === undefined ? [] : findWritablePathViolations(input.projectRelFiles, normalizeImmutablePatterns(input.configCwd, wp), input.scopeDir);
-  return { immutable, outOfWritable };
-}
+export const findWritablePathViolations = (
+  changedFiles: readonly string[], writablePatterns: readonly string[] | undefined,
+  scopeDir?: string, writableLayers?: readonly (readonly string[])[],
+): string[] => writableLayers?.length
+  ? [...new Set(writableLayers.flatMap((layer) => filterScopedGlobMatches(changedFiles, layer, scopeDir, false)))].sort()
+  : (writablePatterns === undefined ? [] : filterScopedGlobMatches(changedFiles, writablePatterns, scopeDir, false));
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
   return loadProjectOverrideArray(cwd, isProjectTrusted, "docSyncRules", onWarning, (raw, root) => raw.map((item) => parseRule(item, root)).filter((r): r is DocSyncRule => r !== null));
 }

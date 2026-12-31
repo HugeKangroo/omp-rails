@@ -5,7 +5,7 @@ import { isStepRetryable } from "../core/dag-graph.ts";
 import { REPLAN_OUTPUT_SCHEMA } from "../core/flow-loader.ts";
 import { asRecord, isLocalUri, mergedWorkflowz, resolveSafeTargetRealpath, stripUriSelectors } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
-import { addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity, resetModelAvailabilityCache, ZERO_USAGE } from "../core/settings.ts";
+import { addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity, ZERO_USAGE } from "../core/settings.ts";
 import { createToolLifecycleTracker, extractContentText, isToolAllowedByGrant, isToolAllowedInMode, isUnexecutedToolResult,
   queryHint, redactReceiptText, sanitizeReceiptText, type ToolLifecycleTracker } from "../core/tool-observation.ts";
 import type { CapabilityGrant, CapabilityGrantOverride, StepDecisionRequest, StepMode } from "../core/types.ts";
@@ -16,15 +16,19 @@ import {
   reconcileChildSystemPrompt, resolveChildModelAndThinking, resolveRepairLock, type DiscoveredAgentSpec, type ExecuteStepTurnInput, type ExecuteStepTurnResult,
   type SteerDeliveryMode,
 } from "./step-prompt.ts";
-export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, resetModelAvailabilityCache, sanitizeReceiptText, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
+export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
+async function listDiscoveredAgents(pi: any, cwd: string): Promise<DiscoveredAgentSpec[]> {
+  if (typeof pi?.pi?.discoverAgents !== "function") return [];
+  const discovered = await pi.pi.discoverAgents(cwd);
+  return Array.isArray(discovered?.agents) ? discovered.agents : [];
+}
 export async function resolveNativeAgentSpec(
   input: { pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean },
 ): Promise<DiscoveredAgentSpec | null> {
-  if (!input.agentName?.trim() || typeof input.pi?.pi?.discoverAgents !== "function") return null;
+  if (!input.agentName?.trim()) return null;
   try {
-    const discovered = await input.pi.pi.discoverAgents(input.cwd);
-    const list: DiscoveredAgentSpec[] = Array.isArray(discovered?.agents) ? discovered.agents : [];
+    const list = await listDiscoveredAgents(input.pi, input.cwd);
     const target = input.agentName.trim().toLowerCase(), match = list.find((a) => a?.name?.toLowerCase() === target);
     if (!match) return null;
     if (input.projectOnly) return match.source === "project" && input.isProjectTrusted ? enrichAgentFrontmatter(match, input.cwd, true) : null;
@@ -41,12 +45,8 @@ export function buildIsolatedChildSettings(
 ): unknown {
   const base = getOmpSettings(pi);
   if (!base) return undefined;
-  const memOff = pi?.pi?.MEMORY_OFF_SETTINGS && typeof pi.pi.MEMORY_OFF_SETTINGS === "object"
-    ? pi.pi.MEMORY_OFF_SETTINGS as Record<string, unknown>
-    : FALLBACK_MEMORY_OFF;
-  const lspOff = typeof pi?.pi?.subagentLspWritethroughSettings === "function"
-    ? (pi.pi.subagentLspWritethroughSettings(base) as Record<string, unknown> | undefined) ?? {}
-    : {};
+  const memOff = asRecord(pi?.pi?.MEMORY_OFF_SETTINGS) ?? FALLBACK_MEMORY_OFF;
+  const lspOff = asRecord(pi?.pi?.subagentLspWritethroughSettings?.(base)) ?? {};
   const overrides = {
     ...memOff, ...lspOff, "advisor.enabled": false, "todo.reminders": false, "launch.persist": false, "launch.ownerNotifications": false,
     ...(isolatedWorkspace ? { "workspace.additionalDirectories": [] } : {}),
@@ -235,10 +235,8 @@ function collectAllowedReadRoots(input: ExecuteStepTurnInput, grant: CapabilityG
 }
 async function collectDiscoveredAgentGrants(pi: any, cwd: string, isTrusted: boolean): Promise<Map<string, CapabilityGrantOverride>> {
   const out = new Map<string, CapabilityGrantOverride>();
-  if (typeof pi?.pi?.discoverAgents !== "function") return out;
   try {
-    const disc = await pi.pi.discoverAgents(cwd), list: DiscoveredAgentSpec[] = Array.isArray(disc?.agents) ? disc.agents : [];
-    for (const a of list) {
+    for (const a of await listDiscoveredAgents(pi, cwd)) {
       if (!a?.name || (!isTrusted && a.source === "project")) continue;
       const g = enrichAgentFrontmatter(a, cwd, isTrusted).grant;
       if (g) out.set(a.name.trim().toLowerCase(), g);

@@ -1831,4 +1831,49 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(applyDetail).not.toContain("action=");
     expect(applyDetail).not.toContain("runId=");
   });
+
+  test("wakeup turns detected via before_agent_start notice text or context custom tail block same-turn apply and do not pollute userBrief", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-wakeup-sync-"));
+    try {
+      const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(dir, { "app.ts": "export const v = 2;\n" });
+      const handlers = new Map<string, (...a: any[]) => any>();
+      const tools = new Map<string, any>();
+      railsExtension({
+        pi: { isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read") },
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => ["read", "bash"],
+        setActiveTools: async () => undefined,
+      });
+      const cfgHash = computeVerifyConfigHash(repoRoot, true, "balanced", undefined);
+      mkdirSync(path.dirname(runStateFilePath(repoRoot)), { recursive: true });
+      writeFileSync(runStateFilePath(repoRoot), JSON.stringify({
+        schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-wk", cwd: repoRoot, launchCwd: repoRoot, goal: "g",
+        isGitRepo: true, baseCommit, candidateCommit, verifiedCandidateCommit: candidateCommit, verifiedConfigHash: cfgHash,
+        status: "ready_to_apply", rigor: "balanced", spentUsd: 0, createdAt: 1, updatedAt: 1,
+        steps: [{ id: "w", title: "W", goal: "W", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, changedFiles: ["app.ts"], commitSha: candidateCommit, verifiedCommitSha: candidateCommit, verifiedConfigHash: cfgHash, verifyRuns: [], spentUsd: 0 }],
+      }));
+      const ctx = { cwd: repoRoot, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true, setStatus: () => undefined, notify: () => undefined } };
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "<system-notice>done</system-notice>", systemPrompt: "BASE" }, ctx);
+      const blockedNotice = await tools.get("dag_apply")!.execute("a1", { action: "apply" }, undefined, undefined, ctx);
+      expect(blockedNotice.content[0].text).toContain("后台唤醒回合");
+      expect(blockedNotice.details?.blocked).toBe(true);
+
+      handlers.get("agent_end")!({}, ctx);
+      handlers.get("context")!({ messages: [{ role: "custom", content: "wakeup payload" }] }, ctx);
+      const blockedCustom = await tools.get("dag_apply")!.execute("a2", { action: "apply" }, undefined, undefined, ctx);
+      expect(blockedCustom.content[0].text).toContain("后台唤醒回合");
+      expect(blockedCustom.details?.blocked).toBe(true);
+
+      handlers.get("agent_end")!({}, ctx);
+      handlers.get("input")!({ source: "interactive", text: "确认写回" }, ctx);
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "确认写回", systemPrompt: "BASE" }, ctx);
+      const applied = await tools.get("dag_apply")!.execute("a3", { action: "apply" }, undefined, undefined, ctx);
+      expect(applied.content[0].text).toContain("已成功写回");
+      expect(applied.content[0].text).not.toContain("system-notice");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

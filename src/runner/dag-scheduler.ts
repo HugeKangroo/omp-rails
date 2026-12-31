@@ -1,5 +1,6 @@
-import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, stepNeedsIsolation, winnerLineageIds } from "../core/dag-graph.ts";
+import { buildDagSteps, findReadySteps, isAwaitingWinnerSelect, isLinearPlan, stepNeedsIsolation } from "../core/dag-graph.ts";
 import { agentRequestsIsolation } from "../core/flow-loader.ts";
+import { normalizeSessionId } from "../core/paths.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
 import { blockingReceipt } from "../core/receipts.ts";
 import { restoreSkippedDependents } from "../core/templates.ts";
@@ -32,7 +33,7 @@ export class DagScheduler {
   private readonly steers = new StepSteerRegistry();
   private runtime: SchedulerRuntime | null = null; private scheduling = false;
   private finalizing: Promise<void> | null = null; private verifyAbort: AbortController | null = null;
-  constructor(sessionId?: string, poolHooks?: SchedulerPoolHooks) { this.sessionId = lock.normalizeSessionId(sessionId); this.poolHooks = poolHooks; }
+  constructor(sessionId?: string, poolHooks?: SchedulerPoolHooks) { this.sessionId = normalizeSessionId(sessionId); this.poolHooks = poolHooks; }
   getRun(): RunState | null { return this.run; }
   getRuntime(): SchedulerRuntime | null { return this.runtime; }
   bindRun(run: RunState): void { if (!this.activeTasks.size) this.run = run; }
@@ -87,9 +88,9 @@ export class DagScheduler {
   startRun(input: StartRunInput): RunState {
     const steps = buildDagSteps(input.steps, input.runtime.settings.actionRetry);
     const probe = probeWorkspace(input.cwd, input.scopeDir, input.runtime.pi?.pi?.settings);
-    const strictIso = steps.some(stepNeedsIsolation);
-    const needsWorkspace = strictIso || (probe.canWrite && steps.some((s) => agentRequestsIsolation(input.launchCwd ?? input.cwd, s.agent, input.runtime.isProjectTrusted)));
-    if (!probe.canWrite && (strictIso || input.scopeDir?.trim())) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
+    const strictIso = steps.some(stepNeedsIsolation), hasReplan = steps.some((s) => s.kind === "replan");
+    const needsWorkspace = strictIso || (probe.canWrite && (hasReplan || steps.some((s) => agentRequestsIsolation(input.launchCwd ?? input.cwd, s.agent, input.runtime.isProjectTrusted))));
+    if (!probe.canWrite && (strictIso || Boolean(input.verify?.length) || input.scopeDir?.trim())) throw new Error(probe.blockReason ?? "无法隔离执行，请切入项目子目录或指定 scopeDir。");
     let prior: RunState | null = null;
     const nextRun = lock.withRunLock(probe.root, () => {
       if (!this.poolHooks?.multiSlot) { this.hydrate(input.cwd); store.assertCanStartNewRun(this.run); }
@@ -197,10 +198,6 @@ export class DagScheduler {
     await this.waitForIdle();
     if (store.isRunTerminalOrStale(this.run, run)) throw new Error("等待期间计划状态已变更，无法选定胜出分支。");
     const winner = store.resolveSelectableWinner(run, stepId);
-    const keepIds = winnerLineageIds(run.steps, winner.id);
-    const dropped = run.steps.filter((s) => s.mode === "write" && !keepIds.has(s.id) && s.worktreePath);
-    delivery.cleanupStepWorktreeHandles(run, dropped.map((s) => ({ worktreePath: s.worktreePath!, branchName: s.branchName })));
-    for (const s of dropped) { s.worktreePath = undefined; s.branchName = undefined; }
     applyUserBrief(run, humanPrompts);
     store.clearRunCandidate(run);
     run.selectedWinnerStepId = winner.id; run.ownerPid = process.pid; run.error = undefined; run.status = "running";

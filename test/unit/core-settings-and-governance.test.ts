@@ -9,6 +9,7 @@ import {
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../../src/core/knowledge-audit.ts";
 import { buildProjectOrientation } from "../../src/core/orientation.ts";
 import { DEFAULT_SETTINGS, getRigorPolicy, listHostModels, loadRailsSettings, modelSupportsImage, resolveModelSpec } from "../../src/core/settings.ts";
+import { buildBlindReviewGoal } from "../../src/runner/blind-review.ts";
 
 describe("core/settings, governance & knowledge-audit", () => {
   test("model discovery snapshots the host once and preserves its precedence over registry fallback", () => {
@@ -856,5 +857,47 @@ describe("core/settings, governance & knowledge-audit", () => {
     }
     const audit = auditProjectKnowledge(skillDir);
     expect(audit.findings.filter((f) => f.code === "broken_doc_link")).toEqual([]);
+  });
+
+  test("non-symlink custom requireApproval rules reject unrequested edits while keeping host approval holds, and blind review audits .omp managed assets", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-custom-gov-"));
+    try {
+      mkdirSync(path.join(dir, ".omp"), { recursive: true });
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "docs", "custom-gov.md"), "# Custom\n");
+      const rules = [{ when: ["src/**"], docs: ["docs/custom-gov.md"], requireApproval: true }];
+
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["docs/custom-gov.md"], rules,
+        planTexts: ["Fix login bug"], writeStepTexts: ["Update src/login.ts"],
+      })).toEqual(["docs/custom-gov.md"]);
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["docs/custom-gov.md"], rules,
+        planTexts: ["Update docs/custom-gov.md"], writeStepTexts: ["Edit docs/custom-gov.md"],
+      })).toEqual([]);
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["docs/custom-gov.md"], rules,
+        planTexts: ["Update docs/custom-gov.md"], writeStepTexts: ["Edit docs/custom-gov.md"],
+      })).toEqual(["docs/custom-gov.md"]);
+
+      const skillGoal = buildBlindReviewGoal({
+        step: { goal: "update skill", mode: "write", changedFiles: [".omp/skills/demo/SKILL.md"] },
+        verifyRuns: [],
+      });
+      const agentGoal = buildBlindReviewGoal({
+        step: { goal: "update agent", mode: "write", changedFiles: [] },
+        diffPatch: "diff --git a/.omp/agents/helper.md b/.omp/agents/helper.md\n",
+        verifyRuns: [],
+      });
+      const ordinaryGoal = buildBlindReviewGoal({
+        step: { goal: "update app", mode: "write", changedFiles: ["src/app.ts"] },
+        verifyRuns: [],
+      });
+      expect(skillGoal).toContain("Managed .omp asset integrity");
+      expect(agentGoal).toContain("Managed .omp asset integrity");
+      expect(ordinaryGoal).not.toContain("Managed .omp asset integrity");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

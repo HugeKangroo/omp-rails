@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { asRecord, resolveSafeTargetRealpath, safeLstat, writeFileAtomic } from "./paths.ts";
-import { PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES, type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary } from "./types.ts";
+import { errText, PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES, type ParallelismMode, type RailsMode, type RailsSettings, type RigorMode, type RigorPolicy, type UsageSummary } from "./types.ts";
 export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
@@ -41,10 +41,7 @@ export function getOmpSettings(raw: any): any {
 export function readJsonRecord(filePath: string, onWarning?: (msg: string) => void): Record<string, unknown> | null {
   if (!existsSync(filePath)) return null;
   try { return asRecord(JSON.parse(readFileSync(filePath, "utf8"))); }
-  catch (err) {
-    onWarning?.(`Ignored malformed JSON file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
-    return null;
-  }
+  catch (err) { onWarning?.(`Ignored malformed JSON file ${filePath}: ${errText(err)}`); return null; }
 }
 export function readPluginOverrideSettings(filePath: string, onWarning?: (msg: string) => void): { validJson: boolean; section: Record<string, unknown> | undefined; } {
   const json = readJsonRecord(filePath, onWarning);
@@ -81,23 +78,19 @@ function parseModelSetting(raw: unknown): string | undefined {
 }
 function parseParallelismSetting(raw: unknown): ParallelismMode | undefined {
   if (raw === 25 || raw === 50 || raw === 75 || raw === 100) return `${raw}%` as ParallelismMode;
-  if (typeof raw !== "string") return undefined;
-  const low = raw.trim().toLowerCase();
-  if (PARALLELISM_SET.has(low)) return low as ParallelismMode;
-  if (low === "25" || low === "50" || low === "75" || low === "100") return `${low}%` as ParallelismMode;
-  return undefined;
+  const low = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  return PARALLELISM_SET.has(low) ? (low as ParallelismMode) : (/^(?:25|50|75|100)$/.test(low) ? (`${low}%` as ParallelismMode) : undefined);
 }
 function applyRawSettings(target: RailsSettings, raw: unknown): void {
   const rec = asRecord(raw);
   if (!rec) return;
   if (rec.actionRetry === "auto" || rec.actionRetry === "hold") target.actionRetry = rec.actionRetry;
-  const modeVal = parseModeValue(rec.mode);
+  const modeVal = parseModeValue(rec.mode), rigor = typeof rec.rigor === "string" ? rec.rigor.trim().toLowerCase() : "";
   if (modeVal !== undefined) target.mode = modeVal;
-  if (typeof rec.rigor === "string" && RIGOR_SET.has(rec.rigor.trim().toLowerCase())) target.rigor = rec.rigor.trim().toLowerCase() as RigorMode;
-  const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel);
+  if (RIGOR_SET.has(rigor)) target.rigor = rigor as RigorMode;
+  const brainVal = parseModelSetting(rec.brainModel), workerVal = parseModelSetting(rec.workerModel), parVal = parseParallelismSetting(rec.parallelism);
   if (brainVal !== undefined) target.brainModel = brainVal;
   if (workerVal !== undefined) target.workerModel = workerVal;
-  const parVal = parseParallelismSetting(rec.parallelism);
   if (parVal !== undefined) target.parallelism = parVal;
 }
 export function persistParallelismSetting(value: Exclude<ParallelismMode, "calibrate">, options?: { pluginLockPath?: string; profile?: string }): string {
@@ -270,15 +263,13 @@ export const ZERO_USAGE: UsageSummary = { inputTokens: 0, outputTokens: 0, costU
 export const addUsage = (a: UsageSummary, b: UsageSummary): UsageSummary => ({
   inputTokens: a.inputTokens + b.inputTokens, outputTokens: a.outputTokens + b.outputTokens, costUsd: a.costUsd + b.costUsd,
 });
+const finiteNum = (...vals: unknown[]): number | undefined => vals.find((v): v is number => typeof v === "number" && Number.isFinite(v));
 export function normalizeUsageSummary(raw: unknown): UsageSummary | null {
   const u = asRecord(raw);
   if (!u) return null;
-  const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : (typeof u.input === "number" ? u.input : undefined);
-  const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : (typeof u.output === "number" ? u.output : undefined);
-  const costObj = asRecord(u.cost);
-  const costUsd = typeof u.costUsd === "number" ? u.costUsd : (typeof costObj?.total === "number" ? costObj.total : (typeof u.cost === "number" ? u.cost : 0));
+  const inputTokens = finiteNum(u.inputTokens, u.input), outputTokens = finiteNum(u.outputTokens, u.output);
   if (inputTokens === undefined && outputTokens === undefined) return null;
-  return { inputTokens: Number.isFinite(inputTokens) ? inputTokens! : 0, outputTokens: Number.isFinite(outputTokens) ? outputTokens! : 0, costUsd: Number.isFinite(costUsd) ? costUsd : 0 };
+  return { inputTokens: inputTokens ?? 0, outputTokens: outputTokens ?? 0, costUsd: finiteNum(u.costUsd, asRecord(u.cost)?.total, u.cost) ?? 0 };
 }
 export function modelSupportsImage(model: unknown): boolean | undefined {
   const input = model && typeof model === "object" ? (model as { input?: unknown }).input : undefined;
@@ -313,9 +304,7 @@ export function resetModelAvailabilityCache(): void { unavailableModels.clear();
 export function isModelCoolingDown(id: string): boolean {
   const until = id ? unavailableModels.get(id) : undefined;
   if (!until) return false;
-  if (Date.now() < until) return true;
-  unavailableModels.delete(id);
-  return false;
+  return Date.now() < until ? true : (unavailableModels.delete(id), false);
 }
 export function markModelUnavailable(id: string): void {
   if (!id) return;
@@ -332,12 +321,8 @@ export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }
   return QUERY_TOOLS.has(toolName);
 }
-function hasNativeToolEntry(raw: unknown, name: string): boolean {
-  if (!raw || typeof raw !== "object") return false;
-  if (raw instanceof Set) return raw.has(name);
-  if (Array.isArray(raw)) return raw.includes(name);
-  return Object.hasOwn(raw, name);
-}
+const hasNativeToolEntry = (raw: unknown, name: string): boolean =>
+  Boolean(raw && typeof raw === "object" && (raw instanceof Set ? raw.has(name) : (Array.isArray(raw) ? raw.includes(name) : Object.hasOwn(raw, name))));
 export function isHostSessionMetaTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (hasNativeToolEntry(pi?.pi?.SPECIAL_TOOL_NAMES, toolName) || hasNativeToolEntry(pi?.pi?.HIDDEN_TOOLS, toolName)) return true;

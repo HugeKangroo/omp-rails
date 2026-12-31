@@ -2,7 +2,7 @@
 
 > **状态说明（区分约定与事实）**：本文为 **架构演进规划与防退化总账**。
 > - **重构前基线**：`omp-rails@0.16.3`（`8bd2f48`）。
-> - **已发布状态（v0.17.0 / v0.17.1）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 `Agent Flow` `when`/`Brain` `replan`/`.omp/flows/*.md` + `Agent` 层 `%load` `Workflowz` + 体检扩展）、Phase 4（`fe24b05` 活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）、收口补齐（`cfcec98`）及 `v0.17.1`（两层对称定名 `Agent Flow` + `Workflowz` `.omp/workflowz/`、打通只读专员 `Workflowz` 隔离编排与 `StepMode` 预设合并修复）已全部发布；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
+> - **已发布状态（v0.17.0 – v0.17.5）**：Phase 1（`d6162c1` 原生 `local://` Handoff + `YieldTool` 盲审 + 去正则清理）、Phase 2（`cd1f22b` 5 维单调 `CapabilityGrant` + 物理 Diff 越界校验 + 只读全观测 `Reviewer`）、Phase 3（`33a99e2` 外层受控动态 `Agent Flow` `when`/`Brain` `replan`/`.omp/flows/*.md` + `Agent` 层 `%load` `Workflowz` + 体检扩展）、Phase 4（`fe24b05` 活文档同步与 `P-01..P-16`/`F-01..F-22` 核销）、收口补齐（`cfcec98`）、`v0.17.1`（两层对称定名 `Agent Flow` + `Workflowz` `.omp/workflowz/`、打通只读专员 `Workflowz` 隔离编排与 `StepMode` 预设合并修复）及 `v0.17.2`–`v0.17.5`（`read` 节点默认只读 `scout` 并发扇出、`native_prompt` 后台隔离节点提示词收敛与全链路单调 `CapabilityGrant` 加固）已全部发布；当前运行行为以 [运行架构](architecture.md)、[OMP 宿主边界](omp-host-contract.md)、[使用说明](../README.md) 及 `src/` 为准。
 > - **重构铁律**：任一阶段动代码前与合入前，必须逐项核对第 1.5 节 **Agent 第一性收益代价标尺** 与第 8 节 **`P-01..P-16` 提示词契约表**、`F-01..F-22` 功能护栏表，先补齐等价正反回归测试再删旧实现，严禁静默偏移或丢失既有能力。
 
 相关真源：[AGENTS.md](../AGENTS.md) · [运行架构](architecture.md) · [OMP 宿主边界](omp-host-contract.md) · [知识与执行治理](knowledge-and-execution-governance.md) · [OMP 推荐配置](omp-recommended-config.md) · [README.md](../README.md)

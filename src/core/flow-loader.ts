@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { EXEC_RANK, EXT_RANK, FS_RANK, intersectCapabilityGrants, modeToCapabilityGrant, parseCapabilityGrantOverride } from "./capability-grant.ts";
+import { EXEC_RANK, EXT_RANK, FS_RANK, intersectCapabilityGrants, modeToCapabilityGrant, parseCapabilityGrantOverride, resolveEffectiveStepGrant } from "./capability-grant.ts";
 import { buildDagSteps, collectAncestorIds, parseWhenCondition, stepNeedsIsolation } from "./dag-graph.ts";
 import { asRecord, cleanStringList, isSafeExistingFile, normalizeRelPath, parseNamedFrontmatter, parseWorkflowzList, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
-import type { CapabilityGrantOverride, DeliveryPolicy, StepInput, StepState } from "./types.ts";
+import { errText, type CapabilityGrantOverride, type DeliveryPolicy, type StepInput, type StepState } from "./types.ts";
 const WORKFLOW_EXTS = new Set([".js", ".mjs", ".ts", ".py"]);
 const SAFE_FLOW_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, STR_LIST = { elements: { type: "string" } } as const;
 export const REPLAN_OUTPUT_SCHEMA = {
@@ -72,14 +72,31 @@ function readSafeOmpMarkdown(cwd: string, dir: "agents" | "flows", clean: string
   const abs = path.join(cwd, ".omp", dir, `${clean}.md`);
   return resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || safeLstat(abs)?.isSymbolicLink() || !existsSync(abs) ? null : readFileSync(abs, "utf8");
 }
-export function agentRequestsIsolation(cwd: string, agentName: string | undefined, isProjectTrusted: boolean): boolean {
+export function parseAgentFrontmatterGrant(text: string, cwd: string): { grant?: CapabilityGrantOverride; workflowz?: string[] } | null {
+  try {
+    const fm = parseYamlFrontmatter(text)?.frontmatter;
+    if (!fm) return null;
+    const grant = parseCapabilityGrantOverride(fm.grant, cwd);
+    const workflowz = parseWorkflowzList(fm.workflowz, fm.workflows);
+    return { ...(grant ? { grant } : {}), ...(workflowz?.length ? { workflowz } : {}) };
+  } catch (err) { void err; return null; }
+}
+export function readProjectAgentFrontmatter(cwd: string, agentName: string | undefined, isProjectTrusted: boolean): { grant?: CapabilityGrantOverride; workflowz?: string[] } | null {
   const clean = agentName?.trim().replace(/\.md$/i, "");
   const text = clean && isProjectTrusted && SAFE_FLOW_NAME_RE.test(clean) ? readSafeOmpMarkdown(cwd, "agents", clean) : null;
-  if (!text) return false;
-  try {
-    const fm = parseYamlFrontmatter(text)?.frontmatter, grant = fm ? parseCapabilityGrantOverride(fm.grant, cwd) : undefined;
-    return Boolean(fm && stepNeedsIsolation({ mode: "read", grant, workflowz: parseWorkflowzList(fm.workflowz, fm.workflows) }));
-  } catch (err) { void err; return false; }
+  return text ? parseAgentFrontmatterGrant(text, cwd) : null;
+}
+export function agentRequestsIsolation(cwd: string, agentName: string | undefined, isProjectTrusted: boolean): boolean {
+  const meta = readProjectAgentFrontmatter(cwd, agentName, isProjectTrusted);
+  return Boolean(meta && stepNeedsIsolation({ mode: "read", grant: meta.grant, workflowz: meta.workflowz }));
+}
+export function resolveStepGrantWithProjectAgent(input: {
+  pi?: any; cwd: string; isProjectTrusted: boolean;
+  step: Pick<StepState, "mode" | "retryable" | "grant" | "workflowz" | "workflows" | "agent">;
+  runGrant?: CapabilityGrantOverride; immutablePaths?: readonly string[];
+}) {
+  const meta = readProjectAgentFrontmatter(input.cwd, input.step.agent, input.isProjectTrusted);
+  return resolveEffectiveStepGrant({ ...input, agentGrant: meta?.grant, hasWorkflowz: Boolean(meta?.workflowz?.length), isolatedWorkspace: true });
 }
 export function loadProjectFlowTemplate(cwd: string, flowName: string, isProjectTrusted: boolean): ParsedFlowTemplate {
   const clean = flowName.trim().replace(/\.md$/i, "");
@@ -99,7 +116,7 @@ function checkFlowCeilingAndOverlaps(rel: string, flow: ParsedFlowTemplate, push
   const built = buildDagSteps(flow.nodes), byId = new Map(built.map((s) => [s.id, s]));
   const fg = flow.grant;
   for (const node of flow.nodes) {
-    const ng = node.grant;
+    const ng = node.grant ?? (node.mode ? modeToCapabilityGrant(node.mode) : undefined);
     if (!ng || !fg) continue;
     const over = (fg.fs && ng.fs && FS_RANK[ng.fs] > FS_RANK[fg.fs])
       || (fg.exec && ng.exec && EXEC_RANK[ng.exec] > EXEC_RANK[fg.exec])
@@ -127,10 +144,7 @@ function checkWorkflowRefs(cwd: string, rel: string, workflows: readonly string[
   }
 }
 export function checkAgentWorkflowRefs(cwd: string, rel: string, text: string, push: AuditPush): void {
-  try {
-    const fm = parseYamlFrontmatter(text)?.frontmatter;
-    if (fm) checkWorkflowRefs(cwd, rel, parseWorkflowzList(fm.workflowz, fm.workflows), push);
-  } catch (err) { void err; }
+  checkWorkflowRefs(cwd, rel, parseAgentFrontmatterGrant(text, cwd)?.workflowz, push);
 }
 export function auditProjectFlowsAndWorkflows(cwd: string, push: AuditPush): { checkedFlows: number; checkedWorkflows: number } {
   let checkedFlows = 0, checkedWorkflows = 0;
@@ -156,7 +170,7 @@ export function auditProjectFlowsAndWorkflows(cwd: string, push: AuditPush): { c
       checkFlowCeilingAndOverlaps(rel, parsed, push);
       for (const n of parsed.nodes) checkWorkflowRefs(cwd, rel, n.workflowz ?? n.workflows, push);
     } catch (err) {
-      push("error", "flow_invalid_schema", rel, `Invalid flow template ${rel}: ${err instanceof Error ? err.message : String(err)}`);
+      push("error", "flow_invalid_schema", rel, `Invalid flow template ${rel}: ${errText(err)}`);
     }
   }
   return { checkedFlows, checkedWorkflows };

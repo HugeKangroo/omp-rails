@@ -369,4 +369,81 @@ describe("Competing parallel writes (deliveryPolicy='select'), maxConcurrency & 
     expect(sUntrusted.getRun()!.status).toBe("ready_to_apply");
     expect(sUntrusted.previewApply(false).preview?.changedFiles).toEqual(["eval.py"]);
   });
+
+  test("competing writes spawn integrate-fix-1 on blind review rejection and preserve loser worktrees on verify failure", async () => {
+    const repo = makeGitRepo({ "sol.ts": "export const x = 0;\n" });
+    let reviewCalls = 0;
+    const s = new DagScheduler();
+    activeRuns.push(s);
+    s.startRun({
+      cwd: repo,
+      goal: "Competing solutions with balanced review auto-repair",
+      deliveryPolicy: "select",
+      steps: [
+        { id: "a", title: "A", goal: "try A", mode: "write" },
+        { id: "b", title: "B", goal: "try B", mode: "write" },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+        isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          writeFileSync(path.join(workDir, "sol.ts"), `export const x = "${step.id}";\n`);
+          return { outcome: "done", assistantText: step.id, usage };
+        },
+        reviewStep: async () => {
+          reviewCalls += 1;
+          return reviewCalls === 1
+            ? { result: { passed: false, verdict: "FAIL", issues: ["edge case missing"] }, usage }
+            : { result: { passed: true, verdict: "PASS", issues: [] }, usage };
+        },
+      },
+    });
+    await s.waitForIdle();
+    expect(s.getRun()!.status).toBe("paused");
+    await s.selectWinner("a");
+    await s.waitForIdle();
+    const afterRepair = s.getRun()!;
+    expect(afterRepair.steps.some((st) => st.id === "integrate-fix-1")).toBe(true);
+    expect(afterRepair.selectedWinnerStepId).toBe("integrate-fix-1");
+    expect(afterRepair.status).toBe("ready_to_apply");
+    expect(afterRepair.steps.find((st) => st.id === "b")?.worktreePath).toBeUndefined();
+    await s.discardRun();
+
+    const sKeep = new DagScheduler();
+    activeRuns.push(sKeep);
+    sKeep.startRun({
+      cwd: repo,
+      goal: "Fallback to surviving competitor after first winner fails verify",
+      deliveryPolicy: "select",
+      steps: [
+        { id: "a", title: "A", goal: "try A", mode: "write" },
+        { id: "b", title: "B", goal: "try B", mode: "write" },
+      ],
+      runtime: {
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" },
+        isProjectTrusted: true,
+        executeTurn: async ({ step, workDir }) => {
+          writeFileSync(path.join(workDir, "sol.ts"), `export const x = "${step.id}";\n`);
+          return { outcome: "done", assistantText: step.id, usage };
+        },
+        reviewStep: async ({ workDir }) => {
+          const ok = readFileSync(path.join(workDir, "sol.ts"), "utf8").includes('"b"');
+          return ok
+            ? { result: { passed: true, verdict: "PASS", issues: [] }, usage }
+            : { result: { passed: false, verdict: "FAIL", issues: ["approach a rejected"] }, usage };
+        },
+      },
+    });
+    await sKeep.waitForIdle();
+    expect(sKeep.getRun()!.status).toBe("paused");
+    await sKeep.selectWinner("a");
+    await sKeep.waitForIdle();
+    expect(sKeep.getRun()!.status).toBe("failed");
+    expect(sKeep.getRun()!.steps.find((st) => st.id === "b")?.worktreePath).toBeDefined();
+    await sKeep.selectWinner("b");
+    await sKeep.waitForIdle();
+    expect(sKeep.getRun()!.status).toBe("ready_to_apply");
+    expect(sKeep.getRun()!.selectedWinnerStepId).toBe("b");
+    expect(sKeep.getRun()!.steps.find((st) => st.id === "a")?.worktreePath).toBeUndefined();
+  });
 });

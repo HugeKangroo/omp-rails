@@ -1,8 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
-import { parseCapabilityGrantOverride } from "../core/capability-grant.ts";
 import { MAX_REPLANS_PER_RUN } from "../core/dag-graph.ts";
-import { normalizeDynamicStepInputs } from "../core/flow-loader.ts";
-import { isSafeExistingFile, mergedWorkflowz, parseWorkflowzList, parseYamlFrontmatter } from "../core/paths.ts";
+import { normalizeDynamicStepInputs, parseAgentFrontmatterGrant } from "../core/flow-loader.ts";
+import { isSafeExistingFile, mergedWorkflowz } from "../core/paths.ts";
 import { addUsage, normalizeUsageSummary, ZERO_USAGE } from "../core/settings.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { extractContentText } from "../core/tool-observation.ts";
@@ -14,7 +13,12 @@ import type { SchedulerRuntime, StepGateOutcome } from "./step-verify.ts";
 export function applyReplanExpansionIfNeeded(run: RunState, runtime: SchedulerRuntime, step: StepState, gate: StepGateOutcome): { gate: StepGateOutcome; additions?: StepInput[] } {
   if (!gate.passed || step.kind !== "replan") return { gate };
   const rawSteps = (step.structuredOutput as { steps?: unknown } | undefined)?.steps;
-  if (rawSteps === undefined || (Array.isArray(rawSteps) && rawSteps.length === 0)) return { gate };
+  if (rawSteps === undefined || (Array.isArray(rawSteps) && rawSteps.length === 0)) {
+    if (run.verify?.length && !run.steps.some((s) => s.mode !== "read")) {
+      return { gate: { passed: false, failureKind: "verify", feedback: "当前计划声明了顶层 verify 命令，动态重规划至少需展开 1 个 check、write 或 action 步骤执行校验。" } };
+    }
+    return { gate };
+  }
   if (!Array.isArray(rawSteps)) return { gate: { passed: false, failureKind: "verify", feedback: "动态重规划产出的 steps 必须是数组。" } };
   if ((run.replanCount ?? 0) >= MAX_REPLANS_PER_RUN) {
     return { gate: { passed: false, failureKind: "verify", feedback: `已达动态重规划上限 (${MAX_REPLANS_PER_RUN} 次)，请勿继续追加新步骤。` } };
@@ -38,13 +42,11 @@ export function commitReplanAdditions(run: RunState, runtime: SchedulerRuntime, 
 }
 export function enrichAgentFrontmatter(match: DiscoveredAgentSpec, cwd: string, isTrusted: boolean): DiscoveredAgentSpec {
   if (!match.filePath || (match.source !== "bundled" && !isTrusted) || !existsSync(match.filePath)) return match;
-  try {
-    const fm = parseYamlFrontmatter(readFileSync(match.filePath, "utf8"))?.frontmatter;
-    if (!fm) return match;
-    const grant = match.grant ?? parseCapabilityGrantOverride(fm.grant, cwd);
-    const workflowz = parseWorkflowzList(fm.workflowz, fm.workflows) ?? match.workflowz ?? match.workflows;
-    return { ...match, ...(grant ? { grant } : {}), ...(workflowz?.length ? { workflowz, workflows: workflowz } : {}) };
-  } catch (err) { void err; return match; }
+  const parsed = parseAgentFrontmatterGrant(readFileSync(match.filePath, "utf8"), cwd);
+  if (!parsed) return match;
+  const grant = match.grant ?? parsed.grant;
+  const workflowz = parsed.workflowz ?? match.workflowz ?? match.workflows;
+  return { ...match, ...(grant ? { grant } : {}), ...(workflowz?.length ? { workflowz, workflows: workflowz } : {}) };
 }
 interface NativeSkill { name: string; filePath: string; hide?: boolean; }
 function resolveValidatedWorkflowz(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null): string[] {
@@ -178,7 +180,7 @@ export function classifyTurnOutcome(
   if (flags.externalAborted) return { outcome: "aborted", assistantText, usage, ...meta };
   if (flags.decision) return { outcome: "needs_decision", assistantText: finalText, decision: flags.decision, usage, ...meta };
   if (flags.loopStopReason) return { outcome: "loop_stopped", assistantText, error: flags.loopStopReason, usage, ...meta };
-  if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: flags.thrownErr instanceof Error ? flags.thrownErr.message : String(flags.thrownErr), usage, ...meta };
+  if (flags.thrownErr !== undefined) return { outcome: "error", assistantText, error: errText(flags.thrownErr), usage, ...meta };
   if (lastAssistant?.stopReason === "error") {
     const errMsg = typeof lastAssistant.errorMessage === "string" && lastAssistant.errorMessage.trim() ? lastAssistant.errorMessage.trim() : "Model request failed (stopReason=error)";
     return { outcome: "error", assistantText, error: errMsg, usage, ...meta };

@@ -27,7 +27,9 @@ export function normalizeCustomPlanSteps(steps: readonly StepInput[], acceptance
 export function planExtendedSteps(run: RunState, additions: readonly StepInput[], retry?: ActionRetry): StepState[] {
   const steps = extendDagSteps(run.steps, additions, retry);
   const added = steps.slice(run.steps.length);
-  const normalized = normalizeCustomPlanSteps(added, run.acceptance, added.some((s) => s.mode === "write") ? run.verify : undefined);
+  const needsTopVerify = added.some((s) => s.mode === "write")
+    || Boolean(run.verify?.length && !run.steps.some((s) => EXEC_MODES.has(s.mode)) && !added.some((s) => s.kind === "replan"));
+  const normalized = normalizeCustomPlanSteps(added, run.acceptance, needsTopVerify ? run.verify : undefined);
   const restored = new Set<string>(), intermediate = new Set<string>();
   const repairs = added.filter((s) => s.mode === "write" && s.dependsOn.length === 2);
   function matchRepair(sources?: ConflictSources): StepState | undefined {

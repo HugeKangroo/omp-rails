@@ -1,14 +1,12 @@
-import { existsSync, lstatSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { existsSync, readFileSync, type Dirent } from "node:fs";
 import path from "node:path";
 import { auditProjectFlowsAndWorkflows, checkAgentWorkflowRefs } from "./flow-loader.ts";
-import { normalizeRelPath, parseNamedFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, type SafeRealpathResult } from "./paths.ts";
+import { normalizeRelPath, parseNamedFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat, type SafeRealpathResult } from "./paths.ts";
 type KnowledgeAuditSeverity = "error" | "warn" | "info";
 type KnowledgeAuditCode =
   | "missing_agents_md" | "agents_md_bloated" | "broken_doc_link" | "root_doc_sprawl" | "doc_oversized"
-  | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap"
-  | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap"
-  | "flow_invalid_schema" | "flow_oversized" | "flow_grant_exceeds_ceiling" | "flow_parallel_write_overlap"
-  | "workflow_oversized" | "workflow_missing";
+  | "skill_missing_frontmatter" | "skill_oversized" | "duplicate_skill_overlap" | "agent_missing_frontmatter" | "agent_oversized" | "duplicate_agent_overlap"
+  | "flow_invalid_schema" | "flow_oversized" | "flow_grant_exceeds_ceiling" | "flow_parallel_write_overlap" | "workflow_oversized" | "workflow_missing";
 interface KnowledgeAuditFinding { severity: KnowledgeAuditSeverity; code: KnowledgeAuditCode; path: string; message: string; suggestion?: string }
 interface ExternalSkillSummary { name: string; description: string; source?: string }
 interface KnowledgeAuditOptions {
@@ -29,10 +27,10 @@ const STOPWORDS = new Set(
 );
 const MAX_DOC_BYTES = 256 * 1024, MAX_DOCS_SCAN = 60, MAX_SKILLS_SCAN = 50, MAX_LINK_FINDINGS = 40;
 function readFileCapped(filePath: string, maxBytes = MAX_DOC_BYTES): { text?: string; byteSize: number } | null {
-  try {
-    const st = statSync(filePath);
-    return !st.isFile() ? null : (st.size > maxBytes ? { byteSize: st.size } : { text: readFileSync(filePath, "utf8"), byteSize: st.size });
-  } catch { return null; }
+  const st = safeLstat(filePath, true);
+  if (!st?.isFile()) return null;
+  if (st.size > maxBytes) return { byteSize: st.size };
+  try { return { text: readFileSync(filePath, "utf8"), byteSize: st.size }; } catch { return null; }
 }
 const isArchivedSnapshotDoc = (lower: string): boolean =>
   !lower.startsWith("docs/spec/")
@@ -120,7 +118,7 @@ function auditProjectDefinitions(
     const child = spec.file(e);
     if (!child) continue;
     const file = path.join(rootDir, child);
-    try { if (lstatSync(file).isSymbolicLink()) continue; } catch { continue; }
+    if (safeLstat(file)?.isSymbolicLink()) continue;
     const rel = normalizeRelPath(path.relative(cwd, file)), text = readFileCapped(file)?.text;
     if (text === undefined) continue;
     scanned += 1;
@@ -159,12 +157,11 @@ function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: numb
   const hint = isSpecRoot
     ? "Keep top-level SPEC as a lean goals/invariants index and split module details into docs/spec/<domain>.md."
     : "Use 2-layer progressive docs (lean Layer-1 index + focused Layer-2 topic docs, max 2 layers, current truth only).";
-  if (doc.text === undefined) {
-    push("warn", "doc_oversized", relDoc, `${relDoc} is ${Math.round(doc.byteSize / 1024)} KB (exceeds ${Math.round(MAX_DOC_BYTES / 1024)} KB cap; lean 2-layer budget ${limit} lines).`, hint);
-    return;
-  }
-  const lines = doc.text.split(/\r?\n/).length;
-  if (lines > limit) push("warn", "doc_oversized", relDoc, `${relDoc} has ${lines} lines (lean 2-layer budget ${limit}).`, hint);
+  const lines = doc.text?.split(/\r?\n/).length ?? 0;
+  const msg = doc.text === undefined
+    ? `${relDoc} is ${Math.round(doc.byteSize / 1024)} KB (exceeds ${Math.round(MAX_DOC_BYTES / 1024)} KB cap; lean 2-layer budget ${limit} lines).`
+    : (lines > limit ? `${relDoc} has ${lines} lines (lean 2-layer budget ${limit}).` : "");
+  if (msg) push("warn", "doc_oversized", relDoc, msg, hint);
 }
 function resolveDocLinkTarget(cwd: string, docDir: string, cleanTarget: string): { abs: string; safe: SafeRealpathResult } | null {
   const baseAbs = cleanTarget.startsWith("/") ? path.resolve(cwd, `.${cleanTarget}`) : path.resolve(docDir, cleanTarget);

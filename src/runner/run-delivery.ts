@@ -1,5 +1,6 @@
-import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
-import { collectAutoApplyApprovalHolds, collectRunImmutableViolations, extractDeterministicApprovalFacts, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { formatGrantPathViolation, resolveEffectiveRunGrant } from "../core/capability-grant.ts";
+import { resolveDeliverableWriteSteps, winnerLineageIds } from "../core/dag-graph.ts";
+import { collectAutoApplyApprovalHolds, extractDeterministicApprovalFacts, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
@@ -121,9 +122,7 @@ export function detachCancelledStepWorktrees(targets: readonly StepState[]): { w
   }
   return handles;
 }
-export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void => {
-  for (const h of handles) workspace.removeWorkspaceHandle(run, h.worktreePath, h.branchName);
-};
+export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void => handles.forEach((h) => workspace.removeWorkspaceHandle(run, h.worktreePath, h.branchName));
 export function settleCancelledStepWorktrees(
   run: RunState, cancelled: readonly StepState[], persist: () => boolean, wholeRun = false,
 ): boolean {
@@ -262,8 +261,9 @@ function checkPatchApproval(
   }
 }
 function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
-  const violated = collectRunImmutableViolations(run.launchCwd ?? run.cwd, isProjectTrusted, run.immutablePaths, workspace.toProjectRelPaths(run, files), run.scopeDir);
-  if (violated.length > 0) return `候选改动包含冻结只读路径（${violated.join(", ")}），已阻止写回工作区。`;
+  const runGrant = resolveEffectiveRunGrant({ cwd: run.launchCwd ?? run.cwd, isProjectTrusted, runGrant: run.grant, immutablePaths: run.immutablePaths });
+  const grantErr = formatGrantPathViolation(runGrant, workspace.toProjectRelPaths(run, files), run.scopeDir);
+  if (grantErr) return `候选改动${grantErr}，已阻止写回工作区。`;
   const escaping = files.filter((f) => parentEscapesWorkspace(targetDir, f));
   if (escaping.length > 0) return `候选改动包含越界或受保护内部路径（${escaping.join(", ")}），已阻止写回工作区。`;
 }
@@ -352,6 +352,14 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     else onPersist();
   });
 }
+function cleanupDroppedCompetingWorktrees(run: RunState, persist: () => boolean): void {
+  if (run.deliveryPolicy !== "select" || !run.selectedWinnerStepId || !["ready_to_apply", "applied", "completed"].includes(run.status)) return;
+  const keepIds = winnerLineageIds(run.steps, run.selectedWinnerStepId);
+  const dropped = run.steps.filter((s) => s.mode === "write" && !keepIds.has(s.id) && s.worktreePath);
+  cleanupStepWorktreeHandles(run, dropped.map((s) => ({ worktreePath: s.worktreePath!, branchName: s.branchName })));
+  for (const s of dropped) { s.worktreePath = undefined; s.branchName = undefined; }
+  if (dropped.length) persist();
+}
 export async function finalizeSettledCandidate(
   run: RunState,
   deps: { isTrusted: boolean; runtime: SchedulerRuntime | null; isCurrent: () => boolean; persist: () => boolean; setVerifyAbort: (ctrl: AbortController | null) => void; laneSignal?: AbortSignal },
@@ -376,6 +384,7 @@ export async function finalizeSettledCandidate(
   if (run.status === "ready_to_apply" && run.applyMode === "auto") {
     tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run));
   }
+  if (deps.isCurrent()) cleanupDroppedCompetingWorktrees(run, deps.persist);
 }
 export function markRunUndone(run: RunState): boolean {
   if (run.status !== "applied" && run.status !== "apply_failed") return false;

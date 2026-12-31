@@ -169,10 +169,12 @@ export function formatActiveRunAnchor(run: RunState | null, deferBatch = false):
   }
   return prefix + formatDeliveryOutcome(run);
 }
+export const isWakeupPromptText = (text: unknown): boolean =>
+  typeof text === "string" && (text.includes("<system-notice>") || text.includes("<agent-notification>"));
 export function isWakeupTailMessage(messages: unknown): boolean {
   if (!Array.isArray(messages) || messages.length === 0) return false;
   const last = messages[messages.length - 1] as { role?: unknown; content?: unknown } | undefined;
-  return Boolean(last && (last.role === "custom" || extractContentText(last.content).includes("<system-notice>")));
+  return Boolean(last && (last.role === "custom" || isWakeupPromptText(extractContentText(last.content))));
 }
 export function buildStaticPlaybookBlock(
   mode: RailsMode, specPath?: string | null, capacity?: { maxOuterLanes: number; totalSubagentPool: number } | null,
