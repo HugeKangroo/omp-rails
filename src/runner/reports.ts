@@ -3,6 +3,7 @@ import path from "node:path";
 import { extractControlPlaneSummary, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { collectAncestorDistances } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, collectUpstreamDeliverables, extractReferencedReportPaths, isVisualArtifactExt, mergeStepArtifacts } from "../core/deliverable.ts";
+import type { GovernanceHighlight } from "../core/doc-governance.ts";
 import { hasSymlinkAncestor, normalizeRelPath, readOptionalText, readSortedDirEntries, resolveHostLocalRoot, resolveLocalUriPath, resolveSafeTargetRealpath,
   SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, toLocalRailUri, writeFileAtomic } from "../core/paths.ts";
 import { shortHash } from "../core/tool-observation.ts";
@@ -34,6 +35,19 @@ export function writeLocalRailFile(
     return { offloadError: `无法${action} (${abs}): ${err instanceof Error ? err.message : String(err)}` };
   }
 }
+export const readRunUserBrief = (run: Pick<RunState, "userBrief" | "userBriefPath" | "localArtifactsDir">): string =>
+  (readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? run.userBrief ?? "").trim();
+export function buildRunGovernanceAuthInput(
+  run: RunState, isProjectTrusted: boolean, steps: readonly StepState[], changedFiles: readonly string[],
+  inspectRoot?: string, governance?: GovernanceHighlight,
+) {
+  const qa = steps.flatMap((s) => (s.decisionHistory ?? []).map((d) => `${d.question}\n${d.answer}`));
+  return {
+    cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot, changedFiles, isProjectTrusted, governance,
+    planTexts: [readRunUserBrief(run), ...qa].filter(Boolean), authorizedProtectedPaths: run.authorizedProtectedPaths,
+    writeStepTexts: steps.map((s) => [s.title, s.goal, s.instructions, ...(s.acceptance ?? [])].filter(Boolean).join("\n")),
+  };
+}
 export function syncRunContract(run: RunState, hostCtx?: any): void {
   const sections = [`# Task Contract (${run.runId})`, `## Goal\n${run.goal}`];
   const addList = (title: string, items?: readonly string[]) => { if (items?.length) sections.push(`## ${title}\n- ${items.join("\n- ")}`); };
@@ -41,7 +55,7 @@ export function syncRunContract(run: RunState, hostCtx?: any): void {
   addList("Acceptance Rubric", run.acceptance);
   addList("Automated Verification", run.verify);
   addList("Frozen Read-Only Paths", run.immutablePaths);
-  const fullBrief = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
+  const fullBrief = readRunUserBrief(run);
   if (fullBrief) sections.push(`## Verbatim User Brief\n${fullBrief}`);
   addList("Mid-Run Guidance", run.steps.flatMap((s) => s.steerNotes ?? []));
   addList("Confirmed Human Decisions", run.steps.flatMap((s) => (s.decisionHistory ?? []).map((d) => `[${s.id}] Q: ${d.question} -> A: ${d.answer}`)));
@@ -73,7 +87,7 @@ export function applyUserBrief(run: RunState, humanPrompts?: readonly string[], 
   const fresh = (humanPrompts ?? []).map((p) => p.trim()).filter(Boolean);
   if (!fresh.length) { if (!run.contractUri) syncRunContract(run, hostCtx); return; }
   const block = fresh.length === 1 ? fresh[0]! : fresh.map((p, i) => `[${i + 1}] ${p}`).join("\n\n");
-  const prev = readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? run.userBrief?.trim();
+  const prev = readRunUserBrief(run);
   const combined = prev ? `${prev}\n\n--- Follow-up user input ---\n${block}` : block;
   const off = offloadMarkdownReport(run, "_user-brief", combined, MAX_USER_BRIEF_FILE_CHARS, true, hostCtx);
   if (off.offloadError) throw new Error(off.offloadError);
@@ -108,7 +122,7 @@ export function planContext(run: RunState, step?: Pick<StepState, "id" | "depend
   const notes = collectStepSteerNotes(run, step);
   const base = { runGoal: run.goal, runContext: run.context, runAcceptance: run.acceptance, runVerify: run.verify, contractUri: run.contractUri, localArtifactsDir: run.localArtifactsDir };
   if (!notes.length) return { ...base, userBrief: run.userBrief, userBriefPath: run.userBriefPath };
-  const orig = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
+  const orig = readRunUserBrief(run);
   return { ...base, userBrief: [orig, `--- Follow-up user input ---\n${notes.join("\n")}`].filter(Boolean).join("\n\n"), userBriefPath: undefined };
 }
 const isStageableFile = (abs: string): boolean => {

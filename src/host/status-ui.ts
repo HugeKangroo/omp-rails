@@ -261,14 +261,12 @@ export function registerDiagnosticCommands(
         const { settings, runtime } = makeRuntime(ctx);
         if (settings.mode === "off") return "后台模式已关闭，无法恢复任务。";
         if (pool) {
-          const resumed = await pool.resumeInterrupted(cwd, runtime, true);
-          const all = pool.listRuns();
+          const resumed = await pool.resumeInterrupted(cwd, runtime, true), all = pool.listRuns();
           syncHostPoolStatusUi(ctx, settings.mode, all, { directMode: directControl?.state() });
           return resumed.length ? `已从保留现场恢复 ${resumed.length} 个后台计划。\n${formatCompactStatusAll(all, true)}` : "当前没有可恢复的暂停或失败计划。";
         }
-        const scheduler = getScheduler(cwd, ctx);
-        scheduler.hydrate(cwd);
-        const resumed = await scheduler.resumeRun(runtime, true);
+        const s = getScheduler(cwd, ctx); s.hydrate(cwd);
+        const resumed = await s.resumeRun(runtime, true);
         syncHostStatusUi(ctx, settings.mode, resumed, { directMode: directControl?.state() });
         return `已从保留现场恢复后台任务。\n${formatCompactStatus(resumed, true)}`;
       }

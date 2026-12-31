@@ -53,6 +53,8 @@ function overlapCount(a: readonly string[], b: readonly string[]): number {
   for (const item of a) if (setB.has(item)) count += 1;
   return count;
 }
+export const hasRepeatedHistoryIssues = (history?: readonly RepairRoundRecord[]): boolean =>
+  Boolean(history && history.length >= 2 && overlapCount(history.at(-1)!.issueKeys, history.at(-2)!.issueKeys) > 0);
 export function evaluateRepairProgress(input: { attempt: number; policy: RigorPolicy; history: readonly RepairRoundRecord[] }): RepairProgressDecision {
   const baseMax = input.policy.maxRepairRounds + 1, hardMax = baseMax + CONVERGENCE_GRACE_ROUNDS;
   const latest = input.history.at(-1), prev = input.history.length >= 2 ? input.history.at(-2) : undefined;

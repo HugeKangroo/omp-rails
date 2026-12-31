@@ -353,8 +353,10 @@ async function runOmpScenario(input: {
   }
 }
 
-const isChildSession = (msgs: readonly ChatMsg[]) =>
-  msgText(msgs[0] ?? {}).includes("inside a clean, isolated session");
+const isChildSession = (msgs: readonly ChatMsg[]) => {
+  const t = msgText(msgs[0] ?? {});
+  return t.includes("inside a clean, isolated session") || t.includes("inside a clean, zero-history session");
+};
 
 const isBlindReviewSession = (msgs: readonly ChatMsg[]) =>
   msgText(msgs[0] ?? {}).includes("zero-history independent reviewer");
@@ -386,7 +388,7 @@ async function approvePendingWrite({ send, waitForNext, cwd, events }: ScenarioD
   await send({ type: "prompt", id: "p-apply", message: "确认写回后台改动" });
   await settled;
   const modals = modalRequests(events);
-  assert.deepEqual(modals.map((e) => [e.method, e.title]), [["confirm", "确认写入本地改动"]]);
+  assert.deepEqual(modals, [], "human-turn confirmation of ordinary files must not double-prompt with a modal");
   const applied = readRun(cwd);
   assert.equal(applied.status, "applied");
   assert.notEqual(applied.autoApplied, true);
@@ -430,6 +432,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
   let blockedDriftUndo = false;
   let allowConfirm = false;
   let confirmCalls = 0;
+  let lastOvConfirmBody = "";
   let childToolNames: string[] = [];
   let reviewToolNames: string[] = [];
   let childSysPrompt = "";
@@ -447,6 +450,7 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
     onUiRequest(ev) {
       if (ev.method === "confirm") {
         confirmCalls += 1;
+        lastOvConfirmBody = String(ev.message ?? "");
         return { confirmed: allowConfirm };
       }
       return null;
@@ -467,24 +471,39 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           return sseToolCall("rev-probe-1", "bash", { command: "cat result.txt && printf scratch > .blind-probe.tmp" });
         }
         if (msgText(last).trim() === "ok") reviewProbeSawOk = true;
-        return sseReviewYield("pass", "Verified result.txt and AGENTS.md cleanly.");
+        return sseReviewYield("pass", "Verified deliverable cleanly.");
       }
       if (isChildSession(msgs)) {
-        if (msgs.map(msgText).join("\n").includes("Verbatim human user request") && msgs.map(msgText).join("\n").includes("帮我生成 result.txt")) {
+        const all = msgs.map(msgText).join("\n");
+        if (all.includes("Verbatim human user request") && all.includes("帮我生成 result.txt")) {
           childSawUserBrief = true;
         }
         if (childToolNames.length === 0) {
           childToolNames = (body.tools ?? []).map((t: any) => t?.function?.name ?? t?.name ?? "");
           childSysPrompt = msgText(msgs[0] ?? {});
         }
+        if (all.includes("Update plugin-overrides.json")) {
+          if (last?.role === "tool") return sseText("Updated .omp/plugin-overrides.json.");
+          return sseToolCall("c-ov-w", "write", { path: ".omp/plugin-overrides.json", content: JSON.stringify({ settings: { "omp-rails": { rigor: "strict" } } }) + "\n" });
+        }
+        if (all.includes("Named AGENTS.md update")) {
+          const tc = msgs.filter((m) => m.role === "tool").length;
+          if (tc === 0) return sseToolCall("c-na-1", "write", { path: "result.txt", content: "ok\n" });
+          if (tc === 1) return sseToolCall("c-na-2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
+          return sseText("Wrote result.txt and AGENTS.md.");
+        }
+        if (all.includes("本轮未要求修改的受保护治理/配置路径")) {
+          if (last?.role === "tool") return sseText("Reverted unrequested AGENTS.md; kept result.txt.");
+          return sseToolCall("c-rm-agents", "bash", { command: "rm -f AGENTS.md" });
+        }
         const toolCount = msgs.filter((m) => m.role === "tool").length;
         if (toolCount === 0) return sseToolCall("c-w1", "write", { path: "result.txt", content: "ok\n" });
-        if (toolCount === 1) return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Project Map\n" });
-        return sseText("Wrote result.txt and AGENTS.md.");
+        if (toolCount === 1) return sseToolCall("c-w2", "write", { path: "AGENTS.md", content: "# Unrequested\n" });
+        return sseText("Wrote result.txt.");
       }
       if (isBgWakeup(last)) {
         if (msgText(last ?? {}).includes("结论摘要：")) sawWakeupExcerpt = true;
-        return sseText("后台实现与复核已完成，等待你的预览与确认指令。");
+        return sseText("后台实现与复核状态已更新。");
       }
       if (last?.role === "tool") {
         const txt = msgText(last);
@@ -502,8 +521,14 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       if (prompt.includes("帮我生成 result.txt")) {
         return sseToolCall("m-run", "dag_run", {
           template: "implement",
-          goal: "Write result.txt and update AGENTS.md",
+          goal: "Write result.txt",
           verify: ["grep -q '^ok$' result.txt"],
+        });
+      }
+      if (prompt.includes("请更新 .omp/plugin-overrides.json")) {
+        return sseToolCall("m-run-ov", "dag_run", {
+          template: "implement",
+          goal: "Update plugin-overrides.json",
         });
       }
       if (prompt.includes("不预览直接写回")) {
@@ -533,9 +558,8 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           verify: ["grep -q '^ok$' result.txt"],
         });
       }
-      if (prompt.includes("预览本次规范改动")) return sseToolCall("m-prev-named", "dag_apply", { action: "preview" });
-      if (prompt.includes("确认写回本次规范改动")) return sseToolCall("m-apply-named", "dag_apply", { action: "apply" });
       if (prompt.includes("撤回本次规范改动")) return sseToolCall("m-undo-named", "dag_apply", { action: "undo" });
+      if (prompt.includes("撤回配置改动")) return sseToolCall("m-undo-ov", "dag_apply", { action: "undo" });
       return sseText("完成。");
     },
     async drive({ send, waitForNext, waitForState, cwd, events }) {
@@ -547,17 +571,17 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.status === "ready_to_apply" && st.autoApplyHoldReason?.includes("AGENTS.md");
-        }, "unrequested AGENTS.md held"),
+          return st.status === "applied" && st.autoApplied === true;
+        }, "result.txt auto-applied after reverting unrequested AGENTS.md"),
       ]);
-      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "worktree must isolate real workspace before apply");
       assert.equal(sawWakeupExcerpt, true, "background wakeup must carry inline conclusion excerpt (H03)");
-      const readyState = JSON.parse(readFileSync(path.join(cwd, ".omp-rails", "active-run.json"), "utf8"));
-      assert.equal(readyState.applyMode, "auto", "ordinary auto-apply must stop at protected files");
-      assert.deepEqual(modalRequests(events), []);
+      assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
+      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "unrequested AGENTS.md must be reverted in background");
+      assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak");
       assert.equal(confirmCalls, 0);
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false);
-      assert.ok(readyState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
+      assert.deepEqual(modalRequests(events), []);
+      const partAState = readRun(cwd);
+      assert.ok(partAState.steps[0]?.verifyRuns?.some((v: any) => v.exitCode === 0), "fastVerify must actually execute and pass");
       for (const forbidden of ["manage_skill", "learn", "dag_run", "lsp", "memory_edit"]) {
         assert.ok(!childToolNames.includes(forbidden), `child write session must exclude ${forbidden}`);
       }
@@ -578,39 +602,9 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
         assert.ok(!reviewInv.split(/[,\s]+/).includes(mut), `blind review # Tool Inventory must exclude ${mut}`);
       }
       assert.equal(reviewProbeSawOk, true, "write blind review must execute real bash falsification probe against sealed snapshot");
-
-      const unpreviewedSettled = waitForNext((e) => e.type === "session_settled", "unpreviewed-blocked settled");
-      await send({ type: "prompt", id: "p-unpreviewed", message: "不预览直接写回" });
-      await unpreviewedSettled;
-      assert.equal(blockedUnpreviewedApply, true, "apply before preview on AGENTS.md must be blocked");
-      assert.equal(confirmCalls, 0, "unpreviewed apply on AGENTS.md must not open host confirm modal");
-      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "blocked unpreviewed apply must not touch workspace");
-
-      allowConfirm = false;
-      const previewDeclineSettled = waitForNext((e) => e.type === "session_settled", "preview-and-decline settled");
-      await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
-      await previewDeclineSettled;
-      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes("AGENTS.md"), "preview must emit governance warning for AGENTS.md");
-      assert.ok(!previewText.includes(".blind-probe.tmp"), "blind review scratch probe file must never enter candidate preview");
-      assert.equal(confirmCalls, 1, "A3: preview followed by apply in interactive UI must open host confirm dialog");
-      assert.equal(blockedDeclinedApply, true, "declined host confirm must block apply");
-      assert.equal(existsSync(path.join(cwd, "result.txt")), false, "declined apply must not write result.txt");
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), false, "declined apply must not write AGENTS.md");
-
-      allowConfirm = true;
-      const confirmSettled = waitForNext((e) => e.type === "session_settled", "confirm settled");
-      await send({ type: "prompt", id: "p-confirm", message: "我确认同意写入 AGENTS.md，请落盘" });
-      await Promise.all([
-        confirmSettled,
-        waitForState(() => existsSync(path.join(cwd, "result.txt")), "result.txt applied"),
-      ]);
-      assert.equal(confirmCalls, 2, "approved apply must trigger host UI confirm dialog");
-      assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
-      assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
-      assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak into applied workspace");
-      assert.equal(sawReview, true, "blind review must trigger on balanced rigor when AGENTS.md changes");
-      assert.equal(childSawUserBrief, true, "child worker must receive verbatim human user request");
-      assert.equal(reviewSawUserBrief, true, "zero-history blind review must receive verbatim human user request");
+      assert.equal(sawReview, true);
+      assert.equal(childSawUserBrief, true);
+      assert.equal(reviewSawUserBrief, true);
 
       writeFileSync(path.join(cwd, "result.txt"), "human edit\n");
       const driftUndoSettled = waitForNext((e) => e.type === "session_settled", "drift-undo settled");
@@ -618,17 +612,15 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
       await driftUndoSettled;
       assert.equal(blockedDriftUndo, true, "undo must abort when user edited applied file after apply");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "human edit\n", "drift-aborted undo must preserve human edit");
-      assert.equal(existsSync(path.join(cwd, "AGENTS.md")), true, "drift-aborted undo must not touch other applied files");
 
       writeFileSync(path.join(cwd, "result.txt"), "ok\n");
       const cleanUndoSettled = waitForNext((e) => e.type === "session_settled", "clean-undo settled");
       await send({ type: "prompt", id: "p-undo-clean", message: "我已还原手工编辑，请再次撤回" });
       await Promise.all([
         cleanUndoSettled,
-        waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "applied files undone"),
+        waitForState(() => !existsSync(path.join(cwd, "result.txt")), "result.txt undone"),
       ]);
 
-      // Planned AGENTS.md update with mandatory blind review auto-applies cleanly without an extra modal.
       const authStartSettled = waitForNext((e) => e.type === "session_settled", "named AGENTS.md start settled");
       await send({ type: "prompt", id: "p-start-auth", message: "请更新 AGENTS.md 并写入 result.txt" });
       await Promise.all([
@@ -637,25 +629,69 @@ async function scenario2TemplateImplementAndApply(): Promise<void> {
           const p = path.join(cwd, ".omp-rails", "active-run.json");
           if (!existsSync(p)) return false;
           const st = JSON.parse(readFileSync(p, "utf8"));
-          return st.runId !== readyState.runId && st.status === "applied" && st.autoApplied === true;
+          return st.runId !== partAState.runId && st.status === "applied" && st.autoApplied === true;
         }, "planned AGENTS.md auto-applied"),
       ]);
-      assert.equal(confirmCalls, 2, "planned AGENTS.md must auto-apply without extra modal");
+      assert.equal(confirmCalls, 0, "planned AGENTS.md must auto-apply without extra modal");
       assert.equal(readFileSync(path.join(cwd, "result.txt"), "utf8"), "ok\n");
       assert.equal(readFileSync(path.join(cwd, "AGENTS.md"), "utf8"), "# Project Map\n");
-      assert.equal(existsSync(path.join(cwd, ".blind-probe.tmp")), false, "blind review probe file must never leak into applied workspace");
-      const modals = modalRequests(events);
-      assert.deepEqual(modals.map((e) => [e.method, e.title]), Array(2).fill(["confirm", "确认写入受保护文件"]));
-
       const namedUndoSettled = waitForNext((e) => e.type === "session_settled", "named undo settled");
       await send({ type: "prompt", id: "p-undo-named", message: "撤回本次规范改动" });
       await Promise.all([
         namedUndoSettled,
         waitForState(() => !existsSync(path.join(cwd, "result.txt")) && !existsSync(path.join(cwd, "AGENTS.md")), "named files undone"),
       ]);
+
+      const ovStartSettled = waitForNext((e) => e.type === "session_settled", "overrides start settled");
+      await send({ type: "prompt", id: "p-start-ov", message: "请更新 .omp/plugin-overrides.json 开启严格模式" });
+      await Promise.all([
+        ovStartSettled,
+        waitForState(() => {
+          const p = path.join(cwd, ".omp-rails", "active-run.json");
+          if (!existsSync(p)) return false;
+          const st = JSON.parse(readFileSync(p, "utf8"));
+          return st.goal === "Update plugin-overrides.json" && st.status === "ready_to_apply"
+            && st.autoApplyHoldReason?.includes(".omp/plugin-overrides.json");
+        }, "overrides held for confirmation"),
+      ]);
+      assert.equal(existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), false);
+      assert.equal(confirmCalls, 0);
+
+      const unpreviewedSettled = waitForNext((e) => e.type === "session_settled", "unpreviewed-blocked settled");
+      await send({ type: "prompt", id: "p-unpreviewed", message: "不预览直接写回" });
+      await unpreviewedSettled;
+      assert.equal(blockedUnpreviewedApply, true, "apply before preview on overrides must be blocked");
+      assert.equal(confirmCalls, 0);
+
+      allowConfirm = false;
+      const previewDeclineSettled = waitForNext((e) => e.type === "session_settled", "preview-and-decline settled");
+      await send({ type: "prompt", id: "p-preview", message: "预览并应用改动" });
+      await previewDeclineSettled;
+      assert.ok(previewText.includes("⚠️ 重要提示") && previewText.includes(".omp/plugin-overrides.json"));
+      assert.equal(confirmCalls, 1, "preview + apply on overrides must open deterministic host confirm modal");
+      assert.equal(blockedDeclinedApply, true, "declined host confirm must block apply");
+      assert.ok(lastOvConfirmBody.includes("配置键：rigor"));
+      assert.equal(existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), false);
+
+      allowConfirm = true;
+      const confirmSettled = waitForNext((e) => e.type === "session_settled", "confirm settled");
+      await send({ type: "prompt", id: "p-confirm", message: "我确认同意写入，请落盘" });
+      await Promise.all([
+        confirmSettled,
+        waitForState(() => existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), "overrides applied"),
+      ]);
+      assert.equal(confirmCalls, 2);
+      assert.deepEqual(modalRequests(events).map((e) => [e.method, e.title]), Array(2).fill(["confirm", "确认写入受保护文件"]));
+
+      const ovUndoSettled = waitForNext((e) => e.type === "session_settled", "ov undo settled");
+      await send({ type: "prompt", id: "p-undo-ov", message: "撤回配置改动" });
+      await Promise.all([
+        ovUndoSettled,
+        waitForState(() => !existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), "overrides undone"),
+      ]);
     },
   });
-  console.log("  ✓ Scenario 2: template=implement + fastVerify + blind review + unplanned AGENTS.md hold/confirm (A01) + planned AGENTS.md auto-apply + drift-safe undo (D02)");
+  console.log("  ✓ Scenario 2: template=implement + unrequested AGENTS.md background revert + planned AGENTS.md auto-apply + overrides deterministic modal + drift-safe undo (D02)");
 }
 
 async function checkDirtyGitDelivery() {
@@ -1810,7 +1846,7 @@ async function scenario10IntegrationVerifyAndCrashRecovery(): Promise<void> {
           s2,
           waitForState(() => existsSync(path.join(cwd, "part1.txt")) && existsSync(path.join(cwd, "part2.txt")), "recovered part1 & part2 applied"),
         ]);
-        assert.deepEqual(modalRequests(events).map((e) => [e.method, e.title]), [["confirm", "确认写入本地改动"]]);
+        assert.deepEqual(modalRequests(events), [], "human-turn apply of recovered ordinary files must not double-prompt");
         assert.notEqual(readRun(cwd).autoApplied, true);
         assert.equal(readFileSync(path.join(cwd, "part1.txt"), "utf8"), "part1\n");
         assert.equal(readFileSync(path.join(cwd, "part2.txt"), "utf8"), "part2\n");
@@ -2747,7 +2783,7 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         waitForState(() => existsSync(path.join(cwd, ".omp", "plugin-overrides.json")), "s16 overrides applied"),
       ]);
       assert.equal(confirmModals, 1, "A3 same-turn preview -> apply on .omp/plugin-overrides.json must invoke exactly 1 host confirm modal");
-      assert.ok(lastConfirmMessage.includes("变更要点：\n写入严格模式项目配置覆盖"), "confirm modal must display passed plain-language summary");
+      assert.ok(lastConfirmMessage.includes("关键配置与事实：") && lastConfirmMessage.includes("配置键：rigor") && !lastConfirmMessage.includes("写入严格模式项目配置覆盖"), "confirm modal must display deterministic extracted config, not LLM prose");
 
       // Stage 4: Strict mode="action" retryable transient recovery vs retryable:false one-shot reconciliation via host select
       const s4 = waitForNext((e) => e.type === "session_settled", "s16 action waiting_decision settled");

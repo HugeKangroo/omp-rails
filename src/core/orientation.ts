@@ -1,5 +1,6 @@
 import { lstat, readdir, readFile } from "node:fs/promises";
 import path from "node:path";
+import { TOOLCHAIN_CACHE_DIRS } from "./paths.ts";
 const MAX_ORIENTATION_CHARS = 1_200, MAX_TOP_ENTRIES = 14, MAX_MANIFEST_READ_BYTES = 64 * 1024;
 const KEY_ENTRY_FILES = [
   "AGENTS.md", "CLAUDE.md", "SPEC.md", "spec.md", "docs/SPEC.md", "docs/spec.md", "README.md",
@@ -73,7 +74,7 @@ function formatWorkspaceOrientation(
   ].join("\n");
   return joined.length <= MAX_ORIENTATION_CHARS ? joined : `${joined.slice(0, MAX_ORIENTATION_CHARS - 16)}\n... (truncated)`;
 }
-const SCAN_SKIP_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", ".next", "__pycache__", ".venv", "venv", "data"]);
+const SCAN_SKIP_DIRS = new Set([".git", ".omp-rails", "dist", "build", ".venv", "venv", "data", ...TOOLCHAIN_CACHE_DIRS]);
 export async function buildProjectOrientation(cwd: string): Promise<string> {
   const entries = new Set<string>();
   const queue: Array<{ dir: string; relBase: string; depth: number }> = [{ dir: cwd, relBase: "", depth: 0 }];

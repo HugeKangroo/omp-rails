@@ -1,9 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
-import path from "node:path";
 import { parseCapabilityGrantOverride } from "../core/capability-grant.ts";
 import { MAX_REPLANS_PER_RUN } from "../core/dag-graph.ts";
 import { normalizeDynamicStepInputs } from "../core/flow-loader.ts";
-import { parseWorkflowzList, parseYamlFrontmatter, resolveSafeTargetRealpath } from "../core/paths.ts";
+import { isSafeExistingFile, mergedWorkflowz, parseWorkflowzList, parseYamlFrontmatter } from "../core/paths.ts";
 import { addUsage, normalizeUsageSummary, ZERO_USAGE } from "../core/settings.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { extractContentText } from "../core/tool-observation.ts";
@@ -49,18 +48,14 @@ export function enrichAgentFrontmatter(match: DiscoveredAgentSpec, cwd: string, 
 }
 interface NativeSkill { name: string; filePath: string; hide?: boolean; }
 function resolveValidatedWorkflowz(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null): string[] {
-  const stepWf = input.step.workflowz ?? input.step.workflows ?? [];
-  const combined = [...new Set([...(agent?.workflowz ?? agent?.workflows ?? []), ...stepWf])];
+  const stepWf = input.step.workflowz ?? input.step.workflows ?? [], combined = mergedWorkflowz(agent, input.step);
   if (!combined.length) return [];
   if (!input.isProjectTrusted || input.noContextFiles) {
     if (stepWf.length) throw new Error("当前会话不允许加载指定的工作流脚本。");
     return [];
   }
   for (const wf of combined) {
-    const inWork = resolveSafeTargetRealpath(input.workDir, path.resolve(input.workDir, wf));
-    const inRepo = resolveSafeTargetRealpath(input.repoRoot, path.resolve(input.repoRoot, wf));
-    const ok = (!inWork.escapesWorkspace && existsSync(inWork.resolvedPath)) || (!inRepo.escapesWorkspace && existsSync(inRepo.resolvedPath));
-    if (!ok) throw new Error(`未找到指定的工作流脚本 "${wf}"。`);
+    if (!isSafeExistingFile(input.workDir, wf) && !isSafeExistingFile(input.repoRoot, wf)) throw new Error(`未找到指定的工作流脚本 "${wf}"。`);
   }
   return combined;
 }

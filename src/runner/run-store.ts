@@ -316,9 +316,7 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
-    return `改动暂存于隔离区，尚未写回${why}。请先调 dag_apply(action="preview") 核对差异，`
-      + "再用言简意赅的人话把「为何需确认 + 实际改了哪些规则/配置或文件要点」说清楚（不限条数或行数、不压缩关键信息、不露内部术语），"
-      + '随后在同一轮调 dag_apply(action="apply", summary="...") 发起确认（有 2+ 互斥去向时用原生 ask 点选），或调 discard 放弃。';
+    return `改动暂存于隔离区，尚未写回${why}；请先调 dag_apply(action="preview") 查看差异并向用户汇报，结束本轮等确认后再写回（或调 discard 放弃）。`;
   }
   if (run.status === "completed") return "本次为只读或零文件改动任务，无需写回工作区，请基于以上实际取得的结论与未核实范围用人话汇报给用户。";
   if (run.status === "waiting_decision") return `计划尚未完成，正在等待用户拍板，未写回工作区；请先向用户核实并转交答复，切勿汇报已完成。${sealed}`;
@@ -342,8 +340,8 @@ export function formatDeliveryOutcome(run: RunState): string {
       ? "已自动重试 1 次仍未通过，请直接向用户汇报失败原因并等待指示（勿继续自动重试或重开新 dag_run）。"
       : `${partial}可查 dag_control(action="status") 决定 resume 重试、extend 补修，或直接开启新 dag_run。`;
     return `任务已停止（${run.error ?? "部分步骤失败"}），尚未完成交付，未写回工作区；切勿汇报已完成。`
-      + "若已有可用业务结论或已通过成果，首段先用人话给结论，再简明交代失败步骤、原因与影响（勿藏在底部注释）；"
-      + "仅在存在 2+ 真正互斥的去向时先铺背景再用原生 ask 给出自明选项与推荐理由（勿硬凑无意义选项）。"
+      + "若已有可用业务结论或已通过成果，首段先用人话交付核心结论，再简明交代失败步骤、原因与影响（勿藏在底部注释）；"
+      + "仅在存在 2+ 真正互斥的去向时先铺背景再用原生 ask 给出自明选项与推荐理由（绝不硬凑“原样重跑”凑数项）。"
       + `${tail}${sealed}`;
   }
   if (run.status === "cancelled") return "计划已取消，尚未完成交付，未写回任何改动。";

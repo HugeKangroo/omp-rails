@@ -22,7 +22,7 @@ import { DagScheduler } from "./runner/dag-scheduler.ts";
 import { SessionPlanPool } from "./runner/plan-pool.ts";
 import { isRunActive } from "./runner/run-lock.ts";
 import { runNeedsDeliveryTools } from "./runner/run-store.ts";
-import { isRailsManagedChild, isRecursiveExtensionReentry, lookupActiveChildScope } from "./runner/child-scope.ts";
+import { isRailsManagedChild, isRecursiveExtensionReentry, lookupActiveChildScope, waitWithTimeout } from "./runner/child-scope.ts";
 import { promptAndApplyCalibrationUi } from "./runner/pool-calibrate.ts";
 import { ensureWorktreeExcluded, inspectGitRepo } from "./runner/worktree.ts";
 function resolveProjectTrust(ctx: any, cwd: string): boolean {
@@ -73,10 +73,7 @@ async function shutdownPools(pools: Iterable<SessionPlanPool>): Promise<void> {
     pool.pauseAllInterrupted();
     waitList.push(pool.waitForIdle());
   }
-  if (waitList.length === 0) return;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try { await Promise.race([Promise.allSettled(waitList), new Promise<void>((resolve) => { timer = setTimeout(resolve, 1_800); })]); }
-  finally { if (timer) clearTimeout(timer); }
+  if (waitList.length > 0) await waitWithTimeout(Promise.allSettled(waitList), 1_800);
 }
 function pauseInactivePools(pools: Map<string, SessionPlanPool>, activeKey: string): void {
   for (const [key, pool] of [...pools.entries()]) {
@@ -103,11 +100,11 @@ function buildReplyScope(runs: readonly RunState[], hasHumanInput: boolean, prio
   };
 }
 function createTurnTracker(pi: any) {
-  let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, reply: ReplyScope | undefined;
+  let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, wakeupTurn = false, reply: ReplyScope | undefined;
   let prompt: { cwd: string; texts: string[] } | undefined, handoffs = new Map<string, string[]>();
   const markHumanTurn = (text: unknown, cwd = process.cwd(), advanceTurn = true) => {
     if (advanceTurn) turn++;
-    lastPromptAt = 0; handoffs.clear();
+    wakeupTurn = false; lastPromptAt = 0; handoffs.clear();
     if (prompt?.cwd !== cwd) prompt = { cwd, texts: [] };
     if (typeof text !== "string" || !text.trim()) return;
     lastPromptAt = Date.now();
@@ -116,16 +113,16 @@ function createTurnTracker(pi: any) {
   };
   pi.on("input", (ev: any, ctx: any) => {
     sawInput = true; reply = undefined;
-    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else lastPromptAt = 0;
+    if (ev?.source !== "extension") markHumanTurn(ev?.text, ctx?.cwd); else { wakeupTurn = true; lastPromptAt = 0; }
   });
-  const endAgent = () => { reply = undefined; sawInput = false; lastPromptAt = 0; };
+  const endAgent = () => { reply = undefined; sawInput = false; wakeupTurn = false; lastPromptAt = 0; };
   pi.on("agent_end", endAgent);
   return {
     reset() { epoch++; endAgent(); prompt = undefined; handoffs.clear(); },
     beforeAgentStart(ev: any, ctx: any, runs: readonly RunState[]) {
       for (const k of [...handoffs.keys()]) if (!k.startsWith(`${ctx?.cwd}::`)) handoffs.delete(k);
       for (const r of runs) if (r.status === "completed" || r.status === "applied") handoffs.delete(`${ctx?.cwd}::${r.runId}`);
-      if (ev?.reason !== "prompt") { lastPromptAt = 0; prompt = undefined; }
+      if (ev?.reason !== "prompt") { wakeupTurn = true; sawInput = false; lastPromptAt = 0; prompt = undefined; }
       else if (!sawInput) markHumanTurn(ev?.prompt, ctx?.cwd);
       else if (reply) return;
       reply = buildReplyScope(runs, Boolean(lastPromptAt));
@@ -138,7 +135,7 @@ function createTurnTracker(pi: any) {
     },
     currentReply: () => reply,
     isRetryContinuation: (ev: any) => !sawInput && ev?.reason === undefined && ev?.prompt === "",
-    getTurnState: () => ({ epoch, turn, lastPromptAt }),
+    getTurnState: () => ({ epoch, turn, lastPromptAt, isWakeupTurn: wakeupTurn }),
     currentPrompts(cwd: string, params?: Record<string, unknown>, previous?: RunState | readonly RunState[] | null) {
       const pending = prompt?.cwd === cwd ? prompt.texts : [], count = pending.length, turns = params?.briefTurns;
       if (turns !== undefined && (typeof turns !== "number" || !Number.isInteger(turns) || turns < 1)) {

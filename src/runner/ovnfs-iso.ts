@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, writeFileAtomic } from "../core/paths.ts";
+import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, shortHash, writeFileAtomic } from "../core/paths.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
 import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
 import { commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, runGitBuffer,
@@ -15,17 +15,16 @@ const SECRET_HIDDEN_RULES = ["hidden .env", "hidden .env.*", "hidden *.env", "hi
 const CACHE_EXHAUST_RULE = `cache cachedir | ${TOOLCHAIN_CACHE_DIRS.join(" | ")} | *.pyc | .DS_Store`;
 const ascPath = (a: { path: string }, b: { path: string }): number => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 const OVNFS_MAX_CO_LEN = 60;
-const shortHash4 = (raw: string): string => new Bun.CryptoHasher("sha256").update(raw).digest("hex").slice(0, 4);
 export function coSlug(raw: string, max = 16): string {
   const low = raw.toLowerCase().replace(/[^a-z0-9_-]/g, "-").replace(/^-+|-+$/g, "");
   if (low && low === raw && low.length <= max) return low;
   const head = (low || "x").slice(0, Math.max(1, max - 5)).replace(/-+$/g, "") || "x";
-  return `${head}-${shortHash4(raw)}`;
+  return `${head}-${shortHash(raw, 4)}`;
 }
 export function buildOvnfsCheckoutName(prefix: string, middle: string, rawId?: string): string {
   const tag = randomUUID().slice(0, 6), fixed = `${prefix}-${middle}-`, budget = OVNFS_MAX_CO_LEN - fixed.length - 7;
   if (!rawId) return `${fixed}${tag}`.slice(0, OVNFS_MAX_CO_LEN);
-  return budget >= 6 ? `${fixed}${coSlug(rawId, budget)}-${tag}` : `${fixed}${shortHash4(rawId)}-${tag}`;
+  return budget >= 6 ? `${fixed}${coSlug(rawId, budget)}-${tag}` : `${fixed}${shortHash(rawId, 4)}-${tag}`;
 }
 export interface OvnfsRunMeta {
   binary: string; targetRoot: string; mountSource: string; mountDir: string; mountScopeRel?: string;
@@ -46,7 +45,7 @@ export const wrapOvnfsSnap = (snapId: string): string => `${OVNFS_SNAP_PREFIX}${
 export const unwrapOvnfsSnap = (ref: string): string => (ref.startsWith(OVNFS_SNAP_PREFIX) ? ref.slice(OVNFS_SNAP_PREFIX.length) : ref);
 const ovnfsMetaPath = (cacheDir: string): string => path.join(cacheDir, "ovnfs-meta.json");
 export const hasOvnfsRunStore = (cacheDir?: string): boolean => Boolean(cacheDir && existsSync(ovnfsMetaPath(cacheDir)));
-const projHashOf = (targetRoot: string): string => new Bun.CryptoHasher("sha256").update(safeRealpath(targetRoot)).digest("hex").slice(0, 8);
+const projHashOf = (targetRoot: string): string => shortHash(safeRealpath(targetRoot), 8);
 function runOvnfsJson<T = any>(binary: string, args: readonly string[]): T {
   const res = spawnSync(binary, ["--color", "never", "--json", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (res.status !== 0 || res.error) throw new Error(`ovnfs ${args[0] ?? ""} 失败：${(res.stderr || res.stdout || res.error?.message || `exit ${res.status}`).trim()}`);

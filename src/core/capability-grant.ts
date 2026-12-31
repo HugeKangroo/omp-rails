@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { findImmutableViolations, findWritablePathViolations, loadProjectImmutablePaths, normalizeImmutablePatterns } from "./doc-governance.ts";
-import { asRecord, cleanStringList, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath, stripUriSelectors } from "./paths.ts";
+import { asRecord, cleanStringList, matchesGlobList, normalizeRelPath, resolveSafeTargetRealpath, safeRealpath, staticPrefixOfGlob, stripUriSelectors } from "./paths.ts";
 import { forEachProjectOverride, getOmpSettings, readPluginOverrideSettings } from "./settings.ts";
 import type { AllowedAgentsSpec, CapabilityGrant, CapabilityGrantOverride, ExecCapability, ExternalCapability, FsCapability, LocalUriAccess, StepInput, StepMode } from "./types.ts";
 export const FS_RANK: Record<FsCapability, number> = { none: 0, read: 1, write: 2 };
@@ -12,14 +12,7 @@ const SENSITIVE_HOME_DIRS = [".omp", ".ssh", ".gnupg", ".aws"];
 const minBy = <T extends string>(a: T, b: T, rank: Record<T, number>): T => (rank[a] <= rank[b] ? a : b);
 const uniqStrings = (items: readonly string[]): string[] => [...new Set(items.filter(Boolean))];
 const expandHome = (raw: string): string => raw === "~" ? homedir() : (raw.startsWith("~/") ? path.join(homedir(), raw.slice(2)) : raw);
-const globBase = (pattern: string): string => {
-  const segs: string[] = [];
-  for (const s of normalizeRelPath(pattern).split("/")) {
-    if (!s || /[*?[\]{}!]/.test(s)) break;
-    segs.push(s);
-  }
-  return segs.join("/") || ".";
-};
+const globBase = (pattern: string): string => staticPrefixOfGlob(pattern) || ".";
 export function isSensitiveExternalPath(absPath: string): boolean {
   const norm = safeRealpath(absPath);
   return SENSITIVE_HOME_DIRS.some((d) => {
@@ -91,26 +84,20 @@ export function inferStepModeFromGrant(grant?: CapabilityGrantOverride): StepMod
   if (grant.exec === "probe_or_verify" || grant.exec === "full") return grant.external === "read_only" ? "action" : "check";
   return "read";
 }
-function parseExternalPaths(raw: unknown): { read?: string[]; write?: string[] } | undefined {
+function parseReadWriteList(raw: unknown, norm: (v: unknown) => string | null): { read?: string[]; write?: string[] } | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
-  const read = Array.isArray(rec.read) ? rec.read.map(normalizeExternalPathPrefix).filter((x): x is string => x !== null) : undefined;
-  const write = Array.isArray(rec.write) ? rec.write.map(normalizeExternalPathPrefix).filter((x): x is string => x !== null) : undefined;
-  if (read === undefined && write === undefined) return undefined;
-  return { ...(read !== undefined ? { read: uniqStrings(read) } : {}), ...(write !== undefined ? { write: uniqStrings(write) } : {}) };
+  const read = Array.isArray(rec.read) ? uniqStrings(rec.read.map(norm).filter((x): x is string => x !== null)) : undefined;
+  const write = Array.isArray(rec.write) ? uniqStrings(rec.write.map(norm).filter((x): x is string => x !== null)) : undefined;
+  return read !== undefined || write !== undefined ? { ...(read !== undefined ? { read } : {}), ...(write !== undefined ? { write } : {}) } : undefined;
 }
+const parseExternalPaths = (raw: unknown) => parseReadWriteList(raw, normalizeExternalPathPrefix);
 function parseUris(raw: unknown): CapabilityGrant["uris"] | undefined {
   const rec = asRecord(raw);
   if (!rec) return undefined;
   const local = typeof rec.local === "string" && rec.local in LOCAL_URI_RANK ? rec.local as LocalUriAccess : undefined;
-  const sshRec = asRecord(rec.ssh);
-  const sshRead = Array.isArray(sshRec?.read) ? sshRec.read.map(normalizeSshUriPrefix).filter((x): x is string => x !== null) : undefined;
-  const sshWrite = Array.isArray(sshRec?.write) ? sshRec.write.map(normalizeSshUriPrefix).filter((x): x is string => x !== null) : undefined;
-  const ssh = sshRead !== undefined || sshWrite !== undefined
-    ? { ...(sshRead !== undefined ? { read: uniqStrings(sshRead) } : {}), ...(sshWrite !== undefined ? { write: uniqStrings(sshWrite) } : {}) }
-    : undefined;
-  if (!local && !ssh) return undefined;
-  return { ...(local ? { local } : {}), ...(ssh ? { ssh } : {}) };
+  const ssh = parseReadWriteList(rec.ssh, normalizeSshUriPrefix);
+  return local || ssh ? { ...(local ? { local } : {}), ...(ssh ? { ssh } : {}) } : undefined;
 }
 function parseDelegate(raw: unknown): CapabilityGrant["delegate"] | undefined {
   const rec = asRecord(raw);
@@ -151,32 +138,17 @@ export function parseCapabilityGrantOverride(raw: unknown, cwd: string): Capabil
   if (delegate) out.delegate = delegate;
   return Object.keys(out).length ? out : undefined;
 }
-function intersectPrefixLists(parent?: readonly string[], child?: readonly string[]): string[] | undefined {
-  if (parent === undefined && child === undefined) return undefined;
-  if (parent === undefined) return [...child!];
-  if (child === undefined) return [...parent];
-  const out = new Set<string>();
-  for (const c of child) if (parent.some((p) => isPathUnderPrefix(c, p))) out.add(c);
-  for (const p of parent) if (child.some((c) => isPathUnderPrefix(p, c))) out.add(p);
-  return [...out];
-}
-function intersectGlobLists(parent?: readonly string[], child?: readonly string[]): string[] | undefined {
-  if (parent === undefined && child === undefined) return undefined;
-  if (parent === undefined) return [...child!];
-  if (child === undefined) return [...parent];
-  const covered = (cand: string, group: readonly string[]) => {
-    const base = globBase(cand);
-    return group.some((g) => g === cand || matchesGlobList(base, [g]) || base.startsWith(`${globBase(g)}/`));
-  };
-  return uniqStrings([...child.filter((c) => covered(c, parent)), ...parent.filter((p) => covered(p, child))]);
-}
-function intersectLowerStrings(parent?: readonly string[], child?: readonly string[]): string[] | undefined {
-  if (parent === undefined && child === undefined) return undefined;
-  if (parent === undefined) return [...child!];
-  if (child === undefined) return [...parent];
-  const pSet = new Set(parent.map((s) => s.toLowerCase()));
-  return uniqStrings(child.filter((s) => pSet.has(s.toLowerCase())));
-}
+const intersectOpt = (parent: readonly string[] | undefined, child: readonly string[] | undefined, fn: (a: readonly string[], b: readonly string[]) => string[]): string[] | undefined =>
+  parent === undefined && child === undefined ? undefined : (parent === undefined ? [...child!] : (child === undefined ? [...parent] : fn(parent, child)));
+const intersectPrefixLists = (parent?: readonly string[], child?: readonly string[]) =>
+  intersectOpt(parent, child, (a, b) => [...new Set([...b.filter((c) => a.some((p) => isPathUnderPrefix(c, p))), ...a.filter((p) => b.some((c) => isPathUnderPrefix(p, c)))])]);
+const intersectGlobLists = (parent?: readonly string[], child?: readonly string[]) =>
+  intersectOpt(parent, child, (a, b) => {
+    const cov = (cand: string, g: readonly string[]) => { const base = globBase(cand); return g.some((x) => x === cand || matchesGlobList(base, [x]) || base.startsWith(`${globBase(x)}/`)); };
+    return uniqStrings([...b.filter((c) => cov(c, a)), ...a.filter((p) => cov(p, b))]);
+  });
+const intersectLowerStrings = (parent?: readonly string[], child?: readonly string[]) =>
+  intersectOpt(parent, child, (a, b) => { const pSet = new Set(a.map((s) => s.toLowerCase())); return uniqStrings(b.filter((s) => pSet.has(s.toLowerCase()))); });
 function intersectAllowedAgents(parent?: AllowedAgentsSpec, child?: AllowedAgentsSpec, readOnlyAgents?: ReadonlySet<string>): AllowedAgentsSpec | undefined {
   if (parent === undefined && child === undefined) return undefined;
   if (parent === undefined) return child;

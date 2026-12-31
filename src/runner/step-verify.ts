@@ -1,6 +1,6 @@
 import path from "node:path";
 import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
-import { collectStepPathViolations } from "../core/doc-governance.ts";
+import { collectStepPathViolations, collectUnauthorizedGovernanceEdits } from "../core/doc-governance.ts";
 import { safeLstat } from "../core/paths.ts";
 import { externalIssue } from "../core/receipts.ts";
 import { shortHash } from "../core/tool-observation.ts";
@@ -8,7 +8,7 @@ import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, St
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
-import { changesSince, collectAndStageStepArtifacts, offloadStepSummary, syncRunContract } from "./reports.ts";
+import { buildRunGovernanceAuthInput, changesSince, collectAndStageStepArtifacts, offloadStepSummary, readRunUserBrief, syncRunContract } from "./reports.ts";
 import type { StepSessionSlot } from "./child-scope.ts";
 import { formatMidRunGuidancePrompt, type ExecuteStepTurnResult, type SteerDeliveryMode, type SteerHandler, type StepTurnRequest } from "./step-prompt.ts";
 import * as workspace from "./workspace-driver.ts";
@@ -124,6 +124,8 @@ export interface StepGateOutcome {
 export const isStepAbortedOrStopped = (step: StepState, signal: AbortSignal) =>
   signal.aborted || step.status === "paused" || endedWithoutPassing(step);
 export const remainingReviewAttempts = (used = 0): number => Math.max(1, 2 - used);
+export const findUnauthorizedGov = (run: RunState, isProjectTrusted: boolean, steps: readonly StepState[], changed: readonly string[], inspectRoot?: string): string[] =>
+  !readRunUserBrief(run) || !changed.length ? [] : collectUnauthorizedGovernanceEdits(buildRunGovernanceAuthInput(run, isProjectTrusted, steps, changed, inspectRoot));
 function checkWriteStepConflicts(run: RunState, step: StepState, workDir: string, preConflictFps: ReadonlyMap<string, FileFingerprint>): string | null {
   if (!step.conflictFiles?.length && !step.allowConflictWorktree && preConflictFps.size === 0) return null;
   const unresolved = workspace.findWorkspaceConflicts(run, workDir, step.conflictFiles ?? [], step.baseCommit);
@@ -349,6 +351,24 @@ function resumePendingWriteReview(input: VerifyAttempt): Promise<StepGateOutcome
   step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...pending.newIgnored])];
   return runSealedWriteVerifyAndReview(input, expectedRef);
 }
+function checkWritePathBoundary(
+  run: RunState, runtime: SchedulerRuntime, step: StepState, workDir: string, changedFiles: readonly string[], zeroChange: boolean,
+): StepGateOutcome | null {
+  const projectRelFiles = workspace.toProjectRelPaths(run, changedFiles);
+  const { immutable, outOfWritable } = collectStepPathViolations({
+    configCwd: run.launchCwd ?? run.cwd, isProjectTrusted: runtime.isProjectTrusted,
+    runImmutablePaths: run.immutablePaths, stepGrant: step.grant, runGrant: run.grant, projectRelFiles, scopeDir: run.scopeDir,
+  });
+  const unauth = immutable.length || outOfWritable.length ? [] : findUnauthorizedGov(run, runtime.isProjectTrusted, [step], projectRelFiles, workDir);
+  if (!immutable.length && !outOfWritable.length && !unauth.length) return null;
+  const why = immutable.length ? `冻结只读路径（${immutable.join(", ")}）`
+    : outOfWritable.length ? `超出授权可写范围（${outOfWritable.join(", ")}）`
+    : `本轮未要求修改的受保护治理/配置路径（${unauth.join(", ")}）`;
+  return {
+    passed: false, failureKind: "verify", ...(zeroChange ? { zeroChange: true } : {}),
+    feedback: `步骤修改了${why}，已拒绝在越界状态下执行校验；请还原这些未授权修改并仅改本轮明确要求的范围。`,
+  };
+}
 export async function verifyAndReviewWriteStep(
   input: VerifyAttempt, baselineIgnored: ReadonlySet<string>, preConflictFps: ReadonlyMap<string, FileFingerprint>, persist: () => void,
 ): Promise<StepGateOutcome> {
@@ -365,18 +385,8 @@ export async function verifyAndReviewWriteStep(
   step.commitSha = (committed.changedFiles.length > 0 || committed.isMergeCommit) ? committed.commitSha : undefined;
   const zeroChange = !isMergeRes && Boolean(step.repair && prevCommitSha && step.commitSha === prevCommitSha
     && (!prevOutputHash || shortHash(input.workerOutput.trim()) === prevOutputHash));
-  const { immutable: violated, outOfWritable } = collectStepPathViolations({
-    configCwd: run.launchCwd ?? run.cwd, isProjectTrusted: input.runtime.isProjectTrusted,
-    runImmutablePaths: run.immutablePaths, stepGrant: step.grant, runGrant: run.grant,
-    projectRelFiles: workspace.toProjectRelPaths(run, committed.changedFiles), scopeDir: run.scopeDir,
-  });
-  if (violated.length > 0 || outOfWritable.length > 0) {
-    const why = violated.length > 0 ? `冻结只读路径（${violated.join(", ")}）` : `超出授权可写范围（${outOfWritable.join(", ")}）`;
-    return {
-      passed: false, failureKind: "verify", ...(zeroChange ? { zeroChange: true } : {}),
-      feedback: `步骤修改了${why}，已拒绝在越界状态下执行校验；请还原越界文件并仅修改允许范围。`,
-    };
-  }
+  const boundary = checkWritePathBoundary(run, input.runtime, step, workDir, committed.changedFiles, zeroChange);
+  if (boundary) return boundary;
   const newIgnored = workspace.listWorkspaceIgnoredFiles(run, workDir).filter((f) => !baselineIgnored.has(f));
   step.omittedFiles = [...new Set([...(step.omittedFiles ?? []), ...newIgnored])];
   if (newIgnored.length) persist();

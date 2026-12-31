@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 const MAX_GLOB_CACHE_SIZE = 1_024, MAX_SYMLINK_HOPS = 40;
 const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const compiledGlobCache = new Map<string, Bun.Glob | null>();
+export const shortHash = (text: string, len = 16): string => Bun.SHA256.hash(text, "hex").slice(0, len);
 export const SAFE_RUN_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 export const normalizeSessionId = (sessionId?: string): string | undefined => {
@@ -20,6 +20,11 @@ export const cleanStringList = (raw: unknown): string[] | undefined => {
 };
 export const parseWorkflowzList = (primary: unknown, legacy?: unknown): string[] | undefined =>
   cleanStringList(primary ?? legacy)?.filter((w) => !/(?:^|\/)\.\.(?:\/|$)/.test(w));
+type WfCarrier = { workflowz?: readonly string[]; workflows?: readonly string[] } | null;
+export const mergedWorkflowz = (a?: WfCarrier, b?: WfCarrier): string[] =>
+  [...new Set([...(a?.workflowz ?? a?.workflows ?? []), ...(b?.workflowz ?? b?.workflows ?? [])])];
+export const TOOLCHAIN_CACHE_DIRS = ["node_modules", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+  ".next", ".nuxt", ".turbo", ".gradle", ".parcel-cache", "coverage"] as const;
 export function parseYamlFrontmatter(text: string): { frontmatter: Record<string, unknown>; body: string } | null {
   const m = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n?([\s\S]*))?$/.exec(text);
   if (!m) return null;
@@ -51,7 +56,7 @@ export function resolveHostLocalRoot(hostCtx?: any, cwd?: string, sessionId?: st
     if (typeof artDir === "string" && artDir.trim()) return path.join(artDir, "local");
     if (typeof amDir === "string" && amDir.trim()) return amDir;
   } catch (err) { void err; }
-  const cwdHash = createHash("sha1").update(path.resolve(cwd ?? process.cwd())).digest("hex").slice(0, 10);
+  const cwdHash = shortHash(path.resolve(cwd ?? process.cwd()), 10);
   return path.join(tmpdir(), "omp-rails-local", `${cwdHash}-${normalizeSessionId(sessionId) ?? "default"}`, "local");
 }
 export function resolveLocalUriPath(localRoot: string | undefined, uriOrPath?: string): string | undefined {
@@ -91,13 +96,17 @@ export function matchesGlobList(relPath: string, globs: readonly string[]): bool
     return Boolean(getCompiledGlob(CASE_INSENSITIVE_FS ? raw.toLowerCase() : raw)?.match(norm));
   });
 }
-function staticPrefixOfGlob(pattern: string): string {
+export function staticPrefixOfGlob(pattern: string): string {
   const prefix: string[] = [];
   for (const seg of normalizeRelPath(pattern).split("/")) {
     if (!seg || /[*?[\]{}!]/.test(seg)) break;
     prefix.push(seg);
   }
   return prefix.join("/");
+}
+export function isSafeExistingFile(cwd: string, relOrPath: string): boolean {
+  const safe = resolveSafeTargetRealpath(cwd, path.resolve(cwd, relOrPath));
+  return !safe.escapesWorkspace && existsSync(safe.resolvedPath);
 }
 export const safeRealpath = (target: string): string => {
   try { return realpathSync(target); } catch (err) { void err; return path.resolve(target); }

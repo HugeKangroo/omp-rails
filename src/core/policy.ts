@@ -2,7 +2,7 @@ import path from "node:path";
 import { checkWorkerApprovalTier, checkWorkerTargetPaths, normalizeRepoTargets } from "./capability-grant.ts";
 import { findHarnessToolInVerifyCommand } from "./dag-graph.ts";
 import { collectSensitiveGovernance, loadProjectDocSyncRules } from "./doc-governance.ts";
-import { safeLstat, safeRealpath } from "./paths.ts";
+import { asRecord, safeLstat, safeRealpath } from "./paths.ts";
 import { isHostReadOnlyTool, isHostSessionMetaTool } from "./settings.ts";
 import { classifyToolCapability, extractDirectWritePaths, isDebugReadOnlyAction, isLspReadOnlyAction, isReadOnlyMcpTool } from "./tool-observation.ts";
 import { HARNESS_TOOL_SET, isGuidedMode, type CapabilityGrant, type RailsMode, type RunState, type StepMode } from "./types.ts";
@@ -249,8 +249,8 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   return block("L2", `上一轮已执行过一次性外部操作，为防重复产生外部副作用，本返修轮次已锁定只读补证模式，已阻止 ${rawName}；如需人工核对或重放请调用 need_decision。`);
 }
 function parseTaskDispatch(inp: unknown): { items: unknown[]; hasIsolated: boolean; hasCustomTools: boolean } | null {
-  if (!inp || typeof inp !== "object" || Array.isArray(inp)) return null;
-  const rec = inp as Record<string, unknown>;
+  const rec = asRecord(inp);
+  if (!rec) return null;
   const items = rec.tasks !== undefined ? (Array.isArray(rec.tasks) ? rec.tasks : []) : [rec];
   const hasIsolated = rec.isolated === true || items.some((x: any) => x?.isolated === true);
   const hasCustomTools = (Array.isArray(rec.tools) && rec.tools.length > 0) || items.some((x: any) => Array.isArray(x?.tools) && x.tools.length > 0);
@@ -261,6 +261,8 @@ function isAllowedTaskAgent(item: unknown, allowed: ReadonlySet<string>): boolea
   const agent = typeof (item as Record<string, unknown>).agent === "string" ? (item as Record<string, string>).agent!.trim().toLowerCase() : "";
   return Boolean(agent && allowed.has(agent));
 }
+const onlyAllowedAgents = (p: NonNullable<ReturnType<typeof parseTaskDispatch>>, allowed: ReadonlySet<string>) =>
+  !p.hasCustomTools && p.items.every((item) => isAllowedTaskAgent(item, allowed));
 function evaluateWorkerTaskPolicy(input: PolicyEvalInput, stepMode: StepMode): PolicyDecision {
   const grant = input.grant;
   if (!input.trusted || (grant ? (grant.delegate?.maxDepth ?? 0) < 1 : stepMode === "read") || input.readOnlyRepair) {
@@ -271,29 +273,21 @@ function evaluateWorkerTaskPolicy(input: PolicyEvalInput, stepMode: StepMode): P
   if (parsed.hasIsolated) return block("L1", "当前步骤已处于独立隔离工作区内，子 task 请勿传 isolated=true，直接共享当前步骤副本。");
   const aa = grant?.delegate?.allowedAgents;
   if (Array.isArray(aa)) {
-    const allowed = new Set(aa.map((n) => n.toLowerCase()));
-    if (parsed.hasCustomTools || !parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
-      return block("L1", `当前步骤子 task 仅允许指定授权专员 [${aa.join(", ")}]，且禁传自定义 tools。`);
-    }
-  } else if (grant ? (aa === "read_only" || grant.fs !== "write") : (stepMode === "check" || stepMode === "action")) {
-    const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
-    if (parsed.hasCustomTools || !parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
-      return block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），子 task 的 tasks[] 每项须显式指定只读专员（如 agent: "scout"）且禁传自定义 tools。`);
-    }
+    return onlyAllowedAgents(parsed, new Set(aa.map((n) => n.toLowerCase()))) ? ALLOW
+      : block("L1", `当前步骤子 task 仅允许指定授权专员 [${aa.join(", ")}]，且禁传自定义 tools。`);
   }
-  return ALLOW;
+  const restrictRo = grant ? (aa === "read_only" || grant.fs !== "write") : (stepMode === "check" || stepMode === "action");
+  return !restrictRo || onlyAllowedAgents(parsed, input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi)) ? ALLOW
+    : block("L1", `当前步骤为 mode="${stepMode}"（不改本地文件），子 task 的 tasks[] 每项须显式指定只读专员（如 agent: "scout"）且禁传自定义 tools。`);
 }
 function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return ALLOW;
   const parsed = parseTaskDispatch(input.ev?.input);
-  const allowed = input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi);
-  if (parsed && parsed.items.length > 0 && !parsed.hasIsolated && !parsed.hasCustomTools && parsed.items.every((item) => isAllowedTaskAgent(item, allowed))) {
-    return ALLOW;
-  }
+  if (parsed?.items.length && !parsed.hasIsolated && onlyAllowedAgents(parsed, input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi))) return ALLOW;
   return block("L1", "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；" + "改文件、跑测或外部操作请交由 dag_run 隔离执行。");
 }
 function extractReadTarget(ev: any): string {
-  const inp = ev?.input && typeof ev.input === "object" && !Array.isArray(ev.input) ? ev.input as Record<string, unknown> : null;
+  const inp = asRecord(ev?.input);
   const raw = typeof inp?.path === "string"
     ? inp.path
     : (typeof inp?.file_path === "string" ? inp.file_path : (typeof inp?.url === "string" ? inp.url : ""));

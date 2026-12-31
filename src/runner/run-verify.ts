@@ -9,7 +9,7 @@ import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindRevi
 import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
 import { offloadMarkdownReport } from "./reports.ts";
 import { appendExtendedSteps, clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
-import { executeVerification, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
+import { executeVerification, findUnauthorizedGov, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 export interface IntegratedVerifyResult {
   ok: boolean; repairable?: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
@@ -164,6 +164,8 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit);
   const verifyDir = tempWt.worktreePath;
   try {
+    const unauth = findUnauthorizedGov(run, options.isProjectTrusted, passedWrites, projectChangedFiles, verifyDir);
+    if (unauth.length) return { ok: false, repairable: true, reason: `候选改动包含本轮未要求修改的受保护治理/配置路径（${unauth.join(", ")}），请还原后仅保留授权范围改动。` };
     let verifyRuns = cached.runs;
     if (!cached.reused) {
       const res = await executeVerification(options, {

@@ -11,20 +11,22 @@ export const STATE_OPEN_TAG = "<omp-rails-state>";
 export const STATE_CLOSE_TAG = "</omp-rails-state>";
 export const DELIVERY_ONLY_TOOL_NAMES = ["dag_control", "dag_apply"] as const;
 const CORE_MODEL = "## 主会话职责与边界\n"
-  + "主会话负责对齐、规划拆解、分派与交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
-  + "（含 .gitignore 与未提交改动，自带校验、盲审与自动写回）。";
+  + "主会话负责对齐、规划拆解与交付；上下文是稀缺资源，深读、多文件分析、改文件、跑测与外部操作交由 dag_run 隔离执行"
+  + "（含 .gitignore 与未提交改动，自动校验、盲审与自动写回）。";
 const RAILS_MODE_GUIDE = "当前为 Rails 模式：\n"
-  + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（直用原生 bash）；探路派 scout，其余默认走 dag_run，派完停轮。\n'
-  + "- 同目标 2+ 独立写集拆并行 steps（共享接口写进 context，汇总挂 dependsOn），续补/改向用 extend/steer；无关不重叠可并开（限 3）。\n"
-  + "- 受保护文件（AGENTS.md/CLAUDE.md/SPEC.md/.omp/**）禁直写，须经 dag_run 隔离修改与盲审。";
-const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立目标时拆并行 steps，普通改动默认自动写回）。";
+  + '- 保留文件/图片/报告/skill:// 的 read、只读 task(agent="scout")（禁省 agent）、元工具与纯本地 Git（原生 bash）；'
+  + "探路派 scout 摸清模块边界后立即拆并行 steps[]（勿在主会话逐个 read 各模块源码），其余默认走 dag_run，派完停轮。\n"
+  + "- 同目标 2+ 独立模块拆并行 steps[]（共享接口写 context，汇总才挂 dependsOn，勿挤成单步）；"
+  + "续补/改向用 extend/steer；无关不重叠的新任务可并开（限 3）。\n"
+  + "- AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写，须走 dag_run 隔离盲审（授权改规则时传 authorizedProtectedPaths）。";
+const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立模块时一次拆并行 steps[]，勿挤成单步；普通改动默认自动写回）。";
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
-  + "- 仓内事实先用 scout/read 查清（禁问工具能查的事）；仓内信息少且涉开放架构/算法/体验选型时，先派 scout/后台查成熟先例再按约束取舍（无契合先例走第一性原理）；"
-  + "清晰可逆任务直派，有歧义/多路取舍/高风险时先复述理解的目标、计划、验收标准与事前验尸风险再确认。\n"
-  + "- 表达遵守自明性（言简意赅、逻辑清晰、说清楚不压缩、不说黑话，不人为限条数/行数/题数），禁露插件内部术语/工具/配置字段名（运行中引用 `agent://<id>`；项目路径、`.gitignore`、Git 提交等通用概念直说，禁造代称）；"
+  + "- 仓内事实先查（禁问工具能查的事）；仓内背景少且涉开放选型先查成熟先例再按约束取舍（无契合走第一性原理）；"
+  + "清晰可逆任务直派，有歧义/多路取舍/高风险时先复述理解的目标、计划、验收标准与事前验尸风险。\n"
+  + "- 表达守自明性（言简意赅、逻辑清晰、说清楚不压缩，不人为限条数/行数/题数），禁露内部术语（运行中引用 `agent://<id>`；真实路径、`.gitignore`、Git 提交直说，禁造代称）；"
   + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
-  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（改 AGENTS.md/CLAUDE.md/SPEC.md 开头逐项讲清规则与假设变化；"
-  + "2+ 互斥去向用 ask）；未完告知进展等唤醒，绝不拿粗读提前下最终结论。";
+  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（改规则/需求文档开头逐项说明变化；2+ 互斥去向用 ask）；"
+  + "未完只报进展等唤醒，绝不拿粗读提前下最终结论。";
 interface HostPromptPatchRule { id: string; pattern: RegExp; replace: (mode: "rails" | "strict_coordinator") => string; }
 const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
   {
@@ -58,13 +60,13 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
       ? "# Delegation\n- Route exploration, verification, edits, and external ops through `dag_run` "
         + "(split 2+ independent tracks into parallel `steps[]`). Brief and end turn for automatic wakeup."
       : "# Delegation\n"
-        + '- Main-session `task` is restricted to explicit read-only `agent: "scout"` (or `"security-reviewer"`) inside `tasks[]` — '
-        + "NEVER omit `agent` or use `task` for edits/checks. Use `scout` only when repo facts are needed to align or map parallel tracks "
-        + "(once `scout` returns boundaries, dispatch `dag_run` without re-reading every target file in the main session; never pair overlapping `scout` + `dag_run`).\n"
+        + '- Main-session `task` is restricted to explicit read-only agents (e.g. `agent: "scout"`, `"security-reviewer"`, or project read-only `.omp/agents/*.md`) inside `tasks[]` — '
+        + "NEVER omit `agent` or use `task` for edits/checks. Once `scout` maps module boundaries, IMMEDIATELY dispatch parallel `dag_run` `steps[]` per module "
+        + "(NEVER `read` all source files in the main session to pre-diagnose bugs — isolated workers inspect & fix their own module files; never pair `scout` + `dag_run`).\n"
         + "- Three-way parallel & resource dispatch (by task complexity, directory/file boundaries, and true dependencies): "
-        + "(1) same-goal independent write scopes or modes -> ONE `dag_run` with parallel `steps[]` "
+        + "(1) same-goal independent write scopes, heterogeneous tracks, or modes -> ONE `dag_run` with parallel `steps[]` "
         + "(inline shared API/type contracts in `context` or add a fast contract step; "
-        + "keep single-deliverable read-only fan-out inside 1 step's inner M subagents; `dependsOn` ONLY on synthesis/verify); "
+        + "minimize critical-path latency using live `N` outer lanes & inner `M`; `dependsOn` ONLY on synthesis/verify); "
         + "(2) same-goal continuation, repair, or edits overlapping an active plan's write scope -> `dag_control(action=\"extend\"|\"steer\", runId?)`; "
         + `(3) unrelated task while another plan runs -> check \`<omp-rails-state>\` slots (max ${MAX_CONCURRENT_PLANS} plans sharing adaptive fair-share lanes) & write scopes: `
         + "if a slot is free and write files do not overlap, launch a separate `dag_run` (pass `maxConcurrency: 1|2` for heavy builds/tests; "
@@ -141,18 +143,15 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
       + '后台未完切勿拿主会话粗读提前下最终结论；改需求用 dag_control(action="steer")（排队用 deliverAs="followUp"），已无需继续欲放弃时调 cancel（禁调 steer 催停），追加下游用 extend。';
   }
   if (run.status === "ready_to_apply") {
-    return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异、受保护文件与未核验项。"
-      + "用言简意赅、逻辑清晰的人话交代「为何需确认 + 实际改了哪些规则/配置或文件要点」（不限条数或行数、不压缩关键信息、禁露内部术语/函数/字段名；"
-      + "纯知会未测项与可选去向分节）。"
-      + "仅确认写回一条路径时同轮调 dag_apply(action=\"apply\", summary=\"...\") 传入要点；确有 2+ 可选去向时调原生 ask 点选。"
+    return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异与未核验项；"
+      + "用言简意赅、逻辑清晰的人话简述改动要点（若因受保护配置/规则或超限文件暂停，一并说清为何需确认及具体规则/配置变化；"
+      + "纯知会未测项与可选去向分节，禁露内部术语/函数/字段名），汇报后直接结束本轮等待用户回复确认写回（确有 2+ 可选去向时调原生 ask 点选）；"
       + "返回 rejected_by_user 时立即停轮告知用户，严禁重试或手动复制绕过。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {
     const intr = run.status === "paused" && run.interrupted ? "（上次因会话退出中断，可直接调 dag_control(action=\"resume\") 继续）" : "";
     const nextHint = run.status === "failed"
-      ? "若已有已通过步骤成果，首段先用人话交付核心结论，再简明说明失败原因与影响（勿藏在底部注释）；"
-        + "若系陌生外部依赖/方案卡点，先查一手文档或成熟先例（派 scout 或后台核查）核实根因再 resume/extend，勿盲目原样重试；"
-        + "仅在存在 2+ 真正互斥去向时才先铺背景再调原生 ask（选项自明带推荐理由，绝不硬凑“原样重跑”凑数项），重试仅传 stepId 调 resume 保留已通过成果。"
+      ? "若系陌生外部依赖/方案卡点，先查一手文档或成熟先例（派 scout 或后台核查）核实根因再 resume/extend，勿盲目原样重试（重试仅传 stepId 调 resume 保留已通过成果）。"
       : "已完成步骤与断点均已保留，调 dag_control(action=\"resume\") 可从断点接续；写回中断须先核对磁盘或撤回，勿重复写回。";
     return `当前阶段规程（已暂停/失败）：如实说明未完成项、原因或磁盘影响，切勿汇报已完成。${intr}${nextHint}`;
   }
@@ -182,13 +181,13 @@ export function buildStaticPlaybookBlock(
   if (!usesRailsPrompt(mode)) return null;
   const specLine = specPath ? `\n\n项目需求真源：${specPath}（后台自动核对；未拍板分叉先对齐或标 [待确认]，禁擅自脑补硬规则）。` : "";
   const capLine = capacity
-    ? `\n并发池基线：单计划最多 ${capacity.maxOuterLanes} 路步骤并行（总子代理池 ${capacity.totalSubagentPool}），独立模块按真实边界一次派齐并行 steps（勿挤成单步）。`
+    ? `\n并发池基线：单计划最多 N=${capacity.maxOuterLanes} 路步骤并行、总子代理池 P=${capacity.totalSubagentPool}（单步内层上限 M1=${computeInnerSubagentQuota(capacity, 1)}）；2+ 独立模块/写集须一次拆并行 steps[]（勿把多模块挤成单步）。`
     : "";
   const flowLine = extra?.flows?.length
     ? `\n项目声明式流程（dag_run 传 flow="<name>" 复用）：${extra.flows.map((f) => `${f.name}（${f.description.slice(0, 60)}）`).join("；")}。`
     : "";
   const brainLine = extra?.distinctBrain
-    ? "\n已绑定独立规划模型：模块边界已知时直接传并行 steps[]；仅边界未知、需先进仓深探再定拆法时省略 steps 传 replan=true。"
+    ? "\n独立规划已启用：模块边界已知时直接传并行 steps[]；边界未知需先进仓深探再拆解时可仅传 goal（传 replan=false 跳过自动重规划）。"
     : "";
   const head = `${PLAYBOOK_OPEN_TAG}\n${CORE_MODEL}\n${mode === "strict_coordinator" ? STRICT_MODE_GUIDE : RAILS_MODE_GUIDE}\n\n${ALIGN_AND_REPORT_GUIDE}`;
   return `${head}${specLine}${capLine}${flowLine}${brainLine}\n${PLAYBOOK_CLOSE_TAG}`;

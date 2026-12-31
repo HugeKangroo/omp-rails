@@ -24,7 +24,6 @@ export const hostGitBaseCommit = (run: Pick<RunState, "isGitRepo" | "workspaceDr
   if (!gitIso.hasGitRunStore(run.workspaceCacheDir)) return /^[a-f0-9]{40}$/.test(run.baseCommit) ? run.baseCommit : undefined;
   return gitIso.readGitRunMeta(run.workspaceCacheDir).hostBaseCommit;
 };
-export const hasHostGitBaseCommit = (run: Parameters<typeof hostGitBaseCommit>[0]): boolean => Boolean(hostGitBaseCommit(run));
 export const resolveRunTargetDir = (run: Pick<RunState, "cwd" | "scopeDir">): string =>
   run.scopeDir ? path.join(run.cwd, run.scopeDir) : run.cwd;
 export const toProjectRelPaths = (run: Pick<RunState, "scopeDir">, files: readonly string[]): string[] =>

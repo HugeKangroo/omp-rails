@@ -184,17 +184,13 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const preview = await invoke("preview");
       expect(preview).toContain("-user version");
       expect(preview).toContain("+replacement");
-      expect(await invoke("apply", () => false)).toContain("用户未确认");
-      expect(readFileSync(source, "utf8")).toBe("user version");
-      expect(await invoke("apply", () => {
-        writeFileSync(source, "next version");
-        return true;
-      })).toContain("确认期间");
+      writeFileSync(source, "next version");
+      expect(await invoke("apply", () => false)).toContain("已变化");
       expect(readFileSync(source, "utf8")).toBe("next version");
       expect(readFileSync(path.join(repo, "local.txt"), "utf8")).toBe("untracked");
       expect(existsSync(path.join(repo, "README.md"))).toBeFalse();
       writeFileSync(source, "user version");
-      expect(await invoke("apply")).toContain("已成功写回");
+      expect(await invoke("apply", () => false)).toContain("已成功写回");
       for (const name of names) expect(readFileSync(path.join(repo, name), "utf8")).toBe("replacement");
       expect(git("diff", "--cached")).toBe(index);
       expect(await invoke("undo")).toContain("已撤回");
@@ -3871,7 +3867,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           await sN5.discardRun();
         } else {
           expect(sN5.getRun()!.status).toBe("ready_to_apply");
-          const ctx = { cwd: n4Repo, hasUI: true, ui: { confirm: async () => { writeCfg("exit 14"); return true; } } };
+          writeCfg("exit 14");
+          const ctx = { cwd: n4Repo, hasUI: true, ui: { confirm: async () => true } };
           const res = await tools.get("dag_apply")!.execute("x", { action: "apply" }, undefined, undefined, ctx);
           expect(res.content[0].text).toContain("校验规则已变更");
           const n5Apply = sN5.applyChanges(true, approveCurrent(sN5, true));

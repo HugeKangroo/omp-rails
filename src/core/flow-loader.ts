@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { EXEC_RANK, EXT_RANK, FS_RANK, intersectCapabilityGrants, modeToCapabilityGrant, parseCapabilityGrantOverride } from "./capability-grant.ts";
-import { buildDagSteps, collectAncestorIds, parseWhenCondition } from "./dag-graph.ts";
-import { asRecord, cleanStringList, normalizeRelPath, parseNamedFrontmatter, parseWorkflowzList, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { buildDagSteps, collectAncestorIds, parseWhenCondition, stepNeedsIsolation } from "./dag-graph.ts";
+import { asRecord, cleanStringList, isSafeExistingFile, normalizeRelPath, parseNamedFrontmatter, parseWorkflowzList, parseYamlFrontmatter, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
 import type { CapabilityGrantOverride, DeliveryPolicy, StepInput, StepState } from "./types.ts";
 const WORKFLOW_EXTS = new Set([".js", ".mjs", ".ts", ".py"]);
 const SAFE_FLOW_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, STR_LIST = { elements: { type: "string" } } as const;
@@ -68,26 +68,26 @@ export function listProjectFlowSummaries(cwd: string, isProjectTrusted: boolean)
   }
   return out;
 }
+function readSafeOmpMarkdown(cwd: string, dir: "agents" | "flows", clean: string): string | null {
+  const abs = path.join(cwd, ".omp", dir, `${clean}.md`);
+  return resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || safeLstat(abs)?.isSymbolicLink() || !existsSync(abs) ? null : readFileSync(abs, "utf8");
+}
 export function agentRequestsIsolation(cwd: string, agentName: string | undefined, isProjectTrusted: boolean): boolean {
   const clean = agentName?.trim().replace(/\.md$/i, "");
-  if (!clean || !isProjectTrusted || !SAFE_FLOW_NAME_RE.test(clean)) return false;
-  const abs = path.join(cwd, ".omp", "agents", `${clean}.md`);
-  if (resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || safeLstat(abs)?.isSymbolicLink() || !existsSync(abs)) return false;
+  const text = clean && isProjectTrusted && SAFE_FLOW_NAME_RE.test(clean) ? readSafeOmpMarkdown(cwd, "agents", clean) : null;
+  if (!text) return false;
   try {
-    const fm = parseYamlFrontmatter(readFileSync(abs, "utf8"))?.frontmatter, g = fm ? parseCapabilityGrantOverride(fm.grant, cwd) : undefined;
-    return Boolean(fm && (parseWorkflowzList(fm.workflowz, fm.workflows)?.length || (g?.exec && g.exec !== "none") || (g?.delegate?.maxDepth ?? 0) >= 1 || g?.fs === "write"));
+    const fm = parseYamlFrontmatter(text)?.frontmatter, grant = fm ? parseCapabilityGrantOverride(fm.grant, cwd) : undefined;
+    return Boolean(fm && stepNeedsIsolation({ mode: "read", grant, workflowz: parseWorkflowzList(fm.workflowz, fm.workflows) }));
   } catch (err) { void err; return false; }
 }
 export function loadProjectFlowTemplate(cwd: string, flowName: string, isProjectTrusted: boolean): ParsedFlowTemplate {
   const clean = flowName.trim().replace(/\.md$/i, "");
   if (!isProjectTrusted) throw new Error(`当前项目未受信任，已拒绝加载项目自定义流程 .omp/flows/${clean}.md。`);
   if (!SAFE_FLOW_NAME_RE.test(clean)) throw new Error(`无效的流程名 "${flowName}"。`);
-  const rel = path.join(".omp", "flows", `${clean}.md`), abs = path.join(cwd, rel);
-  const safe = resolveSafeTargetRealpath(cwd, abs);
-  if (safe.escapesWorkspace || safeLstat(abs)?.isSymbolicLink() || !existsSync(abs)) {
-    throw new Error(`未找到或无法安全加载项目流程 ${normalizeRelPath(rel)}。`);
-  }
-  return parseFlowMarkdown(readFileSync(abs, "utf8"), cwd);
+  const text = readSafeOmpMarkdown(cwd, "flows", clean);
+  if (!text) throw new Error(`未找到或无法安全加载项目流程 ${normalizeRelPath(path.join(".omp", "flows", `${clean}.md`))}。`);
+  return parseFlowMarkdown(text, cwd);
 }
 type AuditPush = (severity: "error" | "warn" | "info", code: any, relPath: string, message: string, suggestion?: string) => void;
 const mutuallyExclusiveWhen = (a: StepState, b: StepState): boolean => Boolean(
@@ -121,8 +121,7 @@ function checkFlowCeilingAndOverlaps(rel: string, flow: ParsedFlowTemplate, push
 }
 function checkWorkflowRefs(cwd: string, rel: string, workflows: readonly string[] | undefined, push: AuditPush): void {
   for (const wf of workflows ?? []) {
-    const safe = resolveSafeTargetRealpath(cwd, path.resolve(cwd, wf));
-    if (safe.escapesWorkspace || !existsSync(safe.resolvedPath)) {
+    if (!isSafeExistingFile(cwd, wf)) {
       push("error", "workflow_missing", rel, `Referenced workflow script "${wf}" is missing or escapes workspace.`, "Create the script or fix the path.");
     }
   }

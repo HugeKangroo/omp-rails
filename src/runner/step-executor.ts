@@ -3,7 +3,7 @@ import { buildYieldCustomTool, classifyTurnOutcome, enrichAgentFrontmatter, prep
 import { hasExplicitExternalMutatingGrant, intersectCapabilityGrants, resolveEffectiveStepGrant } from "../core/capability-grant.ts";
 import { isStepRetryable } from "../core/dag-graph.ts";
 import { REPLAN_OUTPUT_SCHEMA } from "../core/flow-loader.ts";
-import { isLocalUri, resolveSafeTargetRealpath, stripUriSelectors } from "../core/paths.ts";
+import { asRecord, isLocalUri, mergedWorkflowz, resolveSafeTargetRealpath, stripUriSelectors } from "../core/paths.ts";
 import { evaluateToolPolicy, readBundledAgents, resolveReadOnlyAgentNames } from "../core/policy.ts";
 import { addUsage, getOmpSettings, isModelCoolingDown, isModelInfraError, markModelUnavailable, modelIdentity, resetModelAvailabilityCache, ZERO_USAGE } from "../core/settings.ts";
 import { createToolLifecycleTracker, extractContentText, isToolAllowedByGrant, isToolAllowedInMode, isUnexecutedToolResult,
@@ -149,7 +149,7 @@ function buildChildModeGuardExtension(
       return undefined;
     });
     childPi.on("tool_result", (ev: any) => {
-      const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+      const details = asRecord(ev?.details) ?? undefined;
       const rawName = String(ev?.toolName ?? ""), callId = normalizeCallId(ev?.toolCallId);
       if (rawName.toLowerCase() === "task") releaseInnerLease(innerLeases, callId);
       if (!isUnexecutedToolResult(details) && ev?.isError !== true && rawName.toLowerCase() === "read" && !ev?.input?.rev) {
@@ -215,11 +215,10 @@ function createSharedChildSessionManager(pi: any, hostCtx: any, workDir: string,
   }
   return inMem;
 }
-const hasList = (a?: readonly string[], b?: readonly string[]): boolean => Boolean(a?.length || b?.length);
 const computeRuntimeFlags = (input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, grant: CapabilityGrant, repairLock: boolean) => {
   const allowReviewDelegate = Boolean(agentSpec?.grant?.delegate?.maxDepth);
   const fullOmp = input.isProjectTrusted && input.noContextFiles !== true && (grant.external !== "none" || grant.fs === "write" || Boolean(agentSpec?.mcp?.length));
-  const hasWf = hasList(agentSpec?.workflowz, agentSpec?.workflows) || hasList(input.step.workflowz, input.step.workflows);
+  const hasWf = mergedWorkflowz(agentSpec, input.step).length > 0;
   const enableWorkflowz = input.isProjectTrusted && !repairLock && ((grant.delegate?.maxDepth ?? 0) >= 1 || (hasWf && grant.exec !== "none"))
     && (input.noContextFiles !== true || allowReviewDelegate);
   const wantsLsp = grant.fs === "write" || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp") || input.step.requiredTools?.includes("lsp"));
@@ -258,7 +257,7 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
     ? (agentSpec?.grant ? intersectCapabilityGrants(input.grant, agentSpec.grant, roAgents) : input.grant)
     : resolveEffectiveStepGrant({
         pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted,
-        step: effectiveInput.step, runGrant: input.runGrant, agentGrant: agentSpec?.grant, hasWorkflowz: hasList(agentSpec?.workflowz, agentSpec?.workflows),
+        step: effectiveInput.step, runGrant: input.runGrant, agentGrant: agentSpec?.grant, hasWorkflowz: mergedWorkflowz(agentSpec).length > 0,
         readOnlyRepair: repairLock, immutablePaths: input.immutablePaths, readOnlyAgents: roAgents, isolatedWorkspace,
       });
   const effectiveGrant = !isolatedWorkspace && effectiveInput.step.mode === "read"
@@ -309,9 +308,9 @@ async function openAndRunAttempt(
     yieldTool = buildYieldCustomTool(input.pi, effectiveOutputSchema);
     const customTools = [...(allowDecision ? [buildNeedDecisionTool((req) => { decision = req; safeAbortChild(); })] : []), ...(yieldTool ? [yieldTool] : [])];
     const inMem = createSharedChildSessionManager(input.pi, input.hostCtx, input.workDir, input.localArtifactsDir);
-    const promptAgent = agentSpec
-      ? { ...agentSpec, systemPrompt: method.profile, output: effectiveOutputSchema, workflowz: method.workflowz, workflows: method.workflowz }
-      : (method.workflowz.length ? { name: "step", workflowz: method.workflowz, workflows: method.workflowz } : null);
+    const userOutput = input.noContextFiles || input.step.kind === "replan" ? undefined : (input.step.output ?? method.output);
+    const promptAgent = agentSpec ? { ...agentSpec, systemPrompt: method.profile, output: userOutput, workflowz: method.workflowz, workflows: method.workflowz }
+      : (method.workflowz.length || userOutput !== undefined ? { name: "step", output: userOutput, workflowz: method.workflowz, workflows: method.workflowz } : null);
     const stepPromptBlock = await buildStepSystemPrompt({ ...effectiveInput, grant: effectiveGrant }, promptAgent);
     const created = await withChildReentryGuard<any>(() => input.pi.pi.createAgentSession({
       cwd: input.workDir, ...identity, taskDepth: 1, modelRegistry: input.hostCtx?.modelRegistry,
@@ -320,7 +319,7 @@ async function openAndRunAttempt(
       hasUI: false, autoApprove: true, memoryEnabled: false, bindProcessState: false, noContextFiles: input.noContextFiles === true,
       enableLsp, skills: method.skills, promptTemplates: [], slashCommands: [],
       ...(fullOmp ? {} : { disableExtensionDiscovery: true, preloadedCustomToolPaths: [] }),
-      systemPrompt: (base: unknown) => reconcileChildSystemPrompt(base, effectiveInput.settings.mode, effectiveInput.step.mode, stepPromptBlock, effectiveInput.noContextFiles === true),
+      systemPrompt: (base: unknown) => reconcileChildSystemPrompt(base, effectiveInput.settings.mode, effectiveInput.step.mode, stepPromptBlock, input.noContextFiles === true, effectiveGrant),
       customTools,
       preloadedPreparedExtensions: [{ path: "<omp-rails-guard>", resolvedPath: "<omp-rails-guard>", factory: guardExtension, error: null }],
     }));

@@ -21,13 +21,12 @@ Keep unrelated working-tree changes outside the task. Never write unverified ass
 3. Keep ordinary documentation edits scoped strictly to the affected docs; exclude unrelated source, tests, `AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/agents/**`, `.omp/skills/**`, and `.omp/plugin-overrides.json` unless the user explicitly approves them.
 4. Make the smallest factual edit. Verify changed examples and relative links, then report edited paths with supporting evidence.
 
-## Mode B · Protected Governance & Spec Proposal (`AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/agents/**`, `.omp/skills/**`, `.omp/plugin-overrides.json`)
+## Mode B · Protected Governance & Spec Changes (`AGENTS.md`, `CLAUDE.md`, `SPEC.md`, `docs/SPEC.md`, `docs/spec/**`, `.omp/**`)
 
-Use proposal-only review for every protected instruction, intent-spec, agent/skill, or override file.
-- For `SPEC.md` / `docs/SPEC.md`: keep only human-aligned goals, non-goals, observable behavior & acceptance criteria, global invariants, status (`verified` vs `planned`), and brief decision changelog (no implementation `How` details; rely on Git history for versioning, never `v1.md`/`v2.md` duplicates; once > ~300 lines, keep the top `SPEC.md` as a thin goals/invariants/module index linking `docs/spec/<domain>.md`).
-- For `AGENTS.md` / `CLAUDE.md`: propose an instruction only when it applies across future tasks and is backed by a verified file path, script, or command output.
-- Revise, merge, or prune existing instructions first; keep one-off findings in the task report.
-- Present the smallest unified diff via `dag_apply(action="preview")` or in chat with concrete evidence. Wait for explicit user approval before applying.
+All protected paths forbid direct main-session edits and always require isolated `dag_run` verification + independent blind review:
+- For `SPEC.md` / `docs/SPEC.md`: keep only human-aligned goals, non-goals, observable behavior & acceptance criteria, global invariants, status (`verified` vs `planned`), and brief decision changelog (no implementation `How` details; mark unconfirmed forks `[待确认]`, never bake open guesses into hard rules; split `>300`-line monoliths into a thin `SPEC.md` index + `docs/spec/<domain>.md`).
+- For `AGENTS.md` / `CLAUDE.md`: add or revise a rule only when it applies across future tasks and is backed by verified paths, scripts, or command outputs; prune redundant rules first.
+- **Delivery tier**: `.omp/skills/**`, `.omp/agents/**`, `.omp/flows/**`, `.omp/workflowz/**` and user-requested `AGENTS.md`/`CLAUDE.md`/`SPEC.md` edits (pass `authorizedProtectedPaths` in `dag_run`) auto-apply after blind review — explain every changed rule and default assumption at the start of your reply. Hard-approval configs (`.omp/plugin-overrides.json`, `.omp/model-instructions/**`, custom `requireApproval: true`, or rule-alias symlinks) and unrequested proposals pause at `ready_to_apply`: run `dag_apply(action="preview")`, explain the diff & reason plainly, and end your turn to wait for user confirmation before applying.
 
 ## Mode C · Controlled Project Bootstrap & Health Remediation
 

@@ -1,8 +1,8 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat } from "./paths.ts";
+import { asRecord, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, readSortedDirEntries, resolveSafeTargetRealpath, safeLstat, TOOLCHAIN_CACHE_DIRS } from "./paths.ts";
 import { forEachProjectOverride, readPluginOverrideSettings } from "./settings.ts";
 import type { CapabilityGrantOverride } from "./types.ts";
-const INSTRUCTION_BASENAMES = ["agents.md", "claude.md"] as const;
 interface DocSyncRule { when: readonly string[]; docs: readonly string[]; label?: string; requireApproval?: boolean; }
 export interface GovernanceHighlight {
   sensitiveFiles: string[]; sensitiveLinks?: string[]; hardApprovalFiles?: string[];
@@ -10,25 +10,19 @@ export interface GovernanceHighlight {
 }
 interface GovernanceSymlinkEntry { linkRel: string; targetRel: string; isDir: boolean; }
 const SPEC_CANDIDATES = ["SPEC.md", "docs/SPEC.md", "spec.md", "docs/spec.md"] as const;
-const PROTECTED_SYMLINK_CANDIDATES: readonly { rel: string; isDir: boolean }[] = [
-  { rel: ".omp/skills", isDir: true }, { rel: ".omp/agents", isDir: true },
-  { rel: ".omp/flows", isDir: true }, { rel: ".omp/workflowz", isDir: true }, { rel: ".omp/workflows", isDir: true },
-  { rel: ".omp/model-instructions", isDir: true }, { rel: ".omp/plugin-overrides.json", isDir: false },
-  { rel: "AGENTS.md", isDir: false }, { rel: "CLAUDE.md", isDir: false }, { rel: "SPEC.md", isDir: false },
-  { rel: "docs/SPEC.md", isDir: false }, { rel: "docs/spec", isDir: true }, { rel: "spec.md", isDir: false }, { rel: "docs/spec.md", isDir: false },
-];
-const SKIP_SCAN_DIRS = new Set([".git", "node_modules", ".omp-rails", "dist", "build", "coverage", ".next", "target", ".venv", "venv", "data", "__pycache__"]);
+const PROTECTED_SYMLINK_RELS = [
+  ".omp/skills", ".omp/agents", ".omp/flows", ".omp/workflowz", ".omp/workflows",
+  ".omp/model-instructions", ".omp/plugin-overrides.json", "AGENTS.md", "CLAUDE.md", "docs/spec", ...SPEC_CANDIDATES,
+] as const;
+const PROTECTED_SYMLINK_CANDIDATES = PROTECTED_SYMLINK_RELS.map((rel) => ({ rel, isDir: !/\.(?:md|json)$/.test(rel) }));
+const SKIP_SCAN_DIRS = new Set([".git", ".omp-rails", "dist", "build", "target", ".venv", "venv", "data", ...TOOLCHAIN_CACHE_DIRS]);
 const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**", "**/*schema*.ts", "**/*tools*.ts", "**/*cli*.ts"];
 const ORDINARY_DOCS = ["README.md", "docs/**"];
 const NON_TRIGGERS = [...ORDINARY_DOCS, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
-function isInstructionBasename(relPath: string): boolean {
-  const base = path.posix.basename(normalizeRelPath(relPath)).toLowerCase();
-  return INSTRUCTION_BASENAMES.includes(base as (typeof INSTRUCTION_BASENAMES)[number]);
-}
-export function isSpecDocPath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return norm === "spec.md" || norm === "docs/spec.md" || norm === "docs/spec" || norm.startsWith("docs/spec/");
-}
+const isInstructionBasename = (relPath: string): boolean => /^(?:agents|claude)\.md$/i.test(path.posix.basename(normalizeRelPath(relPath)));
+const normGovPath = (relPath: string): string => normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
+export const isSpecDocPath = (relPath: string): boolean =>
+  /^(?:(?:docs\/)?spec\.md$|docs\/spec(?:\/|$))/.test(normGovPath(relPath));
 export function findProjectSpecPath(cwd: string): string | null {
   for (const rel of SPEC_CANDIDATES) {
     const abs = path.join(cwd, rel);
@@ -38,18 +32,15 @@ export function findProjectSpecPath(cwd: string): string | null {
   }
   return null;
 }
-export function isRuleOrSpecDocPath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return Boolean(norm) && (isInstructionBasename(norm) || isSpecDocPath(norm));
-}
-export function isHardApprovalGovernancePath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return /(?:^|\/)\.omp\/model-instructions(?:\/|$)/.test(norm) || /(?:^|\/)\.omp\/plugin-overrides\.json$/.test(norm);
-}
-export function isGovernanceSensitivePath(relPath: string): boolean {
-  const norm = normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-  return Boolean(norm) && (isRuleOrSpecDocPath(norm) || isHardApprovalGovernancePath(norm) || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(norm));
-}
+export const isRuleOrSpecDocPath = (relPath: string): boolean =>
+  isInstructionBasename(normGovPath(relPath)) || isSpecDocPath(relPath);
+export const isHardApprovalGovernancePath = (relPath: string): boolean =>
+  /(?:^|\/)\.omp\/(?:model-instructions(?:\/|$)|plugin-overrides\.json$)/.test(normGovPath(relPath));
+export const isGovernanceSensitivePath = (relPath: string): boolean => {
+  const n = normGovPath(relPath);
+  return isRuleOrSpecDocPath(n) || isHardApprovalGovernancePath(n)
+    || /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(n);
+};
 function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   if (!text) return false;
   if (isInstructionBasename(normPath)) {
@@ -60,31 +51,53 @@ function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   return /(?:^|[^.\w/-])spec\.md\b|docs\/spec(?:\/|\b)/i.test(text)
     || /(?:^|[\s「『"'(（`])SPEC(?:$|[\s」』"')）`、，。:：;；§/])/.test(text);
 }
-export function collectAutoApplyApprovalHolds(input: {
+interface GovernanceAuthInput {
   cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean;
   governance?: GovernanceHighlight; planTexts?: readonly string[]; writeStepTexts?: readonly string[];
   authorizedProtectedPaths?: readonly string[]; rules?: readonly DocSyncRule[] | null;
-}): string[] {
+}
+const isAuthorizedRuleOrSpec = (file: string, planTexts: readonly string[], stepTexts: readonly string[]): boolean =>
+  planTexts.some((t) => mentionsPlannedRuleOrSpec(t, file)) && stepTexts.some((t) => mentionsPlannedRuleOrSpec(t, file));
+export function isHardOrRuleLinkMapping(mapping: string, hardPath?: (rel: string) => boolean): boolean {
+  const [lhs = "", rhs = ""] = mapping.replace(/（候选）$/, "").split(" -> ");
+  const isHard = hardPath ?? isHardApprovalGovernancePath;
+  return isHard(lhs) || isHard(rhs) || isRuleOrSpecDocPath(lhs) || isRuleOrSpecDocPath(rhs);
+}
+export function collectUnauthorizedGovernanceEdits(input: GovernanceAuthInput): string[] {
   const gov = input.governance ?? inspectChangedGovernance(input);
-  const holds = new Set<string>([...(gov.sensitiveLinks ?? []), ...(gov.hardApprovalFiles ?? [])]);
   const authGlobs = normalizeImmutablePatterns(input.configCwd ?? input.cwd, input.authorizedProtectedPaths);
+  const planTexts = input.planTexts ?? [], stepTexts = input.writeStepTexts ?? [], all = [...planTexts, ...stepTexts];
+  const unauthorized = new Set<string>();
   for (const file of gov.sensitiveFiles) {
-    if (holds.has(file) || !isRuleOrSpecDocPath(file)) continue;
     if (authGlobs.length && matchesGlobList(file, authGlobs)) continue;
-    const inRun = (input.planTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
-    const inStep = (input.writeStepTexts ?? []).some((t) => mentionsPlannedRuleOrSpec(t, file));
-    if (!(inRun && inStep)) holds.add(file);
+    if (isHardApprovalGovernancePath(file)) {
+      const kw = file.toLowerCase().includes("plugin-overrides.json") ? "plugin-overrides.json" : "model-instructions";
+      if (!all.some((t) => t.toLowerCase().includes(kw))) unauthorized.add(file);
+    } else if (isRuleOrSpecDocPath(file)) {
+      if (!isAuthorizedRuleOrSpec(file, planTexts, stepTexts)) unauthorized.add(file);
+    } else if (gov.hardApprovalFiles?.includes(file)) {
+      const hit = (gov.sensitiveLinks ?? []).find((m) => m.includes(file));
+      const src = hit ? hit.replace(/（候选）$/, "").split(" -> ")[0] || file : file;
+      const planned = (authGlobs.length && matchesGlobList(src, authGlobs))
+        || (planTexts.some((t) => mentionsPlannedRuleOrSpec(t, src))
+          && stepTexts.some((t) => mentionsPlannedRuleOrSpec(t, src) || t.toLowerCase().includes(file.toLowerCase())));
+      if (hit && isHardOrRuleLinkMapping(hit, () => false) && !planned) unauthorized.add(file);
+    }
   }
-  return [...holds].sort();
+  return [...unauthorized].sort();
+}
+export function collectAutoApplyApprovalHolds(input: GovernanceAuthInput): string[] {
+  const gov = input.governance ?? inspectChangedGovernance(input);
+  const links = (gov.sensitiveLinks ?? []).filter((m) => isHardOrRuleLinkMapping(m));
+  return [...new Set([...links, ...(gov.hardApprovalFiles ?? []), ...collectUnauthorizedGovernanceEdits({ ...input, governance: gov })])].sort();
 }
 export function normalizeImmutablePatterns(cwd: string, raw?: readonly unknown[]): string[] {
   if (!raw?.length) return [];
   return [...new Set(raw.map((x) => normalizeSafeGlobPattern(x, cwd)).filter((x): x is string => x !== null))];
 }
 function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  if (!Array.isArray(rec.when) || !Array.isArray(rec.docs)) return null;
+  const rec = asRecord(raw);
+  if (!rec || !Array.isArray(rec.when) || !Array.isArray(rec.docs)) return null;
   const when = normalizeImmutablePatterns(cwd, rec.when), docs = normalizeImmutablePatterns(cwd, rec.docs);
   if (!when.length || !docs.length) return null;
   return {
@@ -112,37 +125,51 @@ export function loadProjectImmutablePaths(cwd: string, isProjectTrusted: boolean
 export function resolveEffectiveImmutablePaths(cwd: string, isProjectTrusted: boolean, runPatterns?: readonly string[]): string[] {
   return [...new Set([...loadProjectImmutablePaths(cwd, isProjectTrusted), ...normalizeImmutablePatterns(cwd, runPatterns)])];
 }
-export function findImmutableViolations(changedFiles: readonly string[], patterns: readonly string[], scopeDir?: string): string[] {
-  if (!patterns.length || !changedFiles.length) return [];
+export function extractDeterministicApprovalFacts(rootDir: string, holdFiles: readonly string[], unrestorableFiles: readonly string[]): string[] {
+  const lines: string[] = [];
+  for (const rel of holdFiles) {
+    const abs = path.join(rootDir, rel);
+    if (rel.toLowerCase().endsWith(".omp/plugin-overrides.json")) {
+      const s = readPluginOverrideSettings(abs).section;
+      if (!s) continue;
+      const keys = Object.keys(s);
+      if (keys.length) lines.push(`配置键：${keys.join(", ")}`);
+      for (const c of (Array.isArray(s.fastVerifyCommands) ? s.fastVerifyCommands : []).slice(0, 6)) {
+        if (c && typeof c === "object" && "command" in c) lines.push(`校验命令 ${(c as { id?: string }).id ?? "?"} → ${(c as { command: string }).command}`);
+      }
+      const rules = Array.isArray(s.docSyncRules) ? s.docSyncRules.filter((r: any) => r?.requireApproval) : [];
+      if (rules.length) lines.push(`需确认规则：${rules.map((r: any) => (r.docs ?? []).join("/")).join(", ")}`);
+      if (Array.isArray(s.immutablePaths) && s.immutablePaths.length) lines.push(`冻结只读：${s.immutablePaths.join(", ")}`);
+    } else if (safeLstat(abs, true)?.isFile()) {
+      try { lines.push(`${rel}：${readFileSync(abs, "utf8").split(/\r?\n/).length} 行`); } catch { lines.push(`${rel}：已变更`); }
+    }
+  }
+  for (const rel of unrestorableFiles) {
+    const st = safeLstat(path.join(rootDir, rel), true);
+    if (st) lines.push(`${rel}：${(st.size / 1024 ** 2).toFixed(1)} MB（无法自动撤回）`);
+  }
+  return lines;
+}
+function filterScopedGlobMatches(changedFiles: readonly string[], patterns: readonly string[], scopeDir: string | undefined, keepMatching: boolean): string[] {
+  if (!changedFiles.length) return [];
   const pfx = scopeDir ? `${normalizeRelPath(scopeDir).replace(/\/+$/, "")}/` : "";
   const hits: string[] = [];
   for (const file of changedFiles) {
     const norm = normalizeRelPath(file);
     if (!norm) continue;
     const stripped = pfx && norm.startsWith(pfx) ? norm.slice(pfx.length) : norm;
-    if (matchesGlobList(norm, patterns) || (stripped !== norm && matchesGlobList(stripped, patterns))) hits.push(norm);
+    const matched = patterns.length > 0 && (matchesGlobList(norm, patterns) || (stripped !== norm && matchesGlobList(stripped, patterns)));
+    if (matched === keepMatching) hits.push(norm);
   }
   return [...new Set(hits)].sort();
 }
-export function collectRunImmutableViolations(
-  configCwd: string, isProjectTrusted: boolean, runPatterns: readonly string[] | undefined,
-  projectRelFiles: readonly string[], scopeDir?: string,
-): string[] {
-  return findImmutableViolations(projectRelFiles, resolveEffectiveImmutablePaths(configCwd, isProjectTrusted, runPatterns), scopeDir);
-}
-export function findWritablePathViolations(changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string): string[] {
-  if (writablePatterns === undefined || !changedFiles.length) return [];
-  const pfx = scopeDir ? `${normalizeRelPath(scopeDir).replace(/\/+$/, "")}/` : "";
-  const hits: string[] = [];
-  for (const file of changedFiles) {
-    const norm = normalizeRelPath(file);
-    if (!norm) continue;
-    const stripped = pfx && norm.startsWith(pfx) ? norm.slice(pfx.length) : norm;
-    const ok = writablePatterns.length > 0 && (matchesGlobList(norm, writablePatterns) || (stripped !== norm && matchesGlobList(stripped, writablePatterns)));
-    if (!ok) hits.push(norm);
-  }
-  return [...new Set(hits)].sort();
-}
+export const findImmutableViolations = (changedFiles: readonly string[], patterns: readonly string[], scopeDir?: string): string[] =>
+  patterns.length ? filterScopedGlobMatches(changedFiles, patterns, scopeDir, true) : [];
+export const collectRunImmutableViolations = (
+  configCwd: string, isProjectTrusted: boolean, runPatterns: readonly string[] | undefined, projectRelFiles: readonly string[], scopeDir?: string,
+): string[] => findImmutableViolations(projectRelFiles, resolveEffectiveImmutablePaths(configCwd, isProjectTrusted, runPatterns), scopeDir);
+export const findWritablePathViolations = (changedFiles: readonly string[], writablePatterns: readonly string[] | undefined, scopeDir?: string): string[] =>
+  writablePatterns === undefined ? [] : filterScopedGlobMatches(changedFiles, writablePatterns, scopeDir, false);
 export function collectStepPathViolations(input: {
   configCwd: string; isProjectTrusted: boolean; runImmutablePaths?: readonly string[];
   stepGrant?: CapabilityGrantOverride; runGrant?: CapabilityGrantOverride;
@@ -156,7 +183,6 @@ export function collectStepPathViolations(input: {
   const immutable = findImmutableViolations(input.projectRelFiles, immPatterns, input.scopeDir);
   const wp = input.stepGrant?.writablePaths ?? input.runGrant?.writablePaths;
   const outOfWritable = wp === undefined ? [] : findWritablePathViolations(input.projectRelFiles, normalizeImmutablePatterns(input.configCwd, wp), input.scopeDir);
-  if (wp !== undefined && wp.length === 0) return { immutable, outOfWritable: findWritablePathViolations(input.projectRelFiles, [], input.scopeDir) };
   return { immutable, outOfWritable };
 }
 export function loadProjectDocSyncRules(cwd: string, isProjectTrusted: boolean, onWarning?: (msg: string) => void): DocSyncRule[] | undefined {
@@ -232,7 +258,8 @@ export function collectSensitiveGovernance(
       }
       if (!escapesWorkspace && !protectedPath(rel) && !protectedPath(relPath) && !mappings.size) continue;
       sensitive.add(file);
-      if (escapesWorkspace || hardPath(rel) || hardPath(relPath) || mappings.size) hardApproval.add(file);
+      const hardAlias = [...mappings].some((m) => isHardOrRuleLinkMapping(m, hardPath));
+      if (escapesWorkspace || hardPath(rel) || hardPath(relPath) || hardAlias) hardApproval.add(file);
       if (relPath !== rel) mappings.add(`${file} -> ${prefix}${relPath}`);
       for (const mapping of mappings) {
         if (!linkHits.has(mapping)) linkHits.add(dir === cwd ? mapping : `${mapping}（候选）`);

@@ -147,14 +147,19 @@ async function invokeWorkerTurn(
   if (!readOnlyRepair || !step.basisBrief) step.basisBrief = briefVersion(run, step);
   const parentAgentId = lane?.agentHubId ?? step.agentHubId;
   const immutablePaths = resolveEffectiveImmutablePaths(run.launchCwd ?? run.cwd, runtime.isProjectTrusted, run.immutablePaths);
-  const innerSubagentQuota = computeInnerSubagentQuota(
-    resolveHostPoolBudget(runtime.pi, effectiveSettings.parallelism, runtime.hostCtx?.model),
-    activeOuterLanes, getActiveInnerSubagentCount(),
-  );
+  const poolBudget = resolveHostPoolBudget(runtime.pi, effectiveSettings.parallelism, runtime.hostCtx?.model);
+  const innerSubagentQuota = computeInnerSubagentQuota(poolBudget, activeOuterLanes, getActiveInnerSubagentCount());
+  const flowPoolBudget = step.kind === "replan" ? {
+    availableOuterLanes: Math.max(1, poolBudget.maxOuterLanes - Math.max(0, activeOuterLanes - 1)),
+    maxOuterLanes: poolBudget.maxOuterLanes, totalSubagentPool: poolBudget.totalSubagentPool,
+    singleStepInner: computeInnerSubagentQuota(poolBudget, 1),
+    fourStepInner: computeInnerSubagentQuota(poolBudget, Math.min(4, poolBudget.maxOuterLanes)),
+  } : undefined;
   const shared = {
     step, workDir, repoRoot: run.cwd, launchCwd: run.launchCwd, upstreamSummaries: upstreamEvidence(run, step), changes: changesSince(run, step),
     ...(parentAgentId ? { parentAgentId } : {}), ...(run.sessionId ? { rootSessionId: run.sessionId } : {}),
-    ...(immutablePaths.length ? { immutablePaths } : {}), ...(run.grant ? { runGrant: run.grant } : {}), ...planContext(run, step), localArtifactsDir, innerSubagentQuota,
+    ...(immutablePaths.length ? { immutablePaths } : {}), ...(run.grant ? { runGrant: run.grant } : {}), ...planContext(run, step), localArtifactsDir,
+    innerSubagentQuota, ...(flowPoolBudget ? { flowPoolBudget } : {}),
     repairFeedback: step.repair?.feedback, ...(readOnlyRepair ? { readOnlyRepair } : {}), escalateModel, signal,
     onActivity: lane?.setActivity, onMessage: lane?.appendMessage, onRegisterSteer, onExternalSideEffect,
     onDirectUserSteer: (text: string) => {

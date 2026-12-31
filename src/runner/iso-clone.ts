@@ -4,12 +4,10 @@ import { chmodSync, constants, copyFileSync, existsSync, mkdirSync, readdirSync,
 import { homedir } from "node:os";
 import path from "node:path";
 import { hasSymlinkAncestor, matchesGlobList, normalizeRelPath, parentEscapesWorkspace, pruneEmptyParents, readOptionalText,
-  readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree } from "../core/paths.ts";
+  readSortedDirEntries, resolveSafeTargetRealpath, SAFE_RUN_ID_RE, safeLstat, safeRealpath, safeRemoveTree, shortHash } from "../core/paths.ts";
 import { readJsonRecord } from "../core/settings.ts";
-const SKIP_BRIDGE_NAMES = new Set([
-  ".git", ".omp-rails", ".omp-enhance", "__pycache__", ".pytest_cache",
-  ".mypy_cache", ".ruff_cache", ".turbo", ".parcel-cache", "coverage",
-]);
+import { TOOLCHAIN_CACHE_DIRS } from "./worktree.ts";
+const SKIP_BRIDGE_NAMES = new Set([".git", ".omp-rails", ".omp-enhance", ...TOOLCHAIN_CACHE_DIRS]);
 const SMALL_BRIDGE_FILE_BYTES = 16 * 1024 * 1024, MAX_BRIDGE_ENTRIES = 4_096, MAX_BRIDGE_DIR_CHILDREN = 2_048;
 export const SECRET_BRIDGE_RE = /(?:^|\/)\.env(?:\..+)?$|\.(?:env|pem|key)$/i;
 export interface WorkspaceBridgeOptions { stripSecrets?: boolean; }
@@ -103,10 +101,10 @@ export function resolveWorkspaceTargetRoot(cwd: string, scopeDir?: string): { ok
   return { ok: true, root: realTarget, ...(scopeRel ? { scopeRel } : {}) };
 }
 export function resolveCowProjectCacheBase(targetRoot: string): string {
-  const realTarget = safeRealpath(targetRoot);
-  const hash = new Bun.CryptoHasher("sha256").update(realTarget).digest("hex").slice(0, 12);
+  const hash = shortHash(safeRealpath(targetRoot), 12);
   const override = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR?.trim();
   if (override) return path.join(safeRealpath(path.resolve(override)), hash);
+  const realTarget = safeRealpath(targetRoot);
   if (process.platform === "win32") {
     const tRoot = path.parse(realTarget).root.toLowerCase();
     if (tRoot && tRoot !== path.parse(homedir()).root.toLowerCase()) return path.join(path.parse(realTarget).root, ".omp-rails-cache", hash);

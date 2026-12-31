@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { isValidVerifyCommand } from "../core/dag-graph.ts";
-import { isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern } from "../core/paths.ts";
+import { asRecord, isProtectedRepoRelPath, matchesGlobList, normalizeRelPath, normalizeSafeGlobPattern, shortHash } from "../core/paths.ts";
 import { forEachProjectOverride, readPluginOverrideSettings } from "../core/settings.ts";
 import { cleanToolResultText } from "../core/tool-observation.ts";
 import type { StepVerifyEntry } from "../core/types.ts";
@@ -22,9 +22,9 @@ function parseRuleList(raw: unknown, normalize: (item: unknown) => string | null
   return normalized.every((item): item is string => Boolean(item)) ? [...new Set(normalized)] : null;
 }
 function parseRule(raw: unknown, index: number, cwd: string): FastVerifyRule | null {
-  if (typeof raw === "string") raw = { command: raw };
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>, command = typeof rec.command === "string" ? rec.command.trim() : "";
+  const rec = asRecord(typeof raw === "string" ? { command: raw } : raw);
+  if (!rec) return null;
+  const command = typeof rec.command === "string" ? rec.command.trim() : "";
   if (!isValidVerifyCommand(command)) return null;
   const when = parseRuleList(rec.when, (item) => normalizeSafeGlobPattern(item, cwd));
   const inputs = parseRuleList(rec.inputs, normalizeInputPath, 32);
@@ -138,8 +138,7 @@ export function snapshotVerifyConfig(configCwd: string, isProjectTrusted: boolea
     rules: loaded.rules.map((r) => ({ id: r.id, c: r.command, w: r.when ?? null, i: r.inputs ?? null, t: r.timeoutSec })),
     extra: orderedCommands(extraCommands),
   });
-  const hash = new Bun.CryptoHasher("sha256").update(payload).digest("hex").slice(0, 16);
-  return { hash, rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}) };
+  return { hash: shortHash(payload, 16), rules: loaded.rules, ...(loaded.error ? { error: loaded.error } : {}) };
 }
 export const computeVerifyConfigHash = (...args: Parameters<typeof snapshotVerifyConfig>) => snapshotVerifyConfig(...args).hash;
 export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: Array<{ rule: FastVerifyRule; cwd: string }>; failed?: FastVerifyFailure } {

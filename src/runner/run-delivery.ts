@@ -1,10 +1,11 @@
 import { resolveDeliverableWriteSteps } from "../core/dag-graph.ts";
-import { collectAutoApplyApprovalHolds, collectRunImmutableViolations, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
-import { parentEscapesWorkspace, readOptionalText, resolveSafeScopeDir } from "../core/paths.ts";
+import { collectAutoApplyApprovalHolds, collectRunImmutableViolations, extractDeterministicApprovalFacts, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
+import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
 import { errText, type RunState, type StepState } from "../core/types.ts";
 import { hasVerifiedCommands } from "./fast-verify.ts";
 import { capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fingerprintsEqual, listUnrestorableUndoFiles, MAX_VERIFIED_HASH_BYTES,
   readUndoRecordRaw, restoreLastApplyUndo, rollbackPreApplyUndoRecord, saveApplyUndoRecord, type RestoreUndoResult } from "./fs-diff.ts";
+import { buildRunGovernanceAuthInput } from "./reports.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, markUnsatisfiableRunSteps, projectSafeRunStatus } from "./run-store.ts";
 import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
 import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
@@ -12,7 +13,7 @@ import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPla
 import type { SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
-export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; }
+export interface ApplyPreviewResult { run: RunState; preview: CandidatePreview | null; governance: GovernanceHighlight; unrestorableFiles: string[]; approvalHolds: string[]; approvalFacts: string[]; }
 export interface ApprovedApplyTarget {
   runId: string; revision: number; baseCommit?: string; candidateCommit?: string;
   verifiedConfigHash?: string; changedFiles: readonly string[]; unrestorableFiles?: readonly string[]; sensitiveKey?: string;
@@ -27,7 +28,7 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
   };
 }
 const cowUndoCapForRun = (run: RunState): number =>
-  workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : (!workspace.hasHostGitBaseCommit(run) ? COPY_MAX_BYTES : 0);
+  workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : (!workspace.hostGitBaseCommit(run) ? COPY_MAX_BYTES : 0);
 function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
   if (!run.candidateCommit) return inspect();
   const copy = workspace.createInternalWorkspace(run, "clean", run.candidateCommit, "preview");
@@ -165,7 +166,10 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, o
     const unrestorableFiles = rawPreview?.changedFiles.length
       ? workspace.toProjectRelPaths(run, listUnrestorableUndoFiles(targetDir, rawPreview.changedFiles, workspace.hostGitBaseCommit(run), { cowUndoCapBytes: cowUndoCapForRun(run), candidateDir }))
       : [];
-    return { run, preview, governance, unrestorableFiles };
+    const approvalHolds = collectRunApprovalHolds(run, isProjectTrusted, projectRelFiles, candidateDir, governance);
+    const approvalFacts = approvalHolds.length || unrestorableFiles.length
+      ? extractDeterministicApprovalFacts(candidateDir ?? targetDir, approvalHolds, unrestorableFiles) : [];
+    return { run, preview, governance, unrestorableFiles, approvalHolds, approvalFacts };
   });
 }
 export function isValidApprovedTarget(approved: unknown): approved is ApprovedApplyTarget {
@@ -245,15 +249,8 @@ function finalizeApply(run: RunState, undo: ReturnType<typeof prepareUndo>, appl
   }
   return { error, appliedFiles: workspace.toProjectRelPaths(run, written), shouldCleanup: !error && applied.ok && !unknown.length };
 }
-function collectRunApprovalHolds(run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight): string[] {
-  const brief = (run.userBrief ?? readOptionalText(run.userBriefPath, run.localArtifactsDir) ?? "").trim();
-  return collectAutoApplyApprovalHolds({
-    cwd: run.cwd, configCwd: run.launchCwd, scopeDir: run.scopeDir, inspectRoot: candidateDir,
-    changedFiles, isProjectTrusted, governance, planTexts: brief ? [brief] : [],
-    authorizedProtectedPaths: run.authorizedProtectedPaths,
-    writeStepTexts: passedWriteSteps(run).map((s) => [s.title, s.goal, s.instructions, ...(s.acceptance ?? [])].filter(Boolean).join("\n")),
-  });
-}
+const collectRunApprovalHolds = (run: RunState, isProjectTrusted: boolean, changedFiles: readonly string[], candidateDir?: string, governance?: GovernanceHighlight): string[] =>
+  collectAutoApplyApprovalHolds(buildRunGovernanceAuthInput(run, isProjectTrusted, passedWriteSteps(run), changedFiles, candidateDir, governance));
 function checkPatchApproval(
   run: RunState, isProjectTrusted: boolean, approved: ApprovedApplyTarget, canAutoApply?: () => boolean, candidateDir?: string,
 ): string | undefined {
@@ -344,8 +341,7 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     const changed = previewRes.preview?.changedFiles ?? [], drift = workspace.checkWorkspaceBaselineDrift(run, changed);
     if (drift) return hold(drift);
     if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);
-    const holds = collectRunApprovalHolds(run, isProjectTrusted, changed, undefined, previewRes.governance);
-    if (holds.length) return hold(`改动触及需确认的受保护配置或未声明规范文件（${holds.join(", ")}），需人工确认`);
+    if (previewRes.approvalHolds.length) return hold(`改动触及需确认的受保护配置或未声明规范文件（${previewRes.approvalHolds.join(", ")}），需人工确认`);
     if (!changed.length) return hold("缺少可预览的文件改动");
     const reason = missingAutoEvidence(run, changed);
     if (reason) return hold(reason);

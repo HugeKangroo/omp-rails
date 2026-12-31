@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { modeToCapabilityGrant } from "./capability-grant.ts";
+import { asRecord, shortHash } from "./paths.ts";
 import { isHostReadOnlyTool } from "./settings.ts";
 import { HARNESS_TOOL_SET, type CapabilityGrant, type StepMode } from "./types.ts";
-export const shortHash = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16);
+export { shortHash };
 interface ToolResultObservationInput { toolName: string; input?: unknown; content?: unknown; details?: unknown; isError?: boolean; }
 type ToolCapabilityClass = "control" | "read_only" | "local_compute" | "local_file_mutate" | "external";
 export const LOCAL_FILE_MUTATE_TOOLS = new Set(["write", "edit", "multi_edit", "patch", "apply_patch", "ast_edit", "notebook_edit"]);
@@ -26,12 +26,12 @@ export function resolveMcpServerName(pi: any, rawName: string): string | undefin
   const m = /^mcp_([^_]+)_/i.exec(rawName.trim());
   return m?.[1]?.toLowerCase();
 }
+const approvalTier = (desc?: HostToolDescriptor): string | undefined =>
+  typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
 export function isReadOnlyMcpTool(pi: any, rawName: string): boolean {
   const low = rawName.trim().toLowerCase(), desc = findHostToolDescriptor(pi, rawName);
   if (!desc?.mcpServerName && !low.startsWith("mcp_")) return false;
-  if (desc?.annotations?.destructiveHint === true) return false;
-  const declaredTier = typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
-  return declaredTier === "read" || desc?.annotations?.readOnlyHint === true;
+  return desc?.annotations?.destructiveHint !== true && (approvalTier(desc) === "read" || desc?.annotations?.readOnlyHint === true);
 }
 const actionInList = (rawList: unknown, fallback: ReadonlySet<string>, action: unknown): boolean => {
   if (typeof action !== "string" || !action.trim()) return true;
@@ -47,8 +47,7 @@ export function classifyToolCapability(pi: any, rawName: string): ToolCapability
   if (low === "need_decision") return "control";
   const desc = findHostToolDescriptor(pi, rawName);
   if (desc?.mcpServerName || low.startsWith("mcp_")) return "external";
-  const declaredTier = typeof desc?.approval === "string" ? desc.approval : desc?.approval?.tier;
-  if (declaredTier === "read" || isHostReadOnlyTool(pi, rawName)) return "read_only";
+  if (approvalTier(desc) === "read" || isHostReadOnlyTool(pi, rawName)) return "read_only";
   if (LOCAL_FILE_MUTATE_TOOLS.has(low)) return "local_file_mutate";
   const source = desc?.sourceInfo?.source;
   if (LOCAL_COMPUTE_TOOLS.has(low) && (!source || source === "builtin")) return "local_compute";
@@ -219,7 +218,7 @@ export function createToolLifecycleTracker(
 }
 export function extractAskHumanAnswers(ev: any): string[] {
   if (String(ev?.toolName ?? "").toLowerCase() !== "ask" || ev?.isError === true) return [];
-  const details = ev?.details && typeof ev.details === "object" && !Array.isArray(ev.details) ? ev.details as Record<string, unknown> : undefined;
+  const details = asRecord(ev?.details) ?? undefined;
   if (!details || isUnexecutedToolResult(details) || details.timedOut === true || !Array.isArray(details.answers)) return [];
   const out: string[] = [];
   const pushClean = (raw: unknown) => {

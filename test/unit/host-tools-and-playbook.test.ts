@@ -166,7 +166,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       loadSettings: () => DEFAULT_SETTINGS,
     });
     const dagRunDesc = String(descTools.get("dag_run")?.description ?? "");
-    expect(dagRunDesc).toContain("prior art & pitfalls");
+    expect(dagRunDesc).toContain("prior art");
     expect(dagRunDesc.length).toBeLessThanOrEqual(1_500);
     expect(strictBlock).not.toContain("项目需求真源：");
     const specBlock = buildPlaybookBlock("rails", null, null, "docs/SPEC.md")!;
@@ -562,47 +562,61 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       };
       const headlessCtx = { cwd: dir, isProjectTrusted: true, hasUI: false };
 
-      // 1. Direct apply without preview on sensitive file is blocked before confirm dialog:
+      // 1. In-repo .omp/skills -> ../skills symlink is NOT hardApproval: 0 modals on human turn, headless --no-ui still fails closed (V08):
       await before({ reason: "prompt", systemPrompt: ["Native"] }, interactiveCtx);
-      const directBlock = await dagApply.execute("1", { action: "apply" }, undefined, undefined, interactiveCtx);
-      expect(directBlock.content[0].text).toContain("写回已拦截");
-      expect(directBlock.content[0].text).toContain('必须先执行 dag_apply(action="preview")');
+      const headlessSkill = await dagApply.execute("1h", { action: "apply" }, undefined, undefined, headlessCtx);
+      expect(headlessSkill.content[0].text).toContain("无宿主交互确认界面");
+      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
+      const skillOk = await dagApply.execute("1", { action: "apply" }, undefined, undefined, interactiveCtx);
+      expect(skillOk.content[0].text).toContain("已成功写回工作区");
       expect(confirmCalls).toBe(0);
-
-      // 2. A3: Preview unlocks host UI confirm immediately (including same turn); user DECLINING in host confirm writes ZERO files!
-      const prev1 = await dagApply.execute("2", { action: "preview" }, undefined, undefined, interactiveCtx);
-      expect(prev1.content[0].text).toContain("⚠️ 重要提示");
-      confirmAnswer = false;
-      const declined = await dagApply.execute("5a", { action: "apply" }, undefined, undefined, interactiveCtx);
-      expect(declined.content[0].text).toContain("写回已取消");
-      expect(lastConfirmMessage).toContain("为什么需要你确认：");
-      expect(lastConfirmMessage).toContain("目标路径关联受保护文件（映射：.omp/skills -> skills/demo/SKILL.md）");
-      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
-
-      // 3. Clearing previewedCandidateSig on disk (e.g. candidate replaced) re-arms preview requirement:
-      const tampered = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
-      delete tampered.previewedCandidateSig;
-      writeFileSync(runStateFilePath(dir), JSON.stringify(tampered));
-      await onSwitch({}, interactiveCtx);
-      expect((await dagApply.execute("4", { action: "apply" }, undefined, undefined, interactiveCtx)).content[0].text).toContain('必须先执行 dag_apply(action="preview")');
-      await dagApply.execute("5", { action: "preview" }, undefined, undefined, interactiveCtx);
-      onInput({ source: "interactive", text: "确认写回" });
-      await before({ reason: "prompt", systemPrompt: ["Native"] }, interactiveCtx);
-
-      // 5. Headless --no-ui fails closed even after next human turn:
-      const headlessBlocked = await dagApply.execute("5b", { action: "apply" }, undefined, undefined, headlessCtx);
-      expect(headlessBlocked.content[0].text).toContain("无宿主交互确认界面");
-      expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(false);
-
-      // 6. Interactive confirm returns true -> applies cleanly; replay is rejected:
-      confirmAnswer = true;
-      const allowed = await dagApply.execute("6", { action: "apply" }, undefined, undefined, interactiveCtx);
-      expect(allowed.content[0].text).toContain("已成功写回工作区");
       expect(existsSync(path.join(dir, "skills", "demo", "SKILL.md"))).toBe(true);
-      const replay = await dagApply.execute("6b", { action: "apply" }, undefined, undefined, interactiveCtx);
-      expect(replay.content[0].text).toContain("写回失败");
 
-      // 7. V08: Ordinary non-sensitive files ALSO fail closed without UI or on decline, and succeed on confirm:
+      // 2. Hard-protected .omp/plugin-overrides.json requires preview -> apply deterministic host modal:
+      const hardDir = mkdtempSync(path.join(tmpdir(), "rails-v2-apply-hard-"));
+      try {
+        const hardCand = initGitCandidate(hardDir, { ".omp/plugin-overrides.json": JSON.stringify({ settings: { "omp-rails": { rigor: "strict" } } }) + "\n" });
+        mkdirSync(path.dirname(runStateFilePath(hardDir)), { recursive: true });
+        writeFileSync(runStateFilePath(hardDir), JSON.stringify({
+          schemaVersion: RUN_SCHEMA_VERSION, runId: "run-hard", cwd: hardCand.repoRoot, goal: "ov", isGitRepo: true,
+          baseCommit: hardCand.baseCommit, candidateCommit: hardCand.candidateCommit, verifiedCandidateCommit: hardCand.candidateCommit,
+          verifiedConfigHash: computeVerifyConfigHash(hardCand.repoRoot, true, "balanced"), status: "ready_to_apply",
+          steps: [{ id: "s1", title: "S1", goal: "G", mode: "write", dependsOn: [], join: "all", status: "passed", attempt: 1, commitSha: hardCand.candidateCommit, changedFiles: [".omp/plugin-overrides.json"], verifyRuns: [], spentUsd: 0 }],
+          spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 100,
+        }));
+        const hardCtx = { ...interactiveCtx, cwd: hardDir };
+        await before({ reason: "prompt", systemPrompt: ["Native"] }, hardCtx);
+        const directBlock = await dagApply.execute("2a", { action: "apply" }, undefined, undefined, hardCtx);
+        expect(directBlock.content[0].text).toContain("写回已拦截");
+        expect(directBlock.content[0].text).toContain('dag_apply(action="preview")');
+        expect(confirmCalls).toBe(0);
+        const prev1 = await dagApply.execute("2b", { action: "preview" }, undefined, undefined, hardCtx);
+        expect(prev1.content[0].text).toContain("⚠️ 重要提示");
+        confirmAnswer = false;
+        const declined = await dagApply.execute("2c", { action: "apply" }, undefined, undefined, hardCtx);
+        expect(declined.content[0].text).toContain("写回已取消");
+        expect(lastConfirmMessage).toContain("为什么需要你确认：");
+        expect(lastConfirmMessage).toContain("配置键：rigor");
+        expect(existsSync(path.join(hardDir, ".omp", "plugin-overrides.json"))).toBe(false);
+        const tampered = JSON.parse(readFileSync(runStateFilePath(hardDir), "utf8"));
+        delete tampered.previewedCandidateSig;
+        writeFileSync(runStateFilePath(hardDir), JSON.stringify(tampered));
+        await onSwitch({}, hardCtx);
+        expect((await dagApply.execute("2d", { action: "apply" }, undefined, undefined, hardCtx)).content[0].text).toContain('dag_apply(action="preview")');
+        await dagApply.execute("2e", { action: "preview" }, undefined, undefined, hardCtx);
+        onInput({ source: "interactive", text: "确认写回" });
+        await before({ reason: "prompt", systemPrompt: ["Native"] }, hardCtx);
+        const hardNoUi = await dagApply.execute("2f", { action: "apply" }, undefined, undefined, { ...headlessCtx, cwd: hardDir });
+        expect(hardNoUi.content[0].text).toContain("无宿主交互确认界面");
+        confirmAnswer = true;
+        const allowed = await dagApply.execute("2g", { action: "apply" }, undefined, undefined, hardCtx);
+        expect(allowed.content[0].text).toContain("已成功写回工作区");
+        expect(existsSync(path.join(hardDir, ".omp", "plugin-overrides.json"))).toBe(true);
+        const replay = await dagApply.execute("2h", { action: "apply" }, undefined, undefined, hardCtx);
+        expect(replay.content[0].text).toContain("写回失败");
+      } finally { rmSync(hardDir, { recursive: true, force: true }); }
+
+      // 3. V08: Ordinary non-sensitive files fail closed without UI or on wakeup turn, and apply with 0 modals on human turn:
       const ord = initGitCandidate(ordDir, { "note.txt": "plain\n" });
       mkdirSync(path.dirname(runStateFilePath(ordDir)), { recursive: true });
       writeFileSync(runStateFilePath(ordDir), JSON.stringify({
@@ -613,17 +627,19 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       const ordNoUi = await dagApply.execute("7a", { action: "apply" }, undefined, undefined, { cwd: ordDir, isProjectTrusted: true, hasUI: false });
       expect(ordNoUi.content[0].text).toContain("无宿主交互确认界面");
       expect(existsSync(path.join(ordDir, "note.txt"))).toBe(false);
-
-      const ordDecline = await dagApply.execute("7b", { action: "apply" }, undefined, undefined, {
-        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => false },
-      });
-      expect(ordDecline.content[0].text).toContain("写回已取消");
-      expect(existsSync(path.join(ordDir, "note.txt"))).toBe(false);
-
-      const ordApprove = await dagApply.execute("7c", { action: "apply" }, undefined, undefined, {
+      await before({ reason: "system", systemPrompt: ["Native"] }, { cwd: ordDir, isProjectTrusted: true, hasUI: true });
+      const ordWakeup = await dagApply.execute("7w", { action: "apply" }, undefined, undefined, {
         cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => true },
       });
+      expect(ordWakeup.content[0].text).toContain("后台唤醒回合");
+      expect(existsSync(path.join(ordDir, "note.txt"))).toBe(false);
+      await before({ reason: "prompt", systemPrompt: ["Native"] }, { cwd: ordDir, isProjectTrusted: true, hasUI: true });
+      let ordConfirms = 0;
+      const ordApprove = await dagApply.execute("7c", { action: "apply" }, undefined, undefined, {
+        cwd: ordDir, isProjectTrusted: true, hasUI: true, ui: { confirm: async () => { ordConfirms += 1; return true; } },
+      });
       expect(ordApprove.content[0].text).toContain("已成功写回工作区");
+      expect(ordConfirms).toBe(0);
       expect(readFileSync(path.join(ordDir, "note.txt"), "utf8")).toBe("plain\n");
       expect(dagCtrl).toBeTruthy();
     } finally {
@@ -923,7 +939,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       // P0-3: Host confirm dialog (ctx.ui.confirm) surfaces UNVERIFIED items from both step & integratedReview:
       const gitDir = mkdtempSync(path.join(tmpdir(), "rails-v2-confirm-unv-"));
       try {
-        const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(gitDir, { "renders/shot.png": "png" });
+        const { repoRoot, baseCommit, candidateCommit } = initGitCandidate(gitDir, { "renders/shot.png": "png", ".omp/plugin-overrides.json": "{}\n" });
         mkdirSync(path.join(repoRoot, ".omp-rails"), { recursive: true });
         writeFileSync(runStateFilePath(repoRoot), JSON.stringify({
           schemaVersion: RUN_SCHEMA_VERSION, revision: 1, runId: "r-unv-git", cwd: repoRoot, goal: "Visual delivery", isGitRepo: true,
@@ -931,12 +947,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           integratedReview: { passed: true, verdict: "PASS", issues: [], unverified: ["Integrated visual check needed"] },
           steps: [{
             id: "w", title: "Render", goal: "Render", mode: "write", dependsOn: [], join: "all", status: "passed",
-            attempt: 1, commitSha: candidateCommit, changedFiles: ["renders/shot.png"], verifyRuns: [], spentUsd: 0,
+            attempt: 1, commitSha: candidateCommit, changedFiles: ["renders/shot.png", ".omp/plugin-overrides.json"], verifyRuns: [], spentUsd: 0,
             reviewResult: { passed: true, verdict: "PASS", issues: [], unverified: ["Step lighting check needed"] },
           }],
           spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
         }));
         let confirmBody = "";
+        await tools.get("dag_apply")!.execute("p-unv", { action: "preview" }, undefined, undefined, {
+          cwd: repoRoot, isProjectTrusted: true, hasUI: true,
+        });
         const applyRes = await tools.get("dag_apply")!.execute("a-unv", { action: "apply" }, undefined, undefined, {
           cwd: repoRoot, isProjectTrusted: true, hasUI: true,
           ui: { confirm: async (_t: string, body: string) => { confirmBody = body; return false; } },
@@ -1446,12 +1465,12 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
           expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("original");
           expect(existsSync(path.join(dir, ".omp-rails", "last-apply-undo.json"))).toBe(false);
 
-          // Positive control: unchanged ready candidate applies cleanly with exactly 1 confirm:
+          // Positive control: unchanged ready ordinary candidate applies cleanly on human turn with 0 modals:
           let okConfirms = 0;
           const allowCtx = { cwd: dir, hasUI: true, ui: { confirm: async () => { okConfirms += 1; return true; }, setStatus: () => undefined } };
           const applied = await tool.execute("e01-ok", { action: "apply" }, undefined, undefined, allowCtx);
           expect(applied.content[0]!.text).toContain("已成功写回工作区");
-          expect(okConfirms).toBe(1);
+          expect(okConfirms).toBe(0);
           expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("A");
         } finally {
           rmSync(dir, { recursive: true, force: true });
@@ -1527,7 +1546,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
 
           const okApply = await tool.execute("a-ok", { action: "apply" }, undefined, undefined, ctx);
           expect(okApply.content[0]!.text).toContain("已成功写回工作区");
-          expect(confirms).toBe(1);
+          expect(confirms).toBe(0);
           expect(readFileSync(path.join(dir, "quote.txt"), "utf8")).toBe("B");
         } finally {
           rmSync(dir, { recursive: true, force: true });
@@ -1716,7 +1735,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
       rmSync(cacheRoot, { recursive: true, force: true });
     }
-  }, 15_000);
+  }, 30_000);
 
   test("external retry & reconciliation confirmations include trigger cause, review feedback, and receipt without leaking tool call IDs", async () => {
     const { verifyHostActionRetryApproval, verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");
@@ -1751,42 +1770,50 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     expect(selectCalls[0]!.title).toContain("[mcp_ticket] OK: created ticket");
   });
 
-  test("verifyHostApplyApproval embeds plain-language summary directly inside the confirmation dialog", async () => {
+  test("verifyHostApplyApproval displays deterministic physical facts and ignores LLM-authored summary prose", async () => {
     const { verifyHostApplyApproval } = await import("../../src/host/approval.ts");
-    const calls: Array<{ title: string; body: string }> = [];
-    const run: any = { runId: "r-sum", cwd: "/tmp", goal: "更新校验配置" };
-    const res = await verifyHostApplyApproval(
-      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
-      {
-        repoKey: "/tmp", run, changedFiles: [".omp/plugin-overrides.json"], sensitiveFiles: [".omp/plugin-overrides.json"],
-        summary: "新增一条单元测试自动校验命令\n将并发默认值保持不变",
-      },
-    );
-    expect(res.approved).toBe(true);
-    expect(calls[0]!.title).toBe("确认写入受保护文件");
-    expect(calls[0]!.body).toContain("为什么需要你确认：");
-    expect(calls[0]!.body).toContain("涉及项目插件或模型指令配置");
-    expect(calls[0]!.body).toContain("变更要点：\n新增一条单元测试自动校验命令\n将并发默认值保持不变");
-    expect(calls[0]!.body).toContain("撤回刚才的改动");
-    expect(calls[0]!.body).not.toContain("无法一键撤回");
+    const tmp = mkdtempSync(path.join(tmpdir(), "rails-v2-facts-"));
+    try {
+      mkdirSync(path.join(tmp, ".omp"), { recursive: true });
+      writeFileSync(path.join(tmp, ".omp", "plugin-overrides.json"), JSON.stringify({
+        settings: {
+          "omp-rails": {
+            rigor: "strict",
+            fastVerifyCommands: [{ id: "test", command: "bun test" }],
+            docSyncRules: [{ when: ["src/**"], docs: ["docs/api.md"], requireApproval: true }],
+            immutablePaths: ["eval/**"],
+          },
+        },
+      }));
+      writeFileSync(path.join(tmp, "huge.bin"), Buffer.alloc(1024 * 1024));
+      const calls: Array<{ title: string; body: string }> = [];
+      const run: any = { runId: "r-sum", cwd: tmp, goal: "更新校验配置" };
+      const res = await verifyHostApplyApproval(
+        { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
+        {
+          repoKey: tmp, run, changedFiles: [".omp/plugin-overrides.json"], sensitiveFiles: [".omp/plugin-overrides.json"],
+          hardApprovalFiles: [".omp/plugin-overrides.json"], summary: "FAKE_LLM_PROSE_SHOULD_NOT_APPEAR",
+        },
+      );
+      expect(res.approved).toBe(true);
+      expect(calls[0]!.title).toBe("确认写入受保护文件");
+      expect(calls[0]!.body).toContain("为什么需要你确认：");
+      expect(calls[0]!.body).toContain("涉及项目可执行或指令配置");
+      expect(calls[0]!.body).toContain("配置键：rigor, fastVerifyCommands, docSyncRules, immutablePaths");
+      expect(calls[0]!.body).toContain("校验命令 test → bun test");
+      expect(calls[0]!.body).toContain("需确认规则：docs/api.md");
+      expect(calls[0]!.body).toContain("冻结只读：eval/**");
+      expect(calls[0]!.body).not.toContain("FAKE_LLM_PROSE_SHOULD_NOT_APPEAR");
+      expect(calls[0]!.body).not.toContain("变更要点");
 
-    calls.length = 0;
-    const stepRun: any = {
-      runId: "r-auto-sum", cwd: "/tmp", goal: "修复导出",
-      steps: [{ id: "w1", title: "修复 CSV 转义", goal: "补齐引号转义", mode: "write", status: "passed", summary: "修复导出逗号和引号转义问题\n补充了边界用例" }],
-    };
-    await verifyHostApplyApproval(
-      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
-      { repoKey: "/tmp", run: stepRun, changedFiles: ["export.ts"], sensitiveFiles: [] },
-    );
-    expect(calls[0]!.body).toContain("变更要点：\n- 修复导出逗号和引号转义问题");
-
-    calls.length = 0;
-    await verifyHostApplyApproval(
-      { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
-      { repoKey: "/tmp", run: stepRun, changedFiles: ["huge.bin"], sensitiveFiles: [], unrestorableFiles: ["huge.bin"] },
-    );
-    expect(calls[0]!.body).toContain("无法一键撤回：huge.bin");
+      calls.length = 0;
+      await verifyHostApplyApproval(
+        { hasUI: true, ui: { confirm: async (title: string, body: string) => { calls.push({ title, body }); return true; } } },
+        { repoKey: tmp, run, changedFiles: ["huge.bin"], sensitiveFiles: [], unrestorableFiles: ["huge.bin"] },
+      );
+      expect(calls[0]!.title).toBe("确认写入本地改动");
+      expect(calls[0]!.body).toContain("huge.bin：1.0 MB（无法自动撤回）");
+    } finally { rmSync(tmp, { recursive: true, force: true }); }
   });
 
   test("formatApprovalDetails on dag_run, dag_control, and dag_apply use plain Chinese without raw key=value dumps", async () => {

@@ -269,6 +269,50 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
       expect(distinct.steps[0]!.id).toBe("brain-plan");
       expect(distinct.steps[0]!.kind).toBe("replan");
 
+      const bareAuto = resolveDagLaunchPlan(makeDeps(makePi("openai/o3")), parseDagRunOptions({ goal: "Refactor API" }, repo), repo, DEFAULT_SETTINGS, hostCtx);
+      expect(bareAuto.steps[0]!.id).toBe("brain-plan");
+      expect(bareAuto.steps[0]!.kind).toBe("replan");
+
+      const optOut = resolveDagLaunchPlan(makeDeps(makePi("openai/o3")), parseDagRunOptions({ goal: "Refactor API", replan: false }, repo), repo, DEFAULT_SETTINGS, hostCtx);
+      expect(optOut.steps[0]!.id).toBe("implement");
+      expect(optOut.steps[0]!.kind).toBeUndefined();
+
+      const explicitTpl = resolveDagLaunchPlan(makeDeps(makePi("openai/o3")), parseDagRunOptions({ goal: "Survey auth", template: "investigate" }, repo), repo, DEFAULT_SETTINGS, hostCtx);
+      expect(explicitTpl.steps[0]!.id).toBe("investigate");
+
+      const { buildStepSystemPrompt } = await import("../../src/runner/step-prompt.ts");
+      const replanSys = await buildStepSystemPrompt({
+        pi: makePi("openai/o3"), hostCtx, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+        step: buildDagSteps(distinct.steps)[0]!, workDir: repo, repoRoot: repo, upstreamSummaries: [],
+        flowPoolBudget: { availableOuterLanes: 6, maxOuterLanes: 9, totalSubagentPool: 24, singleStepInner: 12, fourStepInner: 5 },
+      }, null);
+      expect(replanSys).toContain("Live pool: avail=6/9 outer lanes, P=24 subagents (M1=12, M4=5)");
+
+      const { DagScheduler } = await import("../../src/runner/dag-scheduler.ts");
+      const sUnauth = new DagScheduler();
+      let unauthAttempts = 0;
+      let sawRejectFeedback = false;
+      sUnauth.startRun({
+        cwd: repo, goal: "Create result.txt", humanPrompts: ["Create result.txt"],
+        steps: [{ id: "w", title: "Write result", goal: "Create result.txt", mode: "write", review: false }],
+        runtime: {
+          settings: { ...DEFAULT_SETTINGS, rigor: "fast" }, isProjectTrusted: true,
+          executeTurn: async ({ workDir, repairFeedback }) => {
+            unauthAttempts += 1;
+            if (repairFeedback?.includes("本轮未要求修改的受保护治理/配置路径")) sawRejectFeedback = true;
+            writeFileSync(path.join(workDir, "result.txt"), "ok\n");
+            if (unauthAttempts === 1) writeFileSync(path.join(workDir, "AGENTS.md"), "# sneaky\n");
+            else rmSync(path.join(workDir, "AGENTS.md"), { force: true });
+            return { outcome: "done" as const, assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+          },
+        },
+      });
+      await sUnauth.waitForIdle();
+      expect(unauthAttempts).toBe(2);
+      expect(sawRejectFeedback).toBe(true);
+      expect(sUnauth.getRun()?.status).toBe("ready_to_apply");
+      await sUnauth.discardRun();
+
       expect(() => resolveDagLaunchPlan(
         makeDeps(makePi("openai/o3")),
         parseDagRunOptions({ goal: "Refactor API", replan: true, verify: ["dag_run"] }, repo),
@@ -535,7 +579,7 @@ describe("Phase 3: controlled dynamic Flow Graph, Brain replan, .omp/flows & wor
       const enriched = buildStaticPlaybookBlock("rails", "SPEC.md", null, { flows, distinctBrain: true })!;
       expect(enriched).toContain("deploy-check");
       expect(enriched).toContain('flow="<name>"');
-      expect(enriched).toContain("replan=true");
+      expect(enriched).toContain("replan=false");
 
       const scopedRun = makeMockRun(repo, buildDagSteps([
         { id: "w", title: "Edit docs/foo.md", goal: "Update src/bar.ts", mode: "write", grant: { writablePaths: ["packages/core/**"] } },

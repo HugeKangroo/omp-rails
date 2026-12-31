@@ -131,20 +131,20 @@ function auditProjectDefinitions(
     const lines = text.split(/\r?\n/).length;
     if (lines > maxLines) push("warn", `${kind}_oversized`, rel, `${label} ${rel} has ${lines} lines (limit ${maxLines}).`, spec.oversized);
   }
+  const warnOverlap = (rel: string, name: string, other: string, hit: string, hint: string) =>
+    push("warn", `duplicate_${kind}_overlap`, rel, `${label} "${name}" overlaps ${other} (${hit}).`, hint);
   for (let i = 0; i < parsed.length; i += 1) {
     for (let j = i + 1; j < parsed.length; j += 1) {
       const hit = checkDefOverlap(parsed[i]!, parsed[j]!);
-      if (hit) push("warn", `duplicate_${kind}_overlap`, parsed[j]!.relPath, `${label} "${parsed[j]!.name}" overlaps heavily with "${parsed[i]!.name}" (${hit}).`, spec.overlap);
+      if (hit) warnOverlap(parsed[j]!.relPath, parsed[j]!.name, `heavily with "${parsed[i]!.name}"`, hit, spec.overlap);
     }
   }
+  const extHint = "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering.";
   const external = compareExternal?.map(s => ({ ...s, tokens: tokenizeSkill(s.name, s.description) })) ?? [];
   for (const proj of parsed) {
     for (const ext of external) {
       const hit = checkDefOverlap(proj, ext);
-      if (!hit) continue;
-      push("warn", `duplicate_${kind}_overlap`, proj.relPath, `${label} "${proj.name}" overlaps with ${ext.source ?? "external"} skill "${ext.name}" (${hit}).`,
-        "Consolidate or remove duplicate global/project skill to prevent ambiguous triggering.");
-      break;
+      if (hit) { warnOverlap(proj.relPath, proj.name, `with ${ext.source ?? "external"} skill "${ext.name}"`, hit, extHint); break; }
     }
   }
   return scanned;

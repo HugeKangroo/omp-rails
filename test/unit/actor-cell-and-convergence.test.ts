@@ -703,7 +703,38 @@ describe("ActorCell tri-state convergence, phase-aware steer/followUp, and check
     expect(checkPrompt).toContain("# Intra-Step Parallelism & Workflowz");
     expect(checkPrompt).toContain("ONE `task` batch");
     expect(checkPrompt).toContain("help://eval/agents");
-    expect(checkPrompt).toContain("judge_batch");
+    expect(checkPrompt).toContain("judgeBatch");
+
+    const revPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true, noContextFiles: true,
+      grant: { fs: "read", exec: "probe_or_verify", external: "read_only", uris: { local: "read_shared" }, delegate: { maxDepth: 1, allowedAgents: "read_only" } },
+      step: buildDagSteps([{ id: "act-review", title: "Audit", goal: "g", mode: "check" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, { name: "reviewer", output: undefined });
+    expect(revPrompt).toContain("# Blind Review Contract");
+    expect(revPrompt).toContain("authorized read-only external/MCP/SSH checks");
+    expect(revPrompt).toContain('read-only `task(agent="scout")` delegation');
+    expect(revPrompt).not.toContain("no file edits or external/MCP tools");
+    expect(revPrompt).not.toContain("incremental section yields");
+
+    const replanPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+      step: buildDagSteps([{ id: "bp", title: "Plan", goal: "g", kind: "replan", mode: "read" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, { name: "planner", output: { properties: { summary: { type: "string" } } } });
+    expect(replanPrompt).toContain("# Dynamic Replanning Contract");
+    expect(replanPrompt).not.toContain("Your final assistant reply IS the sole deliverable");
+    expect(replanPrompt).not.toContain("# Blocker & anti-spin research");
+    expect(replanPrompt).not.toContain("incremental section yields");
+
+    const pureReadPrompt = await buildStepSystemPrompt({
+      pi, hostCtx: { cwd }, settings: DEFAULT_SETTINGS, isProjectTrusted: true,
+      grant: { fs: "read", exec: "none", external: "none", uris: { local: "read_shared" } },
+      step: buildDagSteps([{ id: "r", title: "Read", goal: "g", mode: "read" }])[0]!,
+      workDir: cwd, repoRoot: cwd, upstreamSummaries: [],
+    }, null);
+    expect(pureReadPrompt).not.toContain("Fix clear local syntax");
+    expect(pureReadPrompt).not.toContain("run a <5s minimal");
 
     mkdirSync(path.join(cwd, ".omp"), { recursive: true });
     writeFileSync(path.join(cwd, ".omp/plugin-overrides.json"), JSON.stringify({

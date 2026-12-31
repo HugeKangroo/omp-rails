@@ -2,16 +2,17 @@ import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import type { ReconciliationDecision } from "../core/decisions.ts";
-import { isHardApprovalGovernancePath, isRuleOrSpecDocPath } from "../core/doc-governance.ts";
+import { extractDeterministicApprovalFacts, isHardApprovalGovernancePath, isHardOrRuleLinkMapping, isRuleOrSpecDocPath } from "../core/doc-governance.ts";
 import { isGuidedMode, type RailsMode, type RunState, type StepState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
 import { isCandidateVerified } from "../runner/run-store.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
-import { checkWorkspaceBaselineDrift } from "../runner/workspace-driver.ts";
+import { checkWorkspaceBaselineDrift, resolveRunTargetDir } from "../runner/workspace-driver.ts";
 interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[]; summary?: string;
-  docDriftSummary?: string; unrestorableFiles?: readonly string[]; unverified?: readonly string[];
+  docDriftSummary?: string; hardApprovalFiles?: readonly string[]; approvalHolds?: readonly string[]; approvalFacts?: readonly string[];
+  unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 interface HostApplyApprovalResult { approved: boolean; reason?: string; }
 interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
@@ -59,14 +60,16 @@ export function recordSensitivePreview(
 }
 export function checkSensitiveApplyBarrier(
   turnState: { epoch: number; turn: number; lastPromptAt?: number } | undefined, repoKey: string, run: RunState,
-  scope: SensitiveScope, changed: readonly string[], previewTurns: Map<string, SensitivePreviewRecord>,
+  scope: SensitiveScope & { hardApprovalFiles?: readonly string[]; approvalHolds?: readonly string[] }, changed: readonly string[],
+  previewTurns: Map<string, SensitivePreviewRecord>, unrestorableFiles?: readonly string[],
 ): string | null {
   const epoch = turnState?.epoch ?? 0, sig = candidateApprovalSig(run, scope, changed), rec = previewTurns.get(repoKey);
   const sameRun = Boolean(rec && rec.epoch === epoch && rec.runId === run.runId);
-  if (scope.sensitiveFiles.length > 0) {
-    const files = scope.sensitiveFiles.join(", ");
+  const fallback = [...(scope.hardApprovalFiles ?? []), ...scope.sensitiveFiles.filter(isRuleOrSpecDocPath)];
+  const gated = [...new Set([...(scope.approvalHolds ?? fallback), ...(unrestorableFiles ?? [])])];
+  if (gated.length > 0) {
     if ((sameRun && rec!.sig === sig) || run.previewedCandidateSig === sig) return null;
-    return `写回已拦截：本次改动包含受保护的规范/需求/技能文件 [${files}]，必须先执行 dag_apply(action="preview") 核对并向用户简述差异，再在同一轮调用 dag_apply(action="apply") 发起确认。`;
+    return `写回已拦截：本次改动包含需核实确认的关键配置或超限文件 [${gated.join(", ")}]，请先执行 dag_apply(action="preview") 并向用户说明差异后再确认写回。`;
   }
   if (sameRun && rec!.sig !== sig) return "写回已拦截：自上次 preview 以来候选改动已变化，请先重新执行 preview 展示最新差异后再确认写回。";
   return null;
@@ -96,41 +99,32 @@ function formatActionStepBody(step: StepState, prompt: string): string {
 }
 function describeApplyConfirmReason(input: HostApplyApprovalInput): string {
   const hard: string[] = [], rules: string[] = [], custom: string[] = [], parts: string[] = [];
-  for (const f of input.sensitiveFiles) {
-    (isHardApprovalGovernancePath(f) ? hard : isRuleOrSpecDocPath(f) ? rules : custom).push(f);
+  for (const f of input.approvalHolds ?? input.hardApprovalFiles ?? []) {
+    if (!f.includes(" -> ")) (isHardApprovalGovernancePath(f) ? hard : isRuleOrSpecDocPath(f) ? rules : custom).push(f);
   }
-  if (hard.length) parts.push(`涉及项目插件或模型指令配置（${hard.join(", ")}），生效后会改变本项目的校验或权限规则`);
-  if (rules.length) parts.push(`包含你本轮未直接点名的项目规范或需求文档（${rules.join(", ")}），需确认是否采纳这些规则改动`);
-  if (custom.length) parts.push(`触及本项目设为「写入前必审」的关键文件（${custom.join(", ")}）`);
-  if (input.sensitiveLinks?.length) parts.push(`目标路径关联受保护文件（映射：${input.sensitiveLinks.join(", ")}）`);
-  if (parts.length) return parts.join("；");
-  if (input.unrestorableFiles?.length) return `包含超出自动备份上限的大文件（${formatFileList(input.unrestorableFiles, 6)}），写入后无法一键撤回`;
-  return input.run.autoApplyHoldReason || "本次按「先预览确认再写入」模式执行";
+  if (hard.length) parts.push(`涉及项目可执行或指令配置（${hard.join(", ")}），生效后会改变本项目的校验或权限规则`);
+  if (rules.length) parts.push(`包含未在原始请求中授权的项目规范或需求文档（${rules.join(", ")}），写入前需确认`);
+  if (input.sensitiveLinks?.some((m) => isHardOrRuleLinkMapping(m))) {
+    parts.push(`目标路径通过软链接指向受保护文件（映射：${input.sensitiveLinks.join(", ")}）`);
+  }
+  if (custom.length) parts.push(`触及本项目规则指定需确认的文件（${custom.join(", ")}）`);
+  if (input.unrestorableFiles?.length) parts.push(`包含超出自动备份上限的大文件（${formatFileList(input.unrestorableFiles, 6)}），写入后无法一键撤回`);
+  return parts.length ? parts.join("；") : "本次触及物理保护红线，写入前需由你直接确认";
 }
-function cleanApprovalSummary(raw?: string): string {
-  return raw ? raw.trim().replace(/\n{3,}/g, "\n\n").slice(0, 900) : "";
-}
-function fallbackApplySummary(run: RunState): string {
-  const items = (run.steps ?? []).filter((s) => s.mode === "write" && s.status === "passed").slice(0, 5).map((s) => {
-    const line = s.summary?.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || `${s.title}：${s.goal}`;
-    return `- ${line.replace(/\s+/g, " ").slice(0, 140)}`;
-  });
-  return items.length ? items.join("\n") : (run.goal?.trim() ? `- ${run.goal.trim().slice(0, 200)}` : "");
-}
+const NO_UI_APPLY_REASON = "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
+  + "请立即停轮告知用户在交互式 OMP 终端中确认写回，严禁从隔离目录直接复制文件绕过确认。";
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
-  const hasSensitive = input.sensitiveFiles.length > 0, title = hasSensitive ? "确认写入受保护文件" : "确认写入本地改动";
+  const holds = input.approvalHolds ?? input.hardApprovalFiles ?? [];
+  const title = holds.length || input.sensitiveFiles.some(isHardApprovalGovernancePath) ? "确认写入受保护文件" : "确认写入本地改动";
   const lines = [`为什么需要你确认：${describeApplyConfirmReason(input)}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 12)}`];
-  const summary = cleanApprovalSummary(input.summary) || fallbackApplySummary(input.run);
-  if (summary) lines.push(`变更要点：\n${summary}`);
+  const facts = input.approvalFacts ?? extractDeterministicApprovalFacts(resolveRunTargetDir(input.run), holds.length ? holds : input.sensitiveFiles, input.unrestorableFiles ?? []);
+  if (facts.length) lines.push(`关键配置与事实：\n- ${facts.join("\n- ")}`);
   if (input.unverified?.length) lines.push(`待人工目检（${input.unverified.length} 项未自动核验）：${formatFileList(input.unverified, 3)}`);
-  if (input.unrestorableFiles?.length) lines.push(`⚠️ 无法一键撤回：${input.unrestorableFiles.join(", ")}（超出自动备份上限，确认前请先自行备份）`);
   lines.push(input.unrestorableFiles?.length
     ? "点 Yes（同意写入）：写入上述文件（注意：上述超大文件无法自动撤回）；点 No（暂不写入）：不改任何现有文件，改动继续保留在隔离区。"
     : "点 Yes（同意写入）：写入上述文件（原件已自动备份，写入后随时可说「撤回刚才的改动」一键还原）；点 No（暂不写入）：不改任何现有文件，改动继续保留在隔离区。");
   return promptHostConfirm(ctx, {
-    title, body: lines.join("\n"),
-    noUiReason: "写回已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实真人同意。候选改动已保留在隔离区，工作区未作修改；"
-      + "请立即停轮告知用户在交互式 OMP 终端中确认写回，严禁从隔离目录直接复制文件绕过确认。",
+    title, body: lines.join("\n"), noUiReason: NO_UI_APPLY_REASON,
     cancelReason: "写回已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了写回（并非缺少 confirm 参数，也不是工具故障）。"
       + "候选改动保留在隔离区，工作区未作任何修改。审批拒批高于任务完成，请立即停止并结束本轮向用户汇报；"
       + "严禁重试 apply、严禁从隔离目录或 .omp-rails/ 复制文件绕过确认。",
@@ -187,8 +181,12 @@ export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, 
   if (driftBefore) return { ok: false, message: `写回已中止：${driftBefore}` };
   const expectedSig = candidateApprovalSig(cur, input, changedFiles), expectedRev = cur.revision ?? 0;
   const unrestorableFiles = [...(input.unrestorableFiles ?? [])];
-  const approval = await verifyHostApplyApproval(ctx, { ...input, run: cur });
-  if (!approval.approved) return { ok: false, message: approval.reason ?? "写回已取消。" };
+  if (ctx?.hasUI !== true) return { ok: false, message: NO_UI_APPLY_REASON };
+  const holds = input.approvalHolds ?? input.hardApprovalFiles ?? [];
+  if (holds.length || input.unrestorableFiles?.length) {
+    const approval = await verifyHostApplyApproval(ctx, { ...input, run: cur });
+    if (!approval.approved) return { ok: false, message: approval.reason ?? "写回已取消。" };
+  }
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   const latest = scheduler.hydrate(cur.cwd);
   if (!latest || latest.runId !== cur.runId || latest.status !== "ready_to_apply" || (latest.revision ?? 0) !== expectedRev) {

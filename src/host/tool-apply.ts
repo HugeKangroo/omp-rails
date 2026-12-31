@@ -70,7 +70,7 @@ export function parseDagRunOptions(params: Record<string, unknown>, cwd: string)
     goal, customSteps: params.steps == null ? undefined : parseStepsParam(params.steps),
     scopeDir: typeof params.scopeDir === "string" && params.scopeDir.trim() ? params.scopeDir.trim() : undefined,
     flow: typeof params.flow === "string" && params.flow.trim() ? params.flow.trim() : undefined,
-    replan: params.replan === true, template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
+    replan: typeof params.replan === "boolean" ? params.replan : undefined, template: parseEnumParam(params.template, TEMPLATE_NAMES, "模板"),
     branchMode: parseEnumParam(params.branchMode, ["read", "check", "action", "write"], " branchMode"),
     applyMode: parseEnumParam(params.applyMode, ["auto", "confirm"], " applyMode"),
     deliveryPolicy: parseEnumParam(params.deliveryPolicy, ["merge", "select"], " deliveryPolicy"),
@@ -113,9 +113,9 @@ export function resolveDagLaunchPlan(deps: HostBindings & { pi: any }, opt: Retu
   const canWrite = opt.customSteps || template !== "investigate" ? true : probeWorkspace(cwd, opt.scopeDir, deps.pi?.pi?.settings).canWrite;
   let steps: StepInput[];
   if (opt.customSteps) steps = normalizeCustomPlanSteps(opt.customSteps, opt.acceptance, opt.verify, deliveryPolicy);
-  else if (!cleanFlow && opt.replan && shouldPlanWithDistinctBrain(deps.pi, settings, ctx)) {
+  else if (!cleanFlow && (opt.replan ?? !opt.template) && shouldPlanWithDistinctBrain(deps.pi, settings, ctx)) {
     assertValidVerifyCommands(opt.verify, "Top-level plan");
-    steps = [{ id: "brain-plan", title: "Brain 动态探测与拆解", kind: "replan", mode: "read", goal: `围绕目标核查关键代码/文档约束并通过 yield 输出最小并行执行子图 steps[]。\n\n目标：${opt.goal}` }];
+    steps = [{ id: "brain-plan", title: "Brain 动态探测与拆解", kind: "replan", mode: "read", goal: `结合当前并发资源池按最短关键路径输出并行执行子图 steps[]。\n\n目标：${opt.goal}` }];
   } else steps = expandTemplateSteps({ ...opt, template, rigor: settings.rigor, canWrite });
   const maxConcurrency = steps.length <= 1 && opt.maxConcurrency === 1 ? undefined : opt.maxConcurrency;
   return { opt: { ...opt, deliveryPolicy, maxConcurrency }, template, steps };
@@ -173,7 +173,7 @@ export interface HostBindings {
   getScheduler: (cwd: string, ctx?: any) => DagScheduler; resolveRepoRoot: (cwd: string) => string;
   getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool; resolveSessionId?: (ctx: any) => string | undefined;
   resolveTrust: (ctx: any, cwd: string) => boolean; loadSettings: (ctx: any, cwd: string, isTrusted: boolean) => RailsSettings;
-  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number }; directMode?: DirectModeController;
+  getTurnState?: () => { epoch: number; turn: number; lastPromptAt?: number; isWakeupTurn?: boolean }; directMode?: DirectModeController;
   currentPrompts?: (cwd: string, params?: Record<string, unknown>, previous?: RunState | readonly RunState[] | null) => {
     humanPrompts: string[]; consume: (runId?: string, dropHandoff?: boolean) => void;
   };
@@ -214,22 +214,18 @@ function formatPreviewDiffLines(
   return out;
 }
 function handleApplyPreview(deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any) {
-  const { run, preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted);
+  const { run, preview, governance, unrestorableFiles, approvalHolds } = scheduler.previewApply(isTrusted);
   const runPreviewKey = `${previewKey}::${run.runId}`;
   const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), runPreviewKey, run, governance, preview?.changedFiles ?? []);
   if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
   const lines = [deps.formatCompactStatus(run)];
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
-  if (governance.sensitiveFiles.length > 0 || (run.status === "ready_to_apply" && preview?.changedFiles.length)) {
+  if (approvalHolds.length || unrestorableFiles.length || (run.status === "ready_to_apply" && preview?.changedFiles.length)) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
-    const head = governance.sensitiveFiles.length > 0
-      ? `⚠️ 重要提示：本次改动包含受保护文件 [${governance.sensitiveFiles.join(", ")}]${linkNote}。`
-      : "提示：本次待确认写回改动仅含普通文件。";
-    lines.push(
-      head + "请用言简意赅、逻辑清晰的人话交代「为何需确认 + 实际改了哪些规则/配置或文件要点」（不限条数或行数、不压缩关键信息、不露内部术语/函数名/字段名；"
-      + "纯知会备注与可选去向彻底分节）。无附加分支时同轮调 dag_apply(action=\"apply\", summary=\"...\") 传入上述要点，"
-      + "让确认弹窗直接展示实际改动；有 2+ 互斥去向时用原生 ask 点选。",
-    );
+    const head = approvalHolds.length ? `⚠️ 重要提示：本次改动包含需直接确认的关键配置或受保护规则 [${approvalHolds.join(", ")}]${linkNote}。` : "提示：本次待确认写回改动已就绪。";
+    const what = approvalHolds.length || unrestorableFiles.length ? "交代「为何需确认 + 实际改了哪些规则/配置或文件要点」" : "简述本次改动要点与影响范围";
+    lines.push(`${head}请用言简意赅、逻辑清晰的人话${what}（不限条数或行数、不压缩关键信息、不露内部术语/函数名/字段名；`
+      + "纯知会备注与可选去向彻底分节）。汇报完后直接结束本轮，等用户明确回复确认写回（有 2+ 互斥去向时用原生 ask 点选），勿在同一唤醒回合擅自调用 apply。");
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
@@ -256,13 +252,16 @@ async function handleApplyCommit(
     const prefix = cur.status === "verifying" || cur.status === "apply_failed" || cur.status === "ready_to_apply" ? "写回已拦截：" : "写回失败：";
     return textResult(`${prefix}${notReady}`, { blocked: true });
   }
-  const { preview, governance, unrestorableFiles } = scheduler.previewApply(isTrusted, { omitPatch: true }), changedFiles = preview?.changedFiles ?? [];
+  if (deps.getTurnState?.().isWakeupTurn === true) {
+    return textResult("写回已暂停：当前为后台唤醒回合，不可在同一唤醒回合直接发起写回。请先执行 dag_apply(action=\"preview\")，在正文中用人话交代改动要点与原因并结束本轮，等用户明确回复后再执行写回。", { blocked: true });
+  }
+  const { preview, governance, unrestorableFiles, approvalHolds, approvalFacts } = scheduler.previewApply(isTrusted, { omitPatch: true }), changedFiles = preview?.changedFiles ?? [];
   const runPreviewKey = `${previewKey}::${cur.runId}`;
-  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), runPreviewKey, cur, governance, changedFiles, previewTurns);
+  const blocked = checkSensitiveApplyBarrier(deps.getTurnState?.(), runPreviewKey, cur, { ...governance, approvalHolds }, changedFiles, previewTurns, unrestorableFiles);
   if (blocked) return textResult(blocked, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
   if (!changedFiles.length) return textResult("没有可确认的候选文件，已阻止写回。", { blocked: true });
   const gate = await confirmCandidateApply({
-    ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles, summary,
+    ctx, repoKey, scheduler, cur, isTrusted, changedFiles, unrestorableFiles, summary, approvalHolds, approvalFacts,
     ...governance, unverified: collectRunUnverifiedNotes(cur),
   });
   if (!gate.ok) return textResult(gate.message, { blocked: true, sensitiveFiles: governance.sensitiveFiles });
@@ -313,7 +312,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
     parameters: kit.obj({
       action: kit.en(["preview", "apply", "undo", "discard"]),
       runId: str("Optional target runId when 2+ plans coexist in this session."),
-      summary: str("For action='apply': pass concise plain-language change points and why confirmation is needed."),
+      summary: str("Optional deprecated field (ignored by deterministic confirmation dialogs)."),
     } as Record<string, any>, ["action"]),
     execute: async (_id: string, params: Record<string, unknown>, _sig: AbortSignal | undefined, _upd: unknown, ctx: any) => {
       const cwd = ctx?.cwd ?? process.cwd(), repoKey = deps.resolveRepoRoot(cwd);

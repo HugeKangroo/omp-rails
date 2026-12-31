@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  collectAutoApplyApprovalHolds, findProjectSpecPath, inspectChangedGovernance,
+  collectAutoApplyApprovalHolds, collectUnauthorizedGovernanceEdits, findProjectSpecPath, inspectChangedGovernance,
   isGovernanceSensitivePath, isHardApprovalGovernancePath, isRuleOrSpecDocPath, isSpecDocPath,
 } from "../../src/core/doc-governance.ts";
 import { auditProjectKnowledge, formatKnowledgeAuditReport } from "../../src/core/knowledge-audit.ts";
@@ -789,6 +789,49 @@ describe("core/settings, governance & knowledge-audit", () => {
         cwd: dir, isProjectTrusted: true, changedFiles: ["real-rules.md"],
         planTexts: ["Update AGENTS.md"], writeStepTexts: ["Update AGENTS.md"],
       })).toContain("AGENTS.md -> real-rules.md");
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["real-rules.md"],
+        planTexts: ["Update AGENTS.md"], writeStepTexts: ["Update AGENTS.md"],
+      })).toContain("real-rules.md");
+      const aliasGov = inspectChangedGovernance({ cwd: dir, isProjectTrusted: true, changedFiles: ["real-rules.md"] });
+      expect(aliasGov.sensitiveLinks).toContain("AGENTS.md -> real-rules.md");
+      expect(aliasGov.hardApprovalFiles).toEqual(["real-rules.md"]);
+
+      // In-repo .omp/skills -> ../skills symlink stays sensitive & audited, but NOT hardApproval (0 modals):
+      mkdirSync(path.join(dir, "skills", "demo"), { recursive: true });
+      writeFileSync(path.join(dir, "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: d\n---\n");
+      rmSync(path.join(dir, ".omp", "skills"), { recursive: true, force: true });
+      symlinkSync("../skills", path.join(dir, ".omp", "skills"));
+      const skillGov = inspectChangedGovernance({ cwd: dir, isProjectTrusted: true, changedFiles: ["skills/demo/SKILL.md"] });
+      expect(skillGov.sensitiveFiles).toEqual(["skills/demo/SKILL.md"]);
+      expect(skillGov.sensitiveLinks).toEqual([".omp/skills -> skills/demo/SKILL.md"]);
+      expect(skillGov.hardApprovalFiles).toBeUndefined();
+      expect(collectAutoApplyApprovalHolds({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["skills/demo/SKILL.md"],
+        planTexts: ["Update skill"], writeStepTexts: ["Update skill"],
+      })).toEqual([]);
+
+      // Natural Chinese rule/spec intent requires explicit authorizedProtectedPaths (no regex guessing):
+      rmSync(path.join(dir, "AGENTS.md"));
+      writeFileSync(path.join(dir, "AGENTS.md"), "# Map\n");
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["AGENTS.md"],
+        planTexts: ["更新项目规范"], writeStepTexts: ["更新 AGENTS.md"],
+        authorizedProtectedPaths: ["AGENTS.md"],
+      })).toEqual([]);
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["CLAUDE.md"],
+        planTexts: ["更新项目规范"], writeStepTexts: ["更新 AGENTS.md"],
+        authorizedProtectedPaths: ["AGENTS.md"],
+      })).toEqual(["CLAUDE.md"]);
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: ["SPEC.md"],
+        planTexts: ["Implement feature per SPEC.md"], writeStepTexts: ["Create src/feature.ts"],
+      })).toEqual(["SPEC.md"]);
+      expect(collectUnauthorizedGovernanceEdits({
+        cwd: dir, isProjectTrusted: true, changedFiles: [".omp/plugin-overrides.json"],
+        planTexts: ["Add unit test"], writeStepTexts: ["Create test/a.test.ts"],
+      })).toEqual([".omp/plugin-overrides.json"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

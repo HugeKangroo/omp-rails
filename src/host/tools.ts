@@ -25,18 +25,18 @@ const trimStr = (raw: unknown): string => typeof raw === "string" ? raw.trim() :
 const BRIEF_TURNS = "Advanced: omit to hand off all recent user turns (up to 6), or pass positive N for the last N.";
 const DAG_RUN_DESCRIPTION =
   "Isolated execution & blind-review engine (code, docs, research, ops). "
-  + "Main session handles planning, decomposition, and coordination; delegate analysis, checks, edits, and external ops here "
+  + "Main session handles planning, decomposition, and coordination; delegate analysis, checks, edits & external ops here "
   + "(inherits tools, .gitignore/venvs & dirty edits; auto-verifies/reviews/applies). "
   + "Skip only for pure Q&A, file/skill:// `read`, read-only `task(agent='scout')`, or local git commands via `bash`.\n\n"
   + "# Parallel-First Decomposition\n"
-  + "- Recon: `task(agent='scout')` for repo facts & quick prior art & pitfalls (or `template='investigate'|'swarm_explore'` for multi-source open design/algo/UX/SDK research) and end turn (never pair scout + dag_run); if clear, call `dag_run` directly.\n"
-  + "- Same goal, 2+ independent write sets/modes: ONE `dag_run` with parallel `steps[]` "
-  + "(shared API contracts in `context` or a contract step; `dependsOn` only on synthesis/verify; "
-  + "single-step read fan-out in inner M; `template='swarm_explore'` for competing tries). "
-  + "Continuation/overlapping writes -> `dag_control(action='extend'|'steer')`.\n"
-  + `- Unrelated task while running: check slots (max ${MAX_CONCURRENT_PLANS} plans, shared lanes & inner M) & write scopes — launch a separate \`dag_run\` if disjoint (\`maxConcurrency\` for heavy builds).\n`
+  + "- Recon: `task(agent='scout')` for repo facts & prior art (or `template='investigate'|'swarm_explore'` for deep research) and end turn (never pair scout + dag_run); if clear, call `dag_run`.\n"
+  + "- Same goal, 2+ independent tracks/modes: ONE `dag_run` with parallel `steps[]` "
+  + "(shared contracts in `context`; minimize critical path via live N/M pool; `dependsOn` only on synthesis/verify; "
+  + "`template='swarm_explore'` for competing tries). Continuation/overlapping writes -> `dag_control(action='extend'|'steer')`.\n"
+  + `- Unrelated task while running: check slots (max ${MAX_CONCURRENT_PLANS} plans, shared N/M) & write scopes — open separate \`dag_run\` if disjoint (\`maxConcurrency\` for heavy builds).\n`
   + "- Keep dispatch contracts concise (outcomes, not scripts; omit `review`/`applyMode`). Modes: `write`, `check`, `read`, `action` "
-  + "(retryable=false ONLY for one-time irreversible mutations). Use flow='<name>' for .omp/flows or replan=true.\n"
+  + "(retryable=false ONLY for one-time irreversible mutations). Pass `steps[]` for 2+ known tracks; "
+  + "bare `goal` is for 1 track or Brain discovery (`replan=false` skips); `flow='<name>'` for .omp/flows.\n"
   + "- End turn after dispatch (auto-wakeup); never kill via `proc://.../kill`.";
 const currentSession = (deps: ToolBindingDeps) => `${deps.sessionNonce}:${deps.getTurnState?.().epoch ?? 0}`;
 export function buildRuntime(deps: ToolBindingDeps, ctx: any) {
@@ -96,24 +96,26 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     formatApprovalDetails: formatRunApprovalDetails,
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
-      goal: kit.str("Overall objective. Omit steps ONLY for 1 deliverable or with replan=true/template/flow; for 2+ known independent deliverables or modules, pass parallel steps[]."),
+      goal: kit.str("Overall objective. Pass parallel steps[] whenever 2+ independent modules/deliverables are known; omit steps ONLY for 1 deliverable, with template/flow, or when unknown boundaries need Brain discovery."),
       steps: kit.arr(stepSchema, "Required for 2+ independent tracks/output files/subsystems (1 step per independent deliverable — NEVER pack 2+ distinct output files or subsystems into 1 step; omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[]). "
         + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read',dependsOn:['part-a','part-b']}]."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),
       applyMode: option(["auto", "confirm"],
         "Optional: omit/'auto' (default, auto-applies verified edits including planned AGENTS.md/SPEC.md/.omp/skills; "
-        + "overrides & unplanned rule edits auto-hold) or 'confirm' ONLY when user explicitly asks to preview before writing."),
+        + "overrides & unrestorable files auto-hold) or 'confirm' ONLY when user explicitly asks to preview first — NEVER set 'confirm' merely for protected files."),
       context: kit.str("Optional constraints, user preferences, or background context."),
       template: option(TEMPLATE_NAMES, "Optional preset when omitting steps: implement (default), refactor, investigate, action, or swarm_explore."),
       flow: kit.str("Optional declarative flow name from .omp/flows/<name>.md (or built-in preset)."),
-      replan: kit.bool("Optional: start with a Brain replan node when rails-brain differs from main model."),
+      replan: kit.bool("Optional: defaults to true for bare goal when rails-brain differs from main model; pass false to skip Brain replanning."),
       branches: kit.arr(kit.str(), "swarm_explore only: 2–4 parallel branch goals."),
       branchMode: option(["read", "check", "action", "write"], "swarm_explore only: branch mode — read (default), check, action, or write (competing hypotheses, auto-enables deliveryPolicy='select')."),
       deliveryPolicy: option(["merge", "select"], "Optional: 'merge' (default, merges parallel write branches) or 'select' (competing writes: pick one winner via dag_control(action='select') and discard losers; tolerates failed loser branches)."),
       maxConcurrency: kit.num(`Optional concurrency cap (1–${MAX_OUTER_LANES_CEILING}); omit normally (auto-managed by pool), set 1–2 ONLY for multi-step OOM/GPU-heavy builds.`),
       immutablePaths: kit.arr(kit.str(), "Optional frozen read-only repo-relative globs (e.g. eval scripts or benchmark fixtures) that workers cannot modify during this run."),
-      authorizedProtectedPaths: kit.arr(kit.str(), "Optional explicit repo-relative protected rule/spec paths (e.g. 'AGENTS.md', 'SPEC.md', 'docs/spec/auth.md') authorized by the user for auto-apply after blind review."),
+      authorizedProtectedPaths: kit.arr(kit.str(),
+        "Optional explicit repo-relative protected rule/spec paths (e.g. 'AGENTS.md', 'SPEC.md', 'docs/spec/auth.md') "
+        + "authorized by the user (including natural-language rule/spec requests) for auto-apply after blind review."),
       grant: buildGrantSchema(kit),
       retryable: kit.bool("action/swarm_explore only: override actionRetry; set false for one-time submissions."),
       scopeDir: kit.str("Advanced: omit normally; only for oversized workspaces, pick a subfolder covering inputs and outputs."),

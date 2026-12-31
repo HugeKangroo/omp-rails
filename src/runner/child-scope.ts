@@ -79,7 +79,7 @@ function waitWithAbort(promise: Promise<unknown>, signal?: AbortSignal): Promise
     );
   });
 }
-async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+export async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
   if (timeoutMs <= 0) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); timer.unref?.(); });

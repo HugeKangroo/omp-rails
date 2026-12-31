@@ -239,7 +239,9 @@ export function buildBlindReviewGoal(input: ReviewMaterials & {
       "This step is a non-retryable one-time external action that already succeeded per the receipt above; do NOT fail or revise for minor prose tweaks or optional extra checks that would force re-running an irreversible external action.",
     ] : []),
     "Internal harness snapshot commits on omp-rails/* isolation branches (e.g. author omp-rails(...)) are disposable isolation artifacts, NOT user-branch commits. NEVER fail or list internal omp-rails/* snapshot commits under `unverified`.",
-    "Simulate proposed procedures step by step. Use English verdict fields. Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style trivia.",
+    'Simulate proposed procedures step by step. Set `verdict` to lowercase `"pass" | "revise" | "fail"`, '
+      + "and write `summary`, `findings`, and `unverified` in the task/user language. "
+      + "Never claim an uninspected visual, media playback, or runtime quality passed. Do NOT block on minor phrasing or style trivia.",
     canProbe
       ? "When code, scripts, calculations, or tests are added or changed, check whether tests truly falsify a degenerate implementation; run 1 fast (<5s) non-mutating local probe via bash/eval/lsp ONLY when an edge case or numerical claim lacks static/receipt proof."
       : "When tests are added or changed, check whether they truly falsify a degenerate implementation that ignores a key constraint.",

@@ -417,7 +417,7 @@ test("failed-run wakeup requires first-paragraph disclosure and native ask optio
   expect(failedPlaybook).toContain("推荐理由");
 
   const outcome = formatDeliveryOutcome(failedRun);
-  expect(outcome).toContain("首段先用人话给结论");
+  expect(outcome).toContain("首段先用人话交付核心结论");
   expect(outcome).toContain("原生 ask");
   expect(outcome).toContain("自明选项");
 

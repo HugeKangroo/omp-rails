@@ -233,7 +233,9 @@ test("fail-fast rejects multi-line/oversized verify commands at launch and keeps
   const readyPlaybook = buildPlaybookBlock("rails", { ...run, status: "ready_to_apply", candidateCommit: "abc123" }, null, null)!;
   expect(readyPlaybook).toContain("言简意赅、逻辑清晰");
   expect(readyPlaybook).toContain("为何需确认");
-  expect(readyPlaybook).toContain('dag_apply(action="apply", summary="...")');
+  expect(readyPlaybook).toContain("结束本轮");
+  expect(readyPlaybook).toContain("等待用户");
+  expect(readyPlaybook).not.toContain('dag_apply(action="apply", summary="...")');
   expect(readyPlaybook).not.toContain("唤起宿主弹窗由用户确认");
 });
 

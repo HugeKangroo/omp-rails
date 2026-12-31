@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { hasConflictMarkers } from "../core/paths.ts";
+import { hasConflictMarkers, TOOLCHAIN_CACHE_DIRS } from "../core/paths.ts";
+export { TOOLCHAIN_CACHE_DIRS };
 export interface CandidatePreview { changedFiles: string[]; diffStat: string; diffPatch: string; truncated: boolean; inputEdits?: string[]; }
 const GIT_ENV = {
   ...process.env,
@@ -136,10 +137,6 @@ export function isWorktreeCleanAt(worktreePath: string, expectedHeadSha?: string
   const st = runGit(worktreePath, ["status", "--porcelain=v1", "-uall"]);
   return st.ok && st.stdout.trim() === "";
 }
-export const TOOLCHAIN_CACHE_DIRS = [
-  "node_modules", ".cache", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-  ".next", ".nuxt", ".turbo", ".gradle", ".parcel-cache", "coverage",
-];
 const IGNORED_CACHE_PREFIXES = [".omp-rails/", ".venv/", "venv/", ".tox/", ".nox/", ...TOOLCHAIN_CACHE_DIRS.map((d) => `${d}/`)];
 export function listIgnoredUntrackedFiles(worktreePath: string): string[] {
   const excl = IGNORED_CACHE_PREFIXES.map((p) => `:(exclude,glob)**/${p.slice(0, -1)}/**`);
