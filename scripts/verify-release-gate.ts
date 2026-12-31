@@ -2625,10 +2625,14 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
           return sseToolCall(`s16-ping-${retryableActionAttempts}`, "bash", { command: cmd });
         }
         if (all.includes("One-shot webhook notify")) {
-          if (sys.includes("READ-ONLY repair/reconciliation mode") || sys.includes("(mode: read)")) {
-            return sseText("Reconciled one-shot webhook notification without replaying.");
+          if (last?.role === "tool") {
+            return sseToolCall("s16-oneshot-ask", "need_decision", {
+              context: "已发送一次通知请求，等待远端响应超时（WEBHOOK_TIMEOUT），回查接口暂不可达。",
+              question: "请核实该一次性通知是否已在外部系统生效？",
+              unconfirmedAction: true,
+              timing: "now",
+            });
           }
-          if (last?.role === "tool") return sseText("Webhook returned ambiguous timeout after send.");
           oneShotExecutions += 1;
           return sseToolCall("s16-oneshot", "bash", { command: "echo WEBHOOK_TIMEOUT >&2; exit 1" });
         }
@@ -2695,7 +2699,9 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         });
       }
       if (prompt.includes("我在后台核实过了，通知已生效")) {
-        return sseToolCall("m-s16-ans", "dag_control", { action: "answer", stepId: "hook", answer: "我在后台核实过了，通知已生效" });
+        return sseToolCall("m-s16-ans", "dag_control", {
+          action: "answer", stepId: "hook", decisionAction: "confirmed_done", answer: "我在后台核实过了，通知已生效",
+        });
       }
       return sseText("收到。");
     },
@@ -2806,9 +2812,9 @@ async function scenario16StrictModeHeavyHarness(): Promise<void> {
         s4Ans,
         waitForState(() => readRun(cwd).status === "completed", "s16 one-shot action completed without replay"),
       ]);
-      assert.equal(selectModals, 1, "unconfirmed_action reconciliation must invoke native host select modal");
-      assert.equal(oneShotExecutions, 1, "confirmed one-shot external action must NEVER replay during strict blind-review completion");
-      assert.equal(readRun(cwd).steps[1]?.reviewResult?.passed, true);
+      assert.equal(selectModals, 0, "unconfirmed_action reconciliation must use single-channel chat reply without secondary select modal");
+      assert.equal(oneShotExecutions, 1, "confirmed one-shot external action must mark passed directly without replaying");
+      assert.equal(readRun(cwd).steps[1]?.status, "passed");
     },
   });
   console.log("  ✓ Scenario 16: heavy strict mode (strict_coordinator + rigor=strict) end-to-end stress suite (.gitignore data/.venv bridging, probe repair, parallel merge, A3 SPEC confirm & action reconciliation)");

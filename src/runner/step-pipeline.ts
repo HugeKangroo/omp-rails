@@ -105,23 +105,33 @@ function recordExternalSideEffect(run: RunState, step: StepState, ev: ExternalSi
     return;
   }
   const ledger = step.actionLedger ??= { inFlight: [], failedCalls: [], succeededCalls: 0, seq: 0 };
-  const pending = `[${ev.toolName}]${tag} started (outcome unconfirmed)`;
-  const callMeta = { tool: ev.toolName, ...(ev.callId ? { callId: ev.callId } : {}) };
+  const targetHint = ev.target ? ` target=${ev.target}` : "";
+  const pendingPrefix = `[${ev.toolName}]${tag}`, pending = `${pendingPrefix}${targetHint} started (outcome unconfirmed)`;
+  const callMeta = { tool: ev.toolName, ...(ev.callId ? { callId: ev.callId } : {}), ...(ev.target ? { target: ev.target } : {}) };
+  const findPending = () => {
+    const exact = tools.lastIndexOf(pending);
+    if (exact >= 0) return exact;
+    for (let i = tools.length - 1; i >= 0; i -= 1) {
+      if (tools[i]!.startsWith(pendingPrefix) && tools[i]!.includes("started (outcome unconfirmed)")) return i;
+    }
+    return -1;
+  };
   if (ev.phase === "start") {
-    ledger.inFlight.push(ev.callId ? receiptKey(ev.toolName, ev.callId) : `anon:${ev.toolName}:${++ledger.seq}`);
+    const key = ev.callId ? receiptKey(ev.toolName, ev.callId) : `anon:${ev.toolName}:${++ledger.seq}`;
+    ledger.inFlight.push(key);
+    if (ev.target) (ledger.inFlightTargets ??= {})[key] = `${ev.toolName}: ${ev.target}`;
     tools.push(pending);
     appendStepReceiptLog(run, step, { phase: "start", ...callMeta }, hostCtx);
   } else if (!popInFlightCall(ledger.inFlight, ev.toolName, ev.callId)) {
     if (ev.phase === "result") { ledger.unmatched = true; appendStepReceiptLog(run, step, { phase: "unmatched", ...callMeta }, hostCtx); }
   } else if (ev.phase === "unexecuted") {
-    const idx = tools.lastIndexOf(pending); if (idx >= 0) tools.splice(idx, 1);
+    const idx = findPending(); if (idx >= 0) tools.splice(idx, 1);
     appendStepReceiptLog(run, step, { phase: "unexecuted", ...callMeta }, hostCtx);
   } else {
-    if (isOneShotIrreversible(step) || (step.mode === "write" && step.grant?.oneShotIrreversible !== false)) step.hadExternalSideEffect = true;
+    if (isOneShotIrreversible(step) && !ev.isError) step.hadExternalSideEffect = true;
     if (ev.isError) ledger.failedCalls.push(ev.callId ? `${ev.toolName}:${ev.callId}` : ev.toolName);
     else ledger.succeededCalls++;
-    step.lastExternalFailed = !!ev.isError;
-    const line = formatToolReceiptOutcome(run, step, ev, hostCtx), idx = tools.indexOf(pending);
+    const line = formatToolReceiptOutcome(run, step, ev, hostCtx), idx = findPending();
     if (idx >= 0) tools[idx] = line; else tools.push(line);
   }
   step.priorReceipt = joinStructuredReceipt(tools, summaries);
@@ -275,7 +285,8 @@ async function runWorkerAttempt(
   step.spentUsd += turn.usage.costUsd; run.spentUsd += turn.usage.costUsd;
   if (turn.structuredOutput?.status === "valid") step.structuredOutput = turn.structuredOutput.data;
   if (turn.modelFallbackNote) { step.modelFallbackNote = turn.modelFallbackNote; run.modelFallbackNote = turn.modelFallbackNote; }
-  if (turn.hadExternalSideEffect && ((step.mode === "write" && step.grant?.oneShotIrreversible !== false) || isOneShotIrreversible(step)) && !step.actionLedger) step.hadExternalSideEffect = true;
+  if (turn.outcome === "needs_decision" && turn.decision?.kind === "unconfirmed_action" && isOneShotIrreversible(step)) step.externalOutcomeUnconfirmed = true;
+  if (turn.hadExternalSideEffect && isOneShotIrreversible(step) && !step.actionLedger) step.hadExternalSideEffect = true;
   if (step.mode === "action") { preserveActionReceipt(step, turn.assistantText, readOnlyRepair); persist(); }
   const structuredError = turn.structuredOutput?.status === "invalid" ? turn.structuredOutput.error : undefined;
   return { assistantText: turn.assistantText, ...(structuredError ? { structuredError } : {}), gate: workerInterruption(turn) };

@@ -331,15 +331,13 @@ describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check m
 
     const s3 = new DagScheduler();
     s3.startRun({
-      cwd, goal: "One-shot action with failing MCP call pauses for reconciliation",
+      cwd, goal: "One-shot action with returned MCP error lets agent handle it without mechanical freeze",
       steps: [{ id: "a", title: "A", goal: "Register", mode: "action", retryable: false, review: false }],
       runtime: { pi: mcpPi, hostCtx: {}, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" } },
     });
     await s3.waitForIdle();
-    expect(s3.getRun()!.status).toBe("waiting_decision");
-    expect(s3.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-    expect(s3.getRun()!.steps[0]!.hadExternalSideEffect).toBe(true);
-    await s3.cancelRun();
+    expect(s3.getRun()!.status).toBe("completed");
+    expect(s3.getRun()!.steps[0]!.decision?.kind).toBeUndefined();
   });
 
   test("Domain 3: mode='check' isolates without MCP/extensions/file-mutate/external tools and runs unblocked after upstream unverified", async () => {
@@ -394,7 +392,8 @@ describe("Domains 1, 2 & 3: tool lifecycle, write eval/lsp, and isolated check m
     expect(checkOpts.enableMCP).toBe(false);
     expect(checkOpts.disableExtensionDiscovery).toBe(true);
     expect(checkOpts.enableLsp).toBe(true);
-    expect(checkActiveTools).toEqual(expect.arrayContaining(["read", "grep", "bash", "eval", "lsp", "need_decision"]));
+    expect(checkActiveTools).toEqual(expect.arrayContaining(["read", "grep", "bash", "eval", "lsp"]));
+    expect(checkActiveTools).not.toContain("need_decision");
     expect(checkActiveTools).not.toContain("write");
     expect(checkActiveTools).not.toContain("edit");
     expect(checkActiveTools).not.toContain("browser");
@@ -1028,17 +1027,14 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       ]) {
         expect(onToolCall(ok, ctx)).toBeUndefined();
       }
-      // User declining host confirm emits explicit rejected_by_user stop-turn directive (both apply & action retry)
-      const { verifyHostApplyApproval, verifyHostActionRetryApproval } = await import("../../src/host/approval.ts");
+      // User declining host confirm emits explicit rejected_by_user stop-turn directive on physical-redline apply:
+      const { verifyHostApplyApproval } = await import("../../src/host/approval.ts");
       const fakeRun = { runId: "run-iso1", cwd: isoDir, goal: "Test", isGitRepo: false, status: "ready_to_apply", steps: [], spentUsd: 0, maxCostUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1 } as any;
       const declinedApply = await verifyHostApplyApproval(ctx, { repoKey: isoDir, run: fakeRun, changedFiles: ["a.py"], sensitiveFiles: [] });
       expect(declinedApply.approved).toBe(false);
       expect(declinedApply.reason).toContain("写回已取消");
       expect(declinedApply.reason).toContain("rejected_by_user");
       expect(declinedApply.reason).toContain("审批拒批高于任务完成");
-      const declinedRetry = await verifyHostActionRetryApproval(ctx, fakeRun, { id: "a", title: "Act", goal: "Act", mode: "action", dependsOn: [], join: "all", status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 }, "重跑");
-      expect(declinedRetry.approved).toBe(false);
-      expect(declinedRetry.reason).toContain("rejected_by_user");
     } finally {
       rmSync(rawIsoDir, { recursive: true, force: true });
     }
@@ -1077,8 +1073,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
           async executeTurn({ onExternalSideEffect }) {
             onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c1" });
             onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=command-ref=aaa • 3 items exported" });
-            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2" });
-            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=command-ref=bbb • transport: connection reset" });
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2", target: "export-batch-2" });
             return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
@@ -1087,8 +1082,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const heldRun = scheduler.getRun()!;
       expect(heldRun.status).toBe("waiting_decision");
       const q = heldRun.steps[0]!.decision!.question;
-      expect(q).toContain("成功 1 次，失败 1 次");
-      expect(q).toContain("transport: connection reset");
+      expect(q).toContain("export-batch-2");
       expect(q).toContain("完整回执日志：");
 
       // Hydrate into extension and verify cancelled / timedOut ask NEVER unlocks dag_control answer
@@ -1118,8 +1112,7 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
           async executeTurn({ onExternalSideEffect }) {
             onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c1" });
             onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c1", receipt: "target=worker • 3 items exported" });
-            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2" });
-            onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "c2", isError: true, receipt: "target=worker • transport: connection reset" });
+            onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "c2", target: "export-batch-2" });
             return { outcome: "done", assistantText: "done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
@@ -1127,19 +1120,27 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       await scheduler2.waitForIdle();
       await handlers.get("session_switch")!({}, ctx);
 
-      // Natural human phrasing on unconfirmed_action fails closed without UI, keeps paused if user picks keep_paused, and confirms via native host select!
-      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "确认放行：本地产物已核对一致" }] } }, ctx);
-      const noUiRes = await tools.get("dag_control")!.execute("a3-noui", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, { ...ctx, hasUI: false });
-      expect(noUiRes.details?.blocked).toBe(true);
-      expect(noUiRes.content[0].text).toContain("无宿主交互确认界面");
-      const keepRes = await tools.get("dag_control")!.execute("a3-keep", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, {
-        ...ctx, ui: { select: async (_t: string, opts: string[]) => opts.find((o) => o.includes("保持暂停"))! },
-      });
+      // Single-channel answer flow: keep_paused refreshes askedAt (blocking same-turn flip); fresh ask + confirmed_done completes with 0 modals:
+      let selectCalls = 0;
+      const singleCtx = { ...ctx, ui: { ...ctx.ui, select: async () => { selectCalls += 1; return "x"; } } };
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "暂未核实清楚" }] } }, singleCtx);
+      const keepRes = await tools.get("dag_control")!.execute(
+        "a3-keep", { action: "answer", stepId: "act", answer: "暂未核实清楚", decisionAction: "keep_paused" }, undefined, undefined, singleCtx,
+      );
       expect(keepRes.details?.blocked).toBe(true);
       expect(keepRes.content[0].text).toContain("仍处于待核实状态");
-      const accepted = await tools.get("dag_control")!.execute("a3", { action: "answer", stepId: "act", answer: "确认放行" }, undefined, undefined, ctx);
+      const flipBlocked = await tools.get("dag_control")!.execute(
+        "a3-flip", { action: "answer", stepId: "act", answer: "已确认外部已生效", decisionAction: "confirmed_done" }, undefined, undefined, singleCtx,
+      );
+      expect(flipBlocked.details?.blocked).toBe(true);
+      await new Promise((r) => setTimeout(r, 10));
+      onResult({ toolName: "ask", isError: false, details: { answers: [{ name: "d", question: "确认放行？", answer: "已确认外部已生效" }] } }, singleCtx);
+      const accepted = await tools.get("dag_control")!.execute(
+        "a3", { action: "answer", stepId: "act", answer: "已确认外部已生效", decisionAction: "confirmed_done" }, undefined, undefined, singleCtx,
+      );
+      expect(selectCalls).toBe(0);
       expect(accepted.content[0].text).toContain("已将用户拍板传回");
-      expect(accepted.content[0].text).not.toContain("拍板回复已拦截");
+      expect(accepted.content[0].text).toContain("status=completed");
 
       // /dag and /audit prefer native pi.sendMessage(..., { triggerTurn: false }) so multi-line reports stay scrollable in chat, falling back to ui.notify
       const sent: Array<{ msg: any; opts: any }> = [];
@@ -1268,9 +1269,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       externalOutcomeUnconfirmed: true,
       decision: { kind: "unconfirmed_action" as const, question: "核实？", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 1 },
     };
-    expect(interpretDecision(heldStep, "重跑一下", false, "confirmed")).toMatchObject({ text: "已人工核实完成", confirmed: true, failed: false });
-    expect(interpretDecision(heldStep, "已人工核实完成", true, "retry")).toMatchObject({ text: "已确认未成功，允许重新执行", confirmed: false, failed: true });
-    expect(interpretDecision(heldStep, "随便说", false, "failed")).toMatchObject({ text: "已确认未成功", confirmed: false, failed: true });
+    expect(interpretDecision(heldStep, "重跑一下", false, "confirmed")).toMatchObject({ text: "已确认外部已生效", confirmed: true, failed: false });
+    expect(interpretDecision(heldStep, "已人工核实完成", true, "retry")).toMatchObject({ text: "已确认外部未生效，重新执行一次", confirmed: false, failed: true, retry: true });
+    expect(interpretDecision(heldStep, "随便说", false, "failed")).toMatchObject({ text: "已确认未成功", confirmed: false, failed: true, retry: false });
     expect(interpretDecision(heldStep, "随便说", false, "cancel_run")).toMatchObject({ text: "取消本次任务", action: "cancel_run" });
     expect(interpretDecision(heldStep, "暂缓", false, "keep_paused")).toBeUndefined();
 
@@ -1392,10 +1393,9 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
       const opt2Keep = await h1.tools.get("dag_control").execute("t1-2", { action: "answer", stepId: "act", answer: "2" }, undefined, undefined, h1.ctx);
       expect(opt2Keep.details?.blocked).toBe(true);
       expect(selectCalls1).toBe(0);
-      const confirmedDespiteRevBump = await h1.tools.get("dag_control").execute("t1-ok", { action: "answer", stepId: "act", answer: "重跑一下" }, undefined, undefined, h1.ctx);
-      expect(confirmedDespiteRevBump.details?.blocked).not.toBe(true);
-      expect(selectCalls1).toBe(1);
-      expect(JSON.parse(readFileSync(r1File, "utf8")).steps[0].answer).toBe("已人工核实完成");
+      const confirmedDirect = await h1.tools.get("dag_control").execute("t1-ok", { action: "answer", stepId: "act", answer: "已确认外部已生效", decisionAction: "confirmed_done" }, undefined, undefined, h1.ctx);
+      expect(confirmedDirect.details?.blocked).toBe(true);
+      expect(selectCalls1).toBe(0);
 
       // P1-3 headless "3" cancels cleanly without UI!
       const sid1c = "sess-reconcile-cancel";
@@ -1860,12 +1860,13 @@ describe("Cold-start UI, thinking inheritance, and blind-review invariants", () 
         details: { answers: [{ name: "q1", answer: "确认放行（推荐）：本地产物已就绪" }], notes: [{ text: "继续后续步骤" }] },
       }, ctxHold);
       const ansRes = await tools.get("dag_control").execute("tc-q", {
-        action: "answer", stepId: "action",
+        action: "answer", stepId: "action", decisionAction: "confirmed_done",
         answer: "用户答复原文：「这个怎么核实？ 缺少核对标准」— 主会话已独立核对本地文件校验和一致，用户点选确认放行。",
       }, undefined, undefined, ctxHold);
       expect(ansRes.details?.blocked).not.toBe(true);
-      expect(selectCalls).toBe(1);
+      expect(selectCalls).toBe(0);
       expect(ansRes.content[0].text).toContain("已将用户拍板传回");
+      expect(ansRes.content[0].text).toContain("status=completed");
 
       // 4. Dead-PID hydration & F5 empty-prompt before_agent_start auto-resume (while manual user pause does NOT auto-resume on F5):
       const sidF5 = "sess-f5-resume";

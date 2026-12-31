@@ -165,7 +165,7 @@ export function queryHint(input: any): string {
   return extra.length ? target + " ref=" + shortHash(JSON.stringify(extra.map(k => [k, input[k]]))) : target;
 }
 interface ObservedSideEffectPayload { isError?: boolean; receipt?: string; fullReceipt?: string; }
-interface ObservedSideEffectEvent extends ObservedSideEffectPayload { toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; sideEffect?: boolean; }
+interface ObservedSideEffectEvent extends ObservedSideEffectPayload { toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; target?: string; sideEffect?: boolean; }
 export interface ToolLifecycleTracker {
   onStart: (toolName: string, callId: string | undefined, input: unknown) => void;
   onResult: (toolName: string, callId: string | undefined, input: unknown, details: Record<string, unknown> | undefined, build: () => ObservedSideEffectPayload) => void;
@@ -192,11 +192,12 @@ export function createToolLifecycleTracker(
     if (tracked) emit?.({ toolName: tracked.toolName, phase: "unexecuted", ...(tracked.callId ? { callId: tracked.callId } : {}), sideEffect: tracked.sideEffect });
   };
   return {
-    onStart(toolName, callId) {
+    onStart(toolName, callId, input) {
       if (!shouldCaptureToolReceipt(pi, mode, toolName)) return;
       const sideEffect = shouldObserveToolSideEffect(pi, mode, toolName, grant);
+      const target = sanitizeReceiptText(queryHint(input), 160);
       pending.push({ toolName, callId, sideEffect });
-      emit?.({ toolName, phase: "start", ...(callId ? { callId: callId } : {}), sideEffect });
+      emit?.({ toolName, phase: "start", ...(callId ? { callId: callId } : {}), ...(target ? { target } : {}), sideEffect });
     },
     onResult(toolName, callId, _input, details, build) {
       if (isUnexecutedToolResult(details)) { emitUnexecuted(toolName, callId); return; }

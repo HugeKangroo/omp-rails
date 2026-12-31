@@ -4,7 +4,7 @@ import { endedWithoutPassing, stepCommands } from "../core/dag-graph.ts";
 import { collectUnauthorizedGovernanceEdits } from "../core/doc-governance.ts";
 import { resolveStepGrantWithProjectAgent } from "../core/flow-loader.ts";
 import { safeLstat, shortHash } from "../core/paths.ts";
-import { externalIssue } from "../core/receipts.ts";
+import { externalIssue, UNCONFIRMED_OPTIONS } from "../core/receipts.ts";
 import type { PendingReviewState, RailsSettings, RepairFailureKind, RunState, StepDecisionRequest, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview, type ReviewStepCallback } from "./blind-review.ts";
 import { formatFastVerifyFailure, runFastVerifyChecks, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
@@ -215,40 +215,31 @@ async function runStepVerifyPhase(
   }
   return null;
 }
-const UNCONFIRMED_OPTIONS = ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"];
-const unconfirmedGate = (question: string): StepGateOutcome => ({
-  passed: false, feedback: "", needsDecision: { kind: "unconfirmed_action", question, options: UNCONFIRMED_OPTIONS, askedAt: Date.now() },
+const unconfirmedGate = (question: string, interruptedCall?: string): StepGateOutcome => ({
+  passed: false, feedback: "",
+  needsDecision: { kind: "unconfirmed_action", question, ...(interruptedCall ? { interruptedCall } : {}), options: [...UNCONFIRMED_OPTIONS], askedAt: Date.now() },
 });
-function describeExternalHold(step: StepState, base: string): string {
-  const ledger = step.actionLedger, stats: string[] = [];
-  if (ledger?.succeededCalls) stats.push(`成功 ${ledger.succeededCalls} 次`);
-  if (ledger?.failedCalls.length) {
-    const tools = [...new Set(ledger.failedCalls.map((c) => c.split(":")[0] || c))];
-    stats.push(`失败 ${ledger.failedCalls.length} 次（${tools.slice(-3).join(", ")}）`);
-  }
-  if (ledger?.inFlight.length) stats.push(`未回执 ${ledger.inFlight.length} 次`);
-  const errLine = (step.priorReceipt ?? "").split("\n").reverse().find((line) => line.includes(" ERROR: ") || line.includes("outcome unconfirmed"));
-  const parts = [`${base}（该步骤设为不可自动重试的一次性外部操作，为防重复提交已暂停。）`];
-  if (stats.length) parts.push(`执行记录：${stats.join("，")}。`);
-  if (errLine) parts.push(`最近异常：${errLine.slice(0, 180)}。`);
+function describeExternalHold(step: StepState): { question: string; interruptedCall?: string } {
+  const ledger = step.actionLedger;
+  const firstInFlight = ledger?.inFlight[0];
+  const mappedTarget = firstInFlight ? ledger?.inFlightTargets?.[firstInFlight] : undefined;
+  const receiptCall = (step.priorReceipt ?? "").split("\n").reverse().find((line) => line.includes("outcome unconfirmed"));
+  const interruptedCall = (mappedTarget ?? receiptCall)?.replace(/\s*started \(outcome unconfirmed\)$/, "").slice(0, 180);
+  const parts = [`步骤「${step.title}」在等待一次性外部调用返回时中断，未收到远端回执，无法自动判断是否已在外部生效，已暂停以防重复提交。`];
+  if (interruptedCall) parts.push(`中断调用：${interruptedCall}。`);
   if (step.receiptPath) parts.push(`完整回执日志：${step.receiptPath}`);
-  return parts.join("");
+  return { question: parts.join(""), ...(interruptedCall ? { interruptedCall } : {}) };
 }
 function checkWorkerOutcome({ step, structuredError }: VerifyAttempt): StepGateOutcome | null {
   const issue = externalIssue(step);
   if (!issue) {
-    if (step.mode === "action" && step.lastExternalFailed) {
-      return { passed: false, feedback: "上一次外部工具调用返回错误，请根据回执调整参数或改用备用方式重试。" };
-    }
     if ((step.kind === "replan" || step.output !== undefined || step.method?.output !== undefined) && step.structuredOutput === undefined) {
       return { passed: false, feedback: `请调用 yield 工具按专员 output schema 提交有效的结构化结果。${structuredError ? `\n${structuredError}` : ""}` };
     }
     return null;
   }
-  const msg = issue === "unknown"
-    ? "上一次一次性外部操作缺少回执，请先人工核对外部系统实际状态后再决定如何收尾。"
-    : "一次性外部操作调用返回失败，请先人工核对外部系统实际状态后再决定继续、重试或取消。";
-  return unconfirmedGate(describeExternalHold(step, msg));
+  const hold = describeExternalHold(step);
+  return unconfirmedGate(hold.question, hold.interruptedCall);
 }
 async function withCleanStepWorkspace<T>(
   run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean,

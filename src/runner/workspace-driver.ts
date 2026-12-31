@@ -237,7 +237,7 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   const ref = run.candidateCommit ?? step.commitSha;
   if (!ref) return null;
   const localRoot = (run.localArtifactsDir ??= resolveHostLocalRoot(undefined, run.cwd, run.sessionId));
-  const out = path.join(localRoot, "rails", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)}`, rel);
+  const out = path.join(localRoot, "rails", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)}`, rel);
   if (isOvnfsRun(run)) {
     if (!ovnfsIso.ovnfsSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
     const copy = createInternalWorkspace(run, "clean", ref, "artifact");

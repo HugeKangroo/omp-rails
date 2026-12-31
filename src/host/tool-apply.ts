@@ -218,16 +218,16 @@ function handleApplyPreview(deps: ApplyToolDeps, previewKey: string, scheduler: 
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
     const head = approvalHolds.length ? `⚠️ 重要提示：本次改动包含需直接确认的关键配置或受保护规则 [${approvalHolds.join(", ")}]${linkNote}。` : "提示：本次待确认写回改动已就绪。";
     const what = approvalHolds.length || unrestorableFiles.length ? "交代「为何需确认 + 实际改了哪些规则/配置或文件要点」" : "简述本次改动要点与影响范围";
-    lines.push(`${head}请用言简意赅、逻辑清晰的人话${what}（不限条数或行数、不压缩关键信息、不露内部术语/函数名/字段名；`
-      + "纯知会备注与可选去向彻底分节）。汇报完后直接结束本轮，等用户明确回复确认写回（有 2+ 互斥去向时用原生 ask 点选），勿在同一唤醒回合擅自调用 apply。");
+    lines.push(`${head}请用言简意赅、逻辑清晰的人话${what}（不限条数或行数、不压缩关键信息、不露插件内部标识符，可直说 git worktree/diff/.gitignore 等通用概念；`
+      + "纯知会备注与需确认事项分开）。汇报完直接结束本轮等用户回复确认写回，勿调 ask 造成双重确认，也勿在同一唤醒回合擅自调用 apply。");
   }
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
   if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（纯知会，用业务人话如实转告未测范围，与可选加项彻底分节，不照抄内部函数名或称已自动通过）：\n- ${unverified.join("\n- ")}`);
   const visualPreviews = collectPreviewVisualPaths(run);
   if (visualPreviews.length > 0) lines.push(`视觉预览路径（写回前可直接 read 查看）：${formatFileList(visualPreviews, 10)}`);
-  if (governance.docDriftSummary) lines.push(`可选后续 · 文档同步（若向用户提供是否顺便补改的选择，请单独成节并用原生 ask 点选）：${governance.docDriftSummary}`);
-  if (governance.specHint) lines.push(`需求真源提示：${governance.specHint}`);
+  if (governance.docDriftSummary) lines.push(`文档同步备注（非阻塞知会，顺带一句话告知即可，勿为此弹 ask 打断）：${governance.docDriftSummary}`);
+  if (governance.specHint) lines.push(`需求文档备注（非阻塞知会，勿为此弹 ask 打断）：${governance.specHint}`);
   if (preview) lines.push(...formatPreviewDiffLines(run, preview, governance, hostCtx));
   else if (run.status === "apply_failed") lines.push(run.error ?? "上次写回工作区过程中断，请先核对主目录文件与 .omp-rails/last-apply-undo.json。");
   else if (run.undone) lines.push("本次改动已撤回。");
@@ -273,7 +273,7 @@ async function handleApplyCommit(
   finish();
   const undoHint = res.unrestorableFiles?.length ? `；注意：${formatFileList(res.unrestorableFiles, 10)} 无法一键自动撤回` : "";
   return textResult(
-    `已成功写回工作区并清理临时现场（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，`
+    `已成功写回工作区并清理隔离工作区（共 ${res.appliedFiles.length} 个文件：${formatFileList(res.appliedFiles, 15)}${undoHint}，`
     + "落盘文件与刚核验的隔离快照一致，可直接按既有验证证据交付，无需在主会话重复跑相同校验，回复时勿提内部工具名）。",
   );
 }
@@ -293,7 +293,7 @@ async function handleApplyDiscard(scheduler: DagScheduler, finish: () => void) {
     : (!run.isGitRepo && !run.workspaceCacheDir && run.steps.some((s) => s.mode === "write")
         ? " 注意：该记录来自旧版非 Git 模式，主目录中可能已有先前直接写入的文件未自动回退，请人工核对文件或 .omp-rails/last-apply-undo.json。"
         : "");
-  return textResult(`已放弃候选改动并清理临时现场（runId=${run.runId}）。${extraNote}`);
+  return textResult(`已放弃候选改动并清理隔离工作区（runId=${run.runId}）。${extraNote}`);
 }
 export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
   const previewTurns = new Map<string, SensitivePreviewRecord>();

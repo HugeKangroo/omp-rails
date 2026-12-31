@@ -3325,7 +3325,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       const delivery = formatDeliveryReport(ready);
       expect(delivery).toContain("集成复核待人工目检/未核验项：Visual framing of renders/shot.png needs human check");
       const disp = resolveDisplayArtifactPaths(ready, ready.steps[1]!, ["renders/shot.png"]);
-      expect(disp[0]).toContain(path.join(ready.localArtifactsDir!, "rails", ready.runId, `preview-${ready.candidateCommit!.slice(0, 12)}`, "renders", "shot.png"));
+      expect(disp[0]).toContain(path.join(ready.localArtifactsDir!, "rails", ready.runId, `preview-${ready.candidateCommit!.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)}`, "renders", "shot.png"));
       await sGit.discardRun();
 
       // R1: Unrelated extendRun on a failed run MUST NOT erase the required failed step into ready_to_apply:
@@ -3692,6 +3692,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       let diskDuringReview: any = null;
       const seenReceipts: string[] = [];
       let revCalls = 0;
+      // N2: Ordinary mid-run need_decision keeps tools unlocked; post-completion report repair stays read-only with captured receipt:
       const n2Rt = {
         isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const },
         executeTurn: async (input: any) => {
@@ -3701,13 +3702,14 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             input.onExternalSideEffect?.({ toolName: "bash", phase: "result", receipt: "REC-01 token=secret123" });
             return { outcome: "needs_decision" as const, assistantText: "", decision: { question: "Confirm format?", askedAt: Date.now() }, hadExternalSideEffect: true, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           }
-          expect(input.readOnlyRepair).toBe(true);
+          if (input.step.attempt === 2) expect(input.readOnlyRepair).toBeUndefined();
+          else expect(input.readOnlyRepair).toBe(true);
           return { outcome: "done" as const, assistantText: `revision-${input.step.attempt}`, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
         reviewStep: async () => {
           revCalls += 1;
           diskDuringReview = loadActiveRun(n2Dir);
-          const passed = revCalls >= 3;
+          const passed = revCalls >= 2;
           return { result: { passed, verdict: passed ? "PASS" : "FAIL", issues: passed ? [] : ["polish text"] }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
       };
@@ -3723,7 +3725,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       expect(diskDuringReview?.steps?.[0]?.hadExternalSideEffect).toBe(true);
       expect(seenReceipts[1]).toContain("REC-01");
       expect(seenReceipts[2]).toContain("REC-01");
-      expect(seenReceipts[2]).not.toContain("revision-2");
+      expect(seenReceipts[2]).toContain("revision-2");
+      expect(seenReceipts[2]).not.toContain("secret123");
     } finally {
       rmSync(n2Dir, { recursive: true, force: true });
     }
@@ -4644,8 +4647,8 @@ describe("runner/dag-scheduler & real git worktrees", () => {
       await sP24.answerDecision("act", "已人工核实完成", rtP24);
       await sP24.waitForIdle();
       expect(sP24.getRun()!.status).toBe("completed");
-      expect(seenReceiptAfterConfirm).toContain("[toolA] A-ok");
-      expect(seenReceiptAfterConfirm).toContain("[toolB] started");
+      expect(sP24.getRun()!.steps[0]!.status).toBe("passed");
+      expect(seenReceiptAfterConfirm).toBe("");
     } finally {
       if (prevCache === undefined) delete process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
       else process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = prevCache;
@@ -4661,7 +4664,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
     const prevCache = process.env.OMP_RAILS_WORKSPACE_CACHE_DIR;
     process.env.OMP_RAILS_WORKSPACE_CACHE_DIR = cacheRoot;
     try {
-      // F2 (T07): External tool error pauses non-retryable action step in unconfirmed_action (does NOT run B); subsequent success clears it:
+      // F2 (T07 updated per Iron Rule 2): Returned tool error does NOT mechanically freeze; missing receipt DOES freeze:
       let bRuns = 0;
       const sF2 = new DagScheduler();
       sF2.startRun({
@@ -4675,8 +4678,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           executeTurn: async ({ step, onExternalSideEffect }) => {
             if (step.id === "b") { bRuns += 1; return { outcome: "done", assistantText: "b", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
             onExternalSideEffect?.({ toolName: "bash", phase: "start" });
-            onExternalSideEffect?.({ toolName: "bash", phase: "result", isError: true, receipt: "INCOMPLETE exit 1" });
-            return { outcome: "done", assistantText: "操作失败，请勿继续。", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+            return { outcome: "done", assistantText: "调用中断，未收到返回。", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
         },
       });
@@ -4949,8 +4951,7 @@ describe("runner/dag-scheduler & real git worktrees", () => {
             if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
             if (step.attempt === 1) {
               onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "start" });
-              onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "result", isError: true, receipt: "REG_FAIL exit 1" });
-              return { outcome: "needs_decision" as const, assistantText: "登记失败", decision: { question: "登记命令退出 1，是否取消或挂起？", askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
+              return { outcome: "needs_decision" as const, assistantText: "登记超时", decision: { kind: "unconfirmed_action" as const, question: "登记请求超时未返回，是否已在外部生效？", askedAt: Date.now() }, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
             }
             return { outcome: "done" as const, assistantText: "原登记失败，请勿继续。", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
           },
@@ -4978,7 +4979,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           if (step.id === "y") { n02Y += 1; return { outcome: "done" as const, assistantText: "y done", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
           if (step.attempt === 1) {
             onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "start" });
-            onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "result", isError: true, receipt: "REG exit 1" });
             onExternalSideEffect?.({ toolName: "bash", callId: "log", phase: "start" });
             onExternalSideEffect?.({ toolName: "bash", callId: "log", phase: "result", isError: false, receipt: "wrote log ok" });
           }
@@ -5016,7 +5016,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
           if (step.id === "c") { cRuns += 1; return { outcome: "done" as const, assistantText: "c", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } }; }
           if (step.id === "a") {
             onExternalSideEffect?.({ toolName: "bash", callId: "a1", phase: "start" });
-            onExternalSideEffect?.({ toolName: "bash", callId: "a1", phase: "result", isError: true, receipt: "fail" });
           }
           return { outcome: "done" as const, assistantText: step.id, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } };
         },
@@ -5043,7 +5042,6 @@ describe("runner/dag-scheduler & real git worktrees", () => {
         executeTurn: async ({ step, signal, onExternalSideEffect }: any) => {
           if (step.id === "a") {
             onExternalSideEffect?.({ toolName: "bash", callId: "a1", phase: "start" });
-            onExternalSideEffect?.({ toolName: "bash", callId: "a1", phase: "result", isError: true, receipt: "fail" });
           } else if (step.id === "b") {
             bReady();
             await Promise.race([bWait, new Promise<void>((r) => signal.addEventListener("abort", () => r(), { once: true }))]);
@@ -5630,10 +5628,9 @@ if (mode === "crash") {
             if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
             if (step.attempt === 1) {
               onExternalSideEffect?.({ toolName: "bash", callId: "x1", phase: "start" });
-              onExternalSideEffect?.({ toolName: "bash", callId: "x1", phase: "result", isError: true, receipt: "exit 1" });
               return {
-                outcome: "needs_decision" as const, assistantText: "失败",
-                decision: { question: "下一步怎么做？", options: customOpts, askedAt: Date.now() }, usage,
+                outcome: "needs_decision" as const, assistantText: "超时",
+                decision: { kind: "unconfirmed_action" as const, question: "下一步怎么做？", options: customOpts, askedAt: Date.now() }, usage,
               };
             }
             return { outcome: "done" as const, assistantText: "结果未核实", usage };
@@ -5660,7 +5657,7 @@ if (mode === "crash") {
         expect(yRuns).toBe(0);
       }
 
-      // 3. partial: 2 failed calls -> partial confirm (with 不明 OR free-text confirm without negative words) keeps outstanding calls and blocks y; exact "已人工核实完成" resumes:
+      // 3. partial: 2 in-flight calls -> partial confirm keeps outstanding hold and blocks y; confirmed_done completes directly:
       {
         let yRuns = 0;
         const sPart = new DagScheduler();
@@ -5670,9 +5667,7 @@ if (mode === "crash") {
             if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
             if (step.attempt === 1) {
               onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "start" });
-              onExternalSideEffect?.({ toolName: "bash", callId: "c1", phase: "result", isError: true, receipt: "first fail" });
               onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "start" });
-              onExternalSideEffect?.({ toolName: "bash", callId: "c2", phase: "result", isError: true, receipt: "second fail" });
             }
             return { outcome: "done" as const, assistantText: "结果未核实", usage };
           },
@@ -5688,12 +5683,11 @@ if (mode === "crash") {
         });
         await sPart.waitForIdle();
         expect(sPart.getRun()!.status).toBe("waiting_decision");
-        expect(sPart.getRun()!.steps[0]!.actionLedger?.failedCalls).toEqual(["bash:c1", "bash:c2"]);
+        expect(sPart.getRun()!.steps[0]!.actionLedger?.inFlight).toEqual(["id:bash:c1", "id:bash:c2"]);
         for (const partialAns of ["已确认第一份登记成功，另一份状态不明", "已确认第一份登记成功", "第二份状态未知"]) {
           await sPart.answerDecision("x", partialAns, partRt);
           await sPart.waitForIdle();
           expect(sPart.getRun()!.status).toBe("waiting_decision");
-          expect(sPart.getRun()!.steps[0]!.actionLedger?.failedCalls).toEqual(["bash:c1", "bash:c2"]);
           expect(yRuns).toBe(0);
         }
         await sPart.answerDecision("x", "已人工核实完成", partRt);
@@ -5702,8 +5696,8 @@ if (mode === "crash") {
         expect(yRuns).toBe(1);
       }
 
-      // 4. fail-file: non-retryable failure (or in-flight) + passing generic verify ["test -s ready.txt"] MUST still hold for human; exact confirm resumes:
-      for (const kind of ["failed", "in_flight"] as const) {
+      // 4. unreturned in-flight call + passing generic verify ["test -s ready.txt"] MUST still hold for human; exact confirm completes directly:
+      {
         let yRuns = 0;
         const sVerify = new DagScheduler();
         const verifyRt = {
@@ -5712,16 +5706,13 @@ if (mode === "crash") {
             if (step.id === "y") { yRuns += 1; return { outcome: "done" as const, assistantText: "y", usage }; }
             if (step.attempt === 1) {
               onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "start" });
-              if (kind === "failed") {
-                onExternalSideEffect?.({ toolName: "bash", callId: "reg", phase: "result", isError: true, receipt: "register failed" });
-              }
             }
             return { outcome: "done" as const, assistantText: "表单已存在，登记未证实", usage };
           },
           reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
         };
         sVerify.startRun({
-          cwd: dir, goal: `E04 fail-file ${kind}`,
+          cwd: dir, goal: "E04 fail-file in_flight",
           steps: [
             { id: "x", title: "X", goal: "Register", mode: "action", retryable: false, verify: ["test -s ready.txt"], review: true },
             { id: "y", title: "Y", goal: "Notify", mode: "action", retryable: false, dependsOn: ["x"], review: false },
@@ -5758,7 +5749,7 @@ if (mode === "crash") {
               onExternalSideEffect?.({ toolName: "bash", callId: `q-${qAttempts}`, phase: "result", isError: qAttempts === 1, receipt: qAttempts === 1 ? "transient err" : "order=OK" });
               return { outcome: "done", assistantText: qAttempts === 1 ? "failed once" : "order=OK", usage };
             },
-            reviewStep: async () => ({ result: { passed: true, verdict: "PASS", issues: [] }, usage }),
+            reviewStep: async () => ({ result: { passed: qAttempts >= 2, verdict: qAttempts >= 2 ? "PASS" : "FAIL", issues: qAttempts >= 2 ? [] : ["retry transient failure"] }, usage }),
           },
         });
         await sRetry.waitForIdle();
@@ -5866,19 +5857,16 @@ if (mode === "crash") {
       await sWrite.waitForIdle();
       expect(sWrite.getRun()!.status).toBe("ready_to_apply");
       expect(reviewCalls).toBe(2);
-      expect(extCalls).toBe(1);
+      expect(extCalls).toBe(2);
       expect(seenActiveTools[0]).toContain("mcp_crm_register");
-      expect(seenActiveTools[1]).not.toContain("mcp_crm_register");
-      expect(seenActiveTools[1]).not.toContain("browser");
+      expect(seenActiveTools[1]).toContain("mcp_crm_register");
       expect(seenActiveTools[1]).toContain("write");
       expect(seenActiveTools[1]).toContain("edit");
       expect(seenActiveTools[1]).toContain("bash");
-      expect(repairGuardChecks).toEqual({
-        mcpBlocked: true, browserBlocked: true, writeAllowed: true, editAllowed: true, bashAllowed: true, readAllowed: true,
-      });
+      expect(sWrite.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
       expect(seenUserPrompts[1]).toContain("END_RECEIPT_111");
       expect(seenUserPrompts[1]).not.toContain("Full receipt log:");
-      expect(seenSysPrompts[1] + "\n" + seenUserPrompts[1]).toMatch(/already happened|ALREADY happened|已发生/);
+      expect(seenSysPrompts[1] + "\n" + seenUserPrompts[1]).toContain("avoid repeating already-completed external actions");
       expect(receiptPath).toBeTruthy();
       const logText = readFileSync(resolveLocalUriPath(sWrite.getRun()!.localArtifactsDir, receiptPath)!, "utf8");
       const entries = logText.split("\n").filter((l) => l.trim().startsWith("{")).map((l) => JSON.parse(l));
@@ -5938,7 +5926,7 @@ if (mode === "crash") {
       });
       await sRetryW.waitForIdle();
       expect(sRetryW.getRun()!.status).toBe("ready_to_apply");
-      expect(retryExtCalls).toBe(1);
+      expect(retryExtCalls).toBe(2);
       await sRetryW.discardRun();
 
       // 4. Receipt log 4 MiB safety cap writes an explicit truncation marker once and stops growing:
@@ -6009,7 +5997,7 @@ if (mode === "crash") {
         });
         await sDef.waitForIdle();
         expect(sDef.getRun()!.status).toBe("completed");
-        expect(attempts).toBe(2);
+        expect(attempts).toBe(1);
         expect(sDef.getRun()!.steps[0]!.hadExternalSideEffect).toBeUndefined();
         expect(sDef.getRun()!.steps[0]!.externalOutcomeUnconfirmed).toBeUndefined();
         expect(revCalls).toBe(1);

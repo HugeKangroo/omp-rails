@@ -56,7 +56,7 @@ for (const scenario of ["timeout", "mixed", "missing", "wrong-id", "repair", "cl
         return { result: { ...pass, passed: success, issues: success ? [] : ["fix the report"] }, usage };
       },
     });
-    const settled = ["clean", "repair"].includes(scenario);
+    const settled = !["missing", "wrong-id"].includes(scenario);
     expect(r.status).toBe(settled ? "completed" : "waiting_decision");
     expect(next).toBe(settled ? 1 : 0);
     expect(submissions).toBe(1);
@@ -267,7 +267,7 @@ for (const [tool, input] of [
 ] as const) {
   for (const policy of ["retryable=false", "hold"]) {
     const label = "command" in input ? input.command : tool;
-    test(`external failure stops after one call: ${label} / ${policy}`, async () => {
+    test(`external returned error lets live agent handle it without mechanical freeze: ${label} / ${policy}`, async () => {
       const { pi, calls } = actionHost(({ call }) => call(tool, input, "timeout"));
       const submit = step("submit", "action", [], { retryable: policy === "hold" ? undefined : false, review: true });
       const r = await run([submit], {
@@ -276,9 +276,8 @@ for (const [tool, input] of [
         reviewStep: async () => ({ result: pass, usage }),
       });
       expect(calls).toEqual([tool]);
-      expect(r.status).toBe("waiting_decision");
-      expect(r.steps[0]!.decision?.kind).toBe("unconfirmed_action");
-      expect(r.steps[0]!.hadExternalSideEffect).toBe(true);
+      expect(r.status).toBe("completed");
+      expect(r.steps[0]!.decision?.kind).toBeUndefined();
     });
   }
 }
@@ -313,7 +312,7 @@ test("changing only credentials preserves target identity while typed identifier
   expect(targets[4]).not.toBe(targets[5]);
 });
 
-test("manual confirmation after cold restart keeps a one-shot submission locked in read-only mode", async () => {
+test("manual confirmation after cold restart marks step passed immediately without replaying submission", async () => {
   const { pi, calls } = actionHost(({ attempt, call }) => {
     if (attempt === 1) call("submit", { id: "once" }, "missing");
     else {
@@ -326,19 +325,20 @@ test("manual confirmation after cold restart keeps a one-shot submission locked 
   expect(first.steps[0]!.decision?.kind).toBe("unconfirmed_action");
   const scheduler = new DagScheduler();
   scheduler.hydrate(cwd);
-  await scheduler.answerDecision("submit", "已人工核实完成", runtime, { reconciliationDecision: "confirmed" });
+  await scheduler.answerDecision("submit", "已确认外部已生效", runtime, { decisionAction: "confirmed_done" });
   await scheduler.waitForIdle();
-  expect(calls).toEqual(["submit", "web_search"]);
+  expect(calls).toEqual(["submit"]);
+  expect(scheduler.getRun()!.steps[0]!.status).toBe("passed");
   expect(scheduler.getRun()!.status).toBe("completed");
 });
 
 for (const scenario of ["answer", "resume"]) {
-  test("a one-shot submission stays locked across cold " + scenario, async () => {
+  test("a one-shot submission handles ordinary need_decision and lost-receipt resume cleanly: " + scenario, async () => {
     const { pi, calls } = actionHost(async ({ attempt, call, ask }) => {
-      call("submit", { id: "once" });
+      if (attempt === 1 && scenario === "resume") call("submit", { id: "once" }, "missing");
+      else if (attempt === 1) call("submit", { id: "once" });
       if (attempt > 1) return;
       if (scenario === "answer") return ask("What report format?");
-      call("mcp_query", { query: "A" }, "timeout");
       throw new Error("worker interruption");
     });
     const runtime = { pi, hostCtx: {}, isProjectTrusted: true, settings, reviewStep: async () => ({ result: pass, usage }) };
@@ -386,7 +386,7 @@ test("project actionRetry applies only when trusted, template/step choices win a
 });
 
 for (const policy of ["auto", "hold", "override"] as const) {
-  test("one-shot hold vs retryable action respects explicit preference / " + policy, async () => {
+  test("returned error on action step lets agent finish cleanly without exit-code freeze / " + policy, async () => {
     let calls = 0;
     const result = await run([step("query", "action", [], { review: true, retryable: policy === "override" ? true : undefined })], {
       settings: { ...settings, actionRetry: policy === "override" ? "hold" : policy },
@@ -398,8 +398,8 @@ for (const policy of ["auto", "hold", "override"] as const) {
       },
       reviewStep: async () => ({ result: pass, usage }),
     });
-    expect(calls).toBe(policy === "hold" ? 1 : 2);
-    expect(result.status).toBe(policy === "hold" ? "waiting_decision" : "completed");
+    expect(calls).toBe(1);
+    expect(result.status).toBe("completed");
   });
 }
 

@@ -1,7 +1,7 @@
 import { inferStepModeFromGrant } from "../core/capability-grant.ts";
 import { collectRecentDeliveryAnchors, extractSemanticSummarySection } from "../core/context-economy.ts";
 import { interpretDecision, type ExplicitDecisionAction, type ReconciliationDecision } from "../core/decisions.ts";
-import { blockingReceipt, externalIssue, externalWarning, releasedByReceipt, requiresReconciliation } from "../core/receipts.ts";
+import { blockingReceipt, externalIssue, externalWarning, isOneShotIrreversible, releasedByReceipt, requiresReconciliation } from "../core/receipts.ts";
 import { planExtendedSteps } from "../core/templates.ts";
 import { applyUserBrief, cleanupReports, syncRunContract } from "./reports.ts";
 import { randomUUID } from "node:crypto";
@@ -125,7 +125,9 @@ export function createInitialRunState(params: Omit<StartRunInputBase, "cwd" | "s
 export function checkUnattendedFailedResume(run: RunState | null | undefined, stepId?: string): "allow" | "exhausted" | "deny" {
   if (!run || run.status !== "failed" || run.steps.some((s) => s.status === "paused" || s.status === "waiting_decision")) return "deny";
   const targets = resumeTargets(run, true, stepId);
-  if (!targets.length || targets.some((s) => s.status === "paused" || requiresReconciliation(s) || Boolean(blockingReceipt(run.steps, s)))) return "deny";
+  if (!targets.length || targets.some((s) =>
+    s.status === "paused" || requiresReconciliation(s) || (isOneShotIrreversible(s) && Boolean(s.hadExternalSideEffect)) || Boolean(blockingReceipt(run.steps, s)),
+  )) return "deny";
   return run.autoResumedTurn !== undefined ? "exhausted" : "allow";
 }
 export function resumeTargets(run: RunState, retryFailed: boolean, stepId?: string): StepState[] {
@@ -231,10 +233,22 @@ export function applyStepDecisionAnswer(
     markUnsatisfiableRunSteps(run); run.status = projectSafeRunStatus(run);
     return "cancelled";
   }
-  target.answer = reply.text;
-  target.status = "pending";
-  if (reply.held || allowActionRetry) {
-    Object.assign(target, { externalOutcomeUnconfirmed: false, lastExternalFailed: undefined, actionLedger: undefined, hadExternalSideEffect: !allowActionRetry || reply.confirmed });
+  const allowRetry = Boolean(allowActionRetry || reply.retry);
+  if (reply.held && reply.confirmed && !allowRetry) {
+    Object.assign(target, {
+      answer: reply.text, status: "passed", finishedAt: Date.now(),
+      externalOutcomeUnconfirmed: false, lastExternalFailed: undefined, actionLedger: undefined, hadExternalSideEffect: true,
+      summary: target.summary?.trim() || `${target.title}：用户已核实外部生效（直接标记完成，未重复执行）。`,
+    });
+  } else {
+    target.answer = reply.text;
+    target.status = "pending";
+    if (reply.held || allowRetry) {
+      Object.assign(target, {
+        externalOutcomeUnconfirmed: false, lastExternalFailed: undefined, actionLedger: undefined,
+        hadExternalSideEffect: false, ...(allowRetry ? { repair: undefined } : {}),
+      });
+    }
   }
   const released = resumeTargets(run, true).filter(s => releasedByReceipt(run.steps, s, target));
   released.forEach(resumeStep);

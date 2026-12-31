@@ -386,7 +386,7 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       writeFileSync(path.join(dir, "docs", "SPEC.md"), "# Spec\n");
       const dagApply = registeredTools.get("dag_apply")!;
       const previewRes = await dagApply.execute("3b", { action: "preview" }, undefined, undefined, { cwd: dir, isProjectTrusted: true });
-      expect(previewRes.content[0].text).toContain("需求真源提示：项目存在需求真源 docs/SPEC.md");
+      expect(previewRes.content[0].text).toContain("需求文档备注（非阻塞知会，勿为此弹 ask 打断）：项目存在需求真源 docs/SPEC.md");
 
       // 6. strict_coordinator preserves baseline when setActiveTools rejects once, and resets across session_switch:
       writeFileSync(path.join(dir, ".omp", "plugin-overrides.json"), JSON.stringify({
@@ -748,33 +748,30 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       expect(confirmCalled).toBe(0);
       expect(res.content[0].text).toContain("基线已相对任务启动时前进或切换");
 
-      // G02: Stale external reconciliation dialog for Run A is rejected if disk switched to Run B while dialog was open:
+      // G02: Human-turn answer executes directly via structured decisionAction with zero secondary ctx.ui.select modal:
       const runA = {
         schemaVersion: RUN_SCHEMA_VERSION, revision: 2, ownerPid: 999999, runId: "run-A", cwd: repoRoot, goal: "Run A", isGitRepo: true, baseCommit,
         status: "waiting_decision",
         steps: [{
           id: "a1", title: "A1", goal: "G", mode: "action", retryable: false, dependsOn: [], join: "all",
           status: "waiting_decision", externalOutcomeUnconfirmed: true,
-          decision: { kind: "unconfirmed_action", question: "核实外部状态？", options: ["已人工核实完成", "保持暂停", "取消本次任务"], askedAt: 1 },
+          decision: { kind: "unconfirmed_action", question: "核实外部状态？", options: ["已确认外部已生效", "保持暂停", "取消本次任务"], askedAt: 1 },
           attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0.06,
         }],
         spentUsd: 0.06, rigor: "fast", createdAt: 1, updatedAt: 100,
       };
-      const runB = { ...runA, runId: "run-B", revision: 1, goal: "Run B", steps: [{ ...runA.steps[0], id: "b1", title: "B1" }] };
       writeFileSync(runStateFilePath(dir), JSON.stringify(runA));
-      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "已人工核实完成" }, { cwd: dir, isProjectTrusted: true });
-      const reconcileRes = await tools.get("dag_control")!.execute("c1", { action: "answer", stepId: "a1", answer: "已人工核实完成" }, undefined, undefined, {
-        cwd: dir, isProjectTrusted: true, hasUI: true,
-        ui: {
-          select: async (_title: string, opts: string[]) => {
-            writeFileSync(runStateFilePath(dir), JSON.stringify(runB));
-            return opts[0];
-          },
+      let selectCalls = 0;
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "已确认外部已生效" }, { cwd: dir, isProjectTrusted: true });
+      const reconcileRes = await tools.get("dag_control")!.execute(
+        "c1", { action: "answer", stepId: "a1", answer: "已确认外部已生效", decisionAction: "confirmed_done" }, undefined, undefined, {
+          cwd: dir, isProjectTrusted: true, hasUI: true,
+          ui: { select: async () => { selectCalls += 1; return "x"; } },
         },
-      });
-      expect(reconcileRes.content[0].text).toContain("确认期间任务状态或修订已变更");
-      const diskB = JSON.parse(readFileSync(runStateFilePath(dir), "utf8"));
-      expect(diskB.runId).toBe("run-B");
+      );
+      expect(selectCalls).toBe(0);
+      expect(reconcileRes.content[0].text).toContain("status=completed");
+      expect(JSON.parse(readFileSync(runStateFilePath(dir), "utf8")).steps[0].status).toBe("passed");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1035,22 +1032,15 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       });
       const control = tools.get("dag_control")!;
       const status = await control.execute("status", { action: "status" }, undefined, undefined, { cwd });
-      expect(status.content[0].text).toContain("allowActionRetry=true");
-      const params = { action: "answer", stepId: "price", answer: "Check another date", allowActionRetry: true };
-      const blocked = await control.execute("headless", params, undefined, undefined, { cwd });
-      expect(blocked.details?.blocked).toBe(true);
-      expect(blocked.content[0].text).toContain("重新开放外部操作已拦截");
-      expect(scheduler.getRun()!.status).toBe("waiting_decision");
-      expect(scopes).toHaveLength(0);
-
-      const prompts: string[] = [];
+      expect(status.content[0].text).not.toContain("allowActionRetry=true");
+      const params = { action: "answer", stepId: "price", answer: "Check another date", decisionAction: "retry_once" };
+      const confirmPrompts: string[] = [];
       const approved = await control.execute("approve", params, undefined, undefined, {
-        cwd, hasUI: true, ui: { confirm: async (_title: string, body: string) => { prompts.push(body); return true; } },
+        cwd, hasUI: true, ui: { confirm: async (_title: string, body: string) => { confirmPrompts.push(body); return true; } },
       });
       await scheduler.waitForIdle();
       expect(approved.details?.blocked).toBeUndefined();
-      expect(prompts).toHaveLength(1);
-      expect(prompts[0]).toContain("USD 99");
+      expect(confirmPrompts).toHaveLength(0);
       expect(scopes).toEqual([["read", "mcp_price"], ["read"]]);
       expect(scheduler.getRun()!.steps[0]?.reviewResult?.passed).toBeTrue();
       expect(scheduler.getRun()!.status).toBe("completed");
@@ -1138,26 +1128,18 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
         await new Promise((r) => setTimeout(r, 70));
         inputHook({ source: "user", text: "Allow" }, ctx);
         await beforeStartHook({ reason: "prompt", prompt: "Allow" }, ctx);
-        // GPT R4: allowActionRetry=true blocked without host UI confirm, allowed only when host confirm returns true:
-        const headlessRetry = await tools.get("dag_control")!.execute(
-          "c-ans-headless", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined, ctx,
-        );
-        expect(headlessRetry.details?.blocked).toBe(true);
-        expect(headlessRetry.content[0].text).toContain("重新开放外部操作已拦截");
-        const declinedRetry = await tools.get("dag_control")!.execute(
-          "c-ans-decline", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined,
-          { ...ctx, hasUI: true, ui: { confirm: async () => false } },
-        );
-        expect(declinedRetry.details?.blocked).toBe(true);
+        // Human-turn answer executes in 0 secondary TUI modals (no confirm/select double-prompt):
+        let extraModals = 0;
         const nextTurnAns = await tools.get("dag_control")!.execute(
-          "c-ans-ok", { action: "answer", stepId: "collect", answer: "Allow", allowActionRetry: true }, undefined, undefined,
-          { ...ctx, hasUI: true, ui: { confirm: async () => true } },
+          "c-ans-ok", { action: "answer", stepId: "collect", answer: "Allow", decisionAction: "retry_once" }, undefined, undefined,
+          { ...ctx, hasUI: true, ui: { confirm: async () => { extraModals += 1; return true; }, select: async () => { extraModals += 1; return "x"; } } },
         );
         expect(nextTurnAns.details?.blocked).toBeUndefined();
+        expect(extraModals).toBe(0);
         expect(nextTurnAns.content[0].text).toContain("已将用户拍板传回");
         await tools.get("dag_control")!.execute("c-ans-cancel", { action: "cancel" }, undefined, undefined, ctx);
 
-        // P2-3 & P2-5: externalOutcomeUnconfirmed requires host confirm on allowActionRetry, stale revision rejects TOCTOU bypass, and still_waiting re-arms same-turn barrier:
+        // Unconfirmed action: still_waiting refreshes askedAt and blocks same-turn flip to confirmed_done:
         inputHook({ source: "user" }, ctx);
         writeFileSync(runStateFilePath(dir), JSON.stringify({
           schemaVersion: RUN_SCHEMA_VERSION, revision: 2, runId: "r-unconf-barrier", cwd: dir, goal: "G", isGitRepo: false,
@@ -1166,26 +1148,17 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
             id: "act", title: "Act", goal: "Act", mode: "action", retryable: false, dependsOn: [], join: "all",
             status: "waiting_decision", attempt: 2, changedFiles: [], verifyRuns: [], spentUsd: 0,
             externalOutcomeUnconfirmed: true,
-            decision: { kind: "unconfirmed_action", question: "Verify external?", options: ["已人工核实完成", "仍然无法核实（保持暂停）", "取消本次任务"], askedAt: 10 },
+            decision: { kind: "unconfirmed_action", question: "Verify external?", options: ["已确认外部已生效", "暂未核实清楚（保持暂停）", "取消本次任务"], askedAt: 10 },
           }],
         }));
-        inputHook({ source: "user", text: "Retry" }, ctx);
-        await beforeStartHook({ reason: "prompt", prompt: "Retry" }, ctx);
-        const unconfNoUi = await tools.get("dag_control")!.execute(
-          "c-p23-noui", { action: "answer", stepId: "act", answer: "Retry", allowActionRetry: true }, undefined, undefined, ctx,
-        );
-        expect(unconfNoUi.details?.blocked).toBe(true);
-        expect(unconfNoUi.content[0].text).toContain("重新开放外部操作已拦截");
-
-        inputHook({ source: "user", text: "仍然无法核实" }, ctx);
-        await beforeStartHook({ reason: "prompt", prompt: "仍然无法核实" }, ctx);
+        inputHook({ source: "user", text: "暂未核实清楚" }, ctx);
+        await beforeStartHook({ reason: "prompt", prompt: "暂未核实清楚" }, ctx);
         const stillRes = await tools.get("dag_control")!.execute(
-          "c-p25-still", { action: "answer", stepId: "act", answer: "仍然无法核实" }, undefined, undefined, ctx,
+          "c-p25-still", { action: "answer", stepId: "act", answer: "暂未核实清楚", decisionAction: "keep_paused" }, undefined, undefined, ctx,
         );
         expect(stillRes.content[0].text).toContain("仍处于待核实状态");
-        // Same-turn flip to "已人工核实完成" MUST be blocked by checkDecisionTurnBarrier because still_waiting refreshed askedAt:
         const flipSameTurn = await tools.get("dag_control")!.execute(
-          "c-p25-flip", { action: "answer", stepId: "act", answer: "已人工核实完成" }, undefined, undefined, ctx,
+          "c-p25-flip", { action: "answer", stepId: "act", answer: "已确认外部已生效", decisionAction: "confirmed_done" }, undefined, undefined, ctx,
         );
         expect(flipSameTurn.details?.blocked).toBe(true);
         expect(flipSameTurn.content[0].text).toContain("已拦截");
@@ -1737,37 +1710,25 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
     }
   }, 30_000);
 
-  test("external retry & reconciliation confirmations include trigger cause, review feedback, and receipt without leaking tool call IDs", async () => {
-    const { verifyHostActionRetryApproval, verifyHostExternalReconciliation } = await import("../../src/host/approval.ts");
-    const confirmCalls: Array<{ title: string; body: string }> = [];
-    const selectCalls: Array<{ title: string; choices: string[] }> = [];
-    const run: any = { runId: "r-act", cwd: "/tmp", goal: "发布工单通知" };
-    const step: any = {
-      id: "notify", title: "发送外部通知", mode: "action", retryable: false,
-      repair: { feedback: "独立盲审发现问题：\n- 回执缺少目标工单编号证明", round: 1 },
-      priorReceipt: "[mcp_ticket] OK: created ticket\n[assistant-summary] 已发送",
-      receiptPath: "/tmp/notify.receipt.log",
-      decision: { kind: "unconfirmed_action", question: "一次性外部操作调用返回失败", askedAt: 1 },
-    };
-
-    const resConfirm = await verifyHostActionRetryApproval(
-      { hasUI: true, ui: { confirm: async (title: string, body: string) => { confirmCalls.push({ title, body }); return true; } } },
-      run, step, "重新跑一次",
-    );
-    expect(resConfirm.approved).toBe(true);
-    expect(confirmCalls[0]!.body).toContain("原因：");
-    expect(confirmCalls[0]!.body).toContain("回执缺少目标工单编号证明");
-    expect(confirmCalls[0]!.body).toContain("[mcp_ticket] OK: created ticket");
-    expect(confirmCalls[0]!.body).toContain("点 Yes：重新执行");
-
-    const resSelect = await verifyHostExternalReconciliation(
-      { hasUI: true, ui: { select: async (title: string, choices: string[]) => { selectCalls.push({ title, choices }); return choices[0]; } } },
-      run, step, "已核实", false, true,
-    );
-    expect(resSelect.decision).toBe("confirmed");
-    expect(selectCalls[0]!.title).toContain("原因：");
-    expect(selectCalls[0]!.title).toContain("回执缺少目标工单编号证明");
-    expect(selectCalls[0]!.title).toContain("[mcp_ticket] OK: created ticket");
+  test("formatDecision and UNCONFIRMED_OPTIONS carry narrative context, interrupted call target, and consequence-bearing options", async () => {
+    const { formatDecision } = await import("../../src/core/deliverable.ts");
+    const { UNCONFIRMED_OPTIONS } = await import("../../src/core/receipts.ts");
+    const formatted = formatDecision({
+      id: "cam", title: "提交相机账号申请", goal: "g", mode: "action", dependsOn: [], join: "all",
+      status: "waiting_decision", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+      decision: {
+        kind: "unconfirmed_action",
+        context: "已发出申请 POST 请求，等待远端返回时网络中断。",
+        question: "请核实外部系统是否已生成工单。",
+        interruptedCall: "bash (c1) target=curl -X POST https://api.example/cam",
+        options: [...UNCONFIRMED_OPTIONS],
+        askedAt: 1,
+      },
+    });
+    expect(formatted).toContain("已发出申请 POST 请求");
+    expect(formatted).toContain("中断调用：bash (c1) target=curl -X POST https://api.example/cam");
+    expect(formatted).toContain("1. 已确认外部已生效 → 直接标记本步完成并继续后续步骤（不重跑）");
+    expect(formatted).toContain("4. 已确认外部未生效 → 重新执行一次本步骤");
   });
 
   test("verifyHostApplyApproval displays deterministic physical facts and ignores LLM-authored summary prose", async () => {

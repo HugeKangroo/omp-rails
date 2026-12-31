@@ -55,8 +55,11 @@ export function stepReviewStatus(step: StepState) {
   if (step.status === "passed") return step.review === false ? "skipped" : "not_run";
 }
 export function formatDecision(step: StepState): string {
-  const { question, options } = step.decision!;
-  return `步骤 ${step.id}「${step.title}」：${question}${options?.length ? `（选项：${options.join(" / ")}）` : ""}`;
+  const { question, context, interruptedCall, options } = step.decision!;
+  const body = context && !question.includes(context) ? `${context} ${question}` : question;
+  const call = interruptedCall && !body.includes(interruptedCall) ? ` [中断调用：${interruptedCall}]` : "";
+  const opts = options?.length ? `（选项：${options.map((o, i) => `${i + 1}. ${o}`).join(" | ")}）` : "";
+  return `步骤 ${step.id}「${step.title}」：${body}${call}${opts}`;
 }
 export function formatUserBriefSection(userBrief?: string, userBriefPath?: string, budget?: InlineBudgetTracker, localRoot?: string): string | null {
   const fullBody = readOptionalText(userBriefPath, localRoot) ?? userBrief?.trim();

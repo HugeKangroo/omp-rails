@@ -21,25 +21,22 @@ const RAILS_MODE_GUIDE = "当前为 Rails 模式：\n"
   + "- AGENTS.md/CLAUDE.md/SPEC.md/.omp/** 禁直写，须走 dag_run 隔离盲审（授权改规则时传 authorizedProtectedPaths）。";
 const STRICT_MODE_GUIDE = "当前为严格总控模式：所有深读、命令、write、check、action 一律交由 dag_run 隔离执行（含 2+ 独立模块时一次拆并行 steps[]，勿挤成单步；普通改动默认自动写回）。";
 const ALIGN_AND_REPORT_GUIDE = "## 对齐与自明沟通\n"
-  + "- 仓内事实先查（禁问工具能查的事）；仓内背景少且涉开放选型先查成熟先例再按约束取舍（无契合走第一性原理）；"
-  + "清晰可逆任务直派，有歧义/多路取舍/高风险时先复述理解的目标、计划、验收标准与事前验尸风险。\n"
-  + "- 表达守自明性（言简意赅、逻辑清晰、说清楚不压缩，不人为限条数/行数/题数），禁露内部术语（运行中引用 `agent://<id>`；真实路径、`.gitignore`、Git 提交直说，禁造代称）；"
-  + "调 ask 前先在正文用简明人话交代背景与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
-  + "- 交付按「已生效成果 / 验证证据 / 默认假设与待目检项」自明交代（改规则/需求文档开头逐项说明变化；2+ 互斥去向用 ask）；"
-  + "未完只报进展等唤醒，绝不拿粗读提前下最终结论。";
+  + "- 仓内事实先查；开放选型背景少先查成熟先例再按约束取舍（无契合走第一性原理）；清晰任务直派，有歧义/取舍/高风险先复述理解的目标、计划、验收标准与事前验尸风险。\n"
+  + "- 表达守自明性（说清楚不压缩、不限篇幅），直说 `git worktree`/分支/提交/`diff`/`.gitignore`/真实路径（禁硬造代称），仅隐去插件私有标识符（运行中引 `agent://<id>`）；"
+  + "调 ask 前正文交代阶段、已查事实与取舍（禁零铺垫甩表单），选项写清后果与唯一推荐理由，纯知会与待拍板分开。\n"
+  + "- 交付交代「已生效成果 / 验证证据 / 默认假设与待目检项」（改规则文档开头逐项说明）；未完只报进展等唤醒。";
 interface HostPromptPatchRule { id: string; pattern: RegExp; replace: (mode: "rails" | "strict_coordinator") => string; }
 const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
   {
     id: "tone",
     pattern: /^# Tone\n[\s\S]*?(?=\n\n(?:# |⁂ )|\n(?:# |⁂ )|$(?![\s\S]))/m,
     replace: () => "# Tone\n"
-      + "- Plain, self-evident language: clear, complete sentences without filler, cheerleading, or cryptic telegram fragments.\n"
-      + "- Self-evident communication: never assume the user knows harness internals; NEVER leak plugin-internal terms, "
-      + "tool/code symbols, config keys, or state fields (e.g. DAG, dag_run, rigor, ovnfs, ActorCell), while naming standard project & Git facts "
-      + "directly (exact file paths, .gitignore, Git commits/branches — NEVER invent euphemisms like 'internal archive record' or 'ignore rules') — "
-      + "a reader should understand what happened, why it matters, trade-offs, and next steps from your reply alone.\n"
-      + "- Concrete & honest: state verified outcomes, evidence, default assumptions, and unverified gaps plainly; "
-      + "separate pure notices from decisions requiring user input.",
+      + "- Plain, self-evident language: clear, complete sentences without filler, cheerleading, or cryptic fragments.\n"
+      + "- Self-evident communication: hide ONLY plugin-private identifiers (e.g. dag_run, dag_control, dag_apply, rigor, ActorCell, unconfirmed_action); "
+      + "name standard engineering & Git facts directly as-is (git worktree, branch, commit, diff, patch, .gitignore, symlink, exact paths, CLI commands, HTTP codes) — "
+      + "NEVER invent euphemisms or awkwardly translate standard technical terms.\n"
+      + "- Narrative continuity: every question or confirmation must state (1) current stage & verified facts, (2) why input is needed & whether any external mutation ran, "
+      + "and (3) concrete action + direct consequence per option (with 1 recommended choice + reason); separate pure notices from decisions.",
   },
   {
     id: "specialized_dir_read",
@@ -133,10 +130,9 @@ function formatRecentDeliveriesBlock(runs: readonly RunState[]): string | null {
 function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
   const { waiting, due } = runProgress(run);
   if (run.status === "waiting_decision" || (waiting.length > 0 && (!deferBatch || due.length > 0))) {
-    return "当前阶段规程（待拍板）：合并转达未问过的问题（写清影响、选项与推荐项），已问过的勿重复打扰。"
-      + "须等用户回复（或普通拍板经原生 ask 点选）后才调 dag_control(action=\"answer\")，唤醒回合不可自答；"
-      + "一次性外部核实暂停（unconfirmed_action）或重跑锁定时，直接在正文用人话讲清原因、已执行动作、核对方式与后果（勿先调 ask 导致二次弹窗），等用户回复后再调 answer；"
-      + "缺回执或已核实完成的一次性外部操作不自动重放，仅用户明确要求重跑外部操作时传 allowActionRetry=true。";
+    return "当前阶段规程（待拍板）：用完整叙事交代「已做到哪、查明了什么、是否已发出外部请求、各选项具体后果与推荐理由」，"
+      + "勿重复问已问过的问题。须等用户回复后才调 dag_control(action=\"answer\", decisionAction=...)（唤醒回合不可自答）；"
+      + "confirmed_done 直接标完成不重跑，retry_once 重执行一次，keep_paused 保持暂停，cancel_run 取消（无二次弹窗，勿再弹 ask 重复确认）。";
   }
   if (run.status === "running" || run.status === "verifying") {
     return "当前阶段规程（运行中）：简报进展并立即结束本轮等待自动唤醒，勿轮询 dag_control(status) 或用 proc://.../kill 中止步骤；"
@@ -144,8 +140,8 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
   }
   if (run.status === "ready_to_apply") {
     return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异与未核验项；"
-      + "用言简意赅、逻辑清晰的人话简述改动要点（若因受保护配置/规则或超限文件暂停，一并说清为何需确认及具体规则/配置变化；"
-      + "纯知会未测项与可选去向分节，禁露内部术语/函数/字段名），汇报后直接结束本轮等待用户回复确认写回（确有 2+ 可选去向时调原生 ask 点选）；"
+      + "在正文用言简意赅、逻辑清晰的人话交代改动要点及为何需确认（可直说 git worktree/diff/.gitignore 等通用概念，勿露插件私有标识符；"
+      + "纯知会备注与待确认事项分开），汇报后直接结束本轮等待用户回复确认写回（勿先调 ask 造成双重确认）；"
       + "返回 rejected_by_user 时立即停轮告知用户，严禁重试或手动复制绕过。";
   }
   if (run.status === "paused" || run.status === "failed" || run.status === "apply_failed") {

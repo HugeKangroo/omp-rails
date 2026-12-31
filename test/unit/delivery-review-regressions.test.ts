@@ -525,8 +525,8 @@ describe("F6-F11 delivery & review regressions", () => {
       }],
       spentUsd: 0, rigor: "balanced", createdAt: 1, updatedAt: 1,
     })!;
-    expect(waitingBlock).toContain("一次性外部操作不自动重放");
-    expect(waitingBlock).toContain("allowActionRetry=true");
+    expect(waitingBlock).toContain("confirmed_done 直接标完成不重跑");
+    expect(waitingBlock).toContain("无二次弹窗");
     const reviewPrompt = buildBlindReviewGoal({
       step: { goal: "Check action", mode: "action", receiptPath: "/tmp/r.receipt.log", priorReceipt: "[bash] ok" },
       verifyRuns: [],

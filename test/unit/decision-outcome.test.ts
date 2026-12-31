@@ -39,8 +39,8 @@ test("legacy omitted retry policy and explicit retryable=false respect pending c
         if (step.id === "after") trace.push("notify");
         else if (!readOnlyRepair) {
           trace.push("register");
-          onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1" });
-          onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: trace.length === 1 });
+          onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1", target: "https://api.example/cam" });
+          if (trace.length > 1) onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", receipt: "ok" });
         }
         return done;
       },
@@ -52,10 +52,12 @@ test("legacy omitted retry policy and explicit retryable=false respect pending c
     await initial.waitForIdle();
     const old: RunState = JSON.parse(readFileSync(file, "utf8"));
     expect(old.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+    expect(old.steps[0]!.decision?.interruptedCall).toContain("register");
     old.steps[0]!.retryable = policy;
     if (scenario === "decision-only") {
       delete old.steps[0]!.lastExternalFailed;
       delete old.steps[0]!.actionLedger;
+      delete old.steps[0]!.externalOutcomeUnconfirmed;
     }
     writeFileSync(file, JSON.stringify(old));
     const next = new DagScheduler();
@@ -66,27 +68,43 @@ test("legacy omitted retry policy and explicit retryable=false respect pending c
     expect(next.getRun()!.status).toBe("waiting_decision");
     expect(trace).toEqual(["register"]);
     const approve = scenario === "approved";
-    await next.answerDecision("first", approve ? "允许重新登记" : "1", runtime, {
+    await next.answerDecision("first", approve ? "重新执行一次" : "1", runtime, {
       allowActionRetry: approve,
-      reconciliationDecision: approve ? "retry" : "confirmed",
+      decisionAction: approve ? "retry_once" : "confirmed_done",
     });
     await next.waitForIdle();
     expect(trace).toEqual(approve ? ["register", "register", "notify"] : ["register", "notify"]);
   }
 });
 
-test("externalIssue and requiresReconciliation apply strictly to non-retryable action steps", () => {
+test("externalIssue and requiresReconciliation apply strictly to lost-receipt one-shot actions and never lock write steps or returned errors", () => {
   const retryableStep = buildDagSteps([{ id: "query", title: "query", goal: "check", mode: "action", retryable: true }])[0]!;
-  retryableStep.lastExternalFailed = true;
-  retryableStep.actionLedger = { inFlight: [], failedCalls: ["query:1"], succeededCalls: 0, seq: 1 };
+  retryableStep.actionLedger = { inFlight: ["id:query:1"], failedCalls: [], succeededCalls: 0, seq: 1 };
   expect(externalIssue(retryableStep)).toBeUndefined();
   expect(requiresReconciliation(retryableStep)).toBe(false);
 
-  const oneShot = buildDagSteps([{ id: "submit", title: "submit", goal: "post", mode: "action", retryable: false }])[0]!;
-  oneShot.lastExternalFailed = true;
-  oneShot.actionLedger = { inFlight: [], failedCalls: ["submit:1"], succeededCalls: 0, seq: 1 };
-  expect(externalIssue(oneShot)).toBe("hold");
-  expect(requiresReconciliation(oneShot)).toBe(true);
+  const writeStep = buildDagSteps([{ id: "w", title: "write", goal: "edit", mode: "write" }])[0]!;
+  writeStep.hadExternalSideEffect = true;
+  writeStep.repair = { feedback: "fix", round: 1 };
+  expect(externalIssue(writeStep)).toBeUndefined();
+  expect(requiresReconciliation(writeStep)).toBe(false);
+
+  const oneShotReturnedErr = buildDagSteps([{ id: "submit", title: "submit", goal: "post", mode: "action", retryable: false }])[0]!;
+  oneShotReturnedErr.lastExternalFailed = true;
+  oneShotReturnedErr.actionLedger = { inFlight: [], failedCalls: ["bash:git-ls-files"], succeededCalls: 0, seq: 1 };
+  expect(externalIssue(oneShotReturnedErr)).toBeUndefined();
+  expect(requiresReconciliation(oneShotReturnedErr)).toBe(false);
+
+  const oneShotInFlight = buildDagSteps([{ id: "submit", title: "submit", goal: "post", mode: "action", retryable: false }])[0]!;
+  oneShotInFlight.actionLedger = { inFlight: ["id:submit:1"], failedCalls: [], succeededCalls: 0, seq: 1 };
+  expect(externalIssue(oneShotInFlight)).toBe("unknown");
+  expect(requiresReconciliation(oneShotInFlight)).toBe(true);
+
+  const oneShotMidDecision = buildDagSteps([{ id: "submit", title: "submit", goal: "post", mode: "action", retryable: false }])[0]!;
+  oneShotMidDecision.hadExternalSideEffect = true;
+  expect(requiresReconciliation(oneShotMidDecision)).toBe(false);
+  oneShotMidDecision.repair = { feedback: "polish report", round: 1 };
+  expect(requiresReconciliation(oneShotMidDecision)).toBe(true);
 });
 
 test("ordinary questions accept natural language answers, reject out-of-range indices and counter-questions, and honor explicit cancel commands", async () => {
@@ -116,8 +134,8 @@ test("ordinary questions accept natural language answers, reject out-of-range in
   }
 });
 
-test("one-shot action errors or missing receipts pause for reconciliation while write steps never freeze on local commands", async () => {
-  for (const [result, expectedHold] of [["error", true], ["missing", true], ["ok", false]] as const) {
+test("one-shot action returned exit errors do not freeze while missing receipts pause with concrete target and confirmed_done skips replay", async () => {
+  for (const [result, expectedHold] of [["error", false], ["missing", true], ["ok", false]] as const) {
     const cwd = project(), s = new DagScheduler(), trace: string[] = [];
     const runtime: SchedulerRuntime = {
       settings, isProjectTrusted: true,
@@ -125,7 +143,7 @@ test("one-shot action errors or missing receipts pause for reconciliation while 
         if (step.id === "after") trace.push("notify");
         else if (!readOnlyRepair) {
           trace.push("register");
-          onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1" });
+          onExternalSideEffect?.({ phase: "start", toolName: "register", callId: "1", target: "https://api.example/cam" });
           if (result !== "missing") onExternalSideEffect?.({ phase: "result", toolName: "register", callId: "1", isError: result === "error" });
         }
         return done;
@@ -140,14 +158,39 @@ test("one-shot action errors or missing receipts pause for reconciliation while 
     if (expectedHold) {
       expect(trace).toEqual(["register"]);
       expect(s.getRun()!.steps[0]!.decision?.kind).toBe("unconfirmed_action");
+      expect(s.getRun()!.steps[0]!.decision?.question).toContain("https://api.example/cam");
       await s.answerDecision("first", "2", runtime);
       expect(s.getRun()!.status).toBe("waiting_decision");
-      await s.answerDecision("first", "已人工核实完成", runtime, { reconciliationDecision: "confirmed" });
+      await s.answerDecision("first", "已确认外部已生效", runtime, { decisionAction: "confirmed_done" });
       await s.waitForIdle();
+      expect(s.getRun()!.steps[0]!.status).toBe("passed");
     }
     expect(trace).toEqual(["register", "notify"]);
     expect(s.getRun()!.status).toBe("completed");
   }
+});
+
+test("camera-account regression: local pre-check exit 1 inside retryable=false action never hijacks ordinary need_decision or strips tools", async () => {
+  const cwd = project(), s = new DagScheduler(), readOnlyFlags: Array<boolean | undefined> = [];
+  const runtime: SchedulerRuntime = {
+    settings: { ...settings, rigor: "fast" }, isProjectTrusted: true,
+    async executeTurn({ step, readOnlyRepair, onExternalSideEffect }) {
+      readOnlyFlags.push(readOnlyRepair);
+      if (step.attempt === 1) {
+        onExternalSideEffect?.({ phase: "start", toolName: "bash", callId: "chk", target: "git ls-files --error-unmatch cam.yaml" });
+        onExternalSideEffect?.({ phase: "result", toolName: "bash", callId: "chk", isError: true, receipt: "exit 1" });
+        return { ...done, outcome: "needs_decision", decision: { question: "选哪个账号组？", options: ["测试组", "正式组"], askedAt: Date.now() } };
+      }
+      return done;
+    },
+  };
+  s.startRun({ cwd, goal: "提交相机账号申请", runtime, steps: [{ id: "apply_cam", title: "提交相机账号申请", goal: "申请", mode: "action", retryable: false }] });
+  await s.waitForIdle();
+  expect(s.getRun()!.steps[0]!.decision?.kind).toBeUndefined();
+  await s.answerDecision("apply_cam", "测试组", runtime);
+  await s.waitForIdle();
+  expect(s.getRun()!.status).toBe("completed");
+  expect(readOnlyFlags).toEqual([undefined, undefined]);
 });
 
 test("one-shot action repairs its report without repeating a successful submission after a blind review failure", async () => {

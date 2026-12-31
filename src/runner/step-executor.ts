@@ -265,6 +265,8 @@ async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: Dis
   const agentGrants = flags.enableWorkflowz ? await collectDiscoveredAgentGrants(input.pi, input.launchCwd ?? input.repoRoot, input.isProjectTrusted) : undefined;
   return { effectiveInput, repairLock, scopeMode, isolatedWorkspace, roAgents, effectiveGrant, explicitExternalMutating, agentGrants, ...flags };
 }
+const allowsDecision = (input: ExecuteStepTurnInput): boolean =>
+  input.noContextFiles !== true && input.step.mode !== "check" && input.step.kind !== "replan";
 async function openAndRunAttempt(
   input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null, model: unknown, thinkingLevel: string | undefined, customPrompt?: string,
 ): Promise<{ res: ExecuteStepTurnResult; handle?: StepSessionHandle }> {
@@ -275,7 +277,7 @@ async function openAndRunAttempt(
   const allowedReadRoots = collectAllowedReadRoots(input, effectiveGrant);
   const tracker = createToolLifecycleTracker(input.pi, input.step.mode, input.onExternalSideEffect, repairLock ? undefined : effectiveGrant);
   const safeAbortChild = (): void => { try { Promise.resolve(childSession?.abort?.()).catch(() => undefined); } catch (err) { void err; } };
-  const allowDecision = input.noContextFiles !== true, identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
+  const allowDecision = allowsDecision(input), identity = buildChildAgentIdentity(input), innerLeases = new Map<string, number>();
   const imm = effectiveGrant.immutablePaths ?? input.immutablePaths;
   if (allowDecision || enableWorkflowz) {
     registerActiveChildScope(identity.agentId, {

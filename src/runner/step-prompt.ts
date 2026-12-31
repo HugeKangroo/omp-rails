@@ -3,7 +3,7 @@ import { formatUpstreamDeliverable, formatUserBriefSection, type UpstreamDeliver
 import { buildProjectOrientation } from "../core/orientation.ts";
 import { stepCommands } from "../core/dag-graph.ts";
 import { mergedWorkflowz, readOptionalText } from "../core/paths.ts";
-import { requiresReconciliation } from "../core/receipts.ts";
+import { requiresReconciliation, UNCONFIRMED_OPTIONS } from "../core/receipts.ts";
 import { formatNegativeKnowledgeHistory, hasRepeatedHistoryIssues } from "../core/repair-policy.ts";
 import { normalizeCustomAgentModel, normalizeModelSpec, RAILS_BRAIN_ROLE, RAILS_WORKER_ROLE, resolveModelSpec, resolveRailsRoleModelSpec } from "../core/settings.ts";
 import { extractContentText } from "../core/tool-observation.ts";
@@ -40,25 +40,34 @@ export function classifyDirectUserSteer(
 export function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   return {
     name: "need_decision", label: "Need Decision",
-    description: "Pause only this step and report an unresolved decision to the main session. Never contact the user directly.",
+    description: "Last-resort pause ONLY for explicit user-choice steps, missing credentials/access, conflicting hard user constraints, "
+      + "or an actually-sent one-shot irreversible call whose response dropped ambiguously. NEVER re-confirm your goal or ask repo/git/code facts.",
     parameters: {
       type: "object", required: ["question"],
       properties: {
-        question: { type: "string", description: "What is missing, what you checked and what depends on the answer." },
-        timing: { type: "string", enum: ["now", "batch"], description: "now for a required human checkpoint, critical blocker or costly rework. Otherwise batch." },
-        options: { type: "array", items: { type: "string" }, description: "Optional short choices." },
+        context: { type: "string", description: "1-2 plain sentences: current stage and concrete observed facts." },
+        question: { type: "string", description: "Self-contained plain-language question understandable without logs." },
+        timing: { type: "string", enum: ["now", "batch"], description: "now for a critical blocker or costly rework; else batch." },
+        unconfirmedAction: { type: "boolean", description: "true ONLY if a sent one-time irreversible call timed out ambiguously." },
+        options: { type: "array", items: { type: "string" }, description: "2-4 choices: action + direct consequence (mark recommended + reason)." },
       },
     },
     execute: async (_id: string, params: Record<string, unknown>) => {
-      const q = typeof params?.question === "string" ? params.question.trim() : "";
-      const options = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
-      onDecision({ question: q || "需要你确认下一步做法。", options, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now() });
+      const ctxText = typeof params?.context === "string" ? params.context.trim() : "", rawQ = typeof params?.question === "string" ? params.question.trim() : "";
+      const isUnconf = params?.unconfirmedAction === true;
+      const rawOpts = Array.isArray(params?.options) ? params.options.filter((x): x is string => typeof x === "string" && x.trim().length > 0) : undefined;
+      const options = rawOpts?.length ? rawOpts : (isUnconf ? [...UNCONFIRMED_OPTIONS] : undefined);
+      const question = ctxText && rawQ && !rawQ.includes(ctxText) ? `${ctxText} ${rawQ}` : (rawQ || ctxText || "遇到无法自行确认的阻塞项，需要你拍板下一步。");
+      onDecision({
+        question, ...(ctxText ? { context: ctxText } : {}), ...(isUnconf ? { kind: "unconfirmed_action" as const } : {}),
+        options, timing: params.timing === "now" ? "now" : "batch", askedAt: Date.now(),
+      });
       return { content: [{ type: "text", text: "Paused for user decision." }] };
     },
   };
 }
 export interface ExternalSideEffectEvent {
-  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string;
+  toolName: string; phase: "start" | "result" | "unexecuted"; callId?: string; target?: string;
   receipt?: string; fullReceipt?: string; isError?: boolean; sideEffect?: boolean;
 }
 export interface ExecuteStepTurnInput extends StepTurnRequest {
@@ -224,8 +233,10 @@ function formatStepGuidance(input: ExecuteStepTurnInput, isReplan: boolean, outS
     : (input.step.mode === "write" && !isWritable ? STEP_MODE_GUIDANCE.read : STEP_MODE_GUIDANCE[input.step.mode]);
   const sum = isReplan || hasOut ? "" : " Lead your final reply with a brief `## Summary` (key outcome/changes, assumptions, and unverified scope) before supporting details.";
   const mode = input.readOnlyRepair ? READ_ONLY_REPAIR_TEXT
-    : `${modeText} Only the main session talks to the user; make reversible in-scope choices and report assumptions.${sum} Call \`need_decision\` for missing access, `
-      + "incompatible requirements, a required human checkpoint, or an unapproved irreversible action (timing=now for critical blockers or costly rework, otherwise batch).";
+    : `${modeText} Your assigned goal is ALREADY user-authorized — execute it directly without re-asking permission, `
+      + `and handle local quirks (git tracking, layout, implementation choices) autonomously with assumptions noted in \`## Summary\`.${sum} `
+      + "Call `need_decision` ONLY for an explicit user-choice goal, missing private credentials/access, incompatible hard user constraints, "
+      + "or an actually-sent one-shot irreversible call whose response dropped ambiguously (`unconfirmedAction: true`).";
   const medium = (isWritable
     ? "Write deliverable changes via relative paths inside this workspace copy; only a write-enabled step delivers workspace changes back via the main session "
       + "(toolchain caches stay excluded). Save disposable visual/render verification captures under .omp-rails/ui-verify/ (auto-archived for blind review without polluting the repo). "

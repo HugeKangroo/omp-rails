@@ -1,6 +1,6 @@
 import { inferStepModeFromGrant } from "../core/capability-grant.ts";
 import { runProgress } from "../core/deliverable.ts";
-import { cancelsRun, interpretDecision, isPauseOrQuestion, resolveOptionIndex, type ExplicitDecisionAction, type ReconciliationDecision } from "../core/decisions.ts";
+import { interpretDecision, type ExplicitDecisionAction } from "../core/decisions.ts";
 import { requiresExternalConfirmation } from "../core/receipts.ts";
 import { buildDagSteps, isLinearPlan, MAX_CONCURRENT_PLANS, MAX_OUTER_LANES_CEILING } from "../core/dag-graph.ts";
 import { resolveRunLaneCap } from "../core/resource-pool.ts";
@@ -11,7 +11,7 @@ import type { SessionPlanPool } from "../runner/plan-pool.ts";
 import { isRunActive } from "../runner/run-lock.ts";
 import { assertCanStartNewRun, checkUnattendedFailedResume, resolveWaitingDecisionStep, RunLaunchConflictError } from "../runner/run-store.ts";
 import type { SchedulerRuntime } from "../runner/step-verify.ts";
-import { formatControlApprovalDetails, formatFallbackUnlockNote, formatRunApprovalDetails, verifyHostActionRetryApproval, verifyHostExternalReconciliation } from "./approval.ts";
+import { formatControlApprovalDetails, formatFallbackUnlockNote, formatRunApprovalDetails } from "./approval.ts";
 import { formatAuditOutput, formatCompactStatus, formatCompactStatusAll, formatStepDetail, needsRetryApproval, questionKey } from "./status-ui.ts";
 import { createSubagentBridge, formatSteerHeading } from "./subagent-bridge.ts";
 import { buildDagApplyTool, buildGrantSchema, buildStepSchema, makeSchemaKit, parseDagRunOptions, parseEnumParam,
@@ -176,43 +176,24 @@ interface PlanControl {
   scheduler: DagScheduler; runtime: SchedulerRuntime; params: Record<string, unknown>; stepId?: string;
   scope?: ReplyScope; brief?: ReturnType<NonNullable<HostBindings["currentPrompts"]>>; pool?: SessionPlanPool;
 }
+const DECISION_ACTIONS = ["accept", "confirmed_done", "retry_once", "keep_paused", "cancel_step", "cancel_run"] as const;
 async function answerWaitingStep(
   { scheduler, runtime, params, scope }: PlanControl, curRun: RunState, waitTarget: StepState, ans: string, humanPrompts?: readonly string[],
 ): Promise<{ run: RunState; heading: string; blocked?: boolean } | { direct: ReturnType<typeof textResult> }> {
-  const blocked = (msg: string) => ({ direct: textResult(msg, { blocked: true }) });
-  const priorKey = questionKey(waitTarget), priorOpts = waitTarget.decision?.options;
-  const isUnconfirmed = requiresExternalConfirmation(waitTarget);
+  const priorKey = questionKey(waitTarget), isUnconfirmed = requiresExternalConfirmation(waitTarget);
   const wantRetry = params.allowActionRetry === true && needsRetryApproval(waitTarget);
-  const decisionAction = parseEnumParam(params.decisionAction, ["accept", "cancel_step", "cancel_run"] as const, " decisionAction") as ExplicitDecisionAction | undefined;
-  let verified: ReconciliationDecision | undefined, allowActionRetry = wantRetry;
-  if (isUnconfirmed) {
-    if (decisionAction === "cancel_run") verified = "cancel_run";
-    else {
-      const resolved = resolveOptionIndex(ans, priorOpts), meaning = resolved?.meaning ?? ans;
-      if (resolved?.outOfRange || isPauseOrQuestion(ans) || isPauseOrQuestion(meaning)) {
-        return blocked("拍板回复已拦截：仍处于待核实状态，请核对本题与完整答复（暂缓或提问不能充当核实确认）。");
-      }
-      if (cancelsRun(ans) || cancelsRun(meaning)) verified = "cancel_run";
-      else {
-        const hostRes = await verifyHostExternalReconciliation(runtime.hostCtx, curRun, waitTarget, ans, wantRetry, needsRetryApproval(waitTarget));
-        if (hostRes.decision === "keep_paused") return blocked(hostRes.reason ?? "仍处于待核实状态，请核实后再确认。");
-        verified = hostRes.decision;
-        allowActionRetry = verified === "retry";
-      }
-    }
-  } else {
-    if (!interpretDecision(waitTarget, ans, allowActionRetry, undefined, decisionAction)) return blocked("拍板回复已拦截：请核对本题选项编号与用户答复。");
-    if (allowActionRetry) {
-      const approval = await verifyHostActionRetryApproval(runtime.hostCtx, curRun, waitTarget, ans);
-      if (!approval.approved) return blocked(approval.reason ?? "重新开放外部操作已取消。");
-    }
+  const decisionAction = parseEnumParam(params.decisionAction, DECISION_ACTIONS, " decisionAction") as ExplicitDecisionAction | undefined;
+  const allowActionRetry = wantRetry || decisionAction === "retry_once";
+  if (!isUnconfirmed && !interpretDecision(waitTarget, ans, allowActionRetry, undefined, decisionAction)) {
+    return { direct: textResult("拍板回复已拦截：请核对本题选项编号与用户答复。", { blocked: true }) };
   }
   const run = await scheduler.answerDecision(waitTarget.id, ans, runtime, {
-    expectedRunId: curRun.runId, expectedQuestionKey: priorKey, allowActionRetry, reconciliationDecision: verified, decisionAction, humanPrompts,
+    expectedRunId: curRun.runId, expectedQuestionKey: priorKey, allowActionRetry, decisionAction, humanPrompts,
   });
   const waiting = run.steps.some(s => s.id === waitTarget.id && s.decision);
   if (!waiting && scope) scopeQuestions(scope, curRun.runId)?.delete(priorKey);
-  return { run, heading: waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。", blocked: waiting };
+  const heading = waiting ? "仍处于待核实状态，请澄清后再回答。" : "已将用户拍板传回。";
+  return { run, heading, blocked: waiting };
 }
 async function handleControlAnswer(deps: ToolBindingDeps, req: PlanControl) {
   const { scheduler, runtime, params, stepId, scope, brief } = req, ctx = runtime.hostCtx, ans = trimStr(params?.answer);
@@ -334,7 +315,9 @@ function buildDagControlTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeS
       message: kit.str("Mid-run guidance/correction for action='steer' (delivered live to the active worker session or queued before pass, and synced into blind review criteria)."),
       deliverAs: kit.en(["steer", "followUp"], "For action='steer': 'steer' (default, interrupt at next turn boundary) or 'followUp' (queue after current completion)."),
       answer: kit.str("User's decision for this step (natural reply or resolved option; verbatim human context is attached automatically). For multiple steps, pass explicit stepId."),
-      decisionAction: kit.en(["accept", "cancel_step", "cancel_run"], "For action='answer': optional explicit control action so prose guessing is unnecessary."),
+      decisionAction: kit.en(DECISION_ACTIONS,
+        "For action='answer': explicit structured user intent — 'accept' (normal answer), 'confirmed_done' (one-shot external op verified effective -> mark passed without re-running), "
+        + "'retry_once' (verified NOT effective -> re-execute once), 'keep_paused', 'cancel_step', or 'cancel_run'."),
       briefTurns: kit.num(BRIEF_TURNS),
       allowActionRetry: kit.bool("Optional for action='answer': true ONLY when the user explicitly approves re-running tools on a read-only-locked action step."),
       applyMode: kit.en(["confirm"], "For extend or answer. Set confirm if the user wants to preview first or changes scope. Cannot enable auto."),

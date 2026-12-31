@@ -1,21 +1,19 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
-import type { ReconciliationDecision } from "../core/decisions.ts";
 import { extractDeterministicApprovalFacts, isHardApprovalGovernancePath, isHardOrRuleLinkMapping, isRuleOrSpecDocPath } from "../core/doc-governance.ts";
-import { isGuidedMode, type RailsMode, type RunState, type StepState } from "../core/types.ts";
+import { isGuidedMode, type RailsMode, type RunState } from "../core/types.ts";
 import type { ApprovedApplyTarget, DagScheduler } from "../runner/dag-scheduler.ts";
 import { approvePreview, sensitiveKey, type SensitiveScope } from "../runner/run-delivery.ts";
 import { isCandidateVerified } from "../runner/run-store.ts";
 import { computeRunVerifyConfigHash } from "../runner/run-verify.ts";
 import { checkWorkspaceBaselineDrift, resolveRunTargetDir } from "../runner/workspace-driver.ts";
-interface HostApplyApprovalInput extends SensitiveScope {
+export interface HostApplyApprovalInput extends SensitiveScope {
   repoKey: string; run: RunState; changedFiles: readonly string[]; summary?: string;
   docDriftSummary?: string; hardApprovalFiles?: readonly string[]; approvalHolds?: readonly string[]; approvalFacts?: readonly string[];
   unrestorableFiles?: readonly string[]; unverified?: readonly string[];
 }
 interface HostApplyApprovalResult { approved: boolean; reason?: string; }
-interface HostReconciliationResult { decision: ReconciliationDecision; reason?: string; }
 export const formatFileList = (files: readonly string[], max = 15): string =>
   files.length === 0 ? "(无)" : (files.length <= max ? files.join(", ") : `${files.slice(0, max).join(", ")}, … (+${files.length - max} more)`);
 const RUN_TEMPLATE_LABELS: Record<string, string> = {
@@ -80,23 +78,6 @@ export async function promptHostConfirm(ctx: any, spec: { title: string; body: s
     return (await ctx.ui.confirm(spec.title, spec.body)) === true ? { approved: true } : { approved: false, reason: spec.cancelReason };
   } catch { return { approved: false, reason: spec.errorReason }; }
 }
-function actionPauseDetail(step: StepState): string {
-  return (step.repair?.feedback?.trim() || step.decision?.question?.trim() || "").replace(/\s+/g, " ").slice(0, 140);
-}
-function summarizeActionReceipt(step: StepState): string {
-  const raw = step.priorReceipt?.trim();
-  if (!raw) return "";
-  const lines = raw.split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("[assistant-summary] "));
-  return (lines.slice(-2).join(" | ") || raw).replace(/\s+/g, " ").slice(0, 160);
-}
-function formatActionStepBody(step: StepState, prompt: string): string {
-  const detail = actionPauseDetail(step), receipt = summarizeActionReceipt(step), goal = step.goal?.trim();
-  const reason = `原因：步骤「${step.title}」是一次性外部操作，系统无法自动判断外部是否已生效，为防重复提交已暂停${detail ? `（${detail}）` : ""}`;
-  return [
-    reason, ...(goal && goal !== step.title.trim() ? [`动作目标：${goal.replace(/\s+/g, " ").slice(0, 140)}`] : []),
-    ...(receipt ? [`上次记录：${receipt}`] : []), prompt,
-  ].join("\n");
-}
 function describeApplyConfirmReason(input: HostApplyApprovalInput): string {
   const hard: string[] = [], rules: string[] = [], custom: string[] = [], parts: string[] = [];
   for (const f of input.approvalHolds ?? input.hardApprovalFiles ?? []) {
@@ -116,7 +97,11 @@ const NO_UI_APPLY_REASON = "写回已拦截：当前会话无宿主交互确认�
 export async function verifyHostApplyApproval(ctx: any, input: HostApplyApprovalInput): Promise<HostApplyApprovalResult> {
   const holds = input.approvalHolds ?? input.hardApprovalFiles ?? [];
   const title = holds.length || input.sensitiveFiles.some(isHardApprovalGovernancePath) ? "确认写入受保护文件" : "确认写入本地改动";
-  const lines = [`为什么需要你确认：${describeApplyConfirmReason(input)}`, `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 12)}`];
+  const lines = [
+    `任务目标：${input.run.goal.replace(/\s+/g, " ").slice(0, 120)}`,
+    `为什么需要你确认：${describeApplyConfirmReason(input)}`,
+    `改动文件（${input.changedFiles.length} 个）：${formatFileList(input.changedFiles, 12)}`,
+  ];
   const facts = input.approvalFacts ?? extractDeterministicApprovalFacts(resolveRunTargetDir(input.run), holds.length ? holds : input.sensitiveFiles, input.unrestorableFiles ?? []);
   if (facts.length) lines.push(`关键配置与事实：\n- ${facts.join("\n- ")}`);
   if (input.unverified?.length) lines.push(`待人工目检（${input.unverified.length} 项未自动核验）：${formatFileList(input.unverified, 3)}`);
@@ -130,48 +115,6 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
       + "严禁重试 apply、严禁从隔离目录或 .omp-rails/ 复制文件绕过确认。",
     errorReason: "写回已中止：宿主确认交互失败，工作区未作任何修改。",
   });
-}
-const RETRY_NO_UI_REASON = "重新开放外部操作已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实允许重做具有外部副作用的步骤；如需仅基于已有回执补证，请去掉 allowActionRetry 后重试。";
-const RETRY_CANCEL_REASON = "重新开放外部操作已取消（rejected_by_user）：用户未确认并在宿主确认弹窗中主动取消了授权（并非缺少参数或工具故障）。步骤保持等待拍板状态；请立即停轮告知用户，严禁重试或绕过。";
-export async function verifyHostActionRetryApproval(ctx: any, _run: RunState, step: StepState, _answer: string): Promise<HostApplyApprovalResult> {
-  return promptHostConfirm(ctx, {
-    title: `确认重新执行「${step.title}」`,
-    body: formatActionStepBody(step, "点 Yes：重新执行该操作（若上次其实已成功，会产生重复提交）；点 No：保持暂停，不重复执行。"),
-    noUiReason: RETRY_NO_UI_REASON, cancelReason: RETRY_CANCEL_REASON,
-    errorReason: "重新开放外部操作已中止：宿主确认交互失败，步骤保持等待拍板状态。",
-  });
-}
-async function confirmExternalFallback(
-  ctx: any, step: StepState, allowRetry: boolean, kept: (msg?: string) => HostReconciliationResult,
-): Promise<HostReconciliationResult> {
-  const prompt = allowRetry
-    ? "点 Yes：重新执行该操作（若上次其实已成功，会产生重复提交）；点 No：保持暂停。"
-    : "点 Yes：标记已完成并继续后续（不重跑）；点 No：保持暂停。";
-  const title = allowRetry ? `确认重新执行「${step.title}」` : `确认「${step.title}」已生效`;
-  if ((await ctx.ui.confirm(title, formatActionStepBody(step, prompt))) === true) return { decision: allowRetry ? "retry" : "confirmed" };
-  return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
-}
-export async function verifyHostExternalReconciliation(ctx: any, _run: RunState, step: StepState, _answer: string, allowRetry: boolean, canOfferRetry: boolean): Promise<HostReconciliationResult> {
-  if (ctx?.hasUI !== true || (typeof ctx?.ui?.select !== "function" && typeof ctx?.ui?.confirm !== "function")) {
-    const reason = allowRetry
-      ? RETRY_NO_UI_REASON
-      : "外部操作核实已拦截：当前会话无宿主交互确认界面（无 UI 模式），无法核实外部系统实际状态；可回复「取消本次任务」安全结束，或在交互式终端中确认。";
-    return { decision: "keep_paused", reason };
-  }
-  const optDone = "已确认外部已生效 → 标记完成并继续后续步骤（不重跑）", optRetry = "确认外部未生效 → 重新执行一次（若已生效会重复操作）";
-  const optKeep = "暂不确定 → 先保持暂停", optCancel = "放弃并取消本次任务";
-  const kept = (msg?: string): HostReconciliationResult => ({ decision: "keep_paused", reason: msg ?? "外部操作仍处于待核实状态（未确认放行），步骤保持暂停。" });
-  const detail = actionPauseDetail(step), receiptText = summarizeActionReceipt(step);
-  const title = `请核实外部操作「${step.title}」是否已在外部生效\n原因：该操作不宜自动重放，为防重复操作已暂停${detail ? `（${detail}）` : ""}${receiptText ? `\n上次记录：${receiptText}` : ""}`;
-  try {
-    if (typeof ctx?.ui?.select !== "function") return await confirmExternalFallback(ctx, step, allowRetry, kept);
-    const choices = allowRetry ? [optRetry, optDone, optKeep, optCancel] : (canOfferRetry ? [optDone, optRetry, optKeep, optCancel] : [optDone, optKeep, optCancel]);
-    const picked = await ctx.ui.select(title, choices);
-    if (picked === optDone) return { decision: "confirmed" };
-    if (picked === optRetry) return { decision: "retry" };
-    if (picked === optCancel) return { decision: "cancel_run" };
-    return kept(allowRetry ? RETRY_CANCEL_REASON : undefined);
-  } catch { return kept("外部操作核实交互失败，步骤保持等待拍板状态。"); }
 }
 export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {
   ctx: any; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;

@@ -45,7 +45,7 @@ export interface StepInput {
   handoff?: { acceptance?: string[]; verify?: string[] };
   review?: boolean; retryable?: boolean;
 }
-export interface StepDecisionRequest { question: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; timing?: "now" | "batch"; }
+export interface StepDecisionRequest { question: string; context?: string; interruptedCall?: string; options?: string[]; askedAt: number; kind?: "unconfirmed_action"; timing?: "now" | "batch"; }
 interface StepDecisionRecord extends Partial<StepDecisionRequest> { question: string; answer: string; answeredAt: number; }
 export interface StepVerifyEntry { id: string; command: string; exitCode: number; outputTail?: string; }
 export interface StepReviewResult { passed: boolean; revise?: boolean; verdict: string; issues: string[]; unverified?: string[]; }
@@ -54,7 +54,7 @@ export interface PendingReviewState {
   output: string; commitSha?: string; baseCommit?: string; verifiedConfigHash?: string;
   verifyRuns?: StepVerifyEntry[]; newIgnored?: string[]; retriesUsed: number; verified?: boolean;
 }
-interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; failedCalls: string[]; succeededCalls: number; seq: number; }
+interface ActionCallLedger { unmatched?: boolean; inFlight: string[]; inFlightTargets?: Record<string, string>; failedCalls: string[]; succeededCalls: number; seq: number; }
 export interface UsageSummary { inputTokens: number; outputTokens: number; costUsd: number; }
 export interface ConflictSources { merged: string[]; incoming: string; }
 export interface RecentDeliveryAnchor { runId: string; goal: string; status: "completed" | "applied"; summary: string; appliedCount?: number; reportDir?: string; finishedAt: number; }
