@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { hasConflictMarkers, matchesGlobList, normalizeRelPath, safeLstat, safeRealpath, shortHash, TOOLCHAIN_CACHE_DIRS, writeFileAtomic } from "../core/paths.ts";
 import { captureWorkspaceFingerprint, fingerprintsEqual } from "./fs-diff.ts";
-import { assertAllowedCowCacheDir, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
+import { assertAllowedCowCacheDir, collectDriftedBaselineFiles, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, loadCowIgnoreGlobs, parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, resolveOvnfsCommand } from "./iso-clone.ts";
 import { commitStepChanges, ensurePrivateCacheExcluded, findUnresolvedConflictFiles, listUnmergedConflictPaths, mergeCommitsIntoWorktree, runGit, runGitBuffer,
   sealDirtyBaseCommit, type CandidatePreview, type CommitStepResult, type MergeResult, type WorktreeHandle } from "./worktree.ts";
 export { inspectOvnfsReadiness, resolveOvnfsCommand, type OvnfsReadiness } from "./iso-clone.ts";
@@ -276,10 +276,8 @@ export function ovnfsBuildPreview(cacheDir: string, baseRef: string, candidateRe
 }
 export function ovnfsCheckBaselineDrift(targetRoot: string, cacheDir: string, files: readonly string[]): string[] {
   const meta = readOvnfsRunMeta(cacheDir), baseDir = baseTargetDirOf(meta);
-  if (!existsSync(baseDir)) return [...files];
-  return [...new Set([...files, ...meta.inputEdits])]
-    .filter((rel) => !fingerprintsEqual(captureWorkspaceFingerprint(baseDir, rel), captureWorkspaceFingerprint(targetRoot, rel)))
-    .sort();
+  return collectDriftedBaselineFiles(existsSync(baseDir), files, meta.inputEdits,
+    (rel) => fingerprintsEqual(captureWorkspaceFingerprint(baseDir, rel), captureWorkspaceFingerprint(targetRoot, rel)));
 }
 export function ovnfsPrepareApply(
   targetRoot: string, cacheDir: string, baseRef: string, candidateRef: string, candidateDir?: string,
@@ -367,6 +365,8 @@ export function isAllowedOvnfsWorkPath(cacheDir: string, workPath: string, runId
   }
   const segs = path.normalize(workPath).split(path.sep);
   if (segs.includes("..")) return false;
-  const tags = runId ? [`-${coSlug(runId, 16)}-`, `-${runId.toLowerCase()}-`] : ["-"];
+  const cacheId = path.basename(cacheDir);
+  const ids = runId ? (cacheId.startsWith(`${runId}-rb`) ? [runId, cacheId] : [runId]) : [];
+  const tags = ids.length ? ids.flatMap((id) => [`-${coSlug(id, 16)}-`, `-${id.toLowerCase()}-`]) : ["-"];
   return segs.some((seg) => /^rails-[a-f0-9]{8}-[a-z0-9][a-z0-9._-]*$/.test(seg) && tags.some((t) => seg.includes(t)));
 }

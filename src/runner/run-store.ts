@@ -194,7 +194,7 @@ export function markTargetStepsCancelled(run: RunState, stepId?: string): StepSt
   return changed;
 }
 function invalidateCandidateVerification(run: RunState): void {
-  Object.assign(run, { verifiedCandidateCommit: undefined, verifiedConfigHash: undefined, autoApplyHoldReason: undefined, previewedCandidateSig: undefined });
+  Object.assign(run, { verifiedCandidateCommit: undefined, verifiedConfigHash: undefined, autoApplyHoldReason: undefined, autoApplyHoldKind: undefined, previewedCandidateSig: undefined });
 }
 export function clearRunCandidate(run: RunState): void {
   invalidateCandidateVerification(run);
@@ -332,6 +332,11 @@ export function formatDeliveryOutcome(run: RunState): string {
   if (run.status === "applied") return formatAppliedOutcome(run);
   if (run.status === "ready_to_apply") {
     if (!run.candidateCommit) return "整单尚未形成可写回的候选改动快照，未写回工作区，请先查状态核实。";
+    if (run.autoApplyHoldKind === "conflict") {
+      return `改动暂存于隔离区，因并发变更冲突或新基线复验未通过未能自动落盘（${run.autoApplyHoldReason ?? "工作区基线已变化"}），`
+        + "当前快照无法直接覆盖写回，切勿向用户索要写回确认。请调 dag_apply(action=\"preview\") 并配合 read 核对当前工作区对应文件："
+        + "若两侧改动兼容，直接调 dag_apply(action=\"discard\") 放弃旧快照并派新 dag_run 基于最新原件合入自动交付（无需打断用户）；仅当同一处业务含义真矛盾无法代决时，才列出两边具体差异请用户取舍。";
+    }
     const why = run.autoApplyHoldReason ? `（未自动写回原因：${run.autoApplyHoldReason}）` : "";
     return `改动暂存于隔离区，尚未写回${why}；请先调 dag_apply(action="preview") 查看差异并向用户汇报，结束本轮等确认后再写回（或调 discard 放弃）。`;
   }

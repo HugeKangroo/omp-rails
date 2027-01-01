@@ -10,7 +10,7 @@ import { applyUserBrief } from "./reports.ts";
 import * as delivery from "./run-delivery.ts";
 import * as lock from "./run-lock.ts";
 import * as store from "./run-store.ts";
-import { computeRunVerifyConfigHash } from "./run-verify.ts";
+import { computeRunVerifyConfigHash, tryRebaseCandidateOntoLiveWorkspace } from "./run-verify.ts";
 import { prepareStepWorkDir, runStepPipeline } from "./step-pipeline.ts";
 import { StepSteerRegistry, type AgentLaneCallbacks, type LaneIncomingMessage, type SchedulerRuntime, type SteerStepOptions, type SteerStepResult } from "./step-verify.ts";
 import { initializeRunWorkspace, probeWorkspace } from "./workspace-driver.ts";
@@ -213,6 +213,14 @@ export class DagScheduler {
     await (stepId ? this.waitForStepIdle(stepId) : this.waitForIdle());
     if (this.run === runRef) await this.settleAfterStepCancel(runRef, changed, !stepId);
     return runRef;
+  }
+  async rebaseForApply(isProjectTrusted?: boolean, ompSettings?: any): Promise<boolean> {
+    this.refreshIdleRun();
+    if (!this.run || (this.activeTasks.size === 0 && lock.isActivelyOwnedElsewhere(this.run))) return false;
+    const trusted = this.isTrusted(isProjectTrusted);
+    const res = await tryRebaseCandidateOntoLiveWorkspace(this.run, { ...this.runtime, isProjectTrusted: trusted, ompSettings, allowSameFileMerge: false });
+    if (res.rebased) this.persist();
+    return res.rebased;
   }
   previewApply(isProjectTrusted?: boolean, options?: { omitPatch?: boolean }): delivery.ApplyPreviewResult {
     this.refreshIdleRun();

@@ -36,12 +36,8 @@ function trimCleanly(text: string, maxChars: number): string {
   const cut = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf("。"), slice.lastIndexOf(". "));
   return `${(cut > Math.floor(maxChars * 0.55) ? slice.slice(0, cut + 1) : slice).trimEnd()}…`;
 }
-export function resolveModelContextWindow(model?: unknown, hostCtx?: any): number {
-  return positiveNum((model as any)?.contextWindow)
-    ?? positiveNum(hostCtx?.model?.contextWindow)
-    ?? readHostContextWindow(hostCtx)
-    ?? DEFAULT_MODEL_CONTEXT_WINDOW;
-}
+export const resolveModelContextWindow = (model?: unknown, hostCtx?: any): number =>
+  positiveNum((model as any)?.contextWindow) ?? positiveNum(hostCtx?.model?.contextWindow) ?? readHostContextWindow(hostCtx) ?? DEFAULT_MODEL_CONTEXT_WINDOW;
 export function resolveInlineCharBudget(model?: unknown, hostCtx?: any): number {
   const computed = Math.floor(resolveModelContextWindow(model, hostCtx) * INLINE_BUDGET_RATIO * CONSERVATIVE_CHARS_PER_TOKEN);
   return Math.max(MIN_INLINE_BUDGET_CHARS, Math.min(MAX_INLINE_BUDGET_CHARS, computed));
@@ -116,35 +112,27 @@ function unquoteDiffPath(token: string): string {
   return normalizeRelPath(raw.replace(/^[ab]\//, ""));
 }
 function buildTargetPathSet(paths: readonly string[], scopeDir?: string): Set<string> {
-  const set = new Set<string>();
-  const normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
+  const set = new Set<string>(), normScope = scopeDir ? normalizeRelPath(scopeDir).replace(/\/+$/, "") : "";
   for (const raw of paths) {
     const norm = normalizeRelPath(raw);
-    if (!norm) continue;
-    set.add(norm);
-    if (normScope && norm.startsWith(`${normScope}/`)) set.add(norm.slice(normScope.length + 1));
+    if (norm) { set.add(norm); if (normScope && norm.startsWith(`${normScope}/`)) set.add(norm.slice(normScope.length + 1)); }
   }
   return set;
 }
 export function filterApprovalDiffPatch(diffPatch: string, mustReviewPaths: readonly string[], scopeDir?: string): string {
   const trimmed = diffPatch.trim();
-  if (!trimmed || mustReviewPaths.length === 0) return "";
-  const chunks = trimmed.split(DIFF_CHUNK_SPLIT_RE).filter((c) => c.trim().length > 0);
-  const hasHeaders = chunks.some((c) => DIFF_HEADER_RE.test(c));
-  if (!hasHeaders) return trimmed;
+  if (!trimmed || !mustReviewPaths.length) return "";
+  const chunks = trimmed.split(DIFF_CHUNK_SPLIT_RE).filter((c) => c.trim());
+  if (!chunks.some((c) => DIFF_HEADER_RE.test(c))) return trimmed;
   const targets = buildTargetPathSet(mustReviewPaths, scopeDir);
-  const kept = chunks.filter((chunk) => {
-    const m = DIFF_HEADER_RE.exec(chunk);
-    if (!m) return false;
-    return targets.has(unquoteDiffPath(m[1]!)) || targets.has(unquoteDiffPath(m[2]!));
-  });
-  return kept.join("\n\n").trim();
+  return chunks.filter((c) => {
+    const m = DIFF_HEADER_RE.exec(c);
+    return Boolean(m && (targets.has(unquoteDiffPath(m[1]!)) || targets.has(unquoteDiffPath(m[2]!))));
+  }).join("\n\n").trim();
 }
 function buildDeliveryAnchor(run: RunState | null): RecentDeliveryAnchor | null {
   if (!run || run.undone || (run.status !== "completed" && run.status !== "applied")) return null;
-  const passed = run.steps.filter((s) => s.status === "passed");
-  const lastStep = passed.at(-1);
-  const rawSummary = lastStep?.summary ?? run.summary ?? "";
+  const rawSummary = run.steps.filter((s) => s.status === "passed").at(-1)?.summary ?? run.summary ?? "";
   const summary = extractControlPlaneSummary(rawSummary, 180).replace(/\s+/g, " ");
   const hasReport = Boolean(run.contractUri) || run.steps.some((s) => Boolean(s.reportPath));
   return {

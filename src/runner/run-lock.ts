@@ -15,9 +15,7 @@ const MAX_RETAINED_TERMINAL_SESSION_RUNS = 20, TERMINAL_SESSION_TTL_MS = 14 * 24
 export const RUN_SCHEMA_VERSION = 4;
 export const LIVE_RUN_OWNERS = new Set<string>();
 const HELD_LOCKS = new Set<string>(), SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
-export class StaleRunStateError extends Error {
-  constructor(message: string) { super(message); this.name = "StaleRunStateError"; }
-}
+export class StaleRunStateError extends Error { override name = "StaleRunStateError"; }
 function isPidAlive(pid: number): boolean {
   if (!pid || pid <= 0) return false;
   if (pid === process.pid) return true;
@@ -66,18 +64,12 @@ function evictStaleLockIfDead(lockFile: string): void {
   }
   const tomb = `${lockFile}.evict-${process.pid}-${randomUUID().slice(0, 8)}`;
   try { renameSync(lockFile, tomb); } catch (err) { void err; return; }
-  try {
-    if (parseLockHolderPid(readFileSync(tomb, "utf8")).alive) {
-      try { linkSync(tomb, lockFile); } catch (err) { void err; }
-    }
-  } catch (err) { void err; }
+  try { if (parseLockHolderPid(readFileSync(tomb, "utf8")).alive) linkSync(tomb, lockFile); }
+  catch (err) { void err; }
   finally { safeUnlink(tomb); }
 }
-function tryAcquire(lockFile: string, payload: string): boolean {
-  if (tryCreateLockFile(lockFile, payload)) return true;
-  evictStaleLockIfDead(lockFile);
-  return tryCreateLockFile(lockFile, payload);
-}
+const tryAcquire = (lockFile: string, payload: string): boolean =>
+  tryCreateLockFile(lockFile, payload) || (evictStaleLockIfDead(lockFile), tryCreateLockFile(lockFile, payload));
 export function withRunLock<T>(repoRoot: string, fn: () => T, sessionId?: string): T {
   const lockFile = path.resolve(runLockFilePath(repoRoot, sessionId)), payload = `${process.pid}:${randomUUID().slice(0, 12)}:${Date.now()}`;
   mkdirSync(path.dirname(lockFile), { recursive: true });
@@ -206,13 +198,12 @@ export function persistPreviewedCandidateSig(run: RunState, sig: string): void {
 const TERMINAL_GC_STATUSES = new Set<RunState["status"]>(["completed", "applied", "cancelled"]);
 const isDriftedReadyGitRun = (run: RunState, currentBaseline?: string): boolean =>
   run.status === "ready_to_apply" && Boolean(run.isGitRepo && run.gitBaseline && currentBaseline && run.gitBaseline !== currentBaseline);
-function removeStaleSessionRecord(file: string, run: RunState, onRemove?: (run: RunState) => void): void {
-  try { onRemove?.(run); } catch (err) { void err; }
-  safeUnlink(file);
-}
-function readCurrentGitBaseline(repoRoot: string): string | undefined {
+const removeStaleSessionRecord = (file: string, run: RunState, onRemove?: (run: RunState) => void): void => {
+  try { onRemove?.(run); } catch (err) { void err; } safeUnlink(file);
+};
+const readCurrentGitBaseline = (repoRoot: string): string | undefined => {
   try { return inspectGitRepo(repoRoot, true).gitBaseline; } catch (err) { void err; return undefined; }
-}
+};
 export function pruneStaleSessionRuns(
   repoRoot: string, currentSessionId?: string, onRemove?: (run: RunState) => void,
   opts?: { maxRetained?: number; ttlMs?: number; now?: number },
@@ -222,11 +213,11 @@ export function pruneStaleSessionRuns(
   const keepSid = normalizeSessionId(currentSessionId);
   const maxRetained = opts?.maxRetained ?? MAX_RETAINED_TERMINAL_SESSION_RUNS;
   const ttlMs = opts?.ttlMs ?? TERMINAL_SESSION_TTL_MS, now = opts?.now ?? Date.now();
-  const currentGitBaseline = readCurrentGitBaseline(repoRoot);
-  const liveRunIds = new Set<string>();
+  const currentGitBaseline = readCurrentGitBaseline(repoRoot), liveRunIds = new Set<string>();
+  const keepRun = (r: RunState) => { liveRunIds.add(r.runId); if (r.workspaceCacheDir) liveRunIds.add(path.basename(r.workspaceCacheDir)); };
   try {
     for (const legacy of unpackSessionRuns(readJsonRecord(runStateFilePath(repoRoot)), repoRoot)) {
-      if (isRunActive(legacy) || legacy.status === "ready_to_apply") liveRunIds.add(legacy.runId);
+      if (isRunActive(legacy) || legacy.status === "ready_to_apply") keepRun(legacy);
     }
   } catch (err) { void err; }
   const candidates: Array<{ file: string; run: RunState; ts: number }> = [];
@@ -239,20 +230,20 @@ export function pruneStaleSessionRuns(
     let runs: RunState[] = [];
     if (sid && safeLstat(file)?.isFile()) { try { runs = unpackSessionRuns(readJsonRecord(file), repoRoot, sid); } catch (err) { void err; } }
     if (!runs.length) continue;
-    if (sid === keepSid || runs.some(isRunOwnerAlive)) { for (const r of runs) liveRunIds.add(r.runId); continue; }
+    if (sid === keepSid || runs.some(isRunOwnerAlive)) { for (const r of runs) keepRun(r); continue; }
     if (runs.every((r) => isDriftedReadyGitRun(r, currentGitBaseline))) {
       for (const r of runs) removeStaleSessionRecord(file, r, onRemove);
       removed += 1; continue;
     }
     if (runs.some((r) => !TERMINAL_GC_STATUSES.has(r.status) || Boolean(r.candidateCommit))) {
-      for (const r of runs) liveRunIds.add(r.runId);
+      for (const r of runs) keepRun(r);
       continue;
     }
     candidates.push({ file, run: runs[0]!, ts: Math.max(...runs.map((r) => r.updatedAt || r.createdAt || 0)) });
   }
   candidates.sort((a, b) => b.ts - a.ts);
   candidates.forEach((item, index) => {
-    if (index < maxRetained && (now - item.ts) <= ttlMs) { liveRunIds.add(item.run.runId); return; }
+    if (index < maxRetained && (now - item.ts) <= ttlMs) { keepRun(item.run); return; }
     removeStaleSessionRecord(item.file, item.run, onRemove);
     removed += 1;
   });

@@ -17,10 +17,10 @@ interface KnowledgeAuditReport {
   cwd: string; checkedDocs: number; checkedSkills: number; checkedAgents: number;
   checkedFlows?: number; checkedWorkflows?: number; findings: KnowledgeAuditFinding[];
 }
-const STANDARD_ROOT_DOCS = new Set("readme.md agents.md claude.md spec.md changelog.md changes.md history.md license.md contributing.md code_of_conduct.md security.md todo.md".split(" "));
-const ENGINEERING_MARKERS = new Set(
-  ".git agents.md claude.md spec.md docs package.json pyproject.toml requirements.txt cargo.toml go.mod makefile cmakelists.txt pom.xml build.gradle composer.json gemfile".split(" "),
+const STANDARD_ROOT_DOCS = new Set(
+  "readme.md agents.md claude.md spec.md changelog.md changes.md history.md license.md contributing.md code_of_conduct.md security.md todo.md".split(" "),
 );
+const ENGINEERING_MARKERS = new Set(".git agents.md claude.md spec.md docs package.json pyproject.toml requirements.txt cargo.toml go.mod makefile cmakelists.txt pom.xml build.gradle composer.json gemfile".split(" "));
 const SKIP_DOC_DIRS = new Set("archive adr adrs evidence node_modules .git .omp-rails dist build".split(" "));
 const STOPWORDS = new Set(
   "the and for with from into that this when use using used your our all any not can will should must only skill skills project guide workflow tool tools file files".split(" "),
@@ -150,8 +150,7 @@ function auditProjectDefinitions(
 function checkLivingDocSize(relDoc: string, doc: { text?: string; byteSize: number }, limits: { spec: number; entry: number; doc: number }, push: PushFindingFn): void {
   const lower = relDoc.toLowerCase();
   if (lower === "agents.md" || lower === "claude.md") return;
-  const isSpecRoot = lower === "spec.md" || lower === "docs/spec.md";
-  const isEntryOrSubspec = lower === "readme.md" || lower.startsWith("docs/spec/");
+  const isSpecRoot = lower === "spec.md" || lower === "docs/spec.md", isEntryOrSubspec = lower === "readme.md" || lower.startsWith("docs/spec/");
   const limit = isSpecRoot ? limits.spec : (isEntryOrSubspec ? limits.entry : (isArchivedSnapshotDoc(lower) ? 0 : limits.doc));
   if (!limit) return;
   const hint = isSpecRoot
@@ -214,18 +213,18 @@ export function auditProjectKnowledge(cwd: string, options: KnowledgeAuditOption
     hasInstructions = true;
     const lineCount = text.split(/\r?\n/).length, charCount = text.length;
     if (lineCount > maxAgentsLines || charCount > maxAgentsChars) {
-      push("warn", "agents_md_bloated", label, `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`, "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
+      push("warn", "agents_md_bloated", label,
+        `${label} is ${lineCount} lines (${charCount} chars), exceeding lean budget (${maxAgentsLines} lines / ${maxAgentsChars} chars).`,
+        "Trim prose that fails the No-Op Test and move details into single-source docs/ or scripts/.");
     }
   }
-  if (!hasInstructions) {
-    push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
-  }
-  const rootEntries = readSortedDirEntries(cwd);
-  const isEngineeringWorkspace = rootEntries.some((e) => ENGINEERING_MARKERS.has(e.name.toLowerCase()));
-  const extraRootDocs = rootEntries
-    .filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
+  if (!hasInstructions) push("info", "missing_agents_md", "AGENTS.md", "No root AGENTS.md found.", "Align project structure and propose a lean AGENTS.md routing map for user approval.");
+  const rootEntries = readSortedDirEntries(cwd), isEngineeringWorkspace = rootEntries.some((e) => ENGINEERING_MARKERS.has(e.name.toLowerCase()));
+  const extraRootDocs = rootEntries.filter((e) => e.isFile() && e.name.toLowerCase().endsWith(".md") && !STANDARD_ROOT_DOCS.has(e.name.toLowerCase())).map((e) => e.name).sort();
   if (isEngineeringWorkspace && extraRootDocs.length >= maxRootExtraDocs) {
-    push("warn", "root_doc_sprawl", ".", `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`, "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
+    push("warn", "root_doc_sprawl", ".",
+      `${extraRootDocs.length} ad-hoc markdown files at workspace root (${extraRootDocs.slice(0, 6).join(", ")}${extraRootDocs.length > 6 ? ", …" : ""}).`,
+      "Consolidate durable documentation into single-source files under docs/ and delete one-off notes.");
   }
   const docLimits = { spec: options.maxSpecLines ?? 300, entry: options.maxEntryDocLines ?? 400, doc: options.maxDocLines ?? 500 };
   const { checkedDocs, onSkill } = auditMarkdownDocs(cwd, docLimits, push);

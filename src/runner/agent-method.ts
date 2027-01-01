@@ -12,27 +12,23 @@ import type { DiscoveredAgentSpec, ExecuteStepTurnInput, ExecuteStepTurnResult, 
 import type { SchedulerRuntime, StepGateOutcome } from "./step-verify.ts";
 export function applyReplanExpansionIfNeeded(run: RunState, runtime: SchedulerRuntime, step: StepState, gate: StepGateOutcome): { gate: StepGateOutcome; additions?: StepInput[] } {
   if (!gate.passed || step.kind !== "replan") return { gate };
+  const reject = (feedback: string) => ({ gate: { passed: false, failureKind: "verify" as const, feedback } });
   const rawSteps = (step.structuredOutput as { steps?: unknown } | undefined)?.steps;
   if (rawSteps === undefined || (Array.isArray(rawSteps) && rawSteps.length === 0)) {
-    if (run.verify?.length && !run.steps.some((s) => s.mode !== "read")) {
-      return { gate: { passed: false, failureKind: "verify", feedback: "当前计划声明了顶层 verify 命令，动态重规划至少需展开 1 个 check、write 或 action 步骤执行校验。" } };
-    }
-    return { gate };
+    return run.verify?.length && !run.steps.some((s) => s.mode !== "read")
+      ? reject("当前计划声明了顶层 verify 命令，动态重规划至少需展开 1 个 check、write 或 action 步骤执行校验。")
+      : { gate };
   }
-  if (!Array.isArray(rawSteps)) return { gate: { passed: false, failureKind: "verify", feedback: "动态重规划产出的 steps 必须是数组。" } };
-  if ((run.replanCount ?? 0) >= MAX_REPLANS_PER_RUN) {
-    return { gate: { passed: false, failureKind: "verify", feedback: `已达动态重规划上限 (${MAX_REPLANS_PER_RUN} 次)，请勿继续追加新步骤。` } };
-  }
+  if (!Array.isArray(rawSteps)) return reject("动态重规划产出的 steps 必须是数组。");
+  if ((run.replanCount ?? 0) >= MAX_REPLANS_PER_RUN) return reject(`已达动态重规划上限 (${MAX_REPLANS_PER_RUN} 次)，请勿继续追加新步骤。`);
   try {
     const additions = normalizeDynamicStepInputs(rawSteps, run.launchCwd ?? run.cwd, step.id);
     if ((run.replanCount ?? 0) + 1 >= MAX_REPLANS_PER_RUN && additions.some((s) => s.kind === "replan")) {
-      return { gate: { passed: false, failureKind: "verify", feedback: "已达最后一次动态重规划配额，不可再嵌套 kind=\"replan\" 节点。" } };
+      return reject("已达最后一次动态重规划配额，不可再嵌套 kind=\"replan\" 节点。");
     }
     planExtendedSteps(run, additions, runtime.settings.actionRetry);
     return { gate, additions };
-  } catch (err) {
-    return { gate: { passed: false, failureKind: "verify", feedback: `动态重规划子图校验未通过：${errText(err)}` } };
-  }
+  } catch (err) { return reject(`动态重规划子图校验未通过：${errText(err)}`); }
 }
 export function commitReplanAdditions(run: RunState, runtime: SchedulerRuntime, additions: readonly StepInput[] | undefined): void {
   if (!additions?.length) return;
@@ -56,9 +52,8 @@ function resolveValidatedWorkflowz(input: ExecuteStepTurnInput, agent: Discovere
     if (stepWf.length) throw new Error("当前会话不允许加载指定的工作流脚本。");
     return [];
   }
-  for (const wf of combined) {
-    if (!isSafeExistingFile(input.workDir, wf) && !isSafeExistingFile(input.repoRoot, wf)) throw new Error(`未找到指定的工作流脚本 "${wf}"。`);
-  }
+  const missing = combined.find((wf) => !isSafeExistingFile(input.workDir, wf) && !isSafeExistingFile(input.repoRoot, wf));
+  if (missing) throw new Error(`未找到指定的工作流脚本 "${missing}"。`);
   return combined;
 }
 export function prepareMethod(input: ExecuteStepTurnInput, agent: DiscoveredAgentSpec | null) {

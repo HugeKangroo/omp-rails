@@ -10,16 +10,12 @@ const BACKTICK_PATH_RE = /`([^`\n]{2,220})`/g;
 const MD_LINK_PATH_RE = /!?\[[^\]]*\]\(([^)\n]{2,220})\)/g;
 const BINARY_PROBE_BYTES = 4_096;
 export interface UpstreamDeliverable extends Pick<StepState, "id" | "title" | "reportPath" | "receiptPath" | "artifacts" | "decisionHistory"> {
-  summary: string; unverified?: string[]; reviewed?: boolean;
-  checks?: string[]; changes?: string[];
+  summary: string; unverified?: string[]; reviewed?: boolean; checks?: string[]; changes?: string[];
 }
 const OCCUPIED_PLAN_STATUSES = new Set<RunState["status"]>(["running", "verifying", "applying", "waiting_decision", "paused", "ready_to_apply", "apply_failed"]);
 export const isPlanSlotOccupied = (run: RunState): boolean => OCCUPIED_PLAN_STATUSES.has(run.status);
-export function countSessionActiveLanes(runs: readonly RunState[]): number {
-  let total = 0;
-  for (const run of runs) total += run.steps.filter((s) => s.status === "running").length + ((run.status === "verifying" || run.status === "applying") ? 1 : 0);
-  return total;
-}
+export const countSessionActiveLanes = (runs: readonly RunState[]): number =>
+  runs.reduce((n, r) => n + r.steps.filter((s) => s.status === "running").length + (r.status === "verifying" || r.status === "applying" ? 1 : 0), 0);
 export function summarizeRunWriteScope(run: RunState): string {
   const writeSteps = run.steps.filter((s) => s.mode === "write");
   if (!writeSteps.length) return "只读/核查（不改文件）";
@@ -109,12 +105,10 @@ export function classifyDeliverableArtifacts(cwd: string, changedFiles: readonly
   if (!changedOnly) for (const ref of extractReferencedReportPaths(reportText)) candidates.add(ref);
   const visual = new Set<string>(), media3d = new Set<string>();
   for (const raw of candidates) {
-    const file = cleanCandidatePath(raw), abs = file ? path.resolve(cwd, file) : "";
-    if (!file || resolveSafeTargetRealpath(cwd, abs).escapesWorkspace || !existsSync(abs) || !safeLstat(abs, true)?.isFile()) continue;
-    const rel = resolveSafeTargetRealpath(cwd, abs).relPath;
-    if (!rel) continue;
-    if (isVisualArtifactExt(file)) visual.add(rel);
-    else if (isBinaryFile(abs)) media3d.add(rel);
+    const file = cleanCandidatePath(raw), abs = file ? path.resolve(cwd, file) : "", safe = file ? resolveSafeTargetRealpath(cwd, abs) : null;
+    if (!safe || safe.escapesWorkspace || !safe.relPath || !safeLstat(abs, true)?.isFile()) continue;
+    if (isVisualArtifactExt(file)) visual.add(safe.relPath);
+    else if (isBinaryFile(abs)) media3d.add(safe.relPath);
   }
   return packArtifacts(visual, media3d);
 }

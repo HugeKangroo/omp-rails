@@ -34,9 +34,8 @@ function normalizeSingleDynamicStep(raw: unknown, cwd: string, idx: number, defa
   const dependsOn = deps ?? (defaultDepId && !when?.step ? [defaultDepId] : undefined);
   return { ...(rec as unknown as StepInput), id, title, goal, grant, when, dependsOn, workflowz, workflows: workflowz };
 }
-export function normalizeDynamicStepInputs(rawNodes: readonly unknown[], cwd: string, defaultDepId?: string): StepInput[] {
-  return rawNodes.map((n, i) => normalizeSingleDynamicStep(n, cwd, i, defaultDepId));
-}
+export const normalizeDynamicStepInputs = (rawNodes: readonly unknown[], cwd: string, defaultDepId?: string): StepInput[] =>
+  rawNodes.map((n, i) => normalizeSingleDynamicStep(n, cwd, i, defaultDepId));
 export interface ParsedFlowTemplate {
   name: string; description: string; grant?: CapabilityGrantOverride; acceptance?: string[]; verify?: string[];
   deliveryPolicy?: DeliveryPolicy; nodes: StepInput[]; rawNodes: Record<string, unknown>[]; body: string;
@@ -76,8 +75,7 @@ export function parseAgentFrontmatterGrant(text: string, cwd: string): { grant?:
   try {
     const fm = parseYamlFrontmatter(text)?.frontmatter;
     if (!fm) return null;
-    const grant = parseCapabilityGrantOverride(fm.grant, cwd);
-    const workflowz = parseWorkflowzList(fm.workflowz, fm.workflows);
+    const grant = parseCapabilityGrantOverride(fm.grant, cwd), workflowz = parseWorkflowzList(fm.workflowz, fm.workflows);
     return { ...(grant ? { grant } : {}), ...(workflowz?.length ? { workflowz } : {}) };
   } catch (err) { void err; return null; }
 }
@@ -136,35 +134,31 @@ function checkFlowCeilingAndOverlaps(rel: string, flow: ParsedFlowTemplate, push
     }
   }
 }
-function checkWorkflowRefs(cwd: string, rel: string, workflows: readonly string[] | undefined, push: AuditPush): void {
-  for (const wf of workflows ?? []) {
-    if (!isSafeExistingFile(cwd, wf)) {
-      push("error", "workflow_missing", rel, `Referenced workflow script "${wf}" is missing or escapes workspace.`, "Create the script or fix the path.");
-    }
-  }
-}
+const checkWorkflowRefs = (cwd: string, rel: string, workflows: readonly string[] | undefined, push: AuditPush): void =>
+  (workflows ?? []).forEach((wf) => {
+    if (!isSafeExistingFile(cwd, wf)) push("error", "workflow_missing", rel, `Referenced workflow script "${wf}" is missing or escapes workspace.`, "Create the script or fix the path.");
+  });
 export function checkAgentWorkflowRefs(cwd: string, rel: string, text: string, push: AuditPush): void {
   checkWorkflowRefs(cwd, rel, parseAgentFrontmatterGrant(text, cwd)?.workflowz, push);
 }
 export function auditProjectFlowsAndWorkflows(cwd: string, push: AuditPush): { checkedFlows: number; checkedWorkflows: number } {
+  const lineCount = (s: string) => s.split(/\r?\n/).length;
   let checkedFlows = 0, checkedWorkflows = 0;
   for (const sub of ["workflowz", "workflows"]) {
-    const wfDir = path.join(cwd, ".omp", sub);
-    for (const e of readSortedDirEntries(wfDir)) {
-      const file = path.join(wfDir, e.name);
+    for (const e of readSortedDirEntries(path.join(cwd, ".omp", sub))) {
       if (!e.isFile() || e.isSymbolicLink() || !WORKFLOW_EXTS.has(path.extname(e.name).toLowerCase())) continue;
+      const file = path.join(cwd, ".omp", sub, e.name), lines = lineCount(readFileSync(file, "utf8"));
+      const rel = normalizeRelPath(path.relative(cwd, file));
       checkedWorkflows += 1;
-      const lines = readFileSync(file, "utf8").split(/\r?\n/).length, rel = normalizeRelPath(path.relative(cwd, file));
       if (lines > 400) push("warn", "workflow_oversized", rel, `Workflowz script ${rel} has ${lines} lines (limit 400).`, "Split oversized workflowz scripts.");
     }
   }
   const flowsDir = path.join(cwd, ".omp", "flows");
   for (const e of readSortedDirEntries(flowsDir)) {
     if (!e.isFile() || e.isSymbolicLink() || !e.name.toLowerCase().endsWith(".md")) continue;
-    const file = path.join(flowsDir, e.name), rel = normalizeRelPath(path.relative(cwd, file));
+    const file = path.join(flowsDir, e.name), rel = normalizeRelPath(path.relative(cwd, file)), text = readFileSync(file, "utf8");
     checkedFlows += 1;
-    const text = readFileSync(file, "utf8"), lines = text.split(/\r?\n/).length;
-    if (lines > 250) push("warn", "flow_oversized", rel, `Flow template ${rel} has ${lines} lines (limit 250).`, "Keep flow templates concise.");
+    if (lineCount(text) > 250) push("warn", "flow_oversized", rel, `Flow template ${rel} has ${lineCount(text)} lines (limit 250).`, "Keep flow templates concise.");
     try {
       const parsed = parseFlowMarkdown(text, cwd);
       checkFlowCeilingAndOverlaps(rel, parsed, push);

@@ -44,9 +44,7 @@ function hostStatus(mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOp
   return { line: `后台步骤 ${summary} · ${waiting.length ? "稍后汇总问题" : "Alt+A 看详情"}` };
 }
 const pausedStatusLine = (run: RunState, summary: string) =>
-  run.interrupted
-    ? `后台任务因退出中断 · ${summary} · 按 F5 或在对话中说「继续」恢复`
-    : `后台任务已暂停 · ${summary} · 在对话中说「继续」即可恢复`;
+  run.interrupted ? `后台任务因退出中断 · ${summary} · 按 F5 或在对话中说「继续」恢复` : `后台任务已暂停 · ${summary} · 在对话中说「继续」即可恢复`;
 const F5_KEY_RE = /^\x1b\[15(?:;1(?::[12])?)?~$/;
 const ALT_R_KEY_RE = /^(?:\x1br|\x1b\[114;3(?::[12])?u)$/;
 export function isHostRetryKeySequence(data: string, pi?: any): boolean {
@@ -56,11 +54,7 @@ export function isHostRetryKeySequence(data: string, pi?: any): boolean {
   if ((!keys || keys.has("f5")) && F5_KEY_RE.test(data)) return true;
   return Boolean((!keys || keys.has("alt+r")) && ALT_R_KEY_RE.test(data));
 }
-export function bindInterruptedRetryKey(
-  pi: any, ctx: any,
-  canResume: () => boolean,
-  triggerResume: () => Promise<void>,
-): (() => void) | undefined {
+export function bindInterruptedRetryKey(pi: any, ctx: any, canResume: () => boolean, triggerResume: () => Promise<void>): (() => void) | undefined {
   if (ctx?.hasUI !== true || typeof ctx?.ui?.onTerminalInput !== "function") return undefined;
   let inFlight = false;
   return ctx.ui.onTerminalInput((data: string) => {
@@ -70,11 +64,8 @@ export function bindInterruptedRetryKey(
     return { consume: true };
   });
 }
-export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) =>
-  hostStatus(mode, run, directMode ? { directMode } : undefined).line;
-export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void {
-  syncHostPoolStatusUi(hostCtx, mode, run ? [run] : [], opts, run);
-}
+export const formatStatusLine = (mode: RailsMode, run: RunState | null, directMode?: DirectModeState) => hostStatus(mode, run, directMode ? { directMode } : undefined).line;
+export function syncHostStatusUi(hostCtx: any, mode: RailsMode, run: RunState | null, opts?: SyncStatusUiOptions): void { syncHostPoolStatusUi(hostCtx, mode, run ? [run] : [], opts, run); }
 export function syncHostPoolStatusUi(hostCtx: any, mode: RailsMode, runs: readonly RunState[], opts?: SyncStatusUiOptions, changedRun?: RunState | null): void {
   const ui = hostCtx?.ui;
   if (!ui) return;
@@ -95,15 +86,10 @@ export function syncHostPoolStatusUi(hostCtx: any, mode: RailsMode, runs: readon
   const notice = visible.length > 1 || (runs.length > 1 && target.status === "applied") ? `[${target.runId}] ${toast}` : toast;
   try { ui.notify(notice, single.level ?? "info"); } catch (err) { void err; }
 }
-export function needsRetryApproval(step: StepState): boolean {
-  return requiresExternalConfirmation(step) || requiresReconciliation(step);
-}
-function formatReview(status: string, unverified = 0) {
-  return status + (unverified ? `(+${unverified} unverified)` : "");
-}
+export function needsRetryApproval(step: StepState): boolean { return requiresExternalConfirmation(step) || requiresReconciliation(step); }
+function formatReview(status: string, unverified = 0) { return status + (unverified ? `(+${unverified} unverified)` : ""); }
 export function formatPrerequisites(step: StepState): string {
-  const label = step.join === "settled" ? "前序步骤需全部收口（至少 1 路通过）" : "前序步骤需全部通过";
-  return `${label} [${step.dependsOn.join(", ")}]`;
+  return `${step.join === "settled" ? "前序步骤需全部收口（至少 1 路通过）" : "前序步骤需全部通过"} [${step.dependsOn.join(", ")}]`;
 }
 function formatCompactStep(s: StepState, diagnostic: boolean): string {
   const bits = [`${s.id} (${s.title}): ${s.status}`];
@@ -184,17 +170,18 @@ export function formatHostPermissionBaselineHint(pi: any): string | null {
 export function formatHostOvnfsBaselineHint(pi: any): string | null {
   const info = inspectOvnfsReadiness(pi?.pi?.settings);
   if (info.brokenBin) {
-    return `隔离后端告警（只读）：检测到 ovnfs（${info.brokenBin}）但无法正常执行（${info.brokenReason ?? "异常"}）；Git 仓将降级为私有 worktree 且非 Git 目录不可隔离写，请检查权限、配置或重装：curl -fsSL https://stencil.so/ovnfs.sh | sh。`;
+    return `隔离后端告警（只读）：检测到 ovnfs（${info.brokenBin}）但无法正常执行（${info.brokenReason ?? "异常"}）；`
+      + "Git 仓将降级为私有 worktree 且非 Git 目录不可隔离写，请检查权限、配置或重装：curl -fsSL https://stencil.so/ovnfs.sh | sh。";
   }
   if (!info.resolvedBin) {
-    return "隔离后端提示（只读）：未检测到 ovnfs（完整功能如非 Git 与子目录隔离需要它，Git 仓暂回退私有 worktree）；建议安装 ovnfs：curl -fsSL https://stencil.so/ovnfs.sh | sh（Windows: irm https://stencil.so/ovnfs.ps1 | iex）。";
+    return "隔离后端提示（只读）：未检测到 ovnfs（完整功能如非 Git 与子目录隔离需要它，Git 仓暂回退私有 worktree）；"
+      + "建议安装 ovnfs：curl -fsSL https://stencil.so/ovnfs.sh | sh（Windows: irm https://stencil.so/ovnfs.ps1 | iex）。";
   }
   if (info.configuredBackend !== "auto") {
-    return `隔离后端提示（只读）：本机已安装 ovnfs（${info.resolvedBin}），但 OMP isolation.backend 为 "${info.configuredBackend}"；如需启用 ovnfs，建议在 ~/.omp/agent/config.yml 设为 isolation.backend: auto。`;
+    return `隔离后端提示（只读）：本机已安装 ovnfs（${info.resolvedBin}），但 OMP isolation.backend 为 "${info.configuredBackend}"；`
+      + "如需启用 ovnfs，建议在 ~/.omp/agent/config.yml 设为 isolation.backend: auto。";
   }
-  if (info.viaFallbackPath && !info.configuredPath) {
-    return `隔离后端提示（只读）：已兜底检测到 ${info.resolvedBin}（未在 PATH 中）；若桌面端/Tern 需原生启用 ovnfs，建议在 ~/.omp/agent/config.yml 配置 ovnfs.path: ${info.resolvedBin}。`;
-  }
+  if (info.viaFallbackPath && !info.configuredPath) return `隔离后端提示（只读）：已兜底检测到 ${info.resolvedBin}（未在 PATH 中）；若桌面端/Tern 需原生启用 ovnfs，建议在 ~/.omp/agent/config.yml 配置 ovnfs.path: ${info.resolvedBin}。`;
   return null;
 }
 export function formatHostPromptAnchorHint(missing?: readonly string[]): string | null {
@@ -209,14 +196,10 @@ export function formatHostBrainModelHint(pi: any, legacyBrainModel?: string): st
 }
 export function formatAuditOutput(pi: any, report: ReturnType<typeof auditProjectKnowledge>, missingPromptAnchors?: readonly string[], legacyBrainModel?: string): string {
   const brain = legacyBrainModel ?? loadRailsSettings({ cwd: process.cwd(), isProjectTrusted: false }).brainModel;
-  const parts = [
-    formatKnowledgeAuditReport(report),
-    formatHostPermissionBaselineHint(pi),
-    formatHostOvnfsBaselineHint(pi),
-    formatHostBrainModelHint(pi, brain),
-    formatHostPromptAnchorHint(missingPromptAnchors),
-  ].filter(Boolean);
-  return parts.join("\n\n");
+  return [
+    formatKnowledgeAuditReport(report), formatHostPermissionBaselineHint(pi), formatHostOvnfsBaselineHint(pi),
+    formatHostBrainModelHint(pi, brain), formatHostPromptAnchorHint(missingPromptAnchors),
+  ].filter(Boolean).join("\n\n");
 }
 export function formatPoolHint(runs: readonly RunState[], maxLanes = MAX_CONCURRENT_LANES): string {
   const occupied = runs.filter(isPlanSlotOccupied).length, lanes = countSessionActiveLanes(runs);
@@ -235,10 +218,8 @@ export function formatReadOnlyDagSummary(runOrRuns: RunState | readonly RunState
 }
 export function registerDiagnosticCommands(
   pi: any, getScheduler: (cwd: string, ctx?: any) => DagScheduler, resolveRepoRoot: (cwd: string) => string,
-  makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime },
-  directControl?: { state: () => DirectModeState },
-  getMissingPromptAnchors?: () => readonly string[],
-  getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool,
+  makeRuntime: (ctx: any) => { settings: RailsSettings; runtime: SchedulerRuntime }, directControl?: { state: () => DirectModeState },
+  getMissingPromptAnchors?: () => readonly string[], getPlanPool?: (cwd: string, ctx?: any) => SessionPlanPool,
 ): void {
   const register = (name: string, description: string, runCmd: (args: string, ctx: any, cwd: string) => Promise<string> | string) => pi.registerCommand(name, {
     description,

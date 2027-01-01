@@ -68,12 +68,10 @@ function resolveSessionId(ctx: any): string | undefined {
   return normalizeSessionId(typeof id === "string" ? id : undefined);
 }
 async function shutdownPools(pools: Iterable<SessionPlanPool>): Promise<void> {
-  const waitList: Promise<void>[] = [];
-  for (const pool of pools) {
-    pool.pauseAllInterrupted();
-    waitList.push(pool.waitForIdle());
-  }
-  if (waitList.length > 0) await waitWithTimeout(Promise.allSettled(waitList), 1_800);
+  const list = [...pools];
+  if (!list.length) return;
+  for (const pool of list) pool.pauseAllInterrupted();
+  await waitWithTimeout(Promise.allSettled(list.map((p) => p.waitForIdle())), 1_800);
 }
 function pauseInactivePools(pools: Map<string, SessionPlanPool>, activeKey: string): void {
   for (const [key, pool] of [...pools.entries()]) {
@@ -85,19 +83,12 @@ function pauseInactivePools(pools: Map<string, SessionPlanPool>, activeKey: stri
 function buildReplyScope(runs: readonly RunState[], hasHumanInput: boolean, prior?: ReplyScope): ReplyScope | undefined {
   if (!runs.length || !hasHumanInput) return undefined;
   const primary = runs[0]!;
-  const questionsByRun = new Map<string, Set<string>>();
-  const pausedByRun = new Map<string, Set<string | undefined>>();
-  for (const r of runs) {
-    questionsByRun.set(r.runId, new Set(runProgress(r).waiting.map(questionKey)));
-    const prevPaused = prior?.pausedByRun?.get(r.runId) ?? (prior?.runId === r.runId ? prior.paused : undefined);
-    pausedByRun.set(r.runId, prevPaused ? new Set(prevPaused) : new Set());
-  }
-  return {
-    runId: primary.runId,
-    questions: questionsByRun.get(primary.runId) ?? new Set(),
-    paused: pausedByRun.get(primary.runId) ?? new Set(),
-    questionsByRun, pausedByRun,
-  };
+  const questionsByRun = new Map(runs.map((r) => [r.runId, new Set(runProgress(r).waiting.map(questionKey))]));
+  const pausedByRun = new Map(runs.map((r) => {
+    const prev = prior?.pausedByRun?.get(r.runId) ?? (prior?.runId === r.runId ? prior.paused : undefined);
+    return [r.runId, new Set(prev)];
+  }));
+  return { runId: primary.runId, questions: questionsByRun.get(primary.runId)!, paused: pausedByRun.get(primary.runId)!, questionsByRun, pausedByRun };
 }
 function createTurnTracker(pi: any) {
   let turn = 0, lastPromptAt = 0, epoch = 0, sawInput = false, wakeupTurn = false, reply: ReplyScope | undefined;
@@ -339,6 +330,11 @@ export default function railsExtension(pi: any): void {
   const promptDrift = createHostPromptDriftTracker();
   registerHarnessTools(bindings);
   registerDiagnosticCommands(pi, getScheduler, resolveRepoKey, (ctx) => buildRuntime(bindings, ctx), directMode, promptDrift.missing, getPlanPool);
+  const maybeCalibrate = async (ctx: any, cur: Awaited<ReturnType<typeof syncSessionSurface>>) => {
+    if (cur.settings.parallelism !== "calibrate" || ctx?.hasUI !== true) return cur;
+    await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd: cur.cwd });
+    return syncSessionSurface(ctx, false);
+  };
   let unbindRetryKey: (() => void) | undefined;
   for (const event of ["session_start", "session_switch", "session_branch"]) {
     pi.on(event, async (_ev: any, ctx: any) => {
@@ -346,11 +342,8 @@ export default function railsExtension(pi: any): void {
       promptDrift.reset(); unbindRetryKey?.();
       if (event !== "session_start") pauseInactivePools(pools, scopeKeyOf(ctx?.cwd ?? process.cwd(), ctx));
       if (event === "session_start" && !modelTagsSynced) { modelTagsSynced = true; ensureRailsModelTags(pi); }
-      const { cwd, settings, runs } = await syncSessionSurface(ctx, true);
-      if (event === "session_start" && ctx?.hasUI === true && settings.parallelism === "calibrate") {
-        await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd });
-        await syncSessionSurface(ctx, false);
-      }
+      const state = await syncSessionSurface(ctx, true);
+      const { cwd, settings, runs } = event === "session_start" ? await maybeCalibrate(ctx, state) : state;
       unbindRetryKey = attachInterruptedRetryShortcut(bindings, ctx, cwd, loadSettings);
       if (event === "session_start" && ctx?.hasUI === true && isRestoreCliLaunch()) await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);
     });
@@ -372,11 +365,7 @@ export default function railsExtension(pi: any): void {
   });
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
     if (ctx?.agent?.kind === "sub") return undefined;
-    let { cwd, repoKey, settings, runs } = await syncSessionSurface(ctx, false);
-    if (settings.parallelism === "calibrate" && ctx?.hasUI === true) {
-      await promptAndApplyCalibrationUi({ pi, hostCtx: ctx, cwd });
-      ({ cwd, repoKey, settings, runs } = await syncSessionSurface(ctx, false));
-    }
+    let { cwd, repoKey, settings, runs } = await maybeCalibrate(ctx, await syncSessionSurface(ctx, false));
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, runs);
     if (isRetry) runs = await autoResumeIfInterrupted(bindings, ctx, cwd, settings, runs);

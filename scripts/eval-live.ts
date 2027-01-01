@@ -72,7 +72,7 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
   ].join("\n"), "utf8");
   const child = Bun.spawn(
     [
-      "omp", "--mode", "rpc", "--no-session", "--no-title", "--no-lsp",
+      process.env.OMP_COMMAND?.trim() || "omp", "--mode", "rpc", "--no-session", "--no-title", "--no-lsp",
       "--config", configOverlay, "--model", MODEL, "--no-extensions", "-e", REPO_ROOT,
     ],
     {
@@ -128,7 +128,9 @@ async function runEvalSession(label: string, dir: string, prompts: readonly stri
             readSizesByTurn.set(turnNum, cur);
           }
           if (name === "bash" && txt.includes("已拦截")) blockedMainBash.push({ turn: turnNum, text: txt.slice(0, 160) });
-          if (name === "task" && !txt.includes("已拦截")) pendingAsyncScouts += 1;
+          const det = ev.message?.details;
+          const isAsyncTask = Boolean(det?.async || det?.jobId || det?.jobs?.length || /(?:jobs|proc|agent):\/\/|\bwait\b|background/i.test(txt));
+          if (name === "task" && !txt.includes("已拦截") && isAsyncTask) pendingAsyncScouts += 1;
         }
         if (ev.type === "message_end" && ev.message?.role === "assistant") {
           const m = ev.message, u = m.usage ?? {};

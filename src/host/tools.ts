@@ -72,21 +72,13 @@ function prepareDagRunLaunch(deps: ToolBindingDeps, params: Record<string, unkno
   if (settings.mode === "off") return { blockedResult: textResult("后台模式已关闭，无法启动新任务。", { blocked: true }) };
   const { opt: nextOpt, template, steps } = resolveDagLaunchPlan(deps, rawOpt, cwd, settings, ctx);
   buildDagSteps(steps, settings.actionRetry);
-  const pool = deps.getPlanPool?.(cwd, ctx), turnState = deps.getTurnState?.();
-  const unattended = Boolean(deps.currentReply && !deps.currentReply() && !turnState?.lastPromptAt);
-  const currentTurn = turnState?.turn ?? -1;
-  const isSameTurnExhausted = (r: RunState | null | undefined) =>
-    Boolean(unattended && r?.status === "failed" && r.autoResumedTurn !== undefined && r.autoResumedTurn === currentTurn);
-  const exhaustedMsg = (id: string) => `启动已拦截：计划 ${id} 自动重试 1 次后仍失败，请先向用户汇报原因并等待指示，勿自动重开新计划。`;
-  if (pool) {
-    const runs = pool.hydrate(cwd), exhausted = runs.find(isSameTurnExhausted);
-    if (exhausted) return { blockedResult: textResult(exhaustedMsg(exhausted.runId), { blocked: true }) };
-    return { opt: nextOpt, template, steps, pool, brief: deps.currentPrompts?.(cwd, params, runs) };
-  }
-  const scheduler = deps.getScheduler(cwd, ctx), existing = scheduler.hydrate(cwd);
-  if (isSameTurnExhausted(existing)) return { blockedResult: textResult(exhaustedMsg(existing!.runId), { blocked: true }) };
-  assertCanStartNewRun(existing);
-  return { opt: nextOpt, template, steps, scheduler, brief: deps.currentPrompts?.(cwd, params, existing) };
+  const pool = deps.getPlanPool?.(cwd, ctx), scheduler = pool ? undefined : deps.getScheduler(cwd, ctx), turnState = deps.getTurnState?.();
+  const existing = pool ? undefined : scheduler!.hydrate(cwd), runs = pool ? pool.hydrate(cwd) : (existing ? [existing] : []);
+  const unattended = Boolean(deps.currentReply && !deps.currentReply() && !turnState?.lastPromptAt), currentTurn = turnState?.turn ?? -1;
+  const exhausted = unattended ? runs.find((r) => r.status === "failed" && r.autoResumedTurn === currentTurn) : undefined;
+  if (exhausted) return { blockedResult: textResult(`启动已拦截：计划 ${exhausted.runId} 自动重试 1 次后仍失败，请先向用户汇报原因并等待指示，勿自动重开新计划。`, { blocked: true }) };
+  if (!pool) assertCanStartNewRun(existing ?? null);
+  return { opt: nextOpt, template, steps, pool, scheduler, brief: deps.currentPrompts?.(cwd, params, pool ? runs : existing) };
 }
 function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchemaKit>, stepSchema: unknown) {
   const option = (values: readonly string[], description: string) =>
@@ -136,7 +128,7 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
           ...opt, cwd, template: opt.customSteps ? undefined : template, steps, runtime, humanPrompts: brief?.humanPrompts,
           applyMode: autoApplySession ? "auto" as const : "confirm" as const, autoApplySession,
         };
-        const run = "pool" in prepared && prepared.pool ? prepared.pool.startRun(startInput) : prepared.scheduler.startRun(startInput);
+        const run = prepared.pool ? prepared.pool.startRun(startInput) : prepared.scheduler!.startRun(startInput);
         brief?.consume(run.runId);
         if (run.workspaceFallbackNote) ctx?.ui?.notify?.(`⚠️ ${run.workspaceFallbackNote}`, "warning");
         const fallbackLine = run.workspaceFallbackNote ? `\n⚠️ 隔离降级提示：${run.workspaceFallbackNote}` : "";
@@ -271,11 +263,7 @@ async function runSteerOrLifecycle(
     return controlResult(deps, ctx, settings, res.run, formatSteerHeading(res, deliverAs), scope);
   }
   const pending = deps.currentPrompts?.(cwd), run = action === "pause" ? s.pauseRun(stepId) : await s.cancelRun(stepId);
-  if (action === "pause" && scope) {
-    const set = scope.pausedByRun ? (scope.pausedByRun.get(run.runId) ?? new Set<string | undefined>()) : scope.paused;
-    set.add(stepId);
-    if (scope.pausedByRun) scope.pausedByRun.set(run.runId, set);
-  }
+  if (action === "pause" && scope) scopePaused(scope, run.runId)?.add(stepId);
   if (!isRunActive(run)) pending?.consume(run.runId);
   return controlResult(deps, ctx, settings, run, `已${action === "pause" ? "暂停" : "取消"}${stepId ? `步骤 ${stepId}` : "当前计划"}。`, scope);
 }

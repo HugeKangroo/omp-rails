@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { hasSymlinkAncestor, normalizeRelPath, safeLstat, safeRealpath, safeRemoveTree, writeFileAtomic } from "../core/paths.ts";
-import { bridgeIgnoredEntries, filterOmpIgnoredPaths, isAllowedCowCacheDir, normalizeInRootSymlink,
+import { bridgeIgnoredEntries, collectDriftedBaselineFiles, copyEntryAtomic, filterOmpIgnoredPaths, isAllowedCowCacheDir, normalizeInRootSymlink,
   parseBaseRunMeta, prepareRunCacheDir, removeCacheRunDir, assertAllowedCowCacheDir } from "./iso-clone.ts";
 import { ensureExcludeFileHasRails, listGitIgnoredRoots, readGitBlobAtCommit, runGit, runGitBuffer, sealDirtyBaseCommit, type WorktreeHandle } from "./worktree.ts";
 export interface GitRunMeta { targetRoot: string; isProjectTrusted: boolean; inputEdits: string[]; hostBaseCommit?: string; }
@@ -12,10 +12,9 @@ export const hasGitRunStore = (cacheDir?: string): boolean => Boolean(cacheDir &
 export const resolveGitStoreDir = (repoRoot: string, cacheDir?: string): string =>
   hasGitRunStore(cacheDir) ? gitStorePath(cacheDir!) : repoRoot;
 export function readGitRunMeta(cacheDir?: string): GitRunMeta {
-  const base = cacheDir ? parseBaseRunMeta(gitMetaPath(cacheDir)) : null;
-  return base && base.targetRoot
-    ? { targetRoot: base.targetRoot, isProjectTrusted: base.isProjectTrusted, inputEdits: base.inputEdits, ...(base.hostBaseCommit ? { hostBaseCommit: base.hostBaseCommit } : {}) }
-    : { targetRoot: "", isProjectTrusted: false, inputEdits: [] };
+  const b = cacheDir ? parseBaseRunMeta(gitMetaPath(cacheDir)) : null;
+  if (!b?.targetRoot) return { targetRoot: "", isProjectTrusted: false, inputEdits: [] };
+  return { targetRoot: b.targetRoot, isProjectTrusted: b.isProjectTrusted, inputEdits: b.inputEdits, ...(b.hostBaseCommit ? { hostBaseCommit: b.hostBaseCommit } : {}) };
 }
 function wireDetachedWorktreeMeta(store: string, leaf: string, workDir: string, headRef: string): string {
   const wtMeta = path.join(store, "worktrees", leaf);
@@ -31,12 +30,8 @@ function copyNonCowGitFiles(repoRoot: string, dstRoot: string, files: readonly s
   mkdirSync(dstRoot, { recursive: true });
   for (const raw of filterOmpIgnoredPaths(repoRoot, files)) {
     const rel = normalizeRelPath(raw);
-    if (!rel || hasSymlinkAncestor(repoRoot, rel)) continue;
-    const src = path.join(repoRoot, rel), dst = path.join(dstRoot, rel), st = safeLstat(src);
-    if (!st) continue;
-    mkdirSync(path.dirname(dst), { recursive: true });
-    if (st.isSymbolicLink()) symlinkSync(normalizeInRootSymlink(repoRoot, rel, readlinkSync(src)), dst);
-    else if (st.isFile()) copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+    if (!rel || hasSymlinkAncestor(repoRoot, rel) || !safeLstat(path.join(repoRoot, rel))) continue;
+    copyEntryAtomic(repoRoot, dstRoot, rel, "M");
   }
 }
 function sealDirtyGitBaseline(repoRoot: string, cacheDir: string, store: string, headSha: string | undefined, gitFiles: readonly string[]): string {
@@ -110,10 +105,8 @@ export function removeGitIsoWorkspace(cacheDir: string, worktreePath?: string): 
   if (safeLstat(dotGit)?.isFile()) {
     try {
       const target = /^gitdir:\s*(.+)$/m.exec(readFileSync(dotGit, "utf8"))?.[1]?.trim();
-      if (target) {
-        const metaAbs = path.resolve(realWork, target), wtRoot = safeRealpath(path.join(gitStorePath(cacheDir), "worktrees"));
-        if (safeRealpath(metaAbs).startsWith(wtRoot + path.sep)) safeRemoveTree(metaAbs);
-      }
+      const metaAbs = target ? path.resolve(realWork, target) : "", wtRoot = safeRealpath(path.join(gitStorePath(cacheDir), "worktrees"));
+      if (metaAbs && safeRealpath(metaAbs).startsWith(wtRoot + path.sep)) safeRemoveTree(metaAbs);
     } catch (err) { void err; }
   }
   safeRemoveTree(realWork);
@@ -123,27 +116,17 @@ function isDiskEntryMatchingGitBase(repoRoot: string, store: string, baseCommit:
   if (hasSymlinkAncestor(repoRoot, rel)) return false;
   const tree = runGitBuffer(store, ["--literal-pathspecs", "ls-tree", "-z", baseCommit, "--", rel]);
   if (!tree.ok) return false;
-  const raw = tree.stdout.toString("utf8").replace(/\0$/, "");
-  const liveAbs = path.join(repoRoot, rel), st = safeLstat(liveAbs);
-  if (!raw) return !st;
-  if (!st) return false;
-  const mode = raw.slice(0, 6);
-  if (mode === "120000") {
+  const raw = tree.stdout.toString("utf8").replace(/\0$/, ""), liveAbs = path.join(repoRoot, rel), st = safeLstat(liveAbs);
+  if (!st || !tree.ok || !raw) return Boolean(tree.ok && !raw && !st);
+  if (raw.slice(0, 6) === "120000") {
     if (!st.isSymbolicLink()) return false;
-    const blob = readGitBlobAtCommit(store, baseCommit, rel);
-    try {
-      const target = blob?.toString("utf8"), rawLink = readlinkSync(liveAbs);
-      return Boolean(target !== undefined && (rawLink === target || normalizeInRootSymlink(repoRoot, rel, rawLink) === target));
-    } catch { return false; }
+    const target = readGitBlobAtCommit(store, baseCommit, rel)?.toString("utf8");
+    try { const rawLink = readlinkSync(liveAbs); return target !== undefined && (rawLink === target || normalizeInRootSymlink(repoRoot, rel, rawLink) === target); }
+    catch { return false; }
   }
-  if (!st.isFile()) return false;
-  const blob = readGitBlobAtCommit(store, baseCommit, rel);
-  return Boolean(blob && blob.equals(readFileSync(liveAbs)));
+  return st.isFile() && Boolean(readGitBlobAtCommit(store, baseCommit, rel)?.equals(readFileSync(liveAbs)));
 }
 export function checkGitIsoBaselineDrift(repoRoot: string, cacheDir: string, baseCommit: string, files: readonly string[]): string[] {
   const meta = readGitRunMeta(cacheDir), store = gitStorePath(cacheDir);
-  if (!existsSync(store)) return [...files];
-  return [...new Set([...files, ...meta.inputEdits])]
-    .filter((rel) => !isDiskEntryMatchingGitBase(repoRoot, store, baseCommit, rel))
-    .sort();
+  return collectDriftedBaselineFiles(existsSync(store), files, meta.inputEdits, (rel) => isDiskEntryMatchingGitBase(repoRoot, store, baseCommit, rel));
 }

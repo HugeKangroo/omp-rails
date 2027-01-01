@@ -226,11 +226,15 @@ function exportPreviewFile(cwd: string, out: string, source: string | Buffer): S
     return { path: out };
   } catch { return { unavailableReason: "预览导出失败" }; }
 }
-export function resolveWorkDirArtifactDetail(run: RunState, _step: StepState, baseDir: string, rel: string): SealedArtifactResolution | null {
-  if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId) || hasSymlinkAncestor(baseDir, rel)) return null;
+function validArtifactFile(baseDir: string, rel: string) {
+  if (hasSymlinkAncestor(baseDir, rel)) return null;
   const abs = path.join(baseDir, rel), st = safeLstat(abs);
-  if (!st || !st.isFile()) return null;
-  return { path: abs };
+  return st?.isFile() ? { abs, st } : null;
+}
+export function resolveWorkDirArtifactDetail(run: RunState, _step: StepState, baseDir: string, rel: string): SealedArtifactResolution | null {
+  if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
+  const hit = validArtifactFile(baseDir, rel);
+  return hit ? { path: hit.abs } : null;
 }
 export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel: string): SealedArtifactResolution | null {
   if (isProtectedRepoRelPath(rel) || !SAFE_RUN_ID_RE.test(run.runId)) return null;
@@ -240,14 +244,11 @@ export function resolveSealedArtifactDetail(run: RunState, step: StepState, rel:
   const out = path.join(localRoot, "rails", run.runId, `preview-${ref.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64)}`, rel);
   if (isOvnfsRun(run)) {
     if (!ovnfsIso.ovnfsSnapshotExists(run.workspaceCacheDir!, ref)) return { unavailableReason: "隔离快照已缺失" };
-    const copy = createInternalWorkspace(run, "clean", ref, "artifact");
-    try {
-      if (hasSymlinkAncestor(copy.worktreePath, rel)) return null;
-      const abs = path.join(copy.worktreePath, rel), st = safeLstat(abs);
-      if (!st || !st.isFile()) return null;
-      if (st.size > 64 * 1024 * 1024) return { unavailableReason: "超过 64 MiB 预览上限" };
-      return exportPreviewFile(localRoot, out, abs);
-    } finally { removeWorkspaceHandle(run, copy.stageRoot ?? copy.worktreePath, copy.branchName); }
+    return withInternalWorkspace(run, "clean", ref, "artifact", (copy) => {
+      const hit = validArtifactFile(copy.worktreePath, rel);
+      if (!hit) return null;
+      return hit.st.size > 64 * 1024 * 1024 ? { unavailableReason: "超过 64 MiB 预览上限" } : exportPreviewFile(localRoot, out, hit.abs);
+    });
   }
   const blob = run.isGitRepo && worktrees.readGitBlobAtCommit(gitStoreOf(run), ref, rel);
   return blob ? exportPreviewFile(localRoot, out, blob) : null;
@@ -278,6 +279,17 @@ export function removeWorkspaceHandle(run: RunState, workDir?: string, branchNam
     else if (gitIso.hasGitRunStore(run.workspaceCacheDir)) gitIso.removeGitIsoWorkspace(run.workspaceCacheDir!, workDir);
     else if (branchName === "/_internal/legacy-preview" && workDir?.startsWith(tmpdir())) rmSync(workDir, { recursive: true, force: true });
   } catch (err) { void err; }
+}
+export function withInternalWorkspace<T>(
+  run: RunState, kind: "clean" | "verify" | "integrate", baseRef: string, tag: string | undefined,
+  fn: (wt: worktrees.WorktreeHandle) => T,
+): T {
+  const wt = createInternalWorkspace(run, kind, baseRef, tag);
+  const clean = () => removeWorkspaceHandle(run, wt.stageRoot ?? wt.worktreePath, wt.branchName);
+  try {
+    const out = fn(wt);
+    return out instanceof Promise ? (out.finally(clean) as T) : (clean(), out);
+  } catch (err) { clean(); throw err; }
 }
 export function releaseInternalCandidateWorkspace(run: RunState): void {
   if (run.candidateBranch?.includes("_internal/")) removeWorkspaceHandle(run, run.candidateWorktree, run.candidateBranch);

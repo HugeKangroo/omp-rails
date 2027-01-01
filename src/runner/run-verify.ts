@@ -1,16 +1,20 @@
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { formatGrantPathViolation, resolveEffectiveRunGrant } from "../core/capability-grant.ts";
 import { resolveDeliverableWriteSteps, stepCommands, winnerLineageIds } from "../core/dag-graph.ts";
 import { classifyDeliverableArtifacts, mergeStepArtifacts } from "../core/deliverable.ts";
-import { isLocalUri, resolveLocalUriPath } from "../core/paths.ts";
+import { isGovernanceSensitivePath } from "../core/doc-governance.ts";
+import { isLocalUri, resolveLocalUriPath, resolveSafeScopeDir, safeLstat } from "../core/paths.ts";
 import type { RailsSettings, RunState, StepReviewResult, StepState } from "../core/types.ts";
 import { EMPTY_REVIEW_DIFF, invokeBlindReviewWithBilling, shouldTriggerBlindReview } from "./blind-review.ts";
-import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome } from "./fast-verify.ts";
+import { computeVerifyConfigHash, formatFastVerifyFailure, snapshotVerifyConfig, type FastVerifyOutcome, type VerifyConfigSnapshot } from "./fast-verify.ts";
+import { captureWorkspaceFingerprint, fingerprintsEqual, type FileFingerprint } from "./fs-diff.ts";
+import { copyEntryAtomic } from "./iso-clone.ts";
 import { offloadMarkdownReport } from "./reports.ts";
 import { appendExtendedSteps, clearRunCandidate, collectRunBranches, formatDeliveryReport } from "./run-store.ts";
 import { executeVerification, findUnauthorizedGov, remainingReviewAttempts, type SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
+import { runGitBuffer } from "./worktree.ts";
 export interface IntegratedVerifyResult {
   ok: boolean; repairable?: boolean; reason?: string; reviewPaused?: boolean; reviewResult?: StepReviewResult;
   configHash?: string; verifyRuns?: FastVerifyOutcome["ran"];
@@ -18,6 +22,7 @@ export interface IntegratedVerifyResult {
 export interface IntegratedVerifyOptions extends Pick<SchedulerRuntime, "pi" | "hostCtx" | "isProjectTrusted" | "verifyStep" | "reviewStep"> {
   settings?: RailsSettings; signal?: AbortSignal;
 }
+export interface LiveRebaseOptions extends IntegratedVerifyOptions { ompSettings?: any; allowSameFileMerge?: boolean; }
 export function passedWriteSteps(run: RunState): StepState[] {
   const all = run.steps.filter((s) => s.mode === "write" && s.status === "passed");
   if (run.deliveryPolicy !== "select") return all;
@@ -145,6 +150,25 @@ function resolveReusableIntegratedVerify(
   }
   return { reused: false, runs: [], retriesUsed: 0 };
 }
+async function runCandidateVerifyCommands(
+  run: RunState, verifyDir: string, stageRoot: string | undefined, projectChangedFiles: readonly string[],
+  verifySnap: VerifyConfigSnapshot, extraCommands: readonly string[], maxExtraRules: number, options: IntegratedVerifyOptions,
+  expectedRef: string,
+): Promise<{ ok: boolean; repairable?: boolean; reason?: string; verifyRuns: FastVerifyOutcome["ran"] }> {
+  const res = await executeVerification(options, {
+    cwd: verifyDir, configCwd: run.launchCwd ?? run.cwd, repoRoot: run.cwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
+  }, verifySnap, stageRoot, maxExtraRules);
+  const dirty = res.ok && !workspace.isWorkspaceClean(run, verifyDir, expectedRef);
+  if (res.ok && !dirty) return { ok: true, verifyRuns: res.ran };
+  const reason = dirty ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
+    : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
+  return { ok: false, ...(!dirty ? { repairable: true } : {}), reason, verifyRuns: res.ran };
+}
+export const checkRunGrantViolation = (run: RunState, isProjectTrusted: boolean, projectRelFiles: readonly string[], pi?: any): string | null =>
+  formatGrantPathViolation(
+    resolveEffectiveRunGrant({ pi, cwd: run.launchCwd ?? run.cwd, isProjectTrusted, runGrant: run.grant, immutablePaths: run.immutablePaths }),
+    projectRelFiles, run.scopeDir,
+  );
 export async function verifyIntegratedCandidate(run: RunState, options: IntegratedVerifyOptions): Promise<IntegratedVerifyResult> {
   if (run.status !== "verifying" || (!run.isGitRepo && !run.workspaceCacheDir) || !run.baseCommit || !run.candidateCommit) {
     return { ok: false, reason: "候选快照缺少集成校验所需的基线或快照信息。" };
@@ -153,34 +177,134 @@ export async function verifyIntegratedCandidate(run: RunState, options: Integrat
   const changedFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit, run.candidateCommit);
   const projectChangedFiles = workspace.toProjectRelPaths(run, changedFiles);
   const configCwd = run.launchCwd ?? run.cwd;
-  const runGrant = resolveEffectiveRunGrant({ pi: options.pi, cwd: configCwd, isProjectTrusted: options.isProjectTrusted, runGrant: run.grant, immutablePaths: run.immutablePaths });
-  const grantErr = formatGrantPathViolation(runGrant, projectChangedFiles, run.scopeDir);
+  const grantErr = checkRunGrantViolation(run, options.isProjectTrusted, projectChangedFiles, options.pi);
   if (grantErr) return { ok: false, reason: `候选改动${grantErr}，已阻止校验与写回。` };
   const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, passedWrites);
   const verifySnap = snapshotVerifyConfig(configCwd, options.isProjectTrusted, run.rigor, extraCommands);
   const cached = resolveReusableIntegratedVerify(run, run.candidateCommit, verifySnap.hash);
   const maxReviewAttempts = remainingReviewAttempts(cached.retriesUsed);
-  const tempWt = workspace.createInternalWorkspace(run, "verify", run.candidateCommit);
-  const verifyDir = tempWt.worktreePath;
-  try {
+  return workspace.withInternalWorkspace(run, "verify", run.candidateCommit, undefined, async (tempWt) => {
+    const verifyDir = tempWt.worktreePath;
     const unauth = findUnauthorizedGov(run, options.isProjectTrusted, passedWrites, projectChangedFiles, verifyDir);
     if (unauth.length) return { ok: false, repairable: true, reason: `候选改动包含本轮未要求修改的受保护治理/配置路径（${unauth.join(", ")}），请还原后仅保留授权范围改动。` };
     let verifyRuns = cached.runs;
     if (!cached.reused) {
-      const res = await executeVerification(options, {
-        cwd: verifyDir, configCwd, repoRoot: run.cwd, changedFiles: projectChangedFiles, extraCommands, signal: options.signal,
-      }, verifySnap, tempWt.stageRoot, maxExtraRules);
-      verifyRuns = res.ran;
-      const dirtyAfterVerify = res.ok && !workspace.isWorkspaceClean(run, verifyDir, run.candidateCommit);
-      if (!res.ok || dirtyAfterVerify) {
-        const reason = dirtyAfterVerify ? "集成复验期间修改了工作树文件，验证内容与交付快照不一致，已阻止写回。"
-          : `候选合并后的集成复验失败：${res.failed ? formatFastVerifyFailure(res.failed) : "验证未通过"}`;
-        return { ok: false, ...(!dirtyAfterVerify ? { repairable: true } : {}), reason, verifyRuns };
-      }
+      const vOut = await runCandidateVerifyCommands(run, verifyDir, tempWt.stageRoot, projectChangedFiles, verifySnap, extraCommands, maxExtraRules, options, run.candidateCommit!);
+      verifyRuns = vOut.verifyRuns;
+      if (!vOut.ok) return { ok: false, ...(vOut.repairable ? { repairable: true } : {}), reason: vOut.reason, verifyRuns };
     }
     const reviewOut = await maybeReviewIntegratedCandidate(run, passedWrites, verifyDir, changedFiles, verifyRuns, verifySnap.hash, maxReviewAttempts, options);
     return reviewOut.ok ? { ...reviewOut, configHash: verifySnap.hash, verifyRuns } : { ...reviewOut, verifyRuns };
-  } finally { workspace.removeWorkspaceHandle(run, tempWt.stageRoot ?? tempWt.worktreePath, tempWt.branchName); }
+  });
+}
+type RebaseOp = { rel: string; kind: "copy" | "noop" } | { rel: string; kind: "merge"; buf: Buffer };
+function isMergeableText(dir: string, rel: string, fp: FileFingerprint): boolean {
+  return fp.exists && fp.kind === "file" && (fp.size ?? 0) <= 4 * 1024 * 1024 && !readFileSync(path.join(dir, rel)).includes(0);
+}
+function planLiveRebaseOps(
+  run: RunState, baseDir: string, candDir: string, targetRoot: string, relFiles: readonly string[], allowMerge: boolean,
+): { ok: true; ops: RebaseOp[]; anyMerged: boolean } | { ok: false; reason: string } {
+  const ops: RebaseOp[] = [];
+  let anyMerged = false;
+  for (const rel of relFiles) {
+    const projRel = workspace.toProjectRelPaths(run, [rel])[0]!;
+    const baseFp = captureWorkspaceFingerprint(baseDir, rel), candFp = captureWorkspaceFingerprint(candDir, rel);
+    const liveFp = captureWorkspaceFingerprint(targetRoot, rel);
+    if (fingerprintsEqual(baseFp, liveFp)) { ops.push({ rel, kind: "copy" }); continue; }
+    if (fingerprintsEqual(candFp, liveFp)) { ops.push({ rel, kind: "noop" }); continue; }
+    if (!allowMerge || isGovernanceSensitivePath(projRel) || !isMergeableText(baseDir, rel, baseFp) || !isMergeableText(candDir, rel, candFp) || !isMergeableText(targetRoot, rel, liveFp)) {
+      return { ok: false, reason: `工作区目标文件在执行期间已发生并发变更（${projRel}）` };
+    }
+    const merged = runGitBuffer(targetRoot, ["merge-file", "-p", path.join(targetRoot, rel), path.join(baseDir, rel), path.join(candDir, rel)]);
+    if (!merged.ok) return { ok: false, reason: `工作区目标文件存在同处并发修改冲突（${projRel}）` };
+    ops.push({ rel, kind: "merge", buf: merged.stdout }); anyMerged = true;
+  }
+  return { ok: true, ops, anyMerged };
+}
+function applyRebaseOpsToWorkDir(candDir: string, freshDir: string, ops: readonly RebaseOp[]): void {
+  for (const op of ops) {
+    if (op.kind === "copy") copyEntryAtomic(candDir, freshDir, op.rel, safeLstat(path.join(candDir, op.rel)) ? "M" : "D");
+    else if (op.kind === "merge") { const dst = path.join(freshDir, op.rel); mkdirSync(path.dirname(dst), { recursive: true }); writeFileSync(dst, op.buf); }
+  }
+}
+function commitRebasedRun(
+  run: RunState, freshInit: Partial<RunState>, freshWt: { worktreePath: string; branchName?: string },
+  sealedSha: string, verifySnapHash: string, verifyRuns: FastVerifyOutcome["ran"],
+  reviewResult: StepReviewResult | undefined, anyMerged: boolean, writes: readonly StepState[],
+): void {
+  const oldWs = { ...run };
+  workspace.releaseInternalCandidateWorkspace(run);
+  const priorReview = anyMerged ? reviewResult : (run.integratedReview ?? (writes.length === 1 ? writes[0]?.reviewResult : undefined));
+  Object.assign(run, freshInit, {
+    candidateCommit: sealedSha, candidateBranch: freshWt.branchName, candidateWorktree: freshWt.worktreePath,
+    verifiedCandidateCommit: sealedSha, verifiedConfigHash: verifySnapHash, integratedVerifyRuns: verifyRuns,
+    ...(priorReview ? { integratedReview: priorReview } : {}), autoApplyHoldReason: undefined, autoApplyHoldKind: undefined,
+  });
+  if (writes.length === 1) {
+    Object.assign(writes[0]!, {
+      baseCommit: freshInit.baseCommit, commitSha: sealedSha, verifiedCommitSha: sealedSha,
+      verifiedConfigHash: verifySnapHash, worktreePath: freshWt.worktreePath, branchName: freshWt.branchName,
+    });
+  }
+  if (oldWs.workspaceCacheDir && oldWs.workspaceCacheDir !== run.workspaceCacheDir) workspace.cleanupRunWorkspaces(oldWs, collectRunBranches(oldWs));
+  run.summary = formatDeliveryReport(run);
+}
+async function runRebaseInFreshWorkspace(
+  run: RunState, candDir: string, plan: { ops: RebaseOp[]; anyMerged: boolean },
+  freshInit: Partial<RunState>, options: LiveRebaseOptions,
+): Promise<{ rebased: boolean; reason?: string }> {
+  const tempRun: RunState = { ...run, ...freshInit }, freshWt = workspace.createStepWorkspace(tempRun, "rebase", freshInit.baseCommit!);
+  let keep = false;
+  try {
+    applyRebaseOpsToWorkDir(candDir, freshWt.worktreePath, plan.ops);
+    const sealed = workspace.sealWorkspaceStep(tempRun, freshWt.worktreePath, "rebase", "rebase candidate", freshInit.baseCommit);
+    if (!sealed.commitSha || !sealed.changedFiles.length) {
+      workspace.cleanupRunWorkspaces(run, collectRunBranches(run)); clearRunCandidate(run);
+      run.status = "completed"; run.summary = formatDeliveryReport(run); return { rebased: true };
+    }
+    const writes = passedWriteSteps(run), rebasedProj = workspace.toProjectRelPaths(tempRun, sealed.changedFiles);
+    const { extraCommands, maxExtraRules } = integratedVerifyPlan(run, writes);
+    const verifySnap = snapshotVerifyConfig(run.launchCwd ?? run.cwd, options.isProjectTrusted, run.rigor, extraCommands);
+    const vOut = await runCandidateVerifyCommands(tempRun, freshWt.worktreePath, freshWt.stageRoot, rebasedProj, verifySnap, extraCommands, maxExtraRules, options, sealed.commitSha);
+    if (!vOut.ok) return { rebased: false, reason: vOut.reason };
+    const revOut: IntegratedVerifyResult = plan.anyMerged
+      ? await maybeReviewIntegratedCandidate({ ...tempRun, candidateCommit: sealed.commitSha }, writes, freshWt.worktreePath, sealed.changedFiles, vOut.verifyRuns, verifySnap.hash, 2, options)
+      : { ok: true };
+    if (!revOut.ok) return { rebased: false, reason: revOut.reason };
+    keep = true;
+    commitRebasedRun(run, freshInit, freshWt, sealed.commitSha, verifySnap.hash, vOut.verifyRuns, revOut.reviewResult, plan.anyMerged, writes);
+    return { rebased: true };
+  } catch (err) {
+    return { rebased: false, reason: err instanceof Error ? err.message : String(err) };
+  } finally {
+    if (!keep) {
+      workspace.removeWorkspaceHandle(tempRun, freshWt.stageRoot ?? freshWt.worktreePath, freshWt.branchName);
+      workspace.cleanupRunWorkspaces(tempRun, collectRunBranches(tempRun));
+    }
+  }
+}
+function canAttemptLiveRebase(run: RunState): boolean {
+  if (run.status !== "ready_to_apply" || run.undone || !run.baseCommit || !run.candidateCommit || (!run.isGitRepo && !run.workspaceCacheDir)) return false;
+  if (run.scopeDir && !resolveSafeScopeDir(run.cwd, run.scopeDir)) return false;
+  if (run.gitBaseline || run.isGitRepo) {
+    try { if (workspace.gitBaselineDrift(run)) return false; } catch { return false; }
+  }
+  return true;
+}
+export async function tryRebaseCandidateOntoLiveWorkspace(run: RunState, options: LiveRebaseOptions): Promise<{ rebased: boolean; reason?: string }> {
+  if (!canAttemptLiveRebase(run)) return { rebased: false };
+  return workspace.withInternalWorkspace(run, "clean", run.candidateCommit!, "preview", async (candWt) => {
+    const relFiles = workspace.listWorkspaceChangedFiles(run, run.baseCommit!, run.candidateCommit!, candWt.worktreePath);
+    if (!relFiles.length || !workspace.checkWorkspaceBaselineDrift(run, workspace.toProjectRelPaths(run, relFiles))) return { rebased: false };
+    const plan = workspace.withInternalWorkspace(run, "clean", run.baseCommit!, "base", (baseWt) =>
+      planLiveRebaseOps(run, baseWt.worktreePath, candWt.worktreePath, workspace.resolveRunTargetDir(run), relFiles, options.allowSameFileMerge === true));
+    if (!plan.ok) return { rebased: false, reason: plan.reason };
+    const probe = workspace.probeWorkspace(run.cwd, run.scopeDir, options.ompSettings ?? options.pi?.pi?.settings);
+    if (!probe.canWrite) return { rebased: false };
+    const rbId = `${run.runId.slice(0, 48)}-rb${Date.now().toString(36).slice(-5)}`;
+    const freshInit = workspace.initializeRunWorkspace(probe, rbId, true, options.isProjectTrusted);
+    return freshInit.baseCommit ? await runRebaseInFreshWorkspace(run, candWt.worktreePath, plan, freshInit, options) : { rebased: false };
+  });
 }
 export function trySpawnIntegratedAutoRepair(
   run: RunState, input: { reason: string; dependsOn: readonly string[]; isProjectTrusted: boolean; ompSettings?: any;
@@ -216,14 +340,13 @@ export function applyIntegratedVerifyOutcome(run: RunState, expectedCandidate: s
       run.error = "集成校验或复核期间项目校验规则或校验输入已变更，已阻止按旧结果放行，请执行 resume 按最新规则复验。";
     } else {
       run.pendingIntegratedReview = undefined;
+      run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.error = undefined;
       const finalChanged = run.baseCommit ? workspace.listWorkspaceChangedFiles(run, run.baseCommit, expectedCandidate) : [];
       if (finalChanged.length === 0) {
         workspace.cleanupRunWorkspaces(run, collectRunBranches(run));
-        clearRunCandidate(run);
-        run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "completed"; run.error = undefined;
+        clearRunCandidate(run); run.status = "completed";
       } else {
-        run.verifiedCandidateCommit = expectedCandidate; run.verifiedConfigHash = check.configHash;
-        run.integratedReview = check.reviewResult; run.integratedVerifyRuns = savedVerify; run.status = "ready_to_apply"; run.error = undefined;
+        run.verifiedCandidateCommit = expectedCandidate; run.verifiedConfigHash = check.configHash; run.status = "ready_to_apply";
       }
     }
   } else if (check.reviewPaused) {

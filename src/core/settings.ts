@@ -7,9 +7,7 @@ import { errText, PARALLELISM_MODES, RAILS_MODES, RIGOR_MODES, type ParallelismM
 export const PLUGIN_NAME = "omp-rails";
 export const RAILS_BRAIN_ROLE = "rails-brain";
 export const RAILS_WORKER_ROLE = "rails-worker";
-export const DEFAULT_SETTINGS: RailsSettings = {
-  actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "", parallelism: "auto",
-};
+export const DEFAULT_SETTINGS: RailsSettings = { actionRetry: "auto", mode: "rails", rigor: "balanced", brainModel: "", workerModel: "", parallelism: "auto" };
 const RIGOR_POLICIES: Readonly<Record<RigorMode, RigorPolicy>> = {
   fast: { maxRepairRounds: 1, blindReviewMode: "auto", escalateAfterFailures: 2 },
   balanced: { maxRepairRounds: 2, blindReviewMode: "auto", escalateAfterFailures: 2 },
@@ -187,10 +185,8 @@ export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boo
     ...(hasBrain ? {} : { [RAILS_BRAIN_ROLE]: { name: "Rails Brain", color: "accent" } }),
     ...(hasWorker ? {} : { [RAILS_WORKER_ROLE]: { name: "Rails Worker", color: "warning" } }),
   };
-  const exe = path.basename(process.execPath).toLowerCase();
-  const bin = exe && !exe.startsWith("bun") && !exe.startsWith("node") ? process.execPath : (process.env.OMP_COMMAND?.trim() || "omp");
-  const args = ["config", "set", "modelTags", JSON.stringify(merged)];
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
+  const exe = path.basename(process.execPath).toLowerCase(), bin = exe && !exe.startsWith("bun") && !exe.startsWith("node") ? process.execPath : (process.env.OMP_COMMAND?.trim() || "omp");
+  const args = ["config", "set", "modelTags", JSON.stringify(merged)], env = { ...process.env, PI_CODING_AGENT_DIR: agentDir };
   try {
     if (options?.sync) spawnSync(bin, args, { env, stdio: "ignore" });
     else { const child = spawn(bin, args, { env, stdio: "ignore" }); child.on("error", () => undefined); child.unref(); }
@@ -198,13 +194,9 @@ export function ensureRailsModelTags(pi: any, options?: { sync?: boolean }): boo
   } catch (err) { void err; return false; }
 }
 export function listHostModels(hostCtx: any): any[] {
-  const listed = hostCtx?.models?.list?.();
-  const reg = hostCtx?.modelRegistry;
+  const listed = hostCtx?.models?.list?.(), reg = hostCtx?.modelRegistry;
   let registry: unknown;
-  try {
-    const available = reg?.getAvailable?.();
-    registry = Array.isArray(available) && available.length ? available : reg?.getAll?.();
-  } catch { registry = []; }
+  try { const available = reg?.getAvailable?.(); registry = Array.isArray(available) && available.length ? available : reg?.getAll?.(); } catch { registry = []; }
   const models = new Map<string, any>();
   for (const m of [listed, registry].filter(Array.isArray).flat()) {
     if (!m || typeof m !== "object") continue;
@@ -312,10 +304,7 @@ export function markModelUnavailable(id: string): void {
   unavailableModels.set(id, Date.now() + MODEL_COOLDOWN_MS);
 }
 const QUERY_TOOLS = new Set(["read", "grep", "glob", "find", "ast_grep", "web_search", "wait", "ask", "todo"]);
-const SESSION_META_TOOLS = new Set([
-  "learn", "manage_skill", "context_notes", "new_context", "update_notes",
-  "resolve", "reject", "propose", "report_issue", "goal", "think", "video_read",
-]);
+const SESSION_META_TOOLS = new Set(["learn", "manage_skill", "context_notes", "new_context", "update_notes", "resolve", "reject", "propose", "report_issue", "goal", "think", "video_read"]);
 export function isHostReadOnlyTool(pi: any, toolName: string): boolean {
   if (!toolName) return false;
   if (typeof pi?.pi?.isReadOnlyAgent === "function") { try { return Boolean(pi.pi.isReadOnlyAgent({ tools: [toolName] })); } catch (err) { void err; } }

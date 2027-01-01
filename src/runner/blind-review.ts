@@ -15,6 +15,7 @@ import { disposeSessionSlot, type StepSessionSlot } from "./child-scope.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
 const MIN_OFFLOAD_DIFF_CHARS = 16_000;
+export const REVIEW_IDLE_TIMEOUT_MS = 180_000;
 export const BLIND_REVIEW_OUTPUT_SCHEMA = {
   properties: { verdict: { enum: ["pass", "revise", "fail"] }, summary: { type: "string" } },
   optionalProperties: {
@@ -81,7 +82,7 @@ interface ReviewRequest extends ReviewMaterials {
 }
 export interface RunBlindReviewInput extends ReviewRequest {
   pi: any; hostCtx: any; settings: RailsSettings; launchCwd?: string; isProjectTrusted: boolean;
-  verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; onUsage?: (usage: UsageSummary) => void;
+  verifyRuns: readonly StepVerifyEntry[]; maxReviewAttempts?: number; idleTimeoutMs?: number; onUsage?: (usage: UsageSummary) => void;
   runGrant?: CapabilityGrantOverride;
 }
 type ReviewWithDiff = ReviewRequest & { diffStat: string; diffPatch: string };
@@ -305,14 +306,48 @@ function resolveBlindReviewContext(input: RunBlindReviewInput, reviewerSpec: Awa
   const reviewerGrant = resolveReviewerGrant(stepGrant, isOneShotIrreversible(input.step), undefined, Boolean(reviewerSpec?.grant?.delegate?.maxDepth));
   return { routing, inlineBudget, reviewerGrant, canProbe: reviewerGrant.exec !== "none" };
 }
+async function executeReviewAttemptWithIdle(
+  input: RunBlindReviewInput, reviewStep: StepState, reviewerGrant: ReturnType<typeof resolveBlindReviewContext>["reviewerGrant"],
+  reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>, localSlot: StepSessionSlot, deltaPrompt?: string,
+) {
+  const idleMs = input.idleTimeoutMs ?? REVIEW_IDLE_TIMEOUT_MS, idleCtrl = new AbortController();
+  let idleTimedOut = false, idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearIdle = () => { if (idleTimer) { clearTimeout(idleTimer); idleTimer = undefined; } };
+  const resetIdle = () => { clearIdle(); if (idleMs > 0) { idleTimer = setTimeout(() => { idleTimedOut = true; idleCtrl.abort(); }, idleMs); idleTimer.unref?.(); } };
+  const signal = input.signal ? AbortSignal.any([input.signal, idleCtrl.signal]) : idleCtrl.signal;
+  resetIdle();
+  try {
+    const turn = await executeStepTurn({
+      pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
+      repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
+      parentAgentId: input.parentAgentId, rootSessionId: input.rootSessionId,
+      localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri, grant: reviewerGrant,
+      noContextFiles: true, reviewerSpec, outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA, upstreamSummaries: [],
+      signal, onActivity: (label) => { resetIdle(); input.onActivity?.(label); }, onMessage: (msg) => { resetIdle(); input.onMessage?.(msg); },
+    }, localSlot, deltaPrompt);
+    return { turn, idleTimedOut, idleMs };
+  } finally { clearIdle(); }
+}
+function resolveFailedReviewAttempt(
+  turn: Awaited<ReturnType<typeof executeStepTurn>>, idleTimedOut: boolean, idleMs: number,
+  aborted: boolean, attemptsUsed: number, maxAttempts: number, usage: UsageSummary, note: { modelFallbackNote?: string },
+): BlindReviewExecutorResult | "retry" {
+  const retryTag = attemptsUsed > 1 ? "重试" : "";
+  if (idleTimedOut && !aborted) {
+    if (attemptsUsed < maxAttempts) return "retry";
+    const verdict = `独立复核${retryTag}响应超时`;
+    return { result: { passed: false, verdict, issues: [`盲审连续 ${Math.round(idleMs / 1000)}s 无响应已中止`] }, usage, infraError: true, attemptsUsed, ...note };
+  }
+  const verdict = `独立复核${retryTag}未完成 (${turn.outcome})`;
+  return { result: { passed: false, verdict, issues: [turn.error ?? verdict] }, usage, infraError: true, attemptsUsed, ...note };
+}
 export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindReviewExecutorResult> {
   const { specPath, localSpecPath } = resolveReviewSpecPaths(input.workDir, input.repoRoot);
   const reviewerSpec = await resolveNativeAgentSpec({
     pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, agentName: "reviewer", customOnly: true,
   });
   const { routing, inlineBudget, reviewerGrant, canProbe } = resolveBlindReviewContext(input, reviewerSpec);
-  const localSlot: StepSessionSlot = input.sessionSlot ?? {};
-  const warmDelta = Boolean(input.deltaRevision && localSlot.handle);
+  const localSlot: StepSessionSlot = input.sessionSlot ?? {}, warmDelta = Boolean(input.deltaRevision && localSlot.handle);
   const fullGoal = () => buildBlindReviewGoal({ ...input, inlineBudget, specPath, localSpecPath, visionCapable: routing.visionCapable, canProbe });
   const reviewStep = createReviewerStep(input.step, canProbe, warmDelta ? "" : fullGoal(), routing.modelSpec);
   let usage = ZERO_USAGE, modelFallbackNote: string | undefined;
@@ -321,22 +356,16 @@ export async function runBlindReview(input: RunBlindReviewInput): Promise<BlindR
     for (let attemptsUsed = 1; ; attemptsUsed++) {
       reviewStep.attempt = attemptsUsed;
       const deltaPrompt = warmDelta && attemptsUsed === 1 ? buildDeltaReviewPrompt(input, inlineBudget, routing.visionCapable, canProbe) : undefined;
-      const turn = await executeStepTurn({
-        pi: input.pi, hostCtx: input.hostCtx, settings: input.settings, step: reviewStep, workDir: input.workDir,
-        repoRoot: input.repoRoot, launchCwd: input.launchCwd, isProjectTrusted: input.isProjectTrusted,
-        parentAgentId: input.parentAgentId, rootSessionId: input.rootSessionId,
-        localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri, grant: reviewerGrant,
-        noContextFiles: true, reviewerSpec, outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA, upstreamSummaries: [],
-        signal: input.signal, onActivity: input.onActivity, onMessage: input.onMessage,
-      }, localSlot, deltaPrompt);
+      const { turn, idleTimedOut, idleMs } = await executeReviewAttemptWithIdle(input, reviewStep, reviewerGrant, reviewerSpec, localSlot, deltaPrompt);
       if (turn.modelFallbackNote) modelFallbackNote = turn.modelFallbackNote;
       usage = addUsage(usage, turn.usage);
       input.onUsage?.(turn.usage);
       const note = modelFallbackNote ? { modelFallbackNote } : {};
       if (turn.outcome !== "done") {
         await disposeSessionSlot(localSlot);
-        const verdict = `独立复核${attemptsUsed > 1 ? "重试" : ""}未完成 (${turn.outcome})`;
-        return { result: { passed: false, verdict, issues: [turn.error ?? verdict] }, usage, infraError: true, attemptsUsed, ...note };
+        const failed = resolveFailedReviewAttempt(turn, idleTimedOut, idleMs, Boolean(input.signal?.aborted), attemptsUsed, maxAttempts, usage, note);
+        if (failed === "retry") { reviewStep.goal = reviewStep.goal || fullGoal(); continue; }
+        return failed;
       }
       const result = turn.structuredOutput?.status === "valid" ? assembleBlindReviewVerdict(turn.structuredOutput.data) : null;
       if (result) {

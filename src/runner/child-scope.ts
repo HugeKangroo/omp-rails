@@ -52,10 +52,7 @@ export function lookupActiveChildScope(ctx: any): ActiveChildScope | undefined {
   }
   return undefined;
 }
-export function trackInnerLease(leases: Map<string, number>, key: string, count: number): void {
-  leases.set(key, count);
-  activeInnerSubagents += count;
-}
+export const trackInnerLease = (leases: Map<string, number>, key: string, count: number): void => { leases.set(key, count); activeInnerSubagents += count; };
 export function releaseInnerLease(leases: Map<string, number> | undefined, callId?: string): void {
   if (!leases?.size) return;
   const key = callId && leases.has(callId) ? callId : (!callId ? leases.keys().next().value : undefined);
@@ -68,15 +65,11 @@ export function drainInnerLeases(leases: Map<string, number>): void {
   leases.clear();
 }
 function waitWithAbort(promise: Promise<unknown>, signal?: AbortSignal): Promise<void> {
-  if (!signal) return promise.then(() => undefined);
-  if (signal.aborted) return Promise.resolve();
+  if (!signal || signal.aborted) return signal?.aborted ? Promise.resolve() : promise.then(() => undefined);
   return new Promise<void>((resolve, reject) => {
-    const onAbort = () => resolve();
+    const done = (fn: () => void) => { signal.removeEventListener("abort", onAbort); fn(); }, onAbort = () => resolve();
     signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      () => { signal.removeEventListener("abort", onAbort); resolve(); },
-      (err) => { signal.removeEventListener("abort", onAbort); if (signal.aborted) resolve(); else reject(err); },
-    );
+    promise.then(() => done(resolve), (err) => done(() => (signal.aborted ? resolve() : reject(err))));
   });
 }
 export async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
@@ -86,11 +79,9 @@ export async function waitWithTimeout(promise: Promise<unknown>, timeoutMs: numb
   try { await Promise.race([promise.then(() => undefined, () => undefined), guard]); }
   finally { clearTimeout(timer); }
 }
-export function isRunHoldingJob(ajm: any, job: any): boolean {
-  if (!job || typeof job !== "object" || job.holdsRun === false) return false;
-  if (typeof job.status === "string" && job.status !== "running") return false;
-  return !(typeof job.id === "string" && ajm?.isDeliverySuppressed?.(job.id) === true);
-}
+export const isRunHoldingJob = (ajm: any, job: any): boolean =>
+  Boolean(job && typeof job === "object" && job.holdsRun !== false && (typeof job.status !== "string" || job.status === "running")
+    && !(typeof job.id === "string" && ajm?.isDeliverySuppressed?.(job.id) === true));
 function listRunHoldingJobs(ajm: any, ownerId: string): any[] {
   const raw = ajm?.getRunningJobs?.({ ownerId });
   return Array.isArray(raw) ? raw.filter((j) => isRunHoldingJob(ajm, j)) : [];

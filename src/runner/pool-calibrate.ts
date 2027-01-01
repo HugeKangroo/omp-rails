@@ -23,8 +23,7 @@ const toWaveStats = (wave: number, items: readonly ProbeItem[]): WaveStats => {
   const okMs = items.filter((x) => x.ok).map((x) => x.ms);
   return { wave, medMs: pctile(okMs, 0.5), p90Ms: pctile(okMs, 0.9), errors: items.filter((x) => !x.ok).length, rateLimited: items.some((x) => x.rateLimited) };
 };
-const uniqueWaves = (cap: number, targets: readonly number[]): number[] =>
-  [...new Set(targets.map((n) => Math.max(1, Math.min(cap, n))))].sort((a, b) => a - b);
+const uniqueWaves = (cap: number, targets: readonly number[]): number[] => [...new Set(targets.map((n) => Math.max(1, Math.min(cap, n))))].sort((a, b) => a - b);
 function runProcAsync(bin: string, args: readonly string[], cwd?: string, timeoutMs = LOCAL_TIMEOUT_MS) {
   const t0 = performance.now();
   return new Promise<{ ok: boolean; stdout: string; ms: number }>((resolve) => {
@@ -47,8 +46,7 @@ async function cleanupOvnfsProbe(bin: string, name: string, snapId: string): Pro
   if (snapId) await runProcAsync(bin, ["--color", "never", "drop", "--if-unused", snapId]);
 }
 async function runOvnfsLocalProbe(bin: string, waves: readonly number[]): Promise<WaveStats[]> {
-  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "omp-rails-cal-")));
-  const baseName = `rails-cal-base-${process.pid}-${Date.now()}`;
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), "omp-rails-cal-"))), baseName = `rails-cal-base-${process.pid}-${Date.now()}`;
   let baseSnapId = "";
   try {
     writeFileSync(path.join(dir, "sample.txt"), "calibrate\n", "utf8");
@@ -65,8 +63,7 @@ async function runOvnfsLocalProbe(bin: string, waves: readonly number[]): Promis
           if (!nw?.checkout?.path) return { ok: false, ms: Math.round(performance.now() - t0) };
           writeFileSync(path.join(String(nw.checkout.path), `p-${i}.txt`), `w=${wave}\n`, "utf8");
           snapId = String((await ovnfsJson(bin, ["snap", co, "-m", "p"]))?.snapshot?.id ?? "");
-          const df = snapId ? await ovnfsJson(bin, ["diff", co, baseSnapId]) : null;
-          return { ok: Boolean(df), ms: Math.round(performance.now() - t0) };
+          return { ok: Boolean(snapId && await ovnfsJson(bin, ["diff", co, baseSnapId])), ms: Math.round(performance.now() - t0) };
         } finally { await cleanupOvnfsProbe(bin, co, snapId); }
       }));
       stats.push(toWaveStats(wave, items));
@@ -128,16 +125,14 @@ function selectCalibratedCaps(localWaves: readonly WaveStats[], apiWaves: readon
   const apiPool100 = Math.min(auto.pool100, best === top.wave && flatTop ? auto.pool100 : Math.max(localOuter100, best || localOuter100));
   const kneeRatio = apiPool100 / Math.max(1, auto.pool100);
   const recommendedShare: PoolSharePct = apiWaves.some((w) => w.wave <= 2 && (w.rateLimited || w.errors > 0)) ? "25%"
-    : (apiWaves.some((w) => w.rateLimited) || kneeRatio <= 0.5 || auto.totalMemGb < 12 ? "50%"
-      : (auto.cpus >= 12 && auto.totalMemGb >= 32 ? "75%" : "50%"));
+    : (apiWaves.some((w) => w.rateLimited) || kneeRatio <= 0.5 || auto.totalMemGb < 12 ? "50%" : (auto.cpus >= 12 && auto.totalMemGb >= 32 ? "75%" : "50%"));
   return { localOuter100, apiPool100, recommendedShare };
 }
 export async function runPoolCalibration(input: { pi: any; hostCtx: any; cwd: string }): Promise<CalibrationOutcome> {
   const modelId = modelIdentity(input.hostCtx?.model);
   const auto = computeAutoPoolBaseline(readHostConcurrencyCaps(input.pi, modelId));
   const ovnfsBin = inspectOvnfsReadiness(input.pi?.pi?.settings).resolvedBin;
-  const locTargets = uniqueWaves(auto.outer100, [2, 6, auto.outer100]);
-  const apiTargets = uniqueWaves(auto.pool100, [2, 8, Math.min(12, auto.pool100)]);
+  const locTargets = uniqueWaves(auto.outer100, [2, 6, auto.outer100]), apiTargets = uniqueWaves(auto.pool100, [2, 8, Math.min(12, auto.pool100)]);
   const localWaves = ovnfsBin
     ? await runOvnfsLocalProbe(ovnfsBin, locTargets)
     : await Promise.all(locTargets.map(async (w) => toWaveStats(w, await Promise.all(Array.from({ length: w }, () => runProcAsync("git", ["--version"], undefined, 3_000))))));
@@ -174,8 +169,8 @@ export async function promptAndApplyCalibrationUi(input: {
   const verified = loadRailsSettings({ cwd: input.cwd, pluginLockPath: savedLock, isProjectTrusted: true }).parallelism;
   const warnNote = verified === "calibrate" ? "（警告：回读仍为 calibrate，请检查全局或项目覆盖配置）" : "";
   const summary = `并发测速完成 [${record.machineSig}${record.modelId ? ` · ${record.modelId}` : ""}]：`
-    + `${usedOvnfs ? "ovnfs" : "本机"} [${fmtWaves(localWaves)}] · API [${fmtWaves(apiWaves)}] `
-    + `→ 满载基线 N=${record.localOuter100} / B=${record.apiPool100}，推荐 ${record.recommendedShare} · 已保存 parallelism="${chosen}"${warnNote}`;
+    + `${usedOvnfs ? "ovnfs" : "本机"} [${fmtWaves(localWaves)}] · API [${fmtWaves(apiWaves)}] → 满载基线 N=${record.localOuter100} / B=${record.apiPool100}，`
+    + `推荐 ${record.recommendedShare} · 已保存 parallelism="${chosen}"${warnNote}`;
   try { ui?.notify?.(summary, "info"); } catch (err) { void err; }
   return { chosen, summary };
 }

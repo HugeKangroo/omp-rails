@@ -241,14 +241,13 @@ function checkWorkerOutcome({ step, structuredError }: VerifyAttempt): StepGateO
   const hold = describeExternalHold(step);
   return unconfirmedGate(hold.question, hold.interruptedCall);
 }
-async function withCleanStepWorkspace<T>(
+function withCleanStepWorkspace<T>(
   run: RunState, stepId: string, cleanRef: string | undefined, enabled: boolean,
   fn: (cleanWt: ReturnType<typeof workspace.createInternalWorkspace> | null) => Promise<T>,
 ): Promise<T> {
-  const hasDriver = Boolean(run.isGitRepo || workspace.isOvnfsRun(run));
-  const cleanWt = enabled && hasDriver && cleanRef ? workspace.createInternalWorkspace(run, "clean", cleanRef, stepId) : null;
-  try { return await fn(cleanWt); }
-  finally { if (cleanWt) workspace.removeWorkspaceHandle(run, cleanWt.stageRoot ?? cleanWt.worktreePath, cleanWt.branchName); }
+  return enabled && (run.isGitRepo || workspace.isOvnfsRun(run)) && cleanRef
+    ? workspace.withInternalWorkspace(run, "clean", cleanRef, stepId, (wt) => fn(wt))
+    : fn(null);
 }
 function findStrandedCheckFiles(workDir: string, cleanDir: string, workerOutput: string): string[] {
   const found = new Set<string>();

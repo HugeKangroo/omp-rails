@@ -139,6 +139,10 @@ function formatRunPhaseGuide(run: RunState, deferBatch = false): string | null {
       + '后台未完切勿拿主会话粗读提前下最终结论；改需求用 dag_control(action="steer")（排队用 deliverAs="followUp"），已无需继续欲放弃时调 cancel（禁调 steer 催停），追加下游用 extend。';
   }
   if (run.status === "ready_to_apply") {
+    if (run.autoApplyHoldKind === "conflict") {
+      return "当前阶段规程（基线冲突自愈）：目标文件发生并发冲突或新基线复验未过，直接调 apply 亦无法写回，严禁向用户索要写回确认；"
+        + "先用 dag_apply(action=\"preview\") 与 read 对比当前工作区原件，兼容则调 discard 后派新 dag_run 基于最新文件合入自动落盘，仅真业务矛盾才带两边具体差异问用户。";
+    }
     return "当前阶段规程（待确认写回）：先调 dag_apply(action=\"preview\") 核对差异与未核验项；"
       + "在正文用言简意赅、逻辑清晰的人话交代改动要点及为何需确认（可直说 git worktree/diff/.gitignore 等通用概念，勿露插件私有标识符；"
       + "纯知会备注与待确认事项分开），汇报后直接结束本轮等待用户回复确认写回（勿先调 ask 造成双重确认）；"

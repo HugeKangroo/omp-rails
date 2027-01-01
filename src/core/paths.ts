@@ -79,14 +79,12 @@ export function readSortedDirEntries(dir: string): Dirent[] {
   catch { return []; }
 }
 function getCompiledGlob(pattern: string): Bun.Glob | null {
-  const existing = compiledGlobCache.get(pattern);
-  if (existing !== undefined) return existing;
-  if (compiledGlobCache.size >= MAX_GLOB_CACHE_SIZE) {
-    const oldest = compiledGlobCache.keys().next().value;
-    if (oldest !== undefined) compiledGlobCache.delete(oldest);
-  }
-  try { const compiled = new Bun.Glob(pattern); compiledGlobCache.set(pattern, compiled); return compiled; }
-  catch { compiledGlobCache.set(pattern, null); return null; }
+  if (compiledGlobCache.has(pattern)) return compiledGlobCache.get(pattern)!;
+  if (compiledGlobCache.size >= MAX_GLOB_CACHE_SIZE) compiledGlobCache.delete(compiledGlobCache.keys().next().value!);
+  let compiled: Bun.Glob | null = null;
+  try { compiled = new Bun.Glob(pattern); } catch { compiled = null; }
+  compiledGlobCache.set(pattern, compiled);
+  return compiled;
 }
 export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
   if (!globs.length) return false;
@@ -97,12 +95,8 @@ export function matchesGlobList(relPath: string, globs: readonly string[]): bool
   });
 }
 export function staticPrefixOfGlob(pattern: string): string {
-  const prefix: string[] = [];
-  for (const seg of normalizeRelPath(pattern).split("/")) {
-    if (!seg || /[*?[\]{}!]/.test(seg)) break;
-    prefix.push(seg);
-  }
-  return prefix.join("/");
+  const segs = normalizeRelPath(pattern).split("/"), stop = segs.findIndex((seg) => !seg || /[*?[\]{}!]/.test(seg));
+  return (stop < 0 ? segs : segs.slice(0, stop)).join("/");
 }
 export function isSafeExistingFile(cwd: string, relOrPath: string): boolean {
   const safe = resolveSafeTargetRealpath(cwd, path.resolve(cwd, relOrPath));
@@ -213,19 +207,16 @@ export function hasConflictMarkers(_rel: string, body: string, baseBody?: string
   const strictRe = new RegExp(`^(?:<{${width}}(?:\\s|$)|>{${width}}(?:\\s|$)|\\|{${width}}(?:\\s|$))`, "m");
   return strictRe.test(body) && (!baseBody || !strictRe.test(baseBody) || body !== baseBody);
 }
+const tryChmod = (p: string, mode: number) => { try { chmodSync(p, mode); return true; } catch (err) { void err; return false; } };
 function unlockTreePermissions(dir: string, depth = 0): void {
-  if (depth > 32) return;
-  const st = safeLstat(dir);
+  const st = depth <= 32 ? safeLstat(dir) : undefined;
   if (!st || st.isSymbolicLink()) return;
-  if (!st.isDirectory()) { try { chmodSync(dir, 0o600); } catch (err) { void err; } return; }
-  try { chmodSync(dir, 0o700); } catch (err) { void err; }
-  let entries: Dirent[];
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch (err) { void err; return; }
-  for (const ent of entries) {
+  if (!st.isDirectory()) { tryChmod(dir, 0o600); return; }
+  tryChmod(dir, 0o700);
+  for (const ent of readSortedDirEntries(dir)) {
     if (ent.isSymbolicLink()) continue;
     const child = path.join(dir, ent.name);
-    if (ent.isDirectory()) unlockTreePermissions(child, depth + 1);
-    else { try { chmodSync(child, 0o600); } catch (err) { void err; } }
+    if (ent.isDirectory()) unlockTreePermissions(child, depth + 1); else tryChmod(child, 0o600);
   }
 }
 export function safeRemoveTree(targetDir: string): boolean {

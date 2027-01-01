@@ -1,4 +1,3 @@
-import { formatGrantPathViolation, resolveEffectiveRunGrant } from "../core/capability-grant.ts";
 import { resolveDeliverableWriteSteps, winnerLineageIds } from "../core/dag-graph.ts";
 import { collectAutoApplyApprovalHolds, extractDeterministicApprovalFacts, inspectChangedGovernance, type GovernanceHighlight } from "../core/doc-governance.ts";
 import { parentEscapesWorkspace, resolveSafeScopeDir } from "../core/paths.ts";
@@ -9,8 +8,8 @@ import { capturePreApplyBackups, captureWorkspaceFingerprint, COPY_MAX_BYTES, fi
 import { buildRunGovernanceAuthInput } from "./reports.ts";
 import { clearRunCandidate, collectRunBranches, formatDeliveryReport, isCandidateVerified, markUnsatisfiableRunSteps, projectSafeRunStatus } from "./run-store.ts";
 import { isRunActive, loadSessionRunById, withRunLock } from "./run-lock.ts";
-import { applyIntegratedVerifyOutcome, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
-  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, trySpawnIntegratedAutoRepair, verifyIntegratedCandidate } from "./run-verify.ts";
+import { applyIntegratedVerifyOutcome, checkRunGrantViolation, computeRunVerifyConfigHash, hasPendingPlanLevelChecks, integratedVerifyPlan,
+  isAlreadyFullyVerifiedSingleStep, passedWriteSteps, tryRebaseCandidateOntoLiveWorkspace, trySpawnIntegratedAutoRepair, verifyIntegratedCandidate } from "./run-verify.ts";
 import type { SchedulerRuntime } from "./step-verify.ts";
 import * as workspace from "./workspace-driver.ts";
 import { inspectGitRepo, type CandidatePreview } from "./worktree.ts";
@@ -30,16 +29,11 @@ export function approvePreview({ run, preview, governance, unrestorableFiles }: 
 }
 const cowUndoCapForRun = (run: RunState): number =>
   workspace.isOvnfsRun(run) ? MAX_VERIFIED_HASH_BYTES : (!workspace.hostGitBaseCommit(run) ? COPY_MAX_BYTES : 0);
-function inspectCandidate<T>(run: RunState, inspect: (dir?: string) => T): T {
-  if (!run.candidateCommit) return inspect();
-  const copy = workspace.createInternalWorkspace(run, "clean", run.candidateCommit, "preview");
-  try { return inspect(copy.worktreePath); }
-  finally { workspace.removeWorkspaceHandle(run, copy.stageRoot ?? copy.worktreePath, copy.branchName); }
-}
+const inspectCandidate = <T>(run: RunState, inspect: (dir?: string) => T, enabled = true): T =>
+  enabled && run.candidateCommit ? workspace.withInternalWorkspace(run, "clean", run.candidateCommit, "preview", (wt) => inspect(wt.worktreePath)) : inspect();
 function enterZeroDiffPlanVerify(run: RunState): void {
   workspace.releaseInternalCandidateWorkspace(run);
-  run.candidateCommit = run.baseCommit; run.candidateBranch = undefined; run.candidateWorktree = undefined;
-  run.verifiedCandidateCommit = undefined; run.verifiedConfigHash = undefined; run.status = "verifying";
+  Object.assign(run, { candidateCommit: run.baseCommit, candidateBranch: undefined, candidateWorktree: undefined, verifiedCandidateCommit: undefined, verifiedConfigHash: undefined, status: "verifying" });
 }
 function buildIntegratedCandidate(
   run: RunState, terminalWrites: readonly StepState[], isProjectTrusted = false, ompSettings?: any,
@@ -66,8 +60,7 @@ function buildIntegratedCandidate(
       const reason = `并行改动合并发生文本冲突（${merged.conflictFiles.join(", ")}），请整合两侧有效改动并彻底清除冲突标记。`;
       if (trySpawnIntegratedAutoRepair(run, { reason, dependsOn: conflictDeps, isProjectTrusted, ompSettings })) return {};
     }
-    clearRunCandidate(run); run.status = "failed";
-    run.conflictSources = merged.conflictSources;
+    clearRunCandidate(run); run.status = "failed"; run.conflictSources = merged.conflictSources;
     run.error = merged.conflictFiles.length > 0
       ? `并行改动合并发生冲突（${merged.conflictFiles.join(", ")}），可追加依赖这两个分支的写步骤解决冲突，或请用户裁定。`
       : (merged.error ?? "并行改动合并失败，可追加显式合并写步骤解决或请用户裁定。");
@@ -122,7 +115,8 @@ export function detachCancelledStepWorktrees(targets: readonly StepState[]): { w
   }
   return handles;
 }
-export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void => handles.forEach((h) => workspace.removeWorkspaceHandle(run, h.worktreePath, h.branchName));
+export const cleanupStepWorktreeHandles = (run: RunState, handles: readonly { worktreePath: string; branchName?: string }[]): void =>
+  handles.forEach((h) => workspace.removeWorkspaceHandle(run, h.worktreePath, h.branchName));
 export function settleCancelledStepWorktrees(
   run: RunState, cancelled: readonly StepState[], persist: () => boolean, wholeRun = false,
 ): boolean {
@@ -153,8 +147,7 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, o
     throw new Error(`隔离范围目录 "${run.scopeDir}" 已变为符号链接、缺失或越界项目目录，无法安全预览或写回。`);
   }
   const targetDir = workspace.resolveRunTargetDir(run);
-  const runInspect = <T>(fn: (dir?: string) => T) => (canPreview ? inspectCandidate(run, fn) : fn());
-  return runInspect((candidateDir) => {
+  return inspectCandidate(run, (candidateDir) => {
     const rawPreview = canPreview ? workspace.buildWorkspacePreview(run, run.baseCommit!, run.candidateCommit!, { omitPatch: options?.omitPatch, candidateDir }) : null;
     const projectRelFiles = rawPreview ? workspace.toProjectRelPaths(run, rawPreview.changedFiles) : [];
     const inputEdits = rawPreview?.inputEdits?.length ? workspace.toProjectRelPaths(run, rawPreview.inputEdits) : [];
@@ -169,7 +162,7 @@ export function buildRunApplyPreview(run: RunState, isProjectTrusted: boolean, o
     const approvalFacts = approvalHolds.length || unrestorableFiles.length
       ? extractDeterministicApprovalFacts(candidateDir ?? targetDir, approvalHolds, unrestorableFiles) : [];
     return { run, preview, governance, unrestorableFiles, approvalHolds, approvalFacts };
-  });
+  }, canPreview);
 }
 export function isValidApprovedTarget(approved: unknown): approved is ApprovedApplyTarget {
   if (!approved || typeof approved !== "object") return false;
@@ -261,8 +254,7 @@ function checkPatchApproval(
   }
 }
 function checkApplyFileScope(run: RunState, targetDir: string, files: readonly string[], isProjectTrusted: boolean): string | undefined {
-  const runGrant = resolveEffectiveRunGrant({ cwd: run.launchCwd ?? run.cwd, isProjectTrusted, runGrant: run.grant, immutablePaths: run.immutablePaths });
-  const grantErr = formatGrantPathViolation(runGrant, workspace.toProjectRelPaths(run, files), run.scopeDir);
+  const grantErr = checkRunGrantViolation(run, isProjectTrusted, workspace.toProjectRelPaths(run, files));
   if (grantErr) return `候选改动${grantErr}，已阻止写回工作区。`;
   const escaping = files.filter((f) => parentEscapesWorkspace(targetDir, f));
   if (escaping.length > 0) return `候选改动包含越界或受保护内部路径（${escaping.join(", ")}），已阻止写回工作区。`;
@@ -332,23 +324,25 @@ export function tryAutoApplyCandidate(run: RunState, isProjectTrusted: boolean, 
     const disk = loadSessionRunById(run.cwd, run.runId, run.sessionId);
     if (!disk || disk.runId !== run.runId || (disk.revision ?? 0) !== (run.revision ?? 0)) return;
     if (disk.applyMode !== "auto" || disk.status !== "ready_to_apply" || run.status !== "ready_to_apply") return;
-    const hold = (reason: string): void => { run.autoApplyHoldReason = reason; run.summary = formatDeliveryReport(run); onPersist(); };
-    if (!isProjectTrusted || !isCurrent()) return hold("当前会话不再满足自动写回条件");
-    if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) return hold("候选快照尚未通过现行校验规则复验");
+    const hold = (reason: string, kind: "confirm" | "conflict" = "confirm"): void => {
+      run.autoApplyHoldReason = reason; run.autoApplyHoldKind = kind; run.summary = formatDeliveryReport(run); onPersist();
+    };
+    if (!isProjectTrusted || !isCurrent()) return hold("当前会话不再满足自动写回条件", "confirm");
+    if (!isCandidateVerified(run, computeRunVerifyConfigHash(run, isProjectTrusted))) return hold("候选快照尚未通过现行校验规则复验", "conflict");
     let previewRes: ApplyPreviewResult;
     try { previewRes = buildRunApplyPreview(run, isProjectTrusted, { omitPatch: true }); }
-    catch (err) { return hold(errText(err)); }
+    catch (err) { return hold(errText(err), "conflict"); }
     const changed = previewRes.preview?.changedFiles ?? [], drift = workspace.checkWorkspaceBaselineDrift(run, changed);
-    if (drift) return hold(drift);
-    if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`);
-    if (previewRes.approvalHolds.length) return hold(`改动触及需确认的受保护配置或未声明规范文件（${previewRes.approvalHolds.join(", ")}），需人工确认`);
-    if (!changed.length) return hold("缺少可预览的文件改动");
+    if (drift) return hold(drift, "conflict");
+    if (previewRes.unrestorableFiles.length > 0) return hold(`存在超出自动撤回备份范围的文件（${previewRes.unrestorableFiles.join(", ")}）`, "confirm");
+    if (previewRes.approvalHolds.length) return hold(`改动触及需确认的受保护配置或未声明规范文件（${previewRes.approvalHolds.join(", ")}），需人工确认`, "confirm");
+    if (!changed.length) return hold("缺少可预览的文件改动", "conflict");
     const reason = missingAutoEvidence(run, changed);
-    if (reason) return hold(reason);
-    if (!isCurrent()) return hold("当前会话不再满足自动写回条件");
+    if (reason) return hold(reason, "conflict");
+    if (!isCurrent()) return hold("当前会话不再满足自动写回条件", "confirm");
     const res = executeRunApply(run, isProjectTrusted, onPersist, approvePreview(previewRes), isCurrent);
-    if (res.ok) { run.autoApplied = true; run.autoApplyHoldReason = undefined; run.summary = formatDeliveryReport(run); onPersist(); }
-    else if (run.status === "ready_to_apply") hold(res.error ?? "自动写回未能执行");
+    if (res.ok) { run.autoApplied = true; run.autoApplyHoldReason = undefined; run.autoApplyHoldKind = undefined; run.summary = formatDeliveryReport(run); onPersist(); }
+    else if (run.status === "ready_to_apply") hold(res.error ?? "自动写回未能执行", "conflict");
     else onPersist();
   });
 }
@@ -359,6 +353,24 @@ function cleanupDroppedCompetingWorktrees(run: RunState, persist: () => boolean)
   cleanupStepWorktreeHandles(run, dropped.map((s) => ({ worktreePath: s.worktreePath!, branchName: s.branchName })));
   for (const s of dropped) { s.worktreePath = undefined; s.branchName = undefined; }
   if (dropped.length) persist();
+}
+async function autoApplyWithLiveRebase(
+  run: RunState,
+  deps: { isTrusted: boolean; runtime: SchedulerRuntime | null; isCurrent: () => boolean; persist: () => boolean; laneSignal?: AbortSignal },
+): Promise<void> {
+  const canAuto = () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run);
+  for (let attempt = 0; attempt < 2 && run.status === "ready_to_apply" && run.applyMode === "auto"; attempt++) {
+    tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, canAuto);
+    if (attempt > 0 || run.status !== "ready_to_apply" || run.autoApplyHoldKind !== "conflict" || !deps.runtime || !deps.isTrusted || !canAuto()) break;
+    const rb = await tryRebaseCandidateOntoLiveWorkspace(run, {
+      ...deps.runtime, isProjectTrusted: deps.isTrusted, settings: deps.runtime.settings, signal: deps.laneSignal, allowSameFileMerge: true,
+    });
+    if (!rb.rebased) {
+      if (rb.reason) { run.autoApplyHoldReason = rb.reason; run.summary = formatDeliveryReport(run); deps.persist(); }
+      break;
+    }
+    if (!deps.persist() || !deps.isCurrent()) break;
+  }
 }
 export async function finalizeSettledCandidate(
   run: RunState,
@@ -381,9 +393,7 @@ export async function finalizeSettledCandidate(
       if (!deps.persist() || !deps.isCurrent()) return;
     } finally { deps.setVerifyAbort(null); }
   }
-  if (run.status === "ready_to_apply" && run.applyMode === "auto") {
-    tryAutoApplyCandidate(run, deps.isTrusted, deps.persist, () => deps.isCurrent() && !!deps.runtime?.canAutoApply?.(run));
-  }
+  await autoApplyWithLiveRebase(run, deps);
   if (deps.isCurrent()) cleanupDroppedCompetingWorktrees(run, deps.persist);
 }
 export function markRunUndone(run: RunState): boolean {

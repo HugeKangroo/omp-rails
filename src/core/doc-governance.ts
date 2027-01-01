@@ -16,12 +16,10 @@ const PROTECTED_SYMLINK_RELS = [
 const PROTECTED_SYMLINK_CANDIDATES = PROTECTED_SYMLINK_RELS.map((rel) => ({ rel, isDir: !/\.(?:md|json)$/.test(rel) }));
 const SKIP_SCAN_DIRS = new Set([".git", ".omp-rails", "dist", "build", "target", ".venv", "venv", "data", ...TOOLCHAIN_CACHE_DIRS]);
 const DEFAULT_CONTRACT_ENTRIES = ["package.json", "skills/**", ".omp/agents/**", "**/*schema*.ts", "**/*tools*.ts", "**/*cli*.ts"];
-const ORDINARY_DOCS = ["README.md", "docs/**"];
-const NON_TRIGGERS = [...ORDINARY_DOCS, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
+const ORDINARY_DOCS = ["README.md", "docs/**"], NON_TRIGGERS = [...ORDINARY_DOCS, "test/**", "tests/**", "**/*.test.*", "**/*.spec.*"];
 const isInstructionBasename = (relPath: string): boolean => /^(?:agents|claude)\.md$/i.test(path.posix.basename(normalizeRelPath(relPath)));
 const normGovPath = (relPath: string): string => normalizeRelPath(relPath).replace(/^\/+/, "").toLowerCase();
-export const isSpecDocPath = (relPath: string): boolean =>
-  /^(?:(?:docs\/)?spec\.md$|docs\/spec(?:\/|$))/.test(normGovPath(relPath));
+export const isSpecDocPath = (relPath: string): boolean => /^(?:(?:docs\/)?spec\.md$|docs\/spec(?:\/|$))/.test(normGovPath(relPath));
 export function findProjectSpecPath(cwd: string): string | null {
   for (const rel of SPEC_CANDIDATES) {
     const abs = path.join(cwd, rel);
@@ -31,16 +29,11 @@ export function findProjectSpecPath(cwd: string): string | null {
   }
   return null;
 }
-export const isRuleOrSpecDocPath = (relPath: string): boolean =>
-  isInstructionBasename(normGovPath(relPath)) || isSpecDocPath(relPath);
-export const isHardApprovalGovernancePath = (relPath: string): boolean =>
-  /(?:^|\/)\.omp\/(?:model-instructions(?:\/|$)|plugin-overrides\.json$)/.test(normGovPath(relPath));
-export const isOmpManagedAssetPath = (relPath: string): boolean =>
-  /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(normGovPath(relPath));
-export const isGovernanceSensitivePath = (relPath: string): boolean => {
-  const n = normGovPath(relPath);
-  return isRuleOrSpecDocPath(n) || isHardApprovalGovernancePath(n) || isOmpManagedAssetPath(n);
-};
+export const isRuleOrSpecDocPath = (relPath: string): boolean => isInstructionBasename(normGovPath(relPath)) || isSpecDocPath(relPath);
+export const isHardApprovalGovernancePath = (relPath: string): boolean => /(?:^|\/)\.omp\/(?:model-instructions(?:\/|$)|plugin-overrides\.json$)/.test(normGovPath(relPath));
+export const isOmpManagedAssetPath = (relPath: string): boolean => /(?:^|\/)\.omp\/(?:skills|agents|flows|workflowz|workflows)(?:\/|$)/.test(normGovPath(relPath));
+export const isGovernanceSensitivePath = (relPath: string): boolean =>
+  isRuleOrSpecDocPath(relPath) || isHardApprovalGovernancePath(relPath) || isOmpManagedAssetPath(relPath);
 function mentionsPlannedRuleOrSpec(text: string, normPath: string): boolean {
   if (!text) return false;
   if (isInstructionBasename(normPath)) {
@@ -100,8 +93,7 @@ function parseRule(raw: unknown, cwd: string): DocSyncRule | null {
   const when = normalizeImmutablePatterns(cwd, rec.when), docs = normalizeImmutablePatterns(cwd, rec.docs);
   if (!when.length || !docs.length) return null;
   return {
-    when, docs,
-    ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
+    when, docs, ...(typeof rec.label === "string" && rec.label.trim() ? { label: rec.label.trim() } : {}),
     ...(typeof rec.requireApproval === "boolean" ? { requireApproval: rec.requireApproval } : {}),
   };
 }
@@ -202,12 +194,8 @@ function collectGovernanceSymlinkLinks(inspectDir: string, custom: boolean): Gov
     const abs = path.join(inspectDir, item.rel);
     const safe = resolveSafeTargetRealpath(inspectDir, abs);
     if (safe.escapesWorkspace || !safe.relPath) continue;
-    const targetRel = safe.relPath.replace(/\/+$/, "");
-    const isDirectLink = Boolean(safeLstat(abs)?.isSymbolicLink());
-    const isIntermediateLink = targetRel.toLowerCase() !== item.rel.toLowerCase();
-    if (!isDirectLink && !isIntermediateLink) continue;
-    const key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
-    if (seen.has(key)) continue;
+    const targetRel = safe.relPath.replace(/\/+$/, ""), key = `${item.rel.toLowerCase()}->${targetRel.toLowerCase()}`;
+    if ((!safeLstat(abs)?.isSymbolicLink() && targetRel.toLowerCase() === item.rel.toLowerCase()) || seen.has(key)) continue;
     seen.add(key);
     entries.push({ linkRel: item.rel, targetRel, isDir: item.isDir });
   }
@@ -262,10 +250,10 @@ function collectDocDriftSuggestions(
   const triggers = new Set<string>(), suggested = new Set<string>(), labels = new Set<string>();
   if (!rules) {
     for (const file of defaultCandidates) if (matchesGlobList(file, DEFAULT_CONTRACT_ENTRIES)) triggers.add(file);
-    const docsTouched = changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f));
-    if (triggers.size > 0 && !docsTouched) {
-      if (safeLstat(path.join(projectDir, "README.md"))?.isFile()) suggested.add("README.md");
-      if (safeLstat(path.join(projectDir, "docs"))?.isDirectory()) suggested.add("docs/");
+    if (triggers.size > 0 && !changed.some((f) => matchesGlobList(f, ORDINARY_DOCS) && !isInstructionBasename(f))) {
+      for (const [entry, ok] of [["README.md", safeLstat(path.join(projectDir, "README.md"))?.isFile()], ["docs/", safeLstat(path.join(projectDir, "docs"))?.isDirectory()]] as const) {
+        if (ok) suggested.add(entry);
+      }
     }
   } else {
     for (const rule of rules) {
@@ -279,16 +267,12 @@ function collectDocDriftSuggestions(
   const suggestedDocs = [...suggested].sort();
   if (!suggestedDocs.length) return { suggestedDocs };
   const labelNote = labels.size > 0 ? ` (${[...labels].sort().join(", ")})` : "";
-  return {
-    suggestedDocs,
-    docDriftSummary: `本次修改了 ${[...triggers].sort().slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}`,
-  };
+  return { suggestedDocs, docDriftSummary: `本次修改了 ${[...triggers].sort().slice(0, 3).join(", ")}${labelNote}，建议顺便检查文档：${suggestedDocs.join(", ")}` };
 }
 export function inspectChangedGovernance(input: {
   cwd: string; configCwd?: string; inspectRoot?: string; scopeDir?: string; changedFiles: readonly string[]; isProjectTrusted: boolean; rules?: readonly DocSyncRule[] | null;
 }): GovernanceHighlight {
-  const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort();
-  const inspectDir = input.inspectRoot ?? input.cwd;
+  const changed = [...new Set(input.changedFiles.map(normalizeRelPath).filter(Boolean))].sort(), inspectDir = input.inspectRoot ?? input.cwd;
   const projectDir = input.scopeDir && inspectDir !== input.cwd ? input.cwd : inspectDir;
   const rules = input.rules !== undefined ? input.rules : loadProjectDocSyncRules(input.configCwd ?? input.cwd, input.isProjectTrusted);
   const { sensitive, hardApproval, sensitiveLinks } = collectSensitiveGovernance(inspectDir, input.cwd, changed, input.scopeDir, rules);
@@ -296,8 +280,7 @@ export function inspectChangedGovernance(input: {
   const { suggestedDocs, docDriftSummary } = collectDocDriftSuggestions(projectDir, changed, defaultCandidates, rules);
   const specHint = buildSpecSyncHint(findProjectSpecPath(projectDir) ?? findProjectSpecPath(input.cwd), changed, defaultCandidates);
   return {
-    sensitiveFiles: [...sensitive].sort(),
-    ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),
+    sensitiveFiles: [...sensitive].sort(), ...(sensitiveLinks.length > 0 ? { sensitiveLinks } : {}),
     ...(hardApproval.size > 0 ? { hardApprovalFiles: [...hardApproval].sort() } : {}),
     suggestedDocs, ...(docDriftSummary ? { docDriftSummary } : {}), ...(specHint ? { specHint } : {}),
   };

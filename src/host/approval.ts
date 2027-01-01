@@ -119,8 +119,12 @@ export async function verifyHostApplyApproval(ctx: any, input: HostApplyApproval
 export async function confirmCandidateApply(input: Omit<HostApplyApprovalInput, "run"> & {
   ctx: any; scheduler: DagScheduler; cur: RunState; isTrusted: boolean;
 }): Promise<{ ok: true; approved: ApprovedApplyTarget } | { ok: false; message: string }> {
-  const { ctx, scheduler, cur, isTrusted, changedFiles } = input;
-  const driftBefore = checkWorkspaceBaselineDrift(cur, changedFiles);
+  const { ctx, scheduler, isTrusted, changedFiles } = input;
+  let cur = input.cur, driftBefore = checkWorkspaceBaselineDrift(cur, changedFiles);
+  if (driftBefore && await scheduler.rebaseForApply(isTrusted)) {
+    cur = scheduler.getRun() ?? cur;
+    driftBefore = checkWorkspaceBaselineDrift(cur, changedFiles);
+  }
   if (driftBefore) return { ok: false, message: `写回已中止：${driftBefore}` };
   const expectedSig = candidateApprovalSig(cur, input, changedFiles), expectedRev = cur.revision ?? 0;
   const unrestorableFiles = [...(input.unrestorableFiles ?? [])];

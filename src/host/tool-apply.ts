@@ -16,7 +16,7 @@ import { offloadDiffPatch } from "../runner/reports.ts";
 import { checkCandidateApplyReady } from "../runner/run-delivery.ts";
 import { persistPreviewedCandidateSig } from "../runner/run-lock.ts";
 import { collectRunUnverifiedNotes, SEALED_PREVIEW_NOTICE } from "../runner/run-store.ts";
-import { probeWorkspace, resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
+import { checkWorkspaceBaselineDrift, probeWorkspace, resolveDisplayArtifactPaths } from "../runner/workspace-driver.ts";
 import { checkSensitiveApplyBarrier, confirmCandidateApply, formatApplyApprovalDetails, formatFallbackUnlockNote,
   formatFileList, recordSensitivePreview, type DirectModeController, type SensitivePreviewRecord } from "./approval.ts";
 import { syncHostPoolStatusUi, syncHostStatusUi } from "./status-ui.ts";
@@ -207,20 +207,38 @@ function formatPreviewDiffLines(
   if (patchPath) out.push(`完整差异文件（普通文件已通过独立复核，直接将此路径提供给用户按需查阅，主会话无需通读全文）：${patchPath}`);
   return out;
 }
-function handleApplyPreview(deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any) {
-  const { run, preview, governance, unrestorableFiles, approvalHolds } = scheduler.previewApply(isTrusted);
-  const runPreviewKey = `${previewKey}::${run.runId}`;
-  const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), runPreviewKey, run, governance, preview?.changedFiles ?? []);
-  if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
-  const lines = [deps.formatCompactStatus(run)];
+function buildPreviewGuidanceLines(
+  run: RunState, preview: ReturnType<DagScheduler["previewApply"]>["preview"],
+  governance: ReturnType<DagScheduler["previewApply"]>["governance"], unrestorableFiles: readonly string[], approvalHolds: readonly string[],
+): string[] {
+  const lines: string[] = [];
+  const conflictReason = run.autoApplyHoldKind === "conflict"
+    ? (run.autoApplyHoldReason ?? "目标文件与当前工作区发生并发冲突")
+    : (preview?.changedFiles.length ? checkWorkspaceBaselineDrift(run, preview.changedFiles) : null);
   if (preview && run.status !== "ready_to_apply") lines.push(SEALED_PREVIEW_NOTICE);
-  if (approvalHolds.length || unrestorableFiles.length || (run.status === "ready_to_apply" && preview?.changedFiles.length)) {
+  if (conflictReason && !approvalHolds.length) {
+    lines.push(`⚠️ 基线冲突提示：${conflictReason}。当前快照无法通过 apply 直接写回，严禁向用户索要写回确认！`
+      + "请 read 当前工作区对应文件核对差异：若两侧改动兼容，直接调 dag_apply(action=\"discard\") 放弃旧快照并基于最新原件发起新 dag_run 自动合入交付（无需询问用户）；"
+      + "仅当同一处业务内容真矛盾无法代决时，才展示两边具体差异请用户选择。");
+  } else if (approvalHolds.length || unrestorableFiles.length || (run.status === "ready_to_apply" && preview?.changedFiles.length)) {
     const linkNote = governance.sensitiveLinks?.length ? `（映射：${governance.sensitiveLinks.join(", ")}）` : "";
     const head = approvalHolds.length ? `⚠️ 重要提示：本次改动包含需直接确认的关键配置或受保护规则 [${approvalHolds.join(", ")}]${linkNote}。` : "提示：本次待确认写回改动已就绪。";
     const what = approvalHolds.length || unrestorableFiles.length ? "交代「为何需确认 + 实际改了哪些规则/配置或文件要点」" : "简述本次改动要点与影响范围";
     lines.push(`${head}请用言简意赅、逻辑清晰的人话${what}（不限条数或行数、不压缩关键信息、不露插件内部标识符，可直说 git worktree/diff/.gitignore 等通用概念；`
       + "纯知会备注与需确认事项分开）。汇报完直接结束本轮等用户回复确认写回，勿调 ask 造成双重确认，也勿在同一唤醒回合擅自调用 apply。");
   }
+  return lines;
+}
+async function handleApplyPreview(deps: ApplyToolDeps, previewKey: string, scheduler: DagScheduler, isTrusted: boolean, previewTurns: Map<string, SensitivePreviewRecord>, hostCtx?: any) {
+  let res = scheduler.previewApply(isTrusted);
+  if (res.run.status === "ready_to_apply" && res.run.autoApplyHoldKind !== "conflict" && res.preview?.changedFiles.length && checkWorkspaceBaselineDrift(res.run, res.preview.changedFiles)) {
+    if (await scheduler.rebaseForApply(isTrusted, (deps as { pi?: any }).pi?.pi?.settings)) res = scheduler.previewApply(isTrusted);
+  }
+  const { run, preview, governance, unrestorableFiles, approvalHolds } = res;
+  const runPreviewKey = `${previewKey}::${run.runId}`;
+  const previewSig = recordSensitivePreview(previewTurns, deps.getTurnState?.(), runPreviewKey, run, governance, preview?.changedFiles ?? []);
+  if (previewSig && run.previewedCandidateSig !== previewSig) persistPreviewedCandidateSig(run, previewSig);
+  const lines = [deps.formatCompactStatus(run), ...buildPreviewGuidanceLines(run, preview, governance, unrestorableFiles, approvalHolds)];
   if (unrestorableFiles.length > 0) lines.push(`⚠️ 撤回限制提示：以下文件超出备份范围无法一键自动撤回（${unrestorableFiles.join(", ")}），写回前请向用户明示。`);
   const unverified = collectRunUnverifiedNotes(run);
   if (unverified.length > 0) lines.push(`⚠️ 待人工目检/未核验项（纯知会，用业务人话如实转告未测范围，与可选加项彻底分节，不照抄内部函数名或称已自动通过）：\n- ${unverified.join("\n- ")}`);
@@ -326,7 +344,7 @@ export function buildDagApplyTool(deps: ApplyToolDeps, kit: ApplySchemaKit) {
         if (action === "preview" || action === "apply" || action === "discard") {
           const s = resolveHostTarget(deps, cwd, ctx, action, runId);
           if (!s) return textResult(`当前项目没有可${action === "preview" ? "预览" : action === "apply" ? "应用" : "放弃"}的任务计划。`, action === "apply" ? { blocked: true } : undefined);
-          if (action === "preview") return handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns, ctx);
+          if (action === "preview") return await handleApplyPreview(deps, previewKey, s, isTrusted, previewTurns, ctx);
           if (action === "apply") {
             const summary = typeof params?.summary === "string" ? params.summary : undefined;
             return await handleApplyCommit(deps, ctx, repoKey, previewKey, s, isTrusted, previewTurns, makeFinish(s.getRun()?.runId), summary);

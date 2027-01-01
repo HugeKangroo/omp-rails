@@ -11,10 +11,8 @@ export interface FastVerifyFailure {
 export interface FastVerifyOutcome { ok: boolean; aborted?: boolean; ran: StepVerifyEntry[]; failed?: FastVerifyFailure; }
 const MAX_PROJECT_RULES = 20, MAX_EXTRA_RULES = 20, MAX_OUTPUT_TAIL_CHARS = 800;
 const MAX_CAPTURE_CHARS = 2 * 1024 * 1024, DEFAULT_TIMEOUT_SEC = 90, MIN_TIMEOUT_SEC = 5, MAX_TIMEOUT_SEC = 600;
-function normalizeInputPath(item: unknown): string | null {
-  const rel = typeof item === "string" ? normalizeRelPath(item.trim()) : "";
-  return isProtectedRepoRelPath(rel) ? null : rel;
-}
+const normalizeInputPath = (item: unknown): string | null =>
+  ((rel) => (isProtectedRepoRelPath(rel) ? null : rel))(typeof item === "string" ? normalizeRelPath(item.trim()) : "");
 function parseRuleList(raw: unknown, normalize: (item: unknown) => string | null, limit = Infinity): string[] | null | undefined {
   if (raw === undefined) return undefined;
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > limit) return null;
@@ -56,10 +54,8 @@ export function loadProjectFastVerifyRulesStrict(
   });
   return { rules: rules ?? [], ...(configError ? { error: configError } : {}) };
 }
-function trimTail(raw: string): string {
-  const cleaned = cleanToolResultText(raw);
-  return cleaned.length > MAX_OUTPUT_TAIL_CHARS ? `…${cleaned.slice(-MAX_OUTPUT_TAIL_CHARS)}` : cleaned;
-}
+const trimTail = (raw: string): string =>
+  ((c) => (c.length > MAX_OUTPUT_TAIL_CHARS ? `…${c.slice(-MAX_OUTPUT_TAIL_CHARS)}` : c))(cleanToolResultText(raw));
 function killProcessGroup(pid: number | undefined, sig: "SIGTERM" | "SIGKILL"): void {
   if (!pid || pid <= 0) return;
   try { process.kill(-pid, sig); } catch { try { process.kill(pid, sig); } catch (err) { void err; } }
@@ -119,8 +115,8 @@ export function formatFastVerifyFailure(failed: FastVerifyFailure): string {
   if (failed.configError) return `校验未执行（${failed.id}）：${failed.outputTail}`;
   const title = failed.label ? `${failed.id} (${failed.label})` : failed.id;
   if (failed.timedOut) {
-    const sec = failed.timeoutSec ? ` (${failed.timeoutSec}s)` : "";
-    return `校验命令 "${title}" [${failed.command}] 执行超时${sec}，并非代码断言失败（请先排查是否存在死循环/阻塞或构建过慢，切勿盲目改写逻辑）：\n${failed.outputTail}`;
+    return `校验命令 "${title}" [${failed.command}] 执行超时${failed.timeoutSec ? ` (${failed.timeoutSec}s)` : ""}，`
+      + `并非代码断言失败（请先排查是否存在死循环/阻塞或构建过慢，切勿盲目改写逻辑）：\n${failed.outputTail}`;
   }
   return `校验命令 "${title}" [${failed.command}] 失败 (exit ${failed.exitCode}${failed.aborted ? ", aborted" : ""}):\n${failed.outputTail}`;
 }
@@ -147,18 +143,14 @@ export function resolveDueVerifyEntries(input: RunFastVerifyInput): { entries?: 
   const reject = (id: string, outputTail: string, command = "fastVerifyCommands") =>
     ({ failed: { id, command, exitCode: 1, timedOut: false, configError: true, outputTail } });
   if (!input.isProjectTrusted) return rawExtra.length ? reject("verify-trust", "项目未受信任，无法运行必需的校验命令。", "verify") : { entries: [] };
-  if (rawExtra.length > maxExtra) {
-    const tail = `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。`;
-    return reject("verify-limit", tail, rawExtra[maxExtra]);
-  }
+  if (rawExtra.length > maxExtra) return reject("verify-limit", `附加校验命令数量 (${rawExtra.length}) 超过上限 (${maxExtra})，已拒绝静默跳过多余校验。`, rawExtra[maxExtra]);
   const { rules: extraRules, invalid } = parseRules(rawExtra, baselineCwd);
   if (invalid !== undefined) return reject(`verify-${invalid + 1}`, "附加校验命令格式无效（包含换行或超出长度上限）。", rawExtra[invalid]!.slice(0, 120));
   const loaded = input.rules || input.configError ? { rules: input.rules ?? [], error: input.configError } : loadProjectFastVerifyRulesStrict(baselineCwd, true);
   if (loaded.error) return reject("verify-config", loaded.error);
   const changed = input.changedFiles.map(normalizeRelPath).filter(Boolean), projCwd = input.projectCwd ?? input.cwd;
   const dueProjectRules = loaded.rules.filter((r) => !r.when || changed.some((f) => matchesGlobList(f, r.when!)));
-  const entries = [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))];
-  return { entries };
+  return { entries: [...extraRules.map((rule) => ({ rule, cwd: input.cwd })), ...dueProjectRules.map((rule) => ({ rule, cwd: projCwd }))] };
 }
 export function hasVerifiedCommands(input: RunFastVerifyInput, checks: readonly StepVerifyEntry[]): boolean {
   const { entries } = resolveDueVerifyEntries(input);

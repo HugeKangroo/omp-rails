@@ -266,4 +266,159 @@ describe("SessionPlanPool: multi-plan concurrency, fair-share lanes, runId routi
     expect(drift.action).toBe("block");
     expect(existsSync(path.join(repo, ".omp-rails"))).toBe(true);
   });
+
+  test("auto-rebases disjoint dirty-workspace parallel plans and refreshes confirm preview/apply baseline", async () => {
+    const repo = makeGitRepo("rails-dirty-rebase-");
+    mkdirSync(path.join(repo, "quant"), { recursive: true });
+    mkdirSync(path.join(repo, "research"), { recursive: true });
+    writeFileSync(path.join(repo, "quant/matrix.md"), "v0\n");
+    writeFileSync(path.join(repo, "research/notes.md"), "n0\n");
+
+    const pool = new SessionPlanPool("sess-dirty-rb");
+    let releaseA!: () => void;
+    const aStarted = new Promise<void>((res) => { releaseA = res; });
+    let resumeA!: () => void;
+    const aGate = new Promise<void>((res) => { resumeA = res; });
+
+    const makeRt = (relFile: string, content: string, waitGate?: Promise<void>, onStart?: () => void) => ({
+      pi: makeReviewPi(), hostCtx: { cwd: repo, hasUI: true }, isProjectTrusted: true,
+      settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const }, canAutoApply: () => true,
+      executeTurn: async ({ workDir }: any) => {
+        onStart?.();
+        if (waitGate) await waitGate;
+        writeFileSync(path.join(workDir, relFile), content);
+        return { outcome: "done" as const, assistantText: `updated ${relFile}`, usage: USAGE };
+      },
+    });
+
+    const trackA = pool.startRun({
+      cwd: repo, goal: "Track A notes", applyMode: "auto", autoApplySession: "s1",
+      steps: [{ id: "a", title: "Notes", goal: "edit notes", mode: "write", verify: ["test -f research/notes.md"] }],
+      runtime: makeRt("research/notes.md", "n1\n", aGate, releaseA),
+    });
+    await aStarted;
+    const trackB = pool.startRun({
+      cwd: repo, goal: "Track B matrix", applyMode: "auto", autoApplySession: "s1",
+      steps: [{ id: "b", title: "Matrix", goal: "edit matrix", mode: "write", verify: ["test -f quant/matrix.md"] }],
+      runtime: makeRt("quant/matrix.md", "v1\n"),
+    });
+
+    for (let i = 0; i < 100 && pool.getScheduler(trackB.runId)?.getRun()?.status !== "applied"; i++) await Bun.sleep(20);
+    expect(pool.getScheduler(trackB.runId)?.getRun()?.status).toBe("applied");
+    expect(pool.getScheduler(trackB.runId)?.getRun()?.autoApplied).toBe(true);
+    expect(readFileSync(path.join(repo, "quant/matrix.md"), "utf8")).toBe("v1\n");
+
+    resumeA();
+    for (let i = 0; i < 120 && pool.getScheduler(trackA.runId)?.getRun()?.status !== "applied"; i++) await Bun.sleep(20);
+    expect(pool.getScheduler(trackA.runId)?.getRun()?.status).toBe("applied");
+    expect(pool.getScheduler(trackA.runId)?.getRun()?.autoApplied).toBe(true);
+    expect(readFileSync(path.join(repo, "research/notes.md"), "utf8")).toBe("n1\n");
+    expect(readFileSync(path.join(repo, "quant/matrix.md"), "utf8")).toBe("v1\n");
+
+    expect(pool.undoApply(repo, trackA.runId).ok).toBe(true);
+    expect(readFileSync(path.join(repo, "research/notes.md"), "utf8")).toBe("n0\n");
+    expect(readFileSync(path.join(repo, "quant/matrix.md"), "utf8")).toBe("v1\n");
+    expect(pool.undoApply(repo, trackB.runId).ok).toBe(true);
+    expect(readFileSync(path.join(repo, "quant/matrix.md"), "utf8")).toBe("v0\n");
+
+    const tools = new Map<string, any>();
+    registerHarnessTools({
+      pi: { registerTool: (t: any) => tools.set(t.name, t), pi: {} },
+      getPlanPool: () => pool, getScheduler: () => pool.getScheduler()!,
+      resolveRepoRoot: () => repo, resolveSessionId: () => "sess-dirty-rb",
+      resolveTrust: () => true, loadSettings: () => ({ ...DEFAULT_SETTINGS, rigor: "balanced" }),
+      getTurnState: () => ({ epoch: 1, turn: 2, lastPromptAt: Date.now(), isWakeupTurn: false }),
+    });
+    const confirmRun = pool.startRun({
+      cwd: repo, goal: "Confirm notes update", applyMode: "confirm",
+      steps: [{ id: "c1", title: "Notes", goal: "edit notes", mode: "write", verify: ["test -f research/notes.md"] }],
+      runtime: makeRt("research/notes.md", "n2\n"),
+    });
+    await pool.waitForIdle();
+    expect(pool.getScheduler(confirmRun.runId)?.getRun()?.status).toBe("ready_to_apply");
+
+    writeFileSync(path.join(repo, "quant/matrix.md"), "external-v2\n");
+    const ctx = { cwd: repo, isProjectTrusted: true, hasUI: true };
+    const prevText = (await tools.get("dag_apply")!.execute("p1", { action: "preview", runId: confirmRun.runId }, undefined, undefined, ctx)).content[0].text;
+    expect(prevText).toContain("research/notes.md");
+    expect(prevText).not.toContain("基线冲突提示");
+    const appText = (await tools.get("dag_apply")!.execute("a1", { action: "apply", runId: confirmRun.runId }, undefined, undefined, ctx)).content[0].text;
+    expect(appText).toContain("已成功写回工作区");
+    expect(readFileSync(path.join(repo, "research/notes.md"), "utf8")).toBe("n2\n");
+    expect(readFileSync(path.join(repo, "quant/matrix.md"), "utf8")).toBe("external-v2\n");
+  }, 30_000);
+
+  test("3-way merges non-overlapping same-file edits and emits self-heal conflict guidance on same-line conflict", async () => {
+    const repo = makeGitRepo("rails-3way-merge-");
+    const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@l", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@l" };
+    const baseLines = Array.from({ length: 8 }, (_, i) => `line-${i + 1}`).join("\n") + "\n";
+    writeFileSync(path.join(repo, "notes.md"), baseLines);
+    writeFileSync(path.join(repo, "conflict.md"), "same-line\n");
+    execFileSync("git", ["add", "-A"], { cwd: repo, env });
+    execFileSync("git", ["commit", "-m", "seed merge files"], { cwd: repo, env });
+
+    const pool = new SessionPlanPool("sess-3way");
+    const mergedRun = pool.startRun({
+      cwd: repo, goal: "Update bottom line of notes.md", applyMode: "auto", autoApplySession: "s1",
+      steps: [{ id: "m1", title: "Notes bottom", goal: "update line-8", mode: "write", verify: ["grep -q updated-8 notes.md"] }],
+      runtime: {
+        pi: makeReviewPi(), hostCtx: { cwd: repo, hasUI: true }, isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const }, canAutoApply: () => true,
+        executeTurn: async ({ workDir }: any) => {
+          writeFileSync(path.join(workDir, "notes.md"), baseLines.replace("line-8", "updated-8"));
+          writeFileSync(path.join(repo, "notes.md"), baseLines.replace("line-1", "live-1"));
+          return { outcome: "done" as const, assistantText: "updated line-8", usage: USAGE };
+        },
+      },
+    });
+    await pool.waitForIdle();
+    const settledMerge = pool.getScheduler(mergedRun.runId)!.getRun()!;
+    expect(settledMerge.status).toBe("applied");
+    expect(settledMerge.autoApplied).toBe(true);
+    const liveMerged = readFileSync(path.join(repo, "notes.md"), "utf8");
+    expect(liveMerged).toContain("live-1");
+    expect(liveMerged).toContain("updated-8");
+
+    expect(pool.undoApply(repo, mergedRun.runId).ok).toBe(true);
+    const restored = readFileSync(path.join(repo, "notes.md"), "utf8");
+    expect(restored).toContain("live-1");
+    expect(restored).toContain("line-8");
+    expect(restored).not.toContain("updated-8");
+
+    const conflictRun = pool.startRun({
+      cwd: repo, goal: "Conflicting edit", applyMode: "auto", autoApplySession: "s1",
+      steps: [{ id: "cf1", title: "Conflict", goal: "edit conflict.md", mode: "write" }],
+      runtime: {
+        pi: makeReviewPi(), hostCtx: { cwd: repo, hasUI: true }, isProjectTrusted: true,
+        settings: { ...DEFAULT_SETTINGS, rigor: "balanced" as const }, canAutoApply: () => true,
+        executeTurn: async ({ workDir }: any) => {
+          writeFileSync(path.join(workDir, "conflict.md"), "from-worker\n");
+          writeFileSync(path.join(repo, "conflict.md"), "from-live\n");
+          return { outcome: "done" as const, assistantText: "wrote conflict.md", usage: USAGE };
+        },
+      },
+    });
+    await pool.waitForIdle();
+    const settledConflict = pool.getScheduler(conflictRun.runId)!.getRun()!;
+    expect(settledConflict.status).toBe("ready_to_apply");
+    expect(settledConflict.autoApplyHoldKind).toBe("conflict");
+    expect(settledConflict.summary).toContain("切勿向用户索要写回确认");
+    expect(settledConflict.summary).toContain("discard");
+
+    const dynBlock = buildDynamicRunStateBlock("rails", [settledConflict], null, null, true)!;
+    expect(dynBlock).toContain("切勿向用户索要写回确认");
+    expect(dynBlock).not.toContain("待确认写回改动已就绪");
+
+    const tools = new Map<string, any>();
+    registerHarnessTools({
+      pi: { registerTool: (t: any) => tools.set(t.name, t), pi: {} },
+      getPlanPool: () => pool, getScheduler: () => pool.getScheduler()!,
+      resolveRepoRoot: () => repo, resolveSessionId: () => "sess-3way",
+      resolveTrust: () => true, loadSettings: () => ({ ...DEFAULT_SETTINGS, rigor: "balanced" }),
+    });
+    const previewText = (await tools.get("dag_apply")!.execute("cp", { action: "preview", runId: conflictRun.runId }, undefined, undefined, { cwd: repo, isProjectTrusted: true, hasUI: true })).content[0].text;
+    expect(previewText).toContain("严禁向用户索要写回确认");
+    expect(previewText).toContain("discard");
+    expect(previewText).not.toContain("待确认写回改动已就绪");
+  }, 30_000);
 });

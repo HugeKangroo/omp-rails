@@ -95,8 +95,8 @@ export function shouldCaptureToolReceipt(pi: any, mode: StepMode, rawName: strin
   return classifyToolCapability(pi, rawName) === "local_compute";
 }
 export function extractDirectWritePaths(ev: ToolResultObservationInput): string[] {
-  if (!ev?.input || typeof ev.input !== "object") return [];
-  const inp = ev.input as Record<string, unknown>;
+  const inp = asRecord(ev?.input);
+  if (!inp) return [];
   const out = new Set<string>();
   const add = (raw: unknown): void => {
     if (typeof raw !== "string") return;
@@ -106,9 +106,7 @@ export function extractDirectWritePaths(ev: ToolResultObservationInput): string[
   const addFields = (rec: Record<string, unknown>): void => { add(rec.path); add(rec.file_path); add(rec.rename); add(rec.move); };
   addFields(inp);
   for (const list of [inp.paths, inp.files]) if (Array.isArray(list)) for (const p of list) add(p);
-  if (Array.isArray(inp.edits)) {
-    for (const item of inp.edits) if (item && typeof item === "object") addFields(item as Record<string, unknown>);
-  }
+  if (Array.isArray(inp.edits)) for (const item of inp.edits) { const rec = asRecord(item); if (rec) addFields(rec); }
   const lowTool = String(ev?.toolName ?? "").toLowerCase();
   if (out.size > 0 && lowTool !== "patch" && lowTool !== "apply_patch") return [...out];
   for (const blob of [inp.input, inp.patch, inp.diff]) {
@@ -178,14 +176,9 @@ export function createToolLifecycleTracker(
   const pending: Array<{ toolName: string; callId?: string; sideEffect: boolean }> = [];
   let executed = false;
   const take = (toolName: string, callId?: string) => {
-    if (callId) {
-      for (let i = pending.length - 1; i >= 0; i -= 1) {
-        if (pending[i]!.callId === callId && pending[i]!.toolName === toolName) return pending.splice(i, 1)[0];
-      }
-      return undefined;
-    }
-    const idx = pending.findIndex(e => !e.callId && e.toolName === toolName);
-    return idx >= 0 ? pending.splice(idx, 1)[0] : undefined;
+    const match = (e: (typeof pending)[number]) => (callId ? e.callId === callId : !e.callId) && e.toolName === toolName;
+    const idx = callId ? pending.length - 1 - [...pending].reverse().findIndex(match) : pending.findIndex(match);
+    return idx >= 0 && idx < pending.length ? pending.splice(idx, 1)[0] : undefined;
   };
   const emitUnexecuted = (toolName: string, callId?: string) => {
     const tracked = take(toolName, callId);
@@ -222,9 +215,8 @@ export function extractAskHumanAnswers(ev: any): string[] {
     if (cleaned) out.push(cleaned);
   };
   for (const item of details.answers) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-    const rec = item as Record<string, unknown>;
-    if (rec.timedOut === true) continue;
+    const rec = asRecord(item);
+    if (!rec || rec.timedOut === true) continue;
     if (typeof rec.answer === "string") pushClean(rec.answer);
     else {
       if (Array.isArray(rec.selectedOptions)) for (const opt of rec.selectedOptions) pushClean(opt);

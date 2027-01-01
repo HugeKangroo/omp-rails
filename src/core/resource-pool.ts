@@ -45,13 +45,9 @@ const calibrationPath = () => process.env.OMP_RAILS_CALIBRATION_PATH?.trim() || 
 export function readHostConcurrencyCaps(pi: any, modelId?: string): { hostMaxConcurrency?: number; providerMaxConcurrency?: number } {
   const global = getOmpSettings(pi)?.getGlobalSettings?.();
   if (!global || typeof global !== "object") return {};
-  const taskCap = Number(global.task?.maxConcurrency);
+  const posInt = (raw: unknown): number | undefined => { const n = Number(raw); return Number.isFinite(n) && n >= 1 ? Math.floor(n) : undefined; };
   const provider = modelId?.includes("/") ? modelId.split("/")[0]?.trim() : "";
-  const provRaw = provider ? Number(global.providers?.[provider]?.maxConcurrency) : NaN;
-  return {
-    hostMaxConcurrency: Number.isFinite(taskCap) && taskCap >= 1 ? Math.floor(taskCap) : undefined,
-    providerMaxConcurrency: Number.isFinite(provRaw) && provRaw > 0 ? Math.floor(provRaw) : undefined,
-  };
+  return { hostMaxConcurrency: posInt(global.task?.maxConcurrency), providerMaxConcurrency: provider ? posInt(global.providers?.[provider]?.maxConcurrency) : undefined };
 }
 export function computeAutoPoolBaseline(input?: HardwareInput): AutoPoolBaseline {
   const detectedCpus = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
@@ -130,7 +126,8 @@ export function resolvePoolBudget(input: {
   if (loadThrottled) maxOuterLanes = Math.max(1, Math.ceil(maxOuterLanes * 0.5));
   return { mode, effectiveShare, source: isOverride ? "override" : (modelMatch ? "calibrated" : "auto"), outer100, pool100, maxOuterLanes, totalSubagentPool, loadThrottled };
 }
-export const resolveHostPoolBudget = (pi: any, parallelism: ParallelismMode | undefined, model: unknown, options?: { ignoreLoad?: boolean }): PoolBudget => resolvePoolBudget({ parallelism, pi, modelId: modelIdentity(model), ignoreLoad: options?.ignoreLoad });
+export const resolveHostPoolBudget = (pi: any, parallelism: ParallelismMode | undefined, model: unknown, options?: { ignoreLoad?: boolean }): PoolBudget =>
+  resolvePoolBudget({ parallelism, pi, modelId: modelIdentity(model), ignoreLoad: options?.ignoreLoad });
 export function resolveRunLaneCap(runtime?: LaneRuntimeLike | null, maxConcurrency?: number, options?: { ignoreLoad?: boolean }): number {
   const poolCap = runtime?.pi
     ? resolveHostPoolBudget(runtime.pi, runtime.settings?.parallelism, runtime.hostCtx?.model, options).maxOuterLanes

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DEFAULT_SETTINGS } from "../../src/core/settings.ts";
 import { BLIND_REVIEW_OUTPUT_SCHEMA, assembleBlindReviewVerdict, runBlindReview } from "../../src/runner/blind-review.ts";
 import { DagScheduler } from "../../src/runner/dag-scheduler.ts";
+import { createSharedChildSessionManager } from "../../src/runner/step-executor.ts";
 
 describe("blind review structured YieldTool verdicts", () => {
   test("assembles pass, revise, and fail verdicts with structured findings and trimmed unverified notes", () => {
@@ -203,3 +204,100 @@ for (const integrated of [false, true]) {
     }
   });
 }
+
+describe("blind review idle watchdog and cold retry", () => {
+  test("aborts hung attempt 1 on idle timeout and succeeds via cold retry on attempt 2, or returns infraError when both hang", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "rails-review-idle-"));
+    try {
+      const makeHangingPi = (hangCount: number) => {
+        let calls = 0;
+        return {
+          getAllTools: () => [],
+          pi: {
+            createAgentSession: async () => {
+              calls += 1;
+              const attempt = calls;
+              const messages: any[] = [];
+              let abortFn: (() => void) | undefined;
+              return {
+                session: {
+                  messages,
+                  getActiveToolNames: () => ["read", "yield"],
+                  getAllToolNames: () => ["read", "yield"],
+                  setActiveToolsByName: async () => undefined,
+                  abort: () => { abortFn?.(); },
+                  prompt: async () => {
+                    if (attempt <= hangCount) {
+                      await new Promise<void>((resolve) => { abortFn = resolve; });
+                      messages.push({ role: "assistant", stopReason: "aborted", content: "", usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 } });
+                      return;
+                    }
+                    messages.push({ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "Recovered on retry." } } });
+                    messages.push({ role: "assistant", stopReason: "stop", content: "OK.", usage: { inputTokens: 1, outputTokens: 1, costUsd: 0 } });
+                  },
+                  dispose: async () => undefined,
+                },
+              };
+            },
+          },
+        };
+      };
+      const step = { id: "s1", title: "S1", goal: "Check", mode: "read" as const, dependsOn: [], join: "all" as const, status: "running" as const, attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 };
+
+      const recovered = await runBlindReview({
+        pi: makeHangingPi(1), hostCtx: { cwd }, isProjectTrusted: true, settings: DEFAULT_SETTINGS,
+        step, workDir: cwd, repoRoot: cwd, verifyRuns: [], diffStat: "", diffPatch: "", idleTimeoutMs: 40,
+      });
+      expect(recovered.result.passed).toBe(true);
+      expect(recovered.attemptsUsed).toBe(2);
+      expect(recovered.result.verdict).toBe("Recovered on retry.");
+
+      const bothHung = await runBlindReview({
+        pi: makeHangingPi(2), hostCtx: { cwd }, isProjectTrusted: true, settings: DEFAULT_SETTINGS,
+        step, workDir: cwd, repoRoot: cwd, verifyRuns: [], diffStat: "", diffPatch: "", idleTimeoutMs: 40,
+      });
+      expect(bothHung.infraError).toBe(true);
+      expect(bothHung.attemptsUsed).toBe(2);
+      expect(bothHung.result.issues[0]).toContain("无响应已中止");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("createSharedChildSessionManager keeps continuesSession aligned with overridden getSessionId", () => {
+  test("continuesSession accepts both overridden parent sessionId and original child UUID (OMP 19.9.1+)", () => {
+    const makeMockPi = () => ({
+      pi: {
+        SessionManager: {
+          inMemory: () => {
+            const mgr: any = {
+              adoptArtifactManager: () => undefined,
+              getSessionId: () => "child-uuid",
+              continuesSession: (id: string) => id === "child-uuid",
+            };
+            return mgr;
+          },
+        },
+      },
+    });
+    const m1 = createSharedChildSessionManager(makeMockPi(), {}, "/tmp/wt", "/tmp/omp-local/parent-uuid");
+    expect(m1.getSessionId()).toBe("parent-uuid");
+    expect(m1.continuesSession("parent-uuid")).toBe(true);
+    expect(m1.continuesSession("child-uuid")).toBe(true);
+    expect(m1.continuesSession("other-uuid")).toBe(false);
+
+    const hostCtx = {
+      sessionManager: {
+        getArtifactManager: () => ({ dir: "/tmp/shared" }),
+        getArtifactsDir: () => null,
+        getSessionId: () => "parent-uuid",
+      },
+    };
+    const m2 = createSharedChildSessionManager(makeMockPi(), hostCtx, "/tmp/wt");
+    expect(m2.getSessionId()).toBe("parent-uuid");
+    expect(m2.continuesSession("parent-uuid")).toBe(true);
+    expect(m2.continuesSession("child-uuid")).toBe(true);
+    expect(m2.continuesSession("other-uuid")).toBe(false);
+  });
+});

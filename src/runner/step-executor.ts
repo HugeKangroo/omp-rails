@@ -18,11 +18,8 @@ import {
 } from "./step-prompt.ts";
 export { appendStepSystemPrompt, buildStepUserPrompt, classifyTurnOutcome, pickModelSpec, type DiscoveredAgentSpec, type ExecuteStepTurnInput };
 const REVIEWER_TRIM_TOOLS = new Set(["web_search", "debug", "todo"]);
-async function listDiscoveredAgents(pi: any, cwd: string): Promise<DiscoveredAgentSpec[]> {
-  if (typeof pi?.pi?.discoverAgents !== "function") return [];
-  const discovered = await pi.pi.discoverAgents(cwd);
-  return Array.isArray(discovered?.agents) ? discovered.agents : [];
-}
+const listDiscoveredAgents = async (pi: any, cwd: string): Promise<DiscoveredAgentSpec[]> =>
+  typeof pi?.pi?.discoverAgents === "function" ? ((await pi.pi.discoverAgents(cwd))?.agents ?? []) : [];
 export async function resolveNativeAgentSpec(
   input: { pi: any; cwd: string; isProjectTrusted: boolean; agentName?: string; projectOnly?: boolean; customOnly?: boolean },
 ): Promise<DiscoveredAgentSpec | null> {
@@ -200,18 +197,23 @@ function subscribeChildSession(
     }
   });
 }
-function createSharedChildSessionManager(pi: any, hostCtx: any, workDir: string, localArtifactsDir?: string) {
+export function createSharedChildSessionManager(pi: any, hostCtx: any, workDir: string, localArtifactsDir?: string) {
   const inMem = pi?.pi?.SessionManager?.inMemory?.(workDir);
   if (!inMem || typeof inMem.adoptArtifactManager !== "function") return inMem;
+  const bindSid = (sid?: string) => {
+    if (!sid) return;
+    const orig = typeof inMem.continuesSession === "function" ? inMem.continuesSession.bind(inMem) : undefined;
+    inMem.getSessionId = () => sid;
+    if (orig) inMem.continuesSession = (id: string) => id === sid || orig(id);
+  };
   const sm = hostCtx?.sessionManager, parentAm = sm?.getArtifactManager?.();
   if (localArtifactsDir && path.basename(localArtifactsDir) === "local") {
     inMem.adoptArtifactManager({ dir: localArtifactsDir, sessionDir: path.dirname(localArtifactsDir) });
   } else if (localArtifactsDir && (!parentAm || parentAm.dir !== localArtifactsDir)) {
-    inMem.adoptArtifactManager({ dir: localArtifactsDir, sessionDir: null });
-    inMem.getSessionId = () => path.basename(localArtifactsDir);
+    inMem.adoptArtifactManager({ dir: localArtifactsDir, sessionDir: null }); bindSid(path.basename(localArtifactsDir));
   } else if (parentAm) {
     inMem.adoptArtifactManager(parentAm);
-    if (!sm?.getArtifactsDir?.()) { const sid = sm?.getSessionId?.(); if (sid) inMem.getSessionId = () => sid; }
+    if (!sm?.getArtifactsDir?.()) bindSid(sm?.getSessionId?.());
   }
   return inMem;
 }
@@ -225,12 +227,9 @@ const computeRuntimeFlags = (input: ExecuteStepTurnInput, agentSpec: DiscoveredA
   return { fullOmp, enableWorkflowz, enableLsp: wantsLsp && (fullOmp || grant.exec === "probe_or_verify" || Boolean(agentSpec?.tools?.includes("lsp"))) };
 };
 function collectAllowedReadRoots(input: ExecuteStepTurnInput, grant: CapabilityGrant): string[] {
-  const roots = new Set<string>();
-  if (grant.fs !== "none") { roots.add(input.repoRoot); if (input.launchCwd) roots.add(input.launchCwd); }
+  const roots = new Set<string>(grant.fs !== "none" ? [input.repoRoot, ...(input.launchCwd ? [input.launchCwd] : [])] : []);
   if (grant.uris?.local !== "none" && input.localArtifactsDir) roots.add(input.localArtifactsDir);
-  for (const s of (input.hostCtx?.skills ?? []) as Array<{ filePath?: unknown }>) {
-    if (typeof s?.filePath === "string" && s.filePath.trim()) roots.add(path.dirname(s.filePath));
-  }
+  for (const s of (input.hostCtx?.skills ?? []) as Array<{ filePath?: unknown }>) if (typeof s?.filePath === "string" && s.filePath.trim()) roots.add(path.dirname(s.filePath));
   return [...roots];
 }
 async function collectDiscoveredAgentGrants(pi: any, cwd: string, isTrusted: boolean): Promise<Map<string, CapabilityGrantOverride>> {

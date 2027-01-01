@@ -212,11 +212,14 @@ export function bridgeIgnoredEntries(srcRoot: string, dstRoot: string, rawRels: 
     } catch (err) { void err; }
   }
 }
+export const collectDriftedBaselineFiles = (ready: boolean, files: readonly string[], inputEdits: readonly string[], matchesBase: (rel: string) => boolean): string[] =>
+  ready ? [...new Set([...files, ...inputEdits])].filter((rel) => !matchesBase(rel)).sort() : [...files];
+const rmdirIfEmpty = (dir: string): void => { try { if (existsSync(dir) && readdirSync(dir).length === 0) rmdirSync(dir); } catch (err) { void err; } };
 export function removeCacheRunDir(cacheDir?: string): void {
   if (!cacheDir || !isAllowedCowCacheDir(cacheDir)) return;
   const parent = path.dirname(safeRealpath(cacheDir));
   safeRemoveTree(cacheDir);
-  try { if (existsSync(parent) && readdirSync(parent).length === 0) rmdirSync(parent); } catch (err) { void err; }
+  rmdirIfEmpty(parent);
 }
 export function pruneOrphanCacheDirs(targetRoot: string, keepRunIds: ReadonlySet<string>): number {
   const base = resolveCowProjectCacheBase(targetRoot);
@@ -228,7 +231,7 @@ export function pruneOrphanCacheDirs(targetRoot: string, keepRunIds: ReadonlySet
       const dir = path.join(base, name);
       if (isAllowedCowCacheDir(dir) && safeLstat(dir)?.isDirectory()) { safeRemoveTree(dir); removed += 1; }
     }
-    if (readdirSync(base).length === 0) rmdirSync(base);
+    rmdirIfEmpty(base);
   } catch (err) { void err; }
   return removed;
 }
