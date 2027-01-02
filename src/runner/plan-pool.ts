@@ -134,7 +134,8 @@ export class SessionPlanPool {
         + '同目标补充请改用 dag_control(action="extend"|"steer", runId=...)；若确需新开独立计划，请先完成确认写回（preview/apply）、放弃（discard）或取消（cancel）其中一项腾出槽位。',
       );
     }
-    const evict = collectEvictableRuns(runs, MAX_CONCURRENT_PLANS), slot = new DagScheduler(this.sessionId, this.hooks);
+    const evict = collectEvictableRuns(runs, MAX_CONCURRENT_PLANS).filter((r) => !this.slots.get(r.runId)?.hasOwnedActiveRun());
+    const slot = new DagScheduler(this.sessionId, this.hooks);
     const run = slot.startRun({ ...input, priorRuns: runs, evictRunIds: evict.map((r) => r.runId) });
     for (const old of evict) if (!this.slots.get(old.runId)?.hasOwnedActiveRun()) this.slots.delete(old.runId);
     this.slots.set(run.runId, slot);

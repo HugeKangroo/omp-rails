@@ -43,7 +43,8 @@ const HOST_PROMPT_PATCH_RULES: readonly HostPromptPatchRule[] = [
     pattern: /^- File\/directory reads: `read` \(directory lists entries\)\.$/m,
     replace: (mode) => (mode === "strict_coordinator"
       ? "- Known concrete files: `read` (repo exploration & deep analysis → `dag_run`)."
-      : '- Known local files/images/reports/skill://: `read` (directory/repo search & web/URL research → read-only `task(agent="scout")` or `dag_run`).'),
+      : '- Known concrete files/images/local://|agent://|skill://|rule://: `read` (directory listing, repo search & web/URL fetch → read-only `task(agent="scout")` or `dag_run`; '
+        + 'main-session `bash` is local `git` only — shell commands & JS `eval` `browser.*` run in `dag_run`).'),
   },
   {
     id: "separate_checkouts",

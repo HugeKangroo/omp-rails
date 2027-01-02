@@ -66,7 +66,7 @@ export function isToolAllowedByGrant(
   pi: any, grant: CapabilityGrant, rawName: string, enableWorkflowz = (grant.delegate?.maxDepth ?? 0) >= 1,
 ): boolean {
   const low = rawName.trim().toLowerCase();
-  if (low === "manage_skill" || HARNESS_TOOL_SET.has(low)) return false;
+  if (low === "manage_skill" || low === "report_issue" || HARNESS_TOOL_SET.has(low)) return false;
   if (grant.tools?.deny?.some((d) => d.toLowerCase() === low)) return false;
   if (grant.tools?.allow && !grant.tools.allow.some((a) => a.toLowerCase() === low)) return false;
   if (low === "task" || low === "wait") return Boolean(enableWorkflowz && (grant.delegate?.maxDepth ?? 0) >= 1);
@@ -84,7 +84,7 @@ export function shouldObserveToolSideEffect(pi: any, mode: StepMode, rawName: st
   if (mode === "read" || mode === "check") return false;
   if (grant && grant.external !== "mutating") return false;
   const low = rawName.trim().toLowerCase();
-  if (low === "lsp" || low === "task" || low === "wait" || isReadOnlyMcpTool(pi, rawName)) return false;
+  if (low === "lsp" || low === "task" || low === "wait" || low === "report_issue" || isReadOnlyMcpTool(pi, rawName)) return false;
   const cls = classifyToolCapability(pi, rawName);
   if (mode === "write") return cls === "external";
   return cls === "external" || cls === "local_compute";

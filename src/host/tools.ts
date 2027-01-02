@@ -89,8 +89,8 @@ function buildDagRunTool(deps: ToolBindingDeps, kit: ReturnType<typeof makeSchem
     description: DAG_RUN_DESCRIPTION,
     parameters: kit.obj({
       goal: kit.str("Overall objective. Pass parallel steps[] whenever 2+ independent modules/deliverables are known; omit steps ONLY for 1 deliverable, with template/flow, or when unknown boundaries need Brain discovery."),
-      steps: kit.arr(stepSchema, "Required for 2+ independent tracks/output files/subsystems (1 step per independent deliverable — NEVER pack 2+ distinct output files or subsystems into 1 step; omit dependsOn on parallel siblings; add dependsOn only for genuine synthesis/edits/deep analysis — put post-merge shell test commands in top-level verify[]). "
-        + "Example: [{id:'part-a',mode:'write',...},{id:'part-b',mode:'write',...},{id:'summary',mode:'write'|'read',dependsOn:['part-a','part-b']}]."),
+      steps: kit.arr(stepSchema, "Parallel step graph for 2+ independent tracks/subsystems (1 step per independent deliverable; "
+        + "omit dependsOn on parallel siblings; add dependsOn only for downstream synthesis/edits — put post-merge shell checks in top-level verify[])."),
       acceptance: kit.arr(kit.str(), "Optional observable acceptance criteria & non-negotiable constraints."),
       verify: kit.arr(kit.str(), "Optional single-line (<=500 chars, no newlines) shell commands run deterministically on the merged isolated snapshot (prefer this over a shell-only trailing check step; relative paths, commands only)."),
       applyMode: option(["auto", "confirm"],

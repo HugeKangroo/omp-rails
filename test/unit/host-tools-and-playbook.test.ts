@@ -1837,4 +1837,37 @@ describe("host/playbook, status-ui, subagent-bridge & entry", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("project orientation includes data/ directory and before_agent_start strips harness tools from native subagents", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "rails-orient-sub-"));
+    try {
+      mkdirSync(path.join(dir, "data"), { recursive: true });
+      mkdirSync(path.join(dir, "docs"), { recursive: true });
+      writeFileSync(path.join(dir, "data", "itinerary.json"), "{\"ok\":true}\n");
+      writeFileSync(path.join(dir, "docs", "guide.md"), "# Guide\n");
+      const { buildProjectOrientation } = await import("../../src/core/orientation.ts");
+      const orient = await buildProjectOrientation(dir);
+      expect(orient).toContain("data/");
+
+      const handlers = new Map<string, (...a: any[]) => any>();
+      let active = ["read", "grep", "bash", "dag_run", "dag_control", "dag_apply", "project_audit"];
+      railsExtension({
+        pi: { isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read" || t === "grep") },
+        registerTool: () => undefined,
+        registerCommand: () => undefined,
+        on: (ev: string, fn: any) => handlers.set(ev, fn),
+        getActiveTools: () => active,
+        setActiveTools: async (next: string[]) => { active = next; },
+      });
+      const ctx = { cwd: dir, isProjectTrusted: true, hasUI: true, ui: { setStatus: () => undefined, notify: () => undefined } };
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "scout", systemPrompt: "BASE" }, { ...ctx, agent: { kind: "sub", id: "ScoutDocs", name: "scout" } });
+      for (const h of ["dag_run", "dag_control", "dag_apply", "project_audit"]) expect(active).not.toContain(h);
+      expect(active).toContain("read");
+
+      await handlers.get("before_agent_start")!({ reason: "prompt", prompt: "main", systemPrompt: "BASE" }, ctx);
+      expect(active).toContain("dag_run");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

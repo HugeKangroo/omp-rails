@@ -580,3 +580,78 @@ test("write repair zero-change stall prevents false convergence grace on flaky d
   expect(formatted).toContain("Attempt 1: files=[a.ts] -> rejected (1)");
   expect(formatted).toContain("Attempt 2: no new edits -> zero-change stall; rejected (1)");
 });
+
+test("default blind review caps inline budget at 80k and keeps streaming heartbeat alive across idleTimeoutMs", async () => {
+  const { runBlindReview } = await import("../../src/runner/blind-review.ts");
+  const dir = path.join(root, "rev-budget-hb");
+  mkdirSync(dir, { recursive: true });
+  const receiptPath = path.join(dir, "huge.receipts.jsonl");
+  const workerOutput = `SMALL_REPORT_HEAD\n${"r".repeat(25_000)}\nSMALL_REPORT_TAIL`;
+  writeFileSync(receiptPath, `HUGE_RECEIPT_HEAD\n${"x".repeat(150_000)}\nHUGE_RECEIPT_TAIL`);
+
+  let seenPrompt = "";
+  const capRes = await runBlindReview({
+    hostCtx: { model: { provider: "p", id: "m", contextWindow: 1_000_000 }, skills: [] },
+    settings: DEFAULT_SETTINGS, workDir: dir, repoRoot: dir, isProjectTrusted: true,
+    diffStat: "", diffPatch: "", verifyRuns: [], workerOutput, reportPath: path.join(dir, "report.md"),
+    step: { id: "b1", title: "B1", goal: "audit", mode: "read", receiptPath, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+    pi: {
+      getAllTools: () => [{ name: "read", approval: "read" }, { name: "yield", approval: "read" }],
+      pi: {
+        isReadOnlyAgent: () => true, discoverAgents: async () => ({ agents: [] }),
+        createAgentSession: async () => ({
+          session: {
+            messages: [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "ok" } } }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }],
+            getActiveToolNames: () => ["read", "yield"], getAllToolNames: () => ["read", "yield"],
+            setActiveToolsByName: async () => undefined,
+            prompt: async (p: string) => { seenPrompt = p; },
+            dispose: async () => undefined,
+          },
+        }),
+      },
+    },
+  });
+  expect(capRes.result.passed).toBe(true);
+  expect(seenPrompt).toContain("SMALL_REPORT_HEAD");
+  expect(seenPrompt).toContain("SMALL_REPORT_TAIL");
+  expect(seenPrompt).not.toContain("HUGE_RECEIPT_HEAD");
+  expect(seenPrompt).toContain(receiptPath);
+
+  const hbRes = await runBlindReview({
+    hostCtx: { model: { provider: "p", id: "m", contextWindow: 128_000 }, skills: [] },
+    settings: DEFAULT_SETTINGS, workDir: dir, repoRoot: dir, isProjectTrusted: true,
+    diffStat: "", diffPatch: "", verifyRuns: [], workerOutput: "short", idleTimeoutMs: 60, maxReviewAttempts: 1,
+    step: { id: "hb1", title: "HB1", goal: "audit", mode: "read", dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+    pi: {
+      getAllTools: () => [{ name: "read", approval: "read" }, { name: "yield", approval: "read" }],
+      pi: {
+        isReadOnlyAgent: () => true, discoverAgents: async () => ({ agents: [] }),
+        createAgentSession: async () => {
+          let listener: ((ev: any) => void) | undefined;
+          const msgs: any[] = [];
+          return {
+            session: {
+              messages: msgs,
+              getActiveToolNames: () => ["read", "yield"], getAllToolNames: () => ["read", "yield"],
+              setActiveToolsByName: async () => undefined,
+              subscribe: (fn: (ev: any) => void) => { listener = fn; return () => { listener = undefined; }; },
+              prompt: async () => {
+                for (let i = 0; i < 4; i++) {
+                  await Bun.sleep(25);
+                  listener?.({ type: "message_update", delta: "thinking" });
+                }
+                msgs.push(
+                  { role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "streamed ok" } } },
+                  { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] },
+                );
+              },
+              dispose: async () => undefined,
+            },
+          };
+        },
+      },
+    },
+  });
+  expect(hbRes.infraError).toBeUndefined();
+  expect(hbRes.result.passed).toBe(true);
+});

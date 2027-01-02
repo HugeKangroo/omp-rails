@@ -186,7 +186,7 @@ function evaluateMainBashPolicy(input: PolicyEvalInput): PolicyDecision {
       return block("L1", `"${harnessTool}" 是主会话原生工具而非 Shell 命令，请直接在主会话调用 ${harnessTool} 工具，无需经 bash 或 dag_run 执行。`);
     }
     if (!isPureLocalGitCommand(command)) {
-      return block("L1", "本次 bash 非本地 Git 命令已拦截，未执行。伴随模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行。");
+      return block("L1", "本次 bash 非本地 Git 命令已拦截，未执行。当前模式下主会话只负责规划协调与本地 Git，跑测/脚本/排查/改文件请交由 dag_run（check/write/action）隔离执行。");
     }
     if (GIT_REPO_SEARCH_CMD_RE.test(command)) return scoutDelegatedBlock("git 仓内搜索/列举");
   }
@@ -228,6 +228,7 @@ function evaluateWorkerToolPolicy(input: PolicyEvalInput): PolicyDecision {
   const rawName = String(input.ev?.toolName ?? ""), low = rawName.toLowerCase(), cls = classifyToolCapability(input.pi, rawName), grant = input.grant;
   const preBlock = checkWorkerToolAllowDeny(input, rawName, low);
   if (preBlock) return preBlock;
+  if (low === "report_issue") return ALLOW;
   const stepMode = input.stepMode ?? "write";
   if (low === "task") return evaluateWorkerTaskPolicy(input, stepMode);
   const actBlock = checkWorkerActionRestriction(input, low, stepMode);
@@ -284,7 +285,7 @@ function evaluateMainTaskPolicy(input: PolicyEvalInput): PolicyDecision {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return ALLOW;
   const parsed = parseTaskDispatch(input.ev?.input);
   if (parsed?.items.length && !parsed.hasIsolated && onlyAllowedAgents(parsed, input.readOnlyAgents ?? fallbackReadOnlyAgentNames(input.pi))) return ALLOW;
-  return block("L1", "本次 task 非只读专员调用已拦截，未执行。伴随模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；" + "改文件、跑测或外部操作请交由 dag_run 隔离执行。");
+  return block("L1", "本次 task 非只读专员调用已拦截，未执行。当前模式下主会话原生 task 仅限只读侦察专员（如 scout，且禁 isolated/自定义 tools）；" + "改文件、跑测或外部操作请交由 dag_run 隔离执行。");
 }
 function extractReadTarget(ev: any): string {
   const inp = asRecord(ev?.input);
@@ -300,7 +301,7 @@ function scoutDelegatedBlock(label: string, external = false): PolicyDecision {
   const route = external
     ? '联网检索与远程网页/PDF 读取请交由只读 task（tasks 每项显式指定 agent: "scout"）轻量核实，或交由 dag_run(template="investigate"|"swarm_explore") 做多源深度调研并带回精炼结论'
     : '目录探索与全仓搜索请交由只读 task（tasks 每项须显式指定 agent: "scout"）并发执行并带回文件清单与摘要';
-  return block("L1", `本次 ${label} 已拦截，未执行。伴随模式下${route}（已知本地文件路径、图片、报告或 skill:// 可直接用 read）。`);
+  return block("L1", `本次 ${label} 已拦截，未执行。当前模式下${route}（已知本地文件路径、图片、报告或 skill:// 可直接用 read）。`);
 }
 function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: string): PolicyDecision | null {
   if (input.actor !== "main" || !isGuidedMode(input.mode) || input.directActive) return null;
@@ -311,7 +312,7 @@ function checkScoutDelegatedSearch(input: PolicyEvalInput, name: string, low: st
 function hiddenMainToolBlock(name: string, low: string): PolicyDecision {
   return low === "wait"
     ? block("L1", "本次 wait 已拦截，未执行。主会话采用事件驱动调度，派发只读 scout 或 dag_run 后直接简报并结束本轮即可，结果完成后会自动唤醒。")
-    : block("L1", `本次 ${name} 已拦截，未执行。伴随模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行。`);
+    : block("L1", `本次 ${name} 已拦截，未执行。当前模式下主会话专注沟通规划与本地 Git，改文件、执行与外部/MCP 工具请交由 dag_run 隔离执行。`);
 }
 function evaluateCoordinatorToolPolicy(input: PolicyEvalInput, name: string, low: string): PolicyDecision {
   if (low === "bash") return input.actor === "main" && input.mode === "strict_coordinator" ? strictBlock("bash") : evaluateMainBashPolicy(input);

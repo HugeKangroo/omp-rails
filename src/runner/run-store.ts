@@ -410,7 +410,7 @@ export function formatDeliveryReport(run: RunState): string {
 export function formatStepLaneDelivery(run: RunState, step: StepState): string {
   const { summary, running, due } = runProgress(run);
   if (due.length) return `后台步骤 ${summary}。请在主会话核对并询问尚未提出的问题，勿重复追问：${due.map(formatDecision).join("；")}`;
-  if (running) return `步骤「${step.title}」本轮结束（${summary}），其余分支仍在后台运行，请勿提前打断用户；无需调用 dag_control(status)，简明告知当前进展并结束本轮等待收口。`;
+  if (running) return `步骤「${step.title}」已结束 [${step.status}${step.reportPath ? `，报告已存档 ${step.reportPath}` : ""}]（${summary}），其余分支仍在后台运行，全部收口后会自动汇总交付；请勿提前打断用户，无需调用 dag_control(status)，直接结束本轮继续等待。`;
   if (step.status === "paused" || run.status === "paused") {
     const why = run.error ?? step.error;
     return `任务已暂停（${summary}${why ? `：${why}` : ""}），已完成成果与断点已封存保留，可从保留的现场继续。`;

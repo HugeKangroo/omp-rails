@@ -40,8 +40,8 @@ export function classifyDirectUserSteer(
 export function buildNeedDecisionTool(onDecision: (req: StepDecisionRequest) => void) {
   return {
     name: "need_decision", label: "Need Decision",
-    description: "Last-resort pause ONLY for explicit user-choice steps, missing credentials/access, conflicting hard user constraints, "
-      + "or an actually-sent one-shot irreversible call whose response dropped ambiguously. NEVER re-confirm your goal or ask repo/git/code facts.",
+    description: "Pause this step and surface a question/blocker when blocked by missing required session tools/permissions/credentials, "
+      + "genuine user trade-off choices, conflicting hard constraints, or an ambiguously dropped one-shot irreversible call (never ask for repo facts you can read).",
     parameters: {
       type: "object", required: ["question"],
       properties: {
@@ -90,7 +90,7 @@ export interface StepTurnRequest extends PlanContext {
   repairFeedback?: string; readOnlyRepair?: boolean; escalateModel?: boolean; inlineBudget?: number; innerSubagentQuota?: number;
   flowPoolBudget?: { availableOuterLanes: number; maxOuterLanes: number; totalSubagentPool: number; singleStepInner: number; fourStepInner: number };
   signal?: AbortSignal;
-  onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void;
+  onActivity?: (label: string) => void; onMessage?: (msg: unknown) => void; onHeartbeat?: () => void;
   onRegisterSteer?: (handler: SteerHandler | null) => void;
   onDirectUserSteer?: (text: string) => void;
   onExternalSideEffect?: (ev: ExternalSideEffectEvent) => void;
@@ -179,7 +179,7 @@ const STEP_MODE_GUIDANCE: Record<StepMode, string> = {
   read: "Stay strictly read-only. Cite observed files/lines/sources and flag unverified gaps instead of guessing.",
   check: "Isolated local verification/recomputation step (gitignored local data, .env, and virtualenvs are bridged in; no file edits or external/MCP tools). "
     + "Cite exact commands, exit codes, and observed outputs.",
-  action: "External action step (browser/MCP/LSP/commands; do not edit local workspace files). "
+  action: "External action step (commands, MCP, and OMP JS eval `browser.*`; do not edit local workspace files). "
     + "Never repeat a one-time submission after a timeout — check its status first and keep redacted target evidence.",
   write: "Isolated write workspace (gitignored local data, .env, and virtualenvs are bridged in). "
     + "Stay strictly within this step's assigned files/scope so parallel branches never duplicate edits; "
@@ -188,7 +188,7 @@ const STEP_MODE_GUIDANCE: Record<StepMode, string> = {
 const HOST_PATH_GUARD = "Never modify host/global paths (~, ~/.local/bin, global configs, symlinks, global packages, skills, or memory); report missing host binaries or call need_decision instead.";
 function buildReviewerSystemPrompt(input: ExecuteStepTurnInput, orient: string, customBody: string): string {
   const scope = [
-    "read-only workspace inspection (`read`/`grep`/`glob`)",
+    ...(input.grant?.fs !== "none" ? ["read-only workspace inspection (`read`/`grep`/`glob`)"] : []),
     ...(canExecCmd(input.grant, input.step.mode) ? ["fast (<5s) non-mutating local probes (`bash`/`eval`/`lsp`)"] : []),
     ...(input.grant && input.grant.external !== "none" ? ["authorized read-only external/MCP/SSH checks"] : []),
     ...((input.grant?.delegate?.maxDepth ?? 0) >= 1 ? ['read-only `task(agent="scout")` delegation (never omit `agent` or pass `isolated`/custom `tools`)'] : []),
@@ -214,17 +214,15 @@ function buildWorkflowzPromptBlock(input: ExecuteStepTurnInput, agentSpec: Disco
   if (!enableWorkflowz) return wfNote;
   return "# Intra-Step Parallelism & Workflowz\n"
     + (canDelegate
-      ? `- Turn-1 dispatch shape${capNote}: use direct tools for 1–2 tightly coupled items; for 3+ independent slices or audit angles, `
-        + `launch ONE \`task\` batch on turn 1 (${spawnScope}), then finish local work or \`wait\`.\n`
+      ? `- Subagent fan-out${capNote}: for independent parallel slices, dispatch ONE \`task\` batch (${spawnScope}) rather than serial singletons.\n`
       : `- Batch independent direct tool calls in parallel per turn${capNote}.\n`)
     + (canExec
-      ? "- Multi-wave pipelines, bulk homogeneous items/scoring (`workpool`/`phase`/`judgeBatch`), or workflowz scripts → "
-        + "use `eval` (`read` `help://eval/agents` before first use)." + (wfNote ? `\n- ${wfNote}` : "")
+      ? "- Multi-wave pipelines, bulk items/scoring (`workpool`/`phase`/`judgeBatch`), or workflowz scripts → use `eval` (`read` `help://eval/agents` before first use)."
+        + (wfNote ? `\n- ${wfNote}` : "")
       : "");
 }
 const READ_ONLY_REPAIR_TEXT = "You are in READ-ONLY repair/reconciliation mode because a one-time external side-effecting tool ALREADY ran in an earlier attempt. "
   + "Non-read-only external tools have been removed; do NOT claim a new external mutation — revise the report from the captured receipt, verify read-only, or call `need_decision`.";
-const RESEARCH_STEPS = "(1) inspect local installed dependency source/types/lockfiles";
 function formatStepGuidance(input: ExecuteStepTurnInput, isReplan: boolean, outSchema: unknown, isWritable: boolean, canExec: boolean) {
   const hasOut = outSchema !== undefined, schemaRef = hasOut ? `:\n${JSON.stringify(outSchema)}` : ".";
   const modeText = input.step.mode === "read" && canExec
@@ -244,13 +242,13 @@ function formatStepGuidance(input: ExecuteStepTurnInput, isReplan: boolean, outS
     : isReplan ? "Your sole deliverable is ONE `yield({ data: { summary, steps } })` call (temporary workspace files are never delivered). "
       : hasOut ? `Submit your structured deliverable via one complete \`yield\` call matching the schema${schemaRef} (temporary files are discarded). `
         : "Your final assistant reply IS the sole deliverable (temporary workspace files are discarded; output complete findings and evidence in your reply). ") + HOST_PATH_GUARD;
-  const probe = canExec ? " or run a <5s minimal read-only probe" : "", docs = "; (2) check official docs, specs, or known upstream issues (`web_search` or mounted docs tools when available); ";
+  const probe = canExec ? " or run a <5s minimal read-only probe" : "";
   const blocker = input.readOnlyRepair || isReplan ? "" : "# Blocker & anti-spin research\n" + (isWritable
-    ? "- Fix clear local syntax, type, path, or caller bugs directly without research overhead.\n"
-      + `- For unfamiliar external SDK/platform behavior or a non-obvious error (before guessing again), verify primary truth: ${RESEARCH_STEPS}${probe}${docs}`
-      + "(3) fix technical blockers in-place, calling `need_decision` with verified evidence only if primary truth proves the route/API itself is unviable or needs major scope/dependency changes."
-    : `- When hitting unfamiliar external SDK/platform/protocol behavior or a non-obvious verification error, verify primary truth instead of guessing: ${RESEARCH_STEPS}${probe}${docs}`
-      + "(3) report verified findings or call `need_decision` with evidence if access/scope blocks completion.");
+    ? "- Fix clear local syntax, type, path, or caller bugs directly.\n"
+      + `- On unfamiliar SDK/platform errors, check primary truth (local installed dependency source/types/lockfiles${probe}, then official docs via \`web_search\`) before guessing; `
+      + "call `need_decision` immediately if required tools/access are missing or primary truth proves the route unviable."
+    : `- If required tools/permissions/credentials are unavailable in this session, call \`need_decision\` immediately instead of spinning; `
+      + `on unfamiliar SDK/protocol behavior, check local installed dependency source/types${probe} or official docs (\`web_search\`) rather than guessing.`);
   return { mode, medium, blocker };
 }
 export async function buildStepSystemPrompt(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null): Promise<string> {

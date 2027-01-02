@@ -421,4 +421,47 @@ describe("SessionPlanPool: multi-plan concurrency, fair-share lanes, runId routi
     expect(previewText).toContain("discard");
     expect(previewText).not.toContain("待确认写回改动已就绪");
   }, 30_000);
+
+  test("parallel dag_control(cancel) + dag_run in one turn persists cancellation and leaves no ghost waiting_decision or worktree", async () => {
+    const repo = makeGitRepo("rails-parallel-cancel-");
+    const pool = new SessionPlanPool("sess-cancel-race");
+    const tools = new Map<string, any>();
+    registerHarnessTools({
+      pi: { registerTool: (t: any) => tools.set(t.name, t), pi: {} },
+      getPlanPool: () => pool, getScheduler: () => pool.getScheduler()!,
+      resolveRepoRoot: () => repo, resolveSessionId: () => "sess-cancel-race",
+      resolveTrust: () => true, loadSettings: () => ({ ...DEFAULT_SETTINGS, rigor: "fast" }),
+    });
+    const ctx = { cwd: repo, isProjectTrusted: true, hasUI: true };
+    const runA = pool.startRun({
+      cwd: repo, goal: "Plan A blocked",
+      steps: [{ id: "a", title: "Step A", goal: "edit a.txt", mode: "write", review: false }],
+      runtime: {
+        pi: makeReviewPi(), hostCtx: ctx, isProjectTrusted: true, settings: { ...DEFAULT_SETTINGS, rigor: "fast" },
+        executeTurn: async () => ({
+          outcome: "needs_decision" as const, assistantText: "", usage: USAGE,
+          decision: { question: "GHOST_QUESTION_SHOULD_NOT_SURVIVE", options: ["1", "2"], timing: "now" as const, askedAt: Date.now() },
+        }),
+      },
+    });
+    for (let i = 0; i < 60 && pool.getScheduler(runA.runId)?.getRun()?.status !== "waiting_decision"; i++) await Bun.sleep(15);
+    const worktreeA = pool.getScheduler(runA.runId)!.getRun()!.steps[0]!.worktreePath;
+    expect(worktreeA && existsSync(worktreeA)).toBe(true);
+
+    const [cancelRes, newRunRes] = await Promise.all([
+      tools.get("dag_control")!.execute("c1", { action: "cancel", runId: runA.runId }, undefined, undefined, ctx),
+      tools.get("dag_run")!.execute("r1", { goal: "Plan B", steps: [{ id: "b", title: "B", goal: "read repo", mode: "read", review: false }] }, undefined, undefined, ctx),
+    ]);
+    expect(cancelRes.content[0].text).toContain("已取消");
+    expect(newRunRes.content[0].text).toContain("已启动隔离计划");
+    await pool.waitForIdle();
+
+    const diskRuns = loadSessionRuns(repo, "sess-cancel-race");
+    expect(diskRuns.some((r) => r.status === "waiting_decision")).toBe(false);
+    const diskA = diskRuns.find((r) => r.runId === runA.runId);
+    expect(!diskA || diskA.status === "cancelled").toBe(true);
+    const dynState = buildDynamicRunStateBlock("rails", pool.listRuns()) ?? "";
+    expect(dynState).not.toContain("GHOST_QUESTION_SHOULD_NOT_SURVIVE");
+    expect(worktreeA && existsSync(worktreeA)).toBe(false);
+  }, 15_000);
 });

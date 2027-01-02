@@ -1,6 +1,6 @@
 {
   "name": "omp-rails",
-  "version": "0.17.7",
+  "version": "0.17.8",
   "description": "Thin Agent Flow & Workflowz verification harness for Oh My Pi — native Agent Hub integration, ovnfs-first & Git worktree isolation, monotonic CapabilityGrant, YieldTool blind review, and project knowledge governance",
   "type": "module",
   "private": true,

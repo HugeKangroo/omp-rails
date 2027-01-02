@@ -327,7 +327,12 @@ export const hasExplicitExternalMutatingGrant = (
 ): boolean => Boolean(step?.grant?.external === "mutating" || step?.grant?.oneShotIrreversible === true || runGrant?.external === "mutating" || agentGrant?.external === "mutating");
 export function resolveReviewerGrant(stepGrant: CapabilityGrant, oneShotIrreversible = false, readOnlyAgents?: ReadonlySet<string>, allowDelegate = false): CapabilityGrant {
   const canDelegate = allowDelegate && !oneShotIrreversible;
-  return intersectCapabilityGrants(stepGrant, {
+  const base: CapabilityGrant = {
+    ...stepGrant,
+    fs: stepGrant.fs === "none" ? "read" : stepGrant.fs,
+    uris: { ...stepGrant.uris, local: stepGrant.uris?.local === "none" ? "read_shared" : (stepGrant.uris?.local ?? "read_shared") },
+  };
+  return intersectCapabilityGrants(base, {
     fs: "read", writablePaths: [], externalPaths: { read: stepGrant.externalPaths?.read ?? [], write: [] },
     uris: { local: "read_shared", ssh: { read: stepGrant.uris?.ssh?.read ?? [], write: [] } },
     exec: oneShotIrreversible ? "none" : "probe_or_verify", external: "read_only",

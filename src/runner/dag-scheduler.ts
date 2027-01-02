@@ -32,21 +32,21 @@ export class DagScheduler {
   private readonly activeTasks = new Map<Promise<void>, { runningId?: string; laneKeys: readonly string[] }>();
   private readonly steers = new StepSteerRegistry();
   private runtime: SchedulerRuntime | null = null; private scheduling = false;
-  private finalizing: Promise<void> | null = null; private verifyAbort: AbortController | null = null;
+  private finalizing: Promise<void> | null = null; private verifyAbort: AbortController | null = null; private mutating = 0;
   constructor(sessionId?: string, poolHooks?: SchedulerPoolHooks) { this.sessionId = normalizeSessionId(sessionId); this.poolHooks = poolHooks; }
   getRun(): RunState | null { return this.run; }
   getRuntime(): SchedulerRuntime | null { return this.runtime; }
-  bindRun(run: RunState): void { if (!this.activeTasks.size) this.run = run; }
+  bindRun(run: RunState): void { if (!this.activeTasks.size && !this.mutating) this.run = run; }
   runningStepCount(): number { return this.run ? this.run.steps.filter((s) => s.status === "running").length : 0; }
   hasReadyWork(): boolean { return Boolean(this.run?.status === "running" && this.readySteps(this.run).length); }
   wakeSchedule(): void { if (this.run?.status === "running") void this.kickSchedule(this.run); }
-  hasOwnedActiveRun(): boolean { return this.activeTasks.size > 0 && Boolean(this.run && ["running", "verifying", "applying"].includes(this.run.status)); }
+  hasOwnedActiveRun(): boolean { return this.mutating > 0 || (this.activeTasks.size > 0 && Boolean(this.run && ["running", "verifying", "applying"].includes(this.run.status))); }
   hydrate(cwd: string): RunState | null {
-    if (this.activeTasks.size && this.run) return this.run;
+    if ((this.activeTasks.size || this.mutating) && this.run) return this.run;
     const loaded = this.poolHooks?.multiSlot && this.run ? lock.loadSessionRunById(cwd, this.run.runId, this.sessionId) : lock.loadActiveRun(cwd, this.sessionId);
     return (this.run = loaded ? store.normalizeHydratedRun(loaded) : null);
   }
-  private refreshIdleRun(): void { if (this.activeTasks.size === 0 && this.run) this.hydrate(this.run.cwd); }
+  private refreshIdleRun(): void { if (this.activeTasks.size === 0 && !this.mutating && this.run) this.hydrate(this.run.cwd); }
   private assertNotOwnedElsewhere(run: RunState, verb: string): void {
     if (this.activeTasks.size === 0 && lock.isActivelyOwnedElsewhere(run)) throw new Error(`当前计划 (${run.runId}) 正由另一执行者运行中，无法在当前窗口${verb}。`);
   }
@@ -207,12 +207,15 @@ export class DagScheduler {
   }
   async cancelRun(stepId?: string): Promise<RunState> {
     const runRef = this.prepareMutableRun("取消", { blockCompleted: true, allowApplyFailed: !stepId });
-    const changed = store.markTargetStepsCancelled(runRef, stepId);
-    if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; }
-    this.abortTargets(changed, !stepId, stepId);
-    await (stepId ? this.waitForStepIdle(stepId) : this.waitForIdle());
-    if (this.run === runRef) await this.settleAfterStepCancel(runRef, changed, !stepId);
-    return runRef;
+    this.mutating += 1;
+    try {
+      const changed = store.markTargetStepsCancelled(runRef, stepId);
+      if (!stepId) { runRef.interrupted = undefined; runRef.status = "cancelled"; runRef.summary = store.formatDeliveryReport(runRef); }
+      this.abortTargets(changed, !stepId, stepId);
+      await (stepId ? this.waitForStepIdle(stepId) : this.waitForIdle());
+      if (this.run === runRef) await this.settleAfterStepCancel(runRef, changed, !stepId);
+      return runRef;
+    } finally { this.mutating -= 1; }
   }
   async rebaseForApply(isProjectTrusted?: boolean, ompSettings?: any): Promise<boolean> {
     this.refreshIdleRun();

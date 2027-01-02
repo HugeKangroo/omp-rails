@@ -826,4 +826,133 @@ describe("Phase 2: 5D monotonic CapabilityGrant, metadata grading & physical dif
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test("dag_run grant schema omits fs/exec footguns, reviewer keeps fs:read floor, report_issue is ignored/non-blocking, and exec steps may read tmpdir", async () => {
+    const repo = makeGitRepo("omp-rails-honymoon-reg-");
+    const scratchFile = path.join(tmpdir(), `omp-rails-scratch-${process.pid}-${Date.now()}.txt`);
+    writeFileSync(scratchFile, "scratch-ok\n");
+    try {
+      // 1. LLM-facing grant schema omits low-level fs/exec while preserving business scope caps & config parsing
+      const tools = new Map<string, any>();
+      railsExtension({
+        pi: { isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read") },
+        registerTool: (t: any) => tools.set(t.name, t),
+        registerCommand: () => undefined,
+        on: () => undefined,
+        getActiveTools: () => ["read", "bash"],
+        setActiveTools: async () => undefined,
+      });
+      const dagRunProps = tools.get("dag_run")!.parameters.properties;
+      const runGrantProps = dagRunProps.grant.properties;
+      const stepGrantProps = dagRunProps.steps.items.properties.grant.properties;
+      for (const schemaProps of [runGrantProps, stepGrantProps]) {
+        expect(schemaProps.fs).toBeUndefined();
+        expect(schemaProps.exec).toBeUndefined();
+        expect(schemaProps.delegate).toBeUndefined();
+        expect(schemaProps.tools).toBeUndefined();
+        expect(schemaProps.writablePaths).toBeDefined();
+        expect(schemaProps.immutablePaths).toBeDefined();
+        expect(schemaProps.externalPaths).toBeDefined();
+        expect(schemaProps.uris).toBeDefined();
+        expect(schemaProps.external).toBeDefined();
+      }
+      expect(parseCapabilityGrantOverride({ fs: "none", exec: "none", external: "read_only" }, repo)).toEqual({
+        fs: "none", exec: "none", external: "read_only",
+      });
+
+      // 2. Reviewer keeps fs: "read" and local:// read_shared even when step grant had fs: "none", exec: "none", uris.local: "none"
+      const blindStepGrant = {
+        ...modeToCapabilityGrant("action"),
+        fs: "none" as const, exec: "none" as const, uris: { local: "none" as const }, deniedPaths: [".env*"],
+      };
+      const revGrant = resolveReviewerGrant(blindStepGrant, false);
+      expect(revGrant.fs).toBe("read");
+      expect(revGrant.uris?.local).toBe("read_shared");
+      expect(revGrant.exec).toBe("none");
+      expect(revGrant.deniedPaths).toEqual([".env*"]);
+
+      let capturedReviewTools: string[] = [];
+      await runBlindReview({
+        hostCtx: { model: { provider: "p", id: "m" }, skills: [] }, settings: DEFAULT_SETTINGS,
+        workDir: repo, repoRoot: repo, isProjectTrusted: true, diffStat: "", diffPatch: "", verifyRuns: [],
+        step: {
+          id: "blind-fs-none", title: "Blind", goal: "g", mode: "action",
+          grant: { fs: "none", exec: "none", external: "read_only" },
+          dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0,
+        },
+        pi: {
+          getAllTools: () => [{ name: "read", approval: "read" }, { name: "grep", approval: "read" }, { name: "bash", approval: "exec" }, { name: "yield", approval: "read" }],
+          pi: {
+            isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read" || t === "grep"),
+            discoverAgents: async () => ({ agents: [] }),
+            createAgentSession: async () => ({
+              session: {
+                messages: [{ role: "toolResult", toolName: "yield", details: { status: "success", data: { verdict: "pass", summary: "ok" } } }, { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }],
+                getActiveToolNames: () => ["read", "grep", "bash", "yield"],
+                getAllToolNames: () => ["read", "grep", "bash", "yield"],
+                setActiveToolsByName: async (names: string[]) => { capturedReviewTools = names; },
+                prompt: async () => undefined,
+                waitForIdle: async () => undefined,
+                dispose: async () => undefined,
+              },
+            }),
+          },
+        },
+      });
+      expect(capturedReviewTools).toContain("read");
+      expect(capturedReviewTools).toContain("grep");
+
+      // 3. report_issue is excluded from grant tool lists, never tracked as side effect, and allowed if force-mounted by autoqa
+      const qaPi = {
+        getAllTools: () => [{ name: "read", approval: "read" }, { name: "report_issue", sourceInfo: { source: "builtin" } }],
+        pi: { isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read") },
+      };
+      const actionGrant = modeToCapabilityGrant("action");
+      expect(isToolAllowedByGrant(qaPi, actionGrant, "report_issue")).toBe(false);
+      expect(shouldObserveToolSideEffect(qaPi, "action", "report_issue", actionGrant)).toBe(false);
+      expect(evaluateToolPolicy({
+        actor: "worker", pi: qaPi, ev: { toolName: "report_issue", input: { report: "mismatch" } },
+        cwd: repo, repoRoot: repo, trusted: true, mode: "rails", directActive: true, stepMode: "read", grant: revGrant,
+      }).action).toBe("allow");
+
+      // 4. exec-enabled action step can read tmpdir scratch files; pure read (exec: none) stays blocked
+      const testScratchRead = async (mode: "action" | "read", grant: any) => {
+        let decision: any;
+        await executeStepTurn({
+          pi: {
+            getAllTools: () => [{ name: "read", approval: "read" }, { name: "bash", sourceInfo: { source: "builtin" } }],
+            pi: {
+              isReadOnlyAgent: ({ tools: ts }: { tools: string[] }) => ts.every((t) => t === "read"),
+              discoverAgents: async () => ({ agents: [] }),
+              createAgentSession: async (opts: any) => {
+                let toolCallHook: any;
+                const ext = opts.preloadedPreparedExtensions?.[0]?.factory;
+                ext?.({ on: (ev: string, fn: any) => { if (ev === "tool_call") toolCallHook = fn; } });
+                decision = toolCallHook?.({ toolName: "read", input: { path: scratchFile } });
+                return {
+                  session: {
+                    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "ok" }] }],
+                    getActiveToolNames: () => ["read", "bash"],
+                    getAllToolNames: () => ["read", "bash"],
+                    setActiveToolsByName: async () => undefined,
+                    prompt: async () => undefined,
+                    dispose: async () => undefined,
+                  },
+                };
+              },
+            },
+          },
+          hostCtx: { model: { provider: "p", id: "m" }, skills: [] }, settings: DEFAULT_SETTINGS,
+          isProjectTrusted: true, workDir: repo, repoRoot: repo, upstreamSummaries: [],
+          step: { id: `tmp-${mode}`, title: "Tmp", goal: "g", mode, grant, dependsOn: [], join: "all", status: "running", attempt: 1, changedFiles: [], verifyRuns: [], spentUsd: 0 },
+        });
+        return decision;
+      };
+      expect(await testScratchRead("action", { exec: "full", external: "read_only" })).toBeUndefined();
+      expect((await testScratchRead("read", { exec: "none", external: "none" }))?.block).toBe(true);
+    } finally {
+      rmSync(scratchFile, { force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

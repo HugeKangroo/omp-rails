@@ -1,3 +1,4 @@
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { buildYieldCustomTool, classifyTurnOutcome, enrichAgentFrontmatter, prepareMethod } from "./agent-method.ts";
 import { hasExplicitExternalMutatingGrant, intersectCapabilityGrants, resolveEffectiveStepGrant } from "../core/capability-grant.ts";
@@ -176,11 +177,12 @@ function buildChildModeGuardExtension(
 }
 function subscribeChildSession(
   childSession: any, stepTitle: string, tracker: ToolLifecycleTracker, initialPrompt: string,
-  onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void, onDirectUserSteer?: (text: string) => void,
+  onActivity?: (label: string) => void, onMessage?: (msg: unknown) => void, onDirectUserSteer?: (text: string) => void, onHeartbeat?: () => void,
 ): (() => void) | undefined {
   if (typeof childSession?.subscribe !== "function") return undefined;
   let initialPromptSeen = false;
   return childSession.subscribe((ev: any) => {
+    onHeartbeat?.();
     if (ev?.type === "tool_execution_start" && typeof ev.toolName === "string") {
       onActivity?.(`${stepTitle}: ${ev.toolName}`);
       tracker.onStart(ev.toolName, normalizeCallId(ev?.toolCallId), ev.args ?? ev.input);
@@ -228,19 +230,18 @@ const computeRuntimeFlags = (input: ExecuteStepTurnInput, agentSpec: DiscoveredA
 };
 function collectAllowedReadRoots(input: ExecuteStepTurnInput, grant: CapabilityGrant): string[] {
   const roots = new Set<string>(grant.fs !== "none" ? [input.repoRoot, ...(input.launchCwd ? [input.launchCwd] : [])] : []);
+  if (grant.exec !== "none") { roots.add(tmpdir()); roots.add("/tmp"); }
   if (grant.uris?.local !== "none" && input.localArtifactsDir) roots.add(input.localArtifactsDir);
   for (const s of (input.hostCtx?.skills ?? []) as Array<{ filePath?: unknown }>) if (typeof s?.filePath === "string" && s.filePath.trim()) roots.add(path.dirname(s.filePath));
   return [...roots];
 }
 async function collectDiscoveredAgentGrants(pi: any, cwd: string, isTrusted: boolean): Promise<Map<string, CapabilityGrantOverride>> {
   const out = new Map<string, CapabilityGrantOverride>();
-  try {
-    for (const a of await listDiscoveredAgents(pi, cwd)) {
-      if (!a?.name || (!isTrusted && a.source === "project")) continue;
-      const g = enrichAgentFrontmatter(a, cwd, isTrusted).grant;
-      if (g) out.set(a.name.trim().toLowerCase(), g);
-    }
-  } catch (err) { void err; }
+  try { for (const a of await listDiscoveredAgents(pi, cwd)) {
+    if (!a?.name || (!isTrusted && a.source === "project")) continue;
+    const g = enrichAgentFrontmatter(a, cwd, isTrusted).grant;
+    if (g) out.set(a.name.trim().toLowerCase(), g);
+  } } catch (err) { void err; }
   return out;
 }
 async function resolveAttemptContext(input: ExecuteStepTurnInput, agentSpec: DiscoveredAgentSpec | null) {
@@ -342,7 +343,7 @@ async function openAndRunAttempt(
       const sliceFrom = (turnCount += 1) === 1 ? 0 : prevLen;
       hooks.signal?.addEventListener("abort", safeAbortChild, { once: true });
       const onDirectSteer = input.noContextFiles === true ? undefined : hooks.onDirectUserSteer;
-      const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, promptText.trim(), hooks.onActivity, hooks.onMessage, onDirectSteer);
+      const unsubscribe = subscribeChildSession(childSession, input.step.title, tracker, promptText.trim(), hooks.onActivity, hooks.onMessage, onDirectSteer, hooks.onHeartbeat);
       if (input.noContextFiles !== true && hooks.onRegisterSteer) {
         hooks.onRegisterSteer(async (text: string, mode: SteerDeliveryMode) => {
           const fn = mode === "followUp" ? childSession?.followUp : childSession?.steer;
@@ -388,8 +389,7 @@ export async function executeStepTurn(input: ExecuteStepTurnInput, slot?: StepSe
   const { repairLock } = resolveRepairLock(input);
   if (slot?.handle && slot.handle.readOnlyRepair !== repairLock) await disposeSessionSlot(slot);
   if (slot?.handle) {
-    const note = slot.handle.modelFallbackNote;
-    const res = await slot.handle.promptTurn(buildPromptForModel(input, input.hostCtx?.model, customPrompt), input);
+    const note = slot.handle.modelFallbackNote, res = await slot.handle.promptTurn(buildPromptForModel(input, input.hostCtx?.model, customPrompt), input);
     if (res.outcome !== "done") await disposeSessionSlot(slot);
     return note && !res.modelFallbackNote ? { ...res, modelFallbackNote: note } : res;
   }

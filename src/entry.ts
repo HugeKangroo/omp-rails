@@ -286,6 +286,11 @@ function createHostPromptDriftTracker() {
     },
   };
 }
+async function stripHarnessToolsForSubagent(pi: any): Promise<void> {
+  if (typeof pi?.getActiveTools !== "function" || typeof pi?.setActiveTools !== "function") return;
+  const cur: string[] = pi.getActiveTools(), next = cur.filter((t) => !HARNESS_TOOL_SET.has(t));
+  if (next.length !== cur.length) { try { await pi.setActiveTools(next); } catch (err) { void err; } }
+}
 export default function railsExtension(pi: any): void {
   if (isRailsManagedChild(pi)) return;
   const { pools, resolveRepoKey, scopeKeyOf, getPlanPool, getScheduler } = createExtensionRuntimeCaches();
@@ -364,7 +369,7 @@ export default function railsExtension(pi: any): void {
     return state ? appendTailBlocksToMessages(ev?.messages, [state]) : undefined;
   });
   pi.on("before_agent_start", async (ev: any, ctx: any) => {
-    if (ctx?.agent?.kind === "sub") return undefined;
+    if (ctx?.agent?.kind === "sub") { await stripHarnessToolsForSubagent(pi); return undefined; }
     let { cwd, repoKey, settings, runs } = await maybeCalibrate(ctx, await syncSessionSurface(ctx, false));
     const isRetry = turns.isRetryContinuation(ev);
     turns.beforeAgentStart(ev, ctx, runs);

@@ -14,7 +14,7 @@ import { ensureRunLocalRoot, offloadDiffPatch, planContext, safeReportStem, upst
 import { disposeSessionSlot, type StepSessionSlot } from "./child-scope.ts";
 import { executeStepTurn, resolveNativeAgentSpec } from "./step-executor.ts";
 import { assignmentSections, type PlanContext } from "./step-prompt.ts";
-const MIN_OFFLOAD_DIFF_CHARS = 16_000;
+const MIN_OFFLOAD_DIFF_CHARS = 16_000, MAX_DEFAULT_REVIEW_INLINE_CHARS = 80_000;
 export const REVIEW_IDLE_TIMEOUT_MS = 180_000;
 export const BLIND_REVIEW_OUTPUT_SCHEMA = {
   properties: { verdict: { enum: ["pass", "revise", "fail"] }, summary: { type: "string" } },
@@ -194,7 +194,7 @@ const YIELD_VERDICT_GUIDE =
   "Call the `yield` tool ONCE with `{ data: { verdict, summary, findings, unverified } }` once your audit finishes (do NOT drip-feed incremental section yields):\n"
   + '- `verdict: "pass"` when required criteria and factual checks hold (`unverified` ONLY for genuine human-only visual/subjective/external sign-off; omit when none).\n'
   + '- `verdict: "revise"` with bounded `findings` (expected vs observed, exact file:line) whenever the core approach holds and missing acceptance items, citation/number fixes, or localized defects can be repaired in place (prefer `"revise"` over `"fail"` for bounded fixes).\n'
-  + '- `verdict: "fail"` with blocking `findings` ONLY when the core approach/claims are fundamentally wrong, fabricated, or target the wrong scope.';
+  + '- `verdict: "fail"` with blocking `findings` ONLY when the core approach/claims are fundamentally wrong/fabricated, target the wrong scope, or hit a verified session tool/capability block that cannot be fixed in-place.';
 export function buildBlindReviewGoal(input: ReviewMaterials & {
   step: Pick<StepState, "goal" | "acceptance" | "verify" | "handoff" | "decisionHistory" | "answer" | "instructions">
     & Partial<Pick<StepState, "mode" | "retryable" | "grant" | "changedFiles" | "priorReceipt" | "receiptPath" | "actionLedger" | "externalOutcomeUnconfirmed" | "lastExternalFailed">>;
@@ -301,7 +301,8 @@ function createReviewerStep(step: StepState, canProbe: boolean, goal: string, mo
 function resolveBlindReviewContext(input: RunBlindReviewInput, reviewerSpec: Awaited<ReturnType<typeof resolveNativeAgentSpec>>) {
   const primaryModelSpec = normalizeCustomAgentModel(reviewerSpec) ?? resolveRailsRoleModelSpec(input.pi?.pi?.settings, RAILS_BRAIN_ROLE, input.settings.brainModel);
   const routing = selectBlindReviewModelSpec({ hasVisualArtifacts: Boolean(input.artifacts?.visual?.length), settings: input.settings, hostCtx: input.hostCtx, ompSettings: input.pi?.pi?.settings, primaryModelSpec });
-  const inlineBudget = input.inlineBudget ?? resolveInlineCharBudget(resolveModelSpec(routing.modelSpec ?? primaryModelSpec, input.hostCtx, input.pi?.pi?.settings).model, input.hostCtx);
+  const computedBudget = resolveInlineCharBudget(resolveModelSpec(routing.modelSpec ?? primaryModelSpec, input.hostCtx, input.pi?.pi?.settings).model, input.hostCtx);
+  const inlineBudget = input.inlineBudget ?? Math.min(MAX_DEFAULT_REVIEW_INLINE_CHARS, computedBudget);
   const stepGrant = resolveStepGrantWithProjectAgent({ pi: input.pi, cwd: input.launchCwd ?? input.repoRoot, isProjectTrusted: input.isProjectTrusted, step: input.step, runGrant: input.runGrant });
   const reviewerGrant = resolveReviewerGrant(stepGrant, isOneShotIrreversible(input.step), undefined, Boolean(reviewerSpec?.grant?.delegate?.maxDepth));
   return { routing, inlineBudget, reviewerGrant, canProbe: reviewerGrant.exec !== "none" };
@@ -323,7 +324,7 @@ async function executeReviewAttemptWithIdle(
       parentAgentId: input.parentAgentId, rootSessionId: input.rootSessionId,
       localArtifactsDir: input.localArtifactsDir, contractUri: input.contractUri, grant: reviewerGrant,
       noContextFiles: true, reviewerSpec, outputSchema: BLIND_REVIEW_OUTPUT_SCHEMA, upstreamSummaries: [],
-      signal, onActivity: (label) => { resetIdle(); input.onActivity?.(label); }, onMessage: (msg) => { resetIdle(); input.onMessage?.(msg); },
+      signal, onActivity: (label) => { resetIdle(); input.onActivity?.(label); }, onMessage: (msg) => { resetIdle(); input.onMessage?.(msg); }, onHeartbeat: resetIdle,
     }, localSlot, deltaPrompt);
     return { turn, idleTimedOut, idleMs };
   } finally { clearIdle(); }
